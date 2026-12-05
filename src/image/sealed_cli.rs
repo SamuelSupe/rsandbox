@@ -59,8 +59,11 @@ pub(crate) fn resolve_rootfs_parent_cli_path(
     let (stack, _) = resolve_rootfs_components(effective_base_rootfs, parent_rel, 16, true, true)?;
     let mut resolved = String::new();
     for s in stack {
+        let seg = s.to_str().ok_or_else(|| {
+            SandboxError::invalid_arg("non-UTF-8 directory component in CLI path")
+        })?;
         resolved.push('/');
-        resolved.push_str(&s.to_string_lossy());
+        resolved.push_str(seg);
     }
     resolved.push('/');
     resolved.push_str(file_name);
@@ -187,14 +190,10 @@ fn has_other_hardlinked_bin(
     target_dev: u64,
     target_ino: u64,
 ) -> bool {
-    for rel_bin in ["usr/local/bin", "usr/bin", "bin", "usr/sbin", "sbin"] {
-        let dir = rootfs.join(rel_bin);
-        let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+    for rel_bin in crate::util::STANDARD_SYSTEM_BIN_REL_DIRS {
+        let Some(dir) = resolve_existing_confined_dir(rootfs, Path::new(rel_bin)) else {
             continue;
         };
-        if !dir_meta.file_type().is_dir() {
-            continue;
-        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -341,6 +340,22 @@ pub(crate) fn resolve_rootfs_components(
     Ok((stack, saw_leaf_symlink))
 }
 
+/// Resolves `rel` strictly confined inside `rootfs` and returns `Some(abs_dir)` ONLY when the
+/// confined target exists and is a real directory (never escaping `rootfs` through symlinks).
+pub(crate) fn resolve_existing_confined_dir(rootfs: &Path, rel: &Path) -> Option<PathBuf> {
+    let (stack, _) = resolve_rootfs_components(rootfs, rel, 16, false, true).ok()?;
+    let mut out = rootfs.to_path_buf();
+    for s in stack {
+        out.push(s);
+    }
+    let meta = fs::symlink_metadata(&out).ok()?;
+    if meta.file_type().is_dir() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn resolve_rootfs_symlink(
     rootfs: &Path,
     rel_start: &str,
@@ -356,24 +371,7 @@ pub(crate) fn resolve_rootfs_symlink(
 }
 
 fn validate_system_cli_location(cli_path: &str) -> Result<()> {
-    let forbidden_prefixes = [
-        "/workspace",
-        "/tmp",
-        "/data",
-        "/dev",
-        "/proc",
-        "/sys",
-        "/run",
-        "/var/tmp",
-    ];
-    if cli_path == "/"
-        || forbidden_prefixes.iter().any(|p| {
-            cli_path == *p
-                || cli_path
-                    .strip_prefix(p)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
-    {
+    if crate::util::is_forbidden_system_path(cli_path) {
         return Err(SandboxError::invalid_arg(format!(
             "bound CLI '{cli_path}' must reside in a read-only system directory (e.g. /usr/local/bin, /usr/bin, /bin), never in writable or pseudo-fs directories"
         )));

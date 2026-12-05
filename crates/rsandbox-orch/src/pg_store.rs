@@ -374,6 +374,7 @@ struct PooledEntry {
 pub struct PgPool {
     database_url: String,
     max_connections: usize,
+    acquire_timeout: Duration,
     sem: Arc<Semaphore>,
     idle: Arc<std::sync::Mutex<Vec<PooledEntry>>>,
 }
@@ -389,7 +390,7 @@ pub struct PooledPgClient {
 /// Transaction guard for `PooledPgClient`.
 ///
 /// Marks the underlying pooled connection as tainted when opened and only clears the taint
-/// after an explicit `commit()` or `rollback()`/`rollback_clean()` succeeds. Any unexpected error,
+/// after an explicit `commit()` or `rollback_clean()` succeeds. Any unexpected error,
 /// panic, or task cancellation drops the connection instead of returning an unresolved
 /// transaction state to the idle pool.
 pub struct PgTx<'a> {
@@ -423,13 +424,6 @@ impl PgTx<'_> {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub async fn rollback(self) -> std::result::Result<(), tokio_postgres::Error> {
-        self.tx.rollback().await?;
-        *self.tainted = false;
-        Ok(())
-    }
-
     /// Best-effort clean rollback for logical early returns (`NotFound`, `Conflict`, `AlreadyDone`,
     /// `TooManyRequests`, etc.) so the healthy pooled connection and its prepared statement cache
     /// are returned to `PgPool` instead of being discarded.
@@ -441,13 +435,8 @@ impl PgTx<'_> {
 }
 
 impl PooledPgClient {
-    /// Marks this pooled connection as tainted so it is dropped rather than returned to the idle pool.
-    pub fn discard(&mut self) {
-        self.tainted = true;
-    }
-
     /// Starts a transaction guarded by `PgTx`, ensuring the pooled connection is discarded
-    /// unless `commit()` or `rollback()`/`rollback_clean()` completes cleanly.
+    /// unless `commit()` or `rollback_clean()` completes cleanly.
     pub async fn transaction(&mut self) -> std::result::Result<PgTx<'_>, tokio_postgres::Error> {
         self.tainted = true;
         let client = self.client.as_mut().expect("pooled client active");
@@ -461,36 +450,109 @@ impl PooledPgClient {
 
     /// Prepares `sql` once per pooled connection and reuses the server-side `Statement` on
     /// subsequent queries (eliminates Parse/Describe round-trips on hot paths: 2 RTT -> 1 RTT).
+    /// Marks the connection tainted across the `.await` so cancellation or error discards it.
     pub async fn prepare_cached(&mut self, sql: &'static str) -> Result<Statement> {
         if let Some(stmt) = self.stmts.get(sql) {
             return Ok(stmt.clone());
         }
+        self.tainted = true;
         let client = self.client.as_ref().expect("pooled client active");
-        match client.prepare(sql).await {
-            Ok(stmt) => {
-                if self.stmts.len() < 128 {
-                    self.stmts.insert(sql, stmt.clone());
-                }
-                Ok(stmt)
-            }
-            Err(e) => {
-                self.tainted = true;
-                Err(map_pg_err(e))
-            }
+        let stmt = client.prepare(sql).await.map_err(map_pg_err)?;
+        self.tainted = false;
+        if self.stmts.len() < 128 {
+            self.stmts.insert(sql, stmt.clone());
         }
+        Ok(stmt)
     }
-}
 
-impl std::ops::Deref for PooledPgClient {
-    type Target = Client;
-    fn deref(&self) -> &Self::Target {
-        self.client.as_ref().expect("pooled client active")
+    /// Taint-guarded non-transactional `query`: marks the connection tainted before `.await` and
+    /// clears taint only on `Ok`, so query errors or future cancellations never recycle a
+    /// poisoned connection or statement cache to the LIFO idle pool.
+    pub async fn query<T>(
+        &mut self,
+        statement: &T,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> std::result::Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>
+    where
+        T: ?Sized + tokio_postgres::ToStatement,
+    {
+        self.tainted = true;
+        let res = self
+            .client
+            .as_ref()
+            .expect("pooled client active")
+            .query(statement, params)
+            .await;
+        if res.is_ok() {
+            self.tainted = false;
+        }
+        res
     }
-}
 
-impl std::ops::DerefMut for PooledPgClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.client.as_mut().expect("pooled client active")
+    /// Taint-guarded non-transactional `query_one`.
+    pub async fn query_one<T>(
+        &mut self,
+        statement: &T,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> std::result::Result<tokio_postgres::Row, tokio_postgres::Error>
+    where
+        T: ?Sized + tokio_postgres::ToStatement,
+    {
+        self.tainted = true;
+        let res = self
+            .client
+            .as_ref()
+            .expect("pooled client active")
+            .query_one(statement, params)
+            .await;
+        if res.is_ok() {
+            self.tainted = false;
+        }
+        res
+    }
+
+    /// Taint-guarded non-transactional `query_opt`.
+    pub async fn query_opt<T>(
+        &mut self,
+        statement: &T,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> std::result::Result<Option<tokio_postgres::Row>, tokio_postgres::Error>
+    where
+        T: ?Sized + tokio_postgres::ToStatement,
+    {
+        self.tainted = true;
+        let res = self
+            .client
+            .as_ref()
+            .expect("pooled client active")
+            .query_opt(statement, params)
+            .await;
+        if res.is_ok() {
+            self.tainted = false;
+        }
+        res
+    }
+
+    /// Taint-guarded non-transactional `execute`.
+    pub async fn execute<T>(
+        &mut self,
+        statement: &T,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> std::result::Result<u64, tokio_postgres::Error>
+    where
+        T: ?Sized + tokio_postgres::ToStatement,
+    {
+        self.tainted = true;
+        let res = self
+            .client
+            .as_ref()
+            .expect("pooled client active")
+            .execute(statement, params)
+            .await;
+        if res.is_ok() {
+            self.tainted = false;
+        }
+        res
     }
 }
 
@@ -516,10 +578,19 @@ impl Drop for PooledPgClient {
 
 impl PgPool {
     pub fn new(database_url: impl Into<String>, max_connections: usize) -> Self {
+        Self::new_with_timeout(database_url, max_connections, Duration::from_secs(10))
+    }
+
+    pub fn new_with_timeout(
+        database_url: impl Into<String>,
+        max_connections: usize,
+        acquire_timeout: Duration,
+    ) -> Self {
         let cap = max_connections.clamp(2, 256);
         Self {
             database_url: database_url.into(),
             max_connections: cap,
+            acquire_timeout,
             sem: Arc::new(Semaphore::new(cap)),
             idle: Arc::new(std::sync::Mutex::new(Vec::with_capacity(cap))),
         }
@@ -537,7 +608,7 @@ impl PgPool {
 
     pub async fn get(&self) -> Result<PooledPgClient> {
         let permit = tokio::time::timeout(
-            Duration::from_secs(10),
+            self.acquire_timeout,
             Arc::clone(&self.sem).acquire_owned(),
         )
         .await
@@ -595,6 +666,9 @@ pub struct PgStore {
     pub lease_ttl_secs: i64,
     database_url: String,
     pool: PgPool,
+    /// Dedicated small connection pool reserved exclusively for HA controller heartbeats and
+    /// leader-lease renewals so burst user traffic can never starve controller liveness leases.
+    ha_pool: PgPool,
     bus_tx: broadcast::Sender<PgBusEvent>,
     is_reconcile_leader: AtomicBool,
     leader_valid_until: std::sync::Mutex<Option<Instant>>,
@@ -646,6 +720,7 @@ impl PgStore {
         mcp_notify_tx: broadcast::Sender<String>,
     ) -> Result<(Arc<Self>, String)> {
         let pool = PgPool::new(database_url, max_connections);
+        let ha_pool = PgPool::new_with_timeout(database_url, 2, Duration::from_secs(2));
         let (bus_tx, _) = broadcast::channel(256);
         let (audit_tx, audit_rx) = mpsc::channel(PG_AUDIT_QUEUE_CAP);
         let (shutdown_tx, _) = watch::channel(false);
@@ -655,6 +730,7 @@ impl PgStore {
             lease_ttl_secs: to_pg_i64(lease_ttl_secs.max(2)),
             database_url: database_url.to_string(),
             pool,
+            ha_pool,
             bus_tx,
             is_reconcile_leader: AtomicBool::new(false),
             leader_valid_until: std::sync::Mutex::new(None),
@@ -880,7 +956,7 @@ impl PgStore {
                         // Start healthy-session timer ONLY after TCP/TLS connect succeeds so a 10s
                         // connect timeout never mistakenly resets exponential backoff to 200ms!
                         let session_started = Instant::now();
-                        let _ = match conn {
+                        let (listen_ok, session_res) = match conn {
                             PgConnection::Tls(mut c) => {
                                 run_listen_session(
                                     &store,
@@ -904,8 +980,16 @@ impl PgStore {
                                 .await
                             }
                         };
+                        if let Err(e) = session_res {
+                            tracing::warn!(
+                                controller_id = %store.controller_id,
+                                error = %e,
+                                "PostgreSQL LISTEN session ended with error; reconnecting"
+                            );
+                        }
                         is_reconnect = true;
-                        if session_started.elapsed() >= Duration::from_secs(5) {
+                        // Only reset exponential backoff if LISTEN actually established AND stayed healthy >= 10s.
+                        if listen_ok && session_started.elapsed() >= Duration::from_secs(10) {
                             backoff_ms = 200;
                         }
                     }
@@ -1033,10 +1117,11 @@ impl PgStore {
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.flush_touches().await;
-        if let Some(handle) = self.audit_task.lock().await.take() {
+        let audit_handle = self.audit_task.lock().await.take();
+        if let Some(handle) = audit_handle {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
-        if let Ok(client) = self.pool.get().await {
+        if let Ok(mut client) = self.ha_pool.get().await {
             let _ = client
                 .execute(
                     "DELETE FROM orch_leader_leases WHERE holder_id = $1",
@@ -1056,7 +1141,7 @@ impl PgStore {
     pub async fn heartbeat_controller(&self) -> Result<()> {
         let span = tracing::debug_span!("pg.tx", op = "heartbeat_controller");
         observe_pg_op("heartbeat_controller", span, async {
-            let mut client = self.pool.get().await?;
+            let mut client = self.ha_pool.get().await?;
             let stmt = client
                 .prepare_cached(
                     "INSERT INTO orch_controllers (controller_id, advertise_url, started_at, last_heartbeat, expires_at) \
@@ -1064,7 +1149,7 @@ impl PgStore {
                      ON CONFLICT (controller_id) DO UPDATE \
                        SET advertise_url = EXCLUDED.advertise_url, \
                            last_heartbeat = now(), \
-                           expires_at = now() + make_interval(secs => $3)",
+                           expires_at = GREATEST(orch_controllers.expires_at, now() + make_interval(secs => $3))",
                 )
                 .await?;
             let ttl_secs = self.lease_ttl_secs as f64;
@@ -1087,7 +1172,7 @@ impl PgStore {
         let started = Instant::now();
         let span = tracing::debug_span!("pg.tx", op = "leader_lease", lease_name = %lease_name);
         let res = observe_pg_op("leader_lease", span, async {
-            let mut client = self.pool.get().await?;
+            let mut client = self.ha_pool.get().await?;
             let stmt = client
                 .prepare_cached(
                     "INSERT INTO orch_leader_leases (lease_name, holder_id, term_epoch, acquired_at, expires_at) \
@@ -1143,8 +1228,6 @@ impl PgStore {
                 .get()
                 .await
                 .map_err(|e| OrchError::worker_unavailable(format!("PostgreSQL pool unavailable: {e}")))?;
-            // Discard connection on drop if this readiness query errors or is cancelled by timeout.
-            client.discard();
             let row = client
                 .query_one(
                     "SELECT COUNT(*) FROM orch_controllers WHERE expires_at >= now()",
@@ -1152,7 +1235,6 @@ impl PgStore {
                 )
                 .await
                 .map_err(|e| OrchError::worker_unavailable(format!("PostgreSQL readiness query failed: {e}")))?;
-            client.tainted = false;
             let active_ctrls: i64 = row.get(0);
             Ok::<_, OrchError>((self.is_reconcile_leader(), active_ctrls.max(1) as usize))
         };
@@ -1173,7 +1255,7 @@ impl PgStore {
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<SandboxProfile>> {
-        let client = self.pool.get().await?;
+        let mut client = self.pool.get().await?;
         let rows = client
             .query("SELECT spec FROM orch_profiles ORDER BY name ASC", &[])
             .await
@@ -1284,7 +1366,7 @@ impl PgStore {
     }
 
     pub async fn list_types(&self) -> Result<Vec<SandboxType>> {
-        let client = self.pool.get().await?;
+        let mut client = self.pool.get().await?;
         let rows = client
             .query("SELECT spec FROM orch_types ORDER BY name ASC", &[])
             .await
@@ -1402,7 +1484,7 @@ impl PgStore {
         let prev_active = prev_node.as_ref().map_or(0, |n| n.active_sandboxes);
         let prev_registered_at = prev_node.as_ref().map_or(now, |n| n.registered_at);
         let rec = NodeRecord {
-            image_digests: Default::default(),
+            image_digests: req.image_digests,
             node_id: req.node_id.clone(),
             rpc_url: req.rpc_url,
             direct_url: req.direct_url,
@@ -1516,9 +1598,13 @@ impl PgStore {
             ) || (sbx.state == SandboxState::Failed && sbx.pending_shutdown.is_some());
 
             if lease_valid_state {
+                // Guard against forward worker clock skew (> 2s ahead of DB time): only reap a
+                // missing lease when the worker snapshot is clearly not skewed into the future AND
+                // was captured at least 2s after the sandbox's last state transition.
                 if matches!(sbx.state, SandboxState::Running | SandboxState::WarmPooled)
                     && req.observed_at.is_some_and(|at| {
-                        at.min(now) - sbx.updated_at >= ChronoDuration::seconds(2)
+                        at <= now + ChronoDuration::seconds(2)
+                            && at - sbx.updated_at >= ChronoDuration::seconds(2)
                     })
                     && req.held_leases.get(&sbx.id) != Some(&sbx.lease_epoch)
                 {
@@ -1618,7 +1704,7 @@ impl PgStore {
     }
 
     pub async fn list_nodes(&self) -> Result<Vec<NodeRecord>> {
-        let client = self.pool.get().await?;
+        let mut client = self.pool.get().await?;
         let rows = client
             .query("SELECT spec FROM orch_nodes ORDER BY node_id ASC", &[])
             .await
@@ -1709,7 +1795,7 @@ impl PgStore {
     }
 
     pub async fn verify_drain_complete(&self, node_id: &str, has_store: bool) -> Result<NodeRecord> {
-        let client = self.pool.get().await?;
+        let mut client = self.pool.get().await?;
         let remaining_sql = if has_store {
             "SELECT COUNT(*) FROM orch_sandboxes \
              WHERE assigned_node = $1 AND state NOT IN ('terminated', 'hibernated')"
@@ -1872,7 +1958,7 @@ impl PgStore {
     }
 
     pub async fn list_sandboxes(&self) -> Result<Vec<SandboxInstance>> {
-        let client = self.pool.get().await?;
+        let mut client = self.pool.get().await?;
         let rows = client
             .query(
                 "SELECT spec FROM orch_sandboxes \
@@ -2147,6 +2233,13 @@ impl PgStore {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
         let now = pg_now_in_tx(&tx).await?;
+        refresh_controller_lease_in_tx(
+            &tx,
+            &self.controller_id,
+            self.advertise_url.as_deref(),
+            self.lease_ttl_secs,
+        )
+        .await?;
         upsert_sandbox_in_tx(&tx, inst, true, Some(&self.controller_id), Some(now)).await?;
         tx.commit().await.map_err(map_pg_err)?;
         Ok(())
@@ -2161,6 +2254,8 @@ impl PgStore {
         enforce_running_limit: bool,
         max_running_sandboxes: Option<usize>,
         allow_migrating: bool,
+        has_store: bool,
+        expected_image_digest: Option<&str>,
     ) -> Result<PgWakeDecision> {
         let span = tracing::debug_span!("pg.tx", op = "begin_wake", sandbox_id = %sbx_id);
         observe_pg_op(
@@ -2173,6 +2268,8 @@ impl PgStore {
                 enforce_running_limit,
                 max_running_sandboxes,
                 allow_migrating,
+                has_store,
+                expected_image_digest,
             ),
         )
         .await
@@ -2187,6 +2284,8 @@ impl PgStore {
         enforce_running_limit: bool,
         max_running_sandboxes: Option<usize>,
         allow_migrating: bool,
+        has_store: bool,
+        expected_image_digest: Option<&str>,
     ) -> Result<PgWakeDecision> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
@@ -2268,6 +2367,13 @@ impl PgStore {
                         return Ok(PgWakeDecision::JoinRemoteWake);
                     }
                     // Previous wake leader crashed mid-flight: take over cleanly!
+                    sbx.state = SandboxState::Failed;
+                }
+                Some(_) if enforce_running_limit => {
+                    // Local per-sandbox Singleflight guarantees no other task in this controller
+                    // is concurrently waking `sbx_id`. If the row is still `Provisioning` owned by
+                    // us (e.g., a prior `complete_wake_tx` failed on a transient DB error), recover
+                    // it cleanly and bump `lease_epoch` to fence any stale worker RPC.
                     sbx.state = SandboxState::Failed;
                 }
                 Some(_) => {
@@ -2356,13 +2462,19 @@ impl PgStore {
             Some(m) => m.clone(),
             None => sbx.mounts.clone(),
         };
-        let preferred = req.target_node.as_deref().or_else(|| {
-            if sbx.state == SandboxState::Stopped {
-                sbx.assigned_node.as_deref()
-            } else {
-                None
-            }
-        });
+        let stopped_on_local_only =
+            sbx.state == SandboxState::Stopped && (!has_store || sbx.rsandbox_id.is_none());
+        let preferred = req.target_node.as_deref().or(stopped_on_local_only
+            .then_some(sbx.assigned_node.as_deref())
+            .flatten());
+        let soft_preferred = if req.target_node.is_none()
+            && sbx.state == SandboxState::Stopped
+            && !stopped_on_local_only
+        {
+            sbx.assigned_node.as_deref()
+        } else {
+            None
+        };
 
         let req_cg_controllers = profile.limits.required_controllers();
         let require_cg_v2 = profile.limits.cgroup_mode == rsandbox::config::CgroupMode::Required;
@@ -2372,12 +2484,14 @@ impl PgStore {
                 sandbox_id: &sbx.id,
                 rsandbox_id: sbx.rsandbox_id.as_deref(),
                 image: &profile.image,
+                expected_image_digest: expected_image_digest.or(sbx.image_digest.as_deref()),
                 node_selector: &sbx.node_selector,
                 mounts: &mounts,
                 require_linux_exec: req.require_linux_exec,
                 require_cgroup_v2: require_cg_v2,
                 required_cgroup_controllers: &req_cg_controllers,
                 preferred_node: preferred,
+                soft_preferred_node: soft_preferred,
                 exclude_node,
             },
         ) {
@@ -2397,6 +2511,16 @@ impl PgStore {
         sbx.updated_at = now;
         sbx.last_error = None;
 
+        // Atomically extend our own `orch_controllers.expires_at` in the SAME transaction that
+        // stamps `transition_owner = self.controller_id`, eliminating peer takeover split-brain
+        // even if the background HA heartbeat loop experienced jitter.
+        refresh_controller_lease_in_tx(
+            &tx,
+            &self.controller_id,
+            self.advertise_url.as_deref(),
+            self.lease_ttl_secs,
+        )
+        .await?;
         upsert_sandbox_in_tx(
             &tx,
             &sbx,
@@ -2433,18 +2557,30 @@ impl PgStore {
             node_id = %chosen_node_id,
             lease_epoch = expected_epoch
         );
-        observe_pg_op(
-            "complete_wake",
-            span,
-            self.complete_wake_tx_inner(
-                sbx_id,
-                expected_epoch,
-                chosen_node_id,
-                profile_updated_at,
-                wake_ok,
-                target_warm_pool,
-            ),
-        )
+        observe_pg_op("complete_wake", span, async {
+            let mut last_err = None;
+            for attempt in 0..3u64 {
+                match self
+                    .complete_wake_tx_inner(
+                        sbx_id,
+                        expected_epoch,
+                        chosen_node_id,
+                        profile_updated_at,
+                        &wake_ok,
+                        target_warm_pool,
+                    )
+                    .await
+                {
+                    Ok(sbx) => return Ok(sbx),
+                    Err(e) if e.code == OrchErrorCode::Internal && attempt < 2 => {
+                        last_err = Some(e);
+                        tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| OrchError::internal("complete_wake_tx failed")))
+        })
         .await
     }
 
@@ -2455,7 +2591,7 @@ impl PgStore {
         expected_epoch: u64,
         chosen_node_id: &str,
         profile_updated_at: DateTime<Utc>,
-        wake_ok: std::result::Result<(String, Option<u64>, Option<String>), OrchError>,
+        wake_ok: &std::result::Result<(String, Option<u64>, Option<String>), OrchError>,
         target_warm_pool: bool,
     ) -> Result<SandboxInstance> {
         let mut client = self.pool.get().await?;
@@ -2504,11 +2640,11 @@ impl PgStore {
                 let mut bus_ev = None;
                 let mut offline_err = None;
                 if owns_provisioning {
-                    sbx.rsandbox_id = Some(rsandbox_id);
-                    sbx.sync_revision = sync_rev.or(sbx.sync_revision);
+                    sbx.rsandbox_id = Some(rsandbox_id.clone());
+                    sbx.sync_revision = (*sync_rev).or(sbx.sync_revision);
                     sbx.profile_updated_at = Some(profile_updated_at);
-                    if image_digest.is_some() {
-                        sbx.image_digest = image_digest;
+                    if let Some(d) = image_digest {
+                        sbx.image_digest = Some(d.clone());
                     }
                     sbx.is_warm_provisioning = false;
                     sbx.updated_at = now;
@@ -2602,20 +2738,22 @@ impl PgStore {
                 if let Some(ev) = bus_ev {
                     let _ = self.bus_tx.send(ev);
                 }
-                Err(err)
+                Err(err.clone())
             }
         }
     }
 
     pub async fn await_remote_wake(&self, sbx_id: &str, timeout: Duration) -> Result<SandboxInstance> {
         let mut rx = self.bus_tx.subscribe();
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline_sleep = tokio::time::sleep(timeout);
+        tokio::pin!(deadline_sleep);
         // LISTEN/NOTIFY delivers WakeFinished immediately; poll PG at 1s as a safety fallback.
         let mut poll_ticker = tokio::time::interval(Duration::from_secs(1));
+        poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => {
+                _ = &mut deadline_sleep => {
                     return Err(OrchError::new(
                         OrchErrorCode::Timeout,
                         format!("timed out awaiting cross-controller wake of sandbox '{sbx_id}'"),
@@ -2634,7 +2772,7 @@ impl PgStore {
                     }
                 }
                 _ = poll_ticker.tick() => {
-                    let client = self.pool.get().await?;
+                    let mut client = self.pool.get().await?;
                     if let Some(row) = client
                         .query_opt(
                             "SELECT s.spec, s.transition_owner, \
@@ -2782,6 +2920,13 @@ impl PgStore {
             ShutdownMode::Destroy => SandboxState::Terminating,
         };
         cur.updated_at = now;
+        refresh_controller_lease_in_tx(
+            &tx,
+            &self.controller_id,
+            self.advertise_url.as_deref(),
+            self.lease_ttl_secs,
+        )
+        .await?;
         upsert_sandbox_in_tx(&tx, &cur, false, Some(&self.controller_id), Some(now)).await?;
         tx.commit().await.map_err(map_pg_err)?;
         Ok(PgShutdownDecision::Proceed(snapshot_before))
@@ -2797,78 +2942,110 @@ impl PgStore {
     ) -> Result<SandboxInstance> {
         let span = tracing::debug_span!("pg.tx", op = "complete_shutdown", sandbox_id = %sbx_id);
         observe_pg_op("complete_shutdown", span, async {
-            let mut client = self.pool.get().await?;
-            let tx = client.transaction().await.map_err(map_pg_err)?;
-            let now = pg_now_in_tx(&tx).await?;
-
-            let Some(row) = tx
-                .query_opt(
-                    "SELECT spec, transition_owner FROM orch_sandboxes WHERE id = $1 FOR UPDATE",
-                    &[&sbx_id],
-                )
-                .await
-                .map_err(map_pg_err)?
-            else {
-                tx.rollback_clean().await;
-                return Err(OrchError::not_found(format!(
-                    "sandbox '{sbx_id}' disappeared"
-                )));
-            };
-            let mut s: SandboxInstance = row.get::<_, Json<SandboxInstance>>(0).0;
-            let owner: Option<String> = row.get(1);
-
-            let expected_state = match mode {
-                ShutdownMode::Hibernate => SandboxState::Hibernating,
-                ShutdownMode::Stop => SandboxState::Stopping,
-                ShutdownMode::Destroy => SandboxState::Terminating,
-            };
-            if s.state != expected_state || owner.as_deref() != Some(self.controller_id.as_str()) {
-                tx.rollback_clean().await;
-                return Err(OrchError::lease_fenced(format!(
-                    "shutdown transition ownership lost for sandbox '{sbx_id}' (state={:?}, owner={:?})",
-                    s.state, owner
-                )));
+            let mut last_err = None;
+            for attempt in 0..3u64 {
+                match self
+                    .complete_shutdown_tx_inner(sbx_id, mode, new_rev, err_opt, into_migrating)
+                    .await
+                {
+                    Ok(s) => return Ok(s),
+                    Err(e) if e.code == OrchErrorCode::Internal && attempt < 2 => {
+                        last_err = Some(e);
+                        tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-
-            if let Some(err) = err_opt {
-                s.state = SandboxState::Failed;
-                s.last_error = Some(err.message.clone());
-                s.updated_at = now;
-                upsert_sandbox_in_tx(&tx, &s, false, None, None).await?;
-                tx.commit().await.map_err(map_pg_err)?;
-                return Ok(s);
-            }
-
-            s.sync_revision = new_rev.or(s.sync_revision);
-            s.updated_at = now;
-            s.pending_shutdown = None;
-            s.last_error = None;
-            let (next_owner, next_started) = match mode {
-                ShutdownMode::Hibernate if into_migrating => {
-                    s.state = SandboxState::Migrating;
-                    s.assigned_node = None;
-                    (Some(self.controller_id.as_str()), Some(now))
-                }
-                ShutdownMode::Hibernate => {
-                    s.state = SandboxState::Hibernated;
-                    s.assigned_node = None;
-                    (None, None)
-                }
-                ShutdownMode::Stop => {
-                    s.state = SandboxState::Stopped;
-                    (None, None)
-                }
-                ShutdownMode::Destroy => {
-                    s.state = SandboxState::Terminated;
-                    s.assigned_node = None;
-                    (None, None)
-                }
-            };
-            upsert_sandbox_in_tx(&tx, &s, false, next_owner, next_started).await?;
-            tx.commit().await.map_err(map_pg_err)?;
-            Ok(s)
+            Err(last_err.unwrap_or_else(|| OrchError::internal("complete_shutdown_tx failed")))
         })
         .await
+    }
+
+    async fn complete_shutdown_tx_inner(
+        &self,
+        sbx_id: &str,
+        mode: ShutdownMode,
+        new_rev: Option<u64>,
+        err_opt: Option<&OrchError>,
+        into_migrating: bool,
+    ) -> Result<SandboxInstance> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        let now = pg_now_in_tx(&tx).await?;
+
+        let Some(row) = tx
+            .query_opt(
+                "SELECT spec, transition_owner FROM orch_sandboxes WHERE id = $1 FOR UPDATE",
+                &[&sbx_id],
+            )
+            .await
+            .map_err(map_pg_err)?
+        else {
+            tx.rollback_clean().await;
+            return Err(OrchError::not_found(format!(
+                "sandbox '{sbx_id}' disappeared"
+            )));
+        };
+        let mut s: SandboxInstance = row.get::<_, Json<SandboxInstance>>(0).0;
+        let owner: Option<String> = row.get(1);
+
+        let expected_state = match mode {
+            ShutdownMode::Hibernate => SandboxState::Hibernating,
+            ShutdownMode::Stop => SandboxState::Stopping,
+            ShutdownMode::Destroy => SandboxState::Terminating,
+        };
+        if s.state != expected_state || owner.as_deref() != Some(self.controller_id.as_str()) {
+            tx.rollback_clean().await;
+            return Err(OrchError::lease_fenced(format!(
+                "shutdown transition ownership lost for sandbox '{sbx_id}' (state={:?}, owner={:?})",
+                s.state, owner
+            )));
+        }
+
+        if let Some(err) = err_opt {
+            s.state = SandboxState::Failed;
+            s.last_error = Some(err.message.clone());
+            s.updated_at = now;
+            upsert_sandbox_in_tx(&tx, &s, false, None, None).await?;
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(s);
+        }
+
+        s.sync_revision = new_rev.or(s.sync_revision);
+        s.updated_at = now;
+        s.pending_shutdown = None;
+        s.last_error = None;
+        let (next_owner, next_started) = match mode {
+            ShutdownMode::Hibernate if into_migrating => {
+                s.state = SandboxState::Migrating;
+                s.assigned_node = None;
+                refresh_controller_lease_in_tx(
+                    &tx,
+                    &self.controller_id,
+                    self.advertise_url.as_deref(),
+                    self.lease_ttl_secs,
+                )
+                .await?;
+                (Some(self.controller_id.as_str()), Some(now))
+            }
+            ShutdownMode::Hibernate => {
+                s.state = SandboxState::Hibernated;
+                s.assigned_node = None;
+                (None, None)
+            }
+            ShutdownMode::Stop => {
+                s.state = SandboxState::Stopped;
+                (None, None)
+            }
+            ShutdownMode::Destroy => {
+                s.state = SandboxState::Terminated;
+                s.assigned_node = None;
+                (None, None)
+            }
+        };
+        upsert_sandbox_in_tx(&tx, &s, false, next_owner, next_started).await?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(s)
     }
 
     /// Atomically claims `SandboxState::Migrating` on an already-hibernated/created/failed sandbox.
@@ -2902,6 +3079,13 @@ impl PgStore {
             let prev = s.state;
             s.state = SandboxState::Migrating;
             s.updated_at = now;
+            refresh_controller_lease_in_tx(
+                &tx,
+                &self.controller_id,
+                self.advertise_url.as_deref(),
+                self.lease_ttl_secs,
+            )
+            .await?;
             upsert_sandbox_in_tx(&tx, &s, false, Some(&self.controller_id), Some(now)).await?;
             tx.commit().await.map_err(map_pg_err)?;
             Ok(prev)
@@ -3042,7 +3226,7 @@ impl PgStore {
     }
 
     pub async fn purge_terminated_sandbox(&self, sandbox_id: &str) {
-        if let Ok(client) = self.pool.get().await {
+        if let Ok(mut client) = self.pool.get().await {
             let _ = client
                 .execute(
                     "DELETE FROM orch_sandboxes WHERE id = $1 AND state = 'terminated'",
@@ -3053,7 +3237,7 @@ impl PgStore {
     }
 
     pub async fn delete_sandbox_row(&self, sandbox_id: &str) {
-        if let Ok(client) = self.pool.get().await {
+        if let Ok(mut client) = self.pool.get().await {
             let _ = client
                 .execute(
                     "DELETE FROM orch_sandboxes \
@@ -3223,6 +3407,7 @@ impl PgStore {
                 )
                 .await
                 .map_err(map_pg_err)?;
+            let mut orphan_wake_events = Vec::new();
             for r in orphan_rows {
                 let mut sbx: SandboxInstance = r.get::<_, Json<SandboxInstance>>(0).0;
                 let is_warm: bool = r.get(1);
@@ -3240,8 +3425,25 @@ impl PgStore {
                 ));
                 sbx.updated_at = now;
                 upsert_sandbox_in_tx(&tx, &sbx, false, None, None).await?;
+                if prev_st == SandboxState::Provisioning {
+                    let ev = PgBusEvent::WakeFinished {
+                        sandbox_id: sbx.id.clone(),
+                        ok: false,
+                        err_code: Some(OrchErrorCode::WorkerUnavailable),
+                        err_msg: Some(
+                            "remote controller crashed mid-wake; swept by reconciler; retryable"
+                                .to_string(),
+                        ),
+                        origin_controller_id: self.controller_id.clone(),
+                    };
+                    emit_pg_notify_in_tx(&tx, &ev).await?;
+                    orphan_wake_events.push(ev);
+                }
             }
             tx.commit().await.map_err(map_pg_err)?;
+            for ev in orphan_wake_events {
+                let _ = self.bus_tx.send(ev);
+            }
         }
 
         // Transaction 2: Lock `orch_nodes` (ORDER BY node_id ASC) BEFORE `orch_sandboxes` (ORDER BY id ASC),
@@ -3470,6 +3672,27 @@ impl PgStore {
 async fn pg_now_in_tx(tx: &tokio_postgres::Transaction<'_>) -> Result<DateTime<Utc>> {
     let row = tx.query_one("SELECT now()", &[]).await.map_err(map_pg_err)?;
     Ok(row.get(0))
+}
+
+async fn refresh_controller_lease_in_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    controller_id: &str,
+    advertise_url: Option<&str>,
+    lease_ttl_secs: i64,
+) -> Result<()> {
+    let ttl_f64 = lease_ttl_secs.max(2) as f64;
+    tx.execute(
+        "INSERT INTO orch_controllers (controller_id, advertise_url, started_at, last_heartbeat, expires_at) \
+         VALUES ($1, $2, now(), now(), now() + make_interval(secs => $3)) \
+         ON CONFLICT (controller_id) DO UPDATE \
+           SET advertise_url = EXCLUDED.advertise_url, \
+               last_heartbeat = now(), \
+               expires_at = GREATEST(orch_controllers.expires_at, now() + make_interval(secs => $3))",
+        &[&controller_id, &advertise_url, &ttl_f64],
+    )
+    .await
+    .map_err(map_pg_err)?;
+    Ok(())
 }
 
 async fn emit_pg_notify_in_tx(
@@ -3724,7 +3947,7 @@ async fn run_listen_session<S, T>(
     mcp_notify_tx: &broadcast::Sender<String>,
     is_reconnect: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> std::result::Result<(), tokio_postgres::Error>
+) -> (bool, std::result::Result<(), tokio_postgres::Error>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -3736,6 +3959,8 @@ where
     // continuously polls `conn` in this task (avoiding the tokio-postgres same-task deadlock!).
     let session_stop = Arc::new(Notify::new());
     let session_stop_bg = Arc::clone(&session_stop);
+    let listen_established = Arc::new(AtomicBool::new(false));
+    let listen_established_bg = Arc::clone(&listen_established);
     let (err_tx, mut err_rx) = tokio::sync::oneshot::channel::<Option<tokio_postgres::Error>>();
     let notify_on_listen = is_reconnect.then(|| mcp_notify_tx.clone());
 
@@ -3743,7 +3968,9 @@ where
         let listen_sql = format!("LISTEN {PG_EVENT_CHANNEL}");
         match tokio::time::timeout(Duration::from_secs(5), client.batch_execute(&listen_sql)).await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                listen_established_bg.store(true, Ordering::Release);
+            }
             Ok(Err(e)) => {
                 let _ = err_tx.send(Some(e));
                 return;
@@ -3823,5 +4050,5 @@ where
     };
 
     session_stop.notify_waiters();
-    res
+    (listen_established.load(Ordering::Acquire), res)
 }

@@ -11,7 +11,8 @@ use crate::model::{
     ActiveExecInfo, CreateSandboxRequest, DbExecRequest, DbQueryRequest, DbSchemaRequest,
     ExecRequest, ExecResponse, ExecStreamEvent, FsPathRequest, FsReadRequest, FsWriteRequest,
     KeychainSetRequest, LeaseTicketRequest, LeaseTicketResponse, MetricsSnapshot, NodeRecord,
-    NodeState, ReadinessResponse, SandboxInstance, SandboxProfile, SandboxState, SandboxType,
+    NodeState, PullImageRequest, ReadinessResponse, SandboxInstance, SandboxProfile, SandboxState,
+    SandboxType,
     ShutdownMode, ShutdownSandboxRequest, StartSandboxRequest, UpdateSandboxRequest, VolumeKind,
     VolumeMountRequest, WorkerCheckpointRpcRequest, WorkerDbRpcRequest, WorkerExecRpcRequest,
     WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerKeychainRpcRequest,
@@ -108,6 +109,12 @@ pub struct ControllerEngine {
     mcp_notify_tx: broadcast::Sender<String>,
     /// Bounded concurrency permit pool for open MCP SSE streams (prevents FD/task exhaustion).
     mcp_sse_semaphore: Arc<Semaphore>,
+    /// Bounded concurrency permit pool for remote OCI image pulls on the Controller.
+    image_pull_semaphore: Arc<Semaphore>,
+    /// Per-image-name locks serializing concurrent pulls of the same image name.
+    image_pull_locks: AsyncMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
+    /// Short-TTL cache for `list_images()` results (invalidated immediately by `pull_image`).
+    image_list_cache: AsyncMutex<Option<(Vec<rsandbox::image::ImageManifest>, Instant)>>,
     /// Graceful daemon shutdown channel notifying open SSE/NDJSON streams to terminate cleanly.
     shutdown_tx: watch::Sender<bool>,
     pub(super) state_dirty: AtomicBool,
@@ -195,6 +202,9 @@ impl ControllerEngine {
             last_local_hb: AsyncMutex::new(None),
             mcp_notify_tx,
             mcp_sse_semaphore: Arc::new(Semaphore::new(1024)),
+            image_pull_semaphore: Arc::new(Semaphore::new(2)),
+            image_pull_locks: AsyncMutex::new(HashMap::new()),
+            image_list_cache: AsyncMutex::new(None),
             shutdown_tx,
             state_dirty: AtomicBool::new(false),
             id_seq: AtomicU64::new(1),
@@ -236,7 +246,7 @@ impl ControllerEngine {
         .await?;
 
         if let Some(ref lw) = local_worker {
-            let (images, _) = lw.scan_local_images_async().await;
+            let (images, image_digests) = lw.scan_local_images_async().await;
             pg_store
                 .register_node(WorkerRegisterRequest {
                     node_id: lw.cfg.node_id.clone(),
@@ -247,6 +257,7 @@ impl ControllerEngine {
                     cache_budget_bytes: lw.cfg.cache_budget_bytes,
                     labels: lw.cfg.labels.clone(),
                     images,
+                    image_digests,
                 })
                 .await?;
             let hb = lw.snapshot_heartbeat_request().await;
@@ -279,6 +290,9 @@ impl ControllerEngine {
             last_local_hb: AsyncMutex::new(None),
             mcp_notify_tx,
             mcp_sse_semaphore: Arc::new(Semaphore::new(1024)),
+            image_pull_semaphore: Arc::new(Semaphore::new(2)),
+            image_pull_locks: AsyncMutex::new(HashMap::new()),
+            image_list_cache: AsyncMutex::new(None),
             shutdown_tx,
             state_dirty: AtomicBool::new(false),
             id_seq: AtomicU64::new(1),
@@ -430,10 +444,241 @@ impl ControllerEngine {
 
     // ---------------- Profile Management ----------------
 
+    /// Lists published images available from Object Storage (and local standalone worker if any).
+    /// Uses a short 5s cache (invalidated on `pull_image`) and bounded 4-thread parallel S3 GETs.
+    pub async fn list_images(&self) -> Result<Vec<rsandbox::image::ImageManifest>> {
+        const IMAGE_LIST_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        const MAX_LISTED_IMAGES: usize = 1024;
+        {
+            let guard = self.image_list_cache.lock().await;
+            if let Some((ref cached, fetched_at)) = *guard
+                && fetched_at.elapsed() < IMAGE_LIST_CACHE_TTL
+            {
+                return Ok(cached.clone());
+            }
+        }
+        let store = self.store_backend.clone();
+        let local_home = self.local_worker.as_ref().map(|lw| lw.cfg.home_dir.clone());
+        let manifests = tokio::task::spawn_blocking(
+            move || -> Result<Vec<rsandbox::image::ImageManifest>> {
+                let mut by_name: BTreeMap<String, rsandbox::image::ImageManifest> = BTreeMap::new();
+                if let Some(ref st) = store {
+                    let names: Vec<String> = st
+                        .list_prefixes("images/", "/")?
+                        .into_iter()
+                        .filter_map(|prefix| {
+                            let name = prefix.strip_prefix("images/")?.trim_end_matches('/');
+                            if rsandbox::image::validate_identifier(name, "image").is_err() {
+                                None
+                            } else {
+                                Some(name.to_string())
+                            }
+                        })
+                        .take(MAX_LISTED_IMAGES)
+                        .collect();
+                    let fetched = std::sync::Mutex::new(Vec::with_capacity(names.len()));
+                    rsandbox::storage::object_store::sync::run_parallel_items_bounded(
+                        &names,
+                        4,
+                        |name| -> Result<()> {
+                            if let Some(raw) = st.get(&format!("images/{name}/manifest.json"))?
+                                && let Ok(m) =
+                                    serde_json::from_slice::<rsandbox::image::ImageManifest>(&raw)
+                                && m.name == *name
+                            {
+                                fetched
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((name.clone(), m));
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    for (name, m) in fetched.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                        by_name.insert(name, m);
+                    }
+                }
+                if let Some(home_dir) = local_home {
+                    let ctx = rsandbox::config::AppContext {
+                        home_dir,
+                        sync_mode: rsandbox::config::SyncMode::Off,
+                        object_store_cfg: None,
+                        master_kek: None,
+                    };
+                    for m in rsandbox::image::ImageManager::list(&ctx)? {
+                        if by_name.len() >= MAX_LISTED_IMAGES && !by_name.contains_key(&m.name) {
+                            break;
+                        }
+                        by_name.entry(m.name.clone()).or_insert(m);
+                    }
+                }
+                Ok(by_name.into_values().collect())
+            },
+        )
+        .await
+        .map_err(|e| OrchError::internal(format!("image list task failed: {e}")))??;
+
+        *self.image_list_cache.lock().await = Some((manifests.clone(), Instant::now()));
+        Ok(manifests)
+    }
+
+    async fn image_pull_lock_for(&self, image_name: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.image_pull_locks.lock().await;
+        locks.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = locks.get(image_name).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(AsyncMutex::new(()));
+        locks.insert(image_name.to_string(), Arc::downgrade(&fresh));
+        fresh
+    }
+
+    /// Pulls an OCI / Docker image directly from a registry without Docker daemon and publishes it
+    /// to the local standalone worker and/or shared cluster Object Storage so workers can hydrate it.
+    pub async fn pull_image(&self, req: PullImageRequest) -> Result<rsandbox::image::ImageManifest> {
+        // 1) Validate ALL arguments BEFORE acquiring per-image lock or concurrency semaphore.
+        let local_worker_home = self.local_worker.as_ref().map(|lw| lw.cfg.home_dir.clone());
+        if local_worker_home.is_none() && self.store_backend.is_none() {
+            return Err(OrchError::bad_request(
+                "multi-node controller image pull requires --store-url so workers can hydrate the published image",
+            ));
+        }
+        let max_unpacked_bytes = match req.max_unpacked_mb {
+            Some(0) => {
+                return Err(OrchError::bad_request(
+                    "max_unpacked_mb must be greater than 0",
+                ));
+            }
+            Some(mb) => mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| OrchError::bad_request("max_unpacked_mb overflow"))?,
+            None => rsandbox::image::import::DEFAULT_OCI_MAX_UNPACKED_BYTES,
+        };
+        let parsed_ref = rsandbox::image::oci::OciReference::parse(&req.reference)?;
+        let target_name = match req.name.as_deref() {
+            Some(n) => {
+                rsandbox::image::validate_identifier(n, "image name")?;
+                n.to_string()
+            }
+            None => {
+                let derived = rsandbox::image::oci::derive_local_image_name(&parsed_ref);
+                rsandbox::image::validate_identifier(&derived, "image name")?;
+                derived
+            }
+        };
+        if let Some(ref plat) = req.platform {
+            let _ = rsandbox::image::oci::OciPlatform::parse(plat)?;
+        }
+
+        // 2) Serialize concurrent pulls of the same image name BEFORE taking a global concurrency slot.
+        let per_image_lock = self.image_pull_lock_for(&target_name).await;
+        let per_image_guard = per_image_lock.lock_owned().await;
+        let permit = self
+            .image_pull_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| OrchError::internal("image pull semaphore closed"))?;
+
+        let PullImageRequest {
+            reference,
+            name,
+            platform,
+            username,
+            password,
+            registry_token,
+            insecure_http,
+            max_unpacked_mb: _,
+            use_blob_cache,
+            force,
+        } = req;
+
+        let shared_blob_cache_dir = if local_worker_home.is_none() {
+            Some(self.cfg.state_dir.join("oci-blobs").join("sha256"))
+        } else {
+            None
+        };
+        let staging_parent = self.cfg.state_dir.join("oci-staging");
+        let opts = rsandbox::image::oci::OciPullOptions {
+            reference,
+            name,
+            platform,
+            username,
+            password: password.map(Zeroizing::new),
+            registry_token: registry_token.map(Zeroizing::new),
+            auth_file: None,
+            use_docker_config: false,
+            insecure_http,
+            max_unpacked_bytes,
+            use_blob_cache,
+            force,
+            shared_blob_cache_dir,
+            pull_timeout: None,
+        };
+        let store = self.store_backend.clone();
+        // Move `per_image_guard` and `permit` INTO `spawn_blocking` so client disconnect never
+        // bypasses the concurrency cap or allows overlapping pulls of the same image name.
+        let manifest = tokio::task::spawn_blocking(move || -> Result<rsandbox::image::ImageManifest> {
+            let _hold_image_lock = per_image_guard;
+            let _hold_permit = permit;
+            // In multi-node Controller mode (no embedded worker), stage the unpacked rootfs in a
+            // per-pull TempDir so multi-GB unpacked layers are purged immediately after S3 publish
+            // while the bounded LRU compressed blob cache persists in `state_dir/oci-blobs`.
+            let _ephemeral_stage;
+            let home_dir = match local_worker_home {
+                Some(h) => {
+                    _ephemeral_stage = None;
+                    h
+                }
+                None => {
+                    std::fs::create_dir_all(&staging_parent)?;
+                    let tmp = tempfile::Builder::new()
+                        .prefix(".pull_")
+                        .tempdir_in(&staging_parent)?;
+                    let p = tmp.path().to_path_buf();
+                    _ephemeral_stage = Some(tmp);
+                    p
+                }
+            };
+            let ctx = rsandbox::config::AppContext {
+                home_dir,
+                sync_mode: rsandbox::config::SyncMode::Off,
+                object_store_cfg: None,
+                master_kek: None,
+            };
+            rsandbox::image::oci::pull_oci_image(&ctx, &opts, store.as_deref())
+                .map_err(OrchError::from)
+        })
+        .await
+        .map_err(|e| OrchError::internal(format!("image pull task failed: {e}")))??;
+
+        self.invalidate_image_digest_cache(&manifest.name);
+        *self.image_list_cache.lock().await = None;
+        if let Some(ref lw) = self.local_worker {
+            let hb = lw.snapshot_heartbeat_request().await;
+            let _ = self.heartbeat_node(hb).await;
+        }
+        self.audit(
+            "image.pull",
+            None,
+            None,
+            format!(
+                "image={} source={} digest={}",
+                manifest.name,
+                manifest.source,
+                manifest.digest.as_deref().unwrap_or("none")
+            ),
+        );
+        Ok(manifest)
+    }
+
+    // ---------------- Profile Management ----------------
+
     pub async fn upsert_profile(&self, mut profile: SandboxProfile) -> Result<SandboxProfile> {
         const MAX_WARM_POOL_PER_PROFILE: usize = 1024;
         validate_name(&profile.name, "profile name")?;
         validate_idle_ttl_value(profile.idle_ttl_secs)?;
+        validate_env_map(&profile.env)?;
         if profile.min_warm_pool > MAX_WARM_POOL_PER_PROFILE {
             return Err(OrchError::bad_request(format!(
                 "min_warm_pool ({}) exceeds maximum allowed ({MAX_WARM_POOL_PER_PROFILE})",
@@ -470,10 +715,6 @@ impl ControllerEngine {
             return pg.list_profiles().await;
         }
         Ok(self.state.read().await.profiles.values().cloned().collect())
-    }
-
-    pub async fn list_profiles(&self) -> Vec<SandboxProfile> {
-        self.try_list_profiles().await.unwrap_or_default()
     }
 
     pub async fn get_profile(&self, name: &str) -> Result<SandboxProfile> {
@@ -634,10 +875,6 @@ impl ControllerEngine {
         Ok(self.state.read().await.types.values().cloned().collect())
     }
 
-    pub async fn list_types(&self) -> Vec<SandboxType> {
-        self.try_list_types().await.unwrap_or_default()
-    }
-
     pub async fn get_type(&self, name: &str) -> Result<SandboxType> {
         if let Some(ref pg) = self.pg {
             return pg.get_type(name).await;
@@ -711,6 +948,10 @@ impl ControllerEngine {
 
     pub async fn register_node(&self, req: WorkerRegisterRequest) -> Result<NodeRecord> {
         validate_name(&req.node_id, "node_id")?;
+        validate_worker_endpoint_url(&req.rpc_url, "rpc_url", true)?;
+        if let Some(ref direct) = req.direct_url {
+            validate_worker_endpoint_url(direct, "direct_url", false)?;
+        }
         let node_id = req.node_id.clone();
         crate::telemetry::record_span_context(None, Some(&node_id), None);
         let rec = if let Some(ref pg) = self.pg {
@@ -738,7 +979,7 @@ impl ControllerEngine {
                     NodeState::Ready
                 };
                 let rec = NodeRecord {
-                    image_digests: Default::default(),
+                    image_digests: req.image_digests,
                     node_id: req.node_id.clone(),
                     rpc_url: req.rpc_url,
                     direct_url: req.direct_url,
@@ -805,7 +1046,8 @@ impl ControllerEngine {
             if lease_valid_state {
                 if matches!(sbx.state, SandboxState::Running | SandboxState::WarmPooled)
                     && req.observed_at.is_some_and(|at| {
-                        at.min(now) - sbx.updated_at >= ChronoDuration::seconds(2)
+                        at <= now + ChronoDuration::seconds(2)
+                            && at - sbx.updated_at >= ChronoDuration::seconds(2)
                     })
                     && req.held_leases.get(&sbx.id) != Some(&sbx.lease_epoch)
                 {
@@ -969,6 +1211,7 @@ impl ControllerEngine {
         if let Some(ref name) = req.name {
             validate_name(name, "sandbox name")?;
         }
+        validate_env_map(&req.env)?;
         let request_hash = if idempotency_key.is_some() {
             hex::encode(Sha256::digest(serde_json::to_vec(&req)?))
         } else {
@@ -1400,6 +1643,7 @@ impl ControllerEngine {
         preloaded: Option<PreloadedTarget>,
         req: ExecRequest,
     ) -> Result<ExecResponse> {
+        validate_env_map(&req.env)?;
         let auto_wake = req.auto_wake;
         let (_, _, resp) = self
             .run_sandbox_rpc_with_recovery(
@@ -1441,6 +1685,7 @@ impl ControllerEngine {
         id_or_name: &str,
         req: ExecRequest,
     ) -> Result<mpsc::Receiver<ExecStreamEvent>> {
+        validate_env_map(&req.env)?;
         let auto_wake = req.auto_wake;
         let mut sbx_id = String::new();
         let mut upstream_rx = None;
@@ -2485,6 +2730,62 @@ fn validate_name(name: &str, label: &str) -> Result<()> {
     {
         return Err(OrchError::bad_request(format!(
             "invalid {label} '{name}': must be 1..64 ASCII alphanumeric, '-' or '_'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_env_map(env: &BTreeMap<String, String>) -> Result<()> {
+    const MAX_ENV_ENTRIES: usize = 512;
+    const MAX_ENV_KEY_BYTES: usize = 256;
+    const MAX_ENV_VALUE_BYTES: usize = 64 * 1024;
+    if env.len() > MAX_ENV_ENTRIES {
+        return Err(OrchError::bad_request(format!(
+            "environment map exceeds maximum allowed entries ({MAX_ENV_ENTRIES})"
+        )));
+    }
+    for (k, v) in env {
+        if k.is_empty()
+            || k.len() > MAX_ENV_KEY_BYTES
+            || k.contains('=')
+            || k.contains('\0')
+            || k.chars().any(|c| c.is_control())
+        {
+            return Err(OrchError::bad_request(format!(
+                "invalid environment variable key '{k}'"
+            )));
+        }
+        if v.len() > MAX_ENV_VALUE_BYTES || v.contains('\0') {
+            return Err(OrchError::bad_request(format!(
+                "invalid environment variable value for key '{k}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_worker_endpoint_url(url: &str, field: &str, allow_inprocess: bool) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(OrchError::bad_request(format!(
+            "invalid {field} '{url}'"
+        )));
+    }
+    if allow_inprocess && trimmed == "inprocess://local" {
+        return Ok(());
+    }
+    let uri: axum::http::Uri = trimmed
+        .parse()
+        .map_err(|e| OrchError::bad_request(format!("invalid {field} '{url}': {e}")))?;
+    let scheme = uri.scheme_str().unwrap_or("");
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(OrchError::bad_request(format!(
+            "invalid {field} '{url}': scheme must be http or https"
+        )));
+    }
+    if uri.host().is_none_or(str::is_empty) {
+        return Err(OrchError::bad_request(format!(
+            "invalid {field} '{url}': missing host"
         )));
     }
     Ok(())

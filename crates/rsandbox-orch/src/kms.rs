@@ -159,7 +159,14 @@ pub fn load_or_init_keychain_kek_b64(key_path: &Path) -> Result<Zeroizing<String
             if let Some(winner) = read_keychain_kek_b64_if_exists(key_path)? {
                 return Ok(winner);
             }
-            // Previous file existed but was 0 bytes (e.g., interrupted legacy write): atomically replace.
+            // Previous file existed but was 0 bytes (e.g., interrupted legacy write): serialize
+            // replacement under `.keychain_master.lock` and re-check so two starters cannot race.
+            let _lock = rsandbox::storage::SandboxLock::exclusive_blocking(
+                &parent.join(".keychain_master.lock"),
+            )?;
+            if let Some(winner) = read_keychain_kek_b64_if_exists(key_path)? {
+                return Ok(winner);
+            }
             tmp.persist(key_path).map_err(|pe| OrchError::from(pe.error))?;
             sync_parent_dir(parent);
             let b64 = base64::engine::general_purpose::STANDARD.encode(hex_key.as_bytes());
@@ -167,7 +174,14 @@ pub fn load_or_init_keychain_kek_b64(key_path: &Path) -> Result<Zeroizing<String
         }
         Err(e) if is_hardlink_unsupported(&e) => {
             // Fallback for filesystems that disallow hard links (e.g. FUSE/9p/FAT):
-            // create exclusively with 0600 permissions so concurrent starters cannot clobber each other.
+            // serialize creation/replacement under `.keychain_master.lock` so concurrent starters
+            // never clobber each other's key.
+            let _lock = rsandbox::storage::SandboxLock::exclusive_blocking(
+                &parent.join(".keychain_master.lock"),
+            )?;
+            if let Some(winner) = read_keychain_kek_b64_if_exists(key_path)? {
+                return Ok(winner);
+            }
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -185,8 +199,6 @@ pub fn load_or_init_keychain_kek_b64(key_path: &Path) -> Result<Zeroizing<String
                     Ok(Zeroizing::new(b64))
                 }
                 Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Wait up to 400ms for a racing starter's full 64-char hex write + sync_all
-                    // to become visible before checking for a shorter custom key or orphaned 0-byte file.
                     for _ in 0..40 {
                         if let Some(winner) =
                             read_key_b64_min_len(key_path, GENERATED_KEK_HEX_LEN)?

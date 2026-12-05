@@ -1079,6 +1079,8 @@ pub struct WorkerRegisterRequest {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub images: Vec<String>,
+    #[serde(default)]
+    pub image_digests: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1365,4 +1367,61 @@ pub struct MetricsSnapshot {
 
 fn default_ha_mode() -> String {
     "local".to_string()
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PullImageRequest {
+    /// OCI image reference (e.g. `oci://python:3.12-slim`, `ghcr.io/org/tool:v1`)
+    pub reference: String,
+    /// Optional local/cluster image alias (derived automatically from reference when omitted)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Target platform (`linux/amd64`, `linux/arm64`, etc.; defaults to `linux/<host_arch>`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Optional registry username for private repositories
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional registry password for private repositories (never logged or persisted)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// Optional registry bearer/identity token for private repositories (never logged or persisted)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_token: Option<String>,
+    /// Allow plain HTTP registries (disabled by default)
+    #[serde(default)]
+    pub insecure_http: bool,
+    /// Maximum cumulative unpacked rootfs size in MiB (default: 2048, hard cap: 8192)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unpacked_mb: Option<u64>,
+    /// Reuse local OCI layer blob cache (default: true)
+    #[serde(default = "default_true_flag")]
+    pub use_blob_cache: bool,
+    /// Overwrite an existing image alias
+    #[serde(default)]
+    pub force: bool,
+}
+
+impl std::fmt::Debug for PullImageRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PullImageRequest")
+            .field("reference", &self.reference)
+            .field("name", &self.name)
+            .field("platform", &self.platform)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "registry_token",
+                &self.registry_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("insecure_http", &self.insecure_http)
+            .field("max_unpacked_mb", &self.max_unpacked_mb)
+            .field("use_blob_cache", &self.use_blob_cache)
+            .field("force", &self.force)
+            .finish()
+    }
 }

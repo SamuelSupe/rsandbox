@@ -58,16 +58,6 @@ fn file_sig_from_meta(m: &fs::Metadata, mode: u32) -> TmpfsFileSig {
     )
 }
 
-/// Backdates a hydrated tmpfs file's `mtime` by 2 seconds so any guest write during the
-/// coarse Linux tmpfs timer tick (4–10 ms) is guaranteed to advance `mtime` past our recorded stamp.
-fn backdate_tmpfs_file_mtime(path: &Path) {
-    if let Some(past) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(2))
-        && let Ok(f) = fs::OpenOptions::new().write(true).open(path)
-    {
-        let _ = f.set_modified(past);
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EncryptedWorkspaceIndex {
     pub entries: BTreeMap<String, EncryptedEntryMeta>,
@@ -210,6 +200,8 @@ pub fn populate_tmpfs_from_encrypted_dir(
         })
         .collect();
     let stats_map: Mutex<TmpfsStatMap> = Mutex::new(HashMap::with_capacity(file_items.len()));
+    let backdate_time = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(2));
     run_parallel_items_bounded(&file_items, 8, |(rel, mode)| {
         let src_ct = ct_root.join(rel);
         if !src_ct.is_file() {
@@ -219,16 +211,25 @@ pub fn populate_tmpfs_from_encrypted_dir(
             ));
         }
         let dst = tmpfs_dir.join(rel);
-        decrypt_file_atomic(
-            dek,
-            &file_domain_aad(scope_id, rel),
-            &src_ct,
-            &dst,
-            (*mode & 0o777) | 0o600,
-        )?;
-        backdate_tmpfs_file_mtime(&dst);
-        if let Ok(m) = fs::symlink_metadata(&dst) {
-            let sig = file_sig_from_meta(&m, m.permissions().mode() & 0o0777);
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        // Single-FD direct write into the brand-new private tmpfs avoids NamedTempFile+rename,
+        // re-open for backdate, and extra lstat (eliminates 4 syscalls per file on cold start).
+        let mut dst_f = fs::File::create(&dst)?;
+        let effective_mode = (*mode & 0o777) | 0o600;
+        dst_f.set_permissions(fs::Permissions::from_mode(effective_mode))?;
+        let src_f = fs::File::open(&src_ct)?;
+        {
+            let mut bw = std::io::BufWriter::with_capacity(64 * 1024, &mut dst_f);
+            crate::crypto::decrypt_stream(dek, &file_domain_aad(scope_id, rel), src_f, &mut bw)?;
+            std::io::Write::flush(&mut bw)?;
+        }
+        if let Some(past) = backdate_time {
+            let _ = dst_f.set_modified(past);
+        }
+        if let Ok(m) = dst_f.metadata() {
+            let sig = file_sig_from_meta(&m, effective_mode & 0o0777);
             if let Ok(mut g) = stats_map.lock() {
                 g.insert(rel.clone(), sig);
             }
@@ -298,10 +299,6 @@ pub fn flush_tmpfs_to_encrypted_dir(
     prev_index: &EncryptedWorkspaceIndex,
 ) -> Result<()> {
     recover_flush_paths(ct_root, index_path)?;
-    // Checkpoint any guest-created SQLite WAL databases while both `<db>` and `<db>-wal`
-    // live together in RAM tmpfs, so encrypted host `memdb` reads/writes never hit SQLITE_CANTOPEN
-    // or strand WAL frames in separate `-wal` blobs.
-    crate::storage::sqlite::checkpoint_sqlite_wals_in_dir(tmpfs_dir);
 
     let mut entries = BTreeMap::new();
     let mut plan: Vec<FlushPlanItem> = Vec::new();
@@ -316,6 +313,29 @@ pub fn flush_tmpfs_to_encrypted_dir(
         &mut plan,
         &mut any_reencrypt,
     )?;
+
+    // Only run SQLite WAL checkpointing when a guest-created `*-wal` sidecar was actually
+    // observed during the initial scan — avoids a redundant full recursive tree walk on 99% of execs!
+    let saw_wal = plan.iter().any(|item| match item {
+        FlushPlanItem::Reuse { rel, .. } | FlushPlanItem::Encrypt { rel, .. } => {
+            rel.ends_with("-wal")
+        }
+    });
+    if saw_wal {
+        crate::storage::sqlite::checkpoint_sqlite_wals_in_dir(tmpfs_dir);
+        entries.clear();
+        plan.clear();
+        any_reencrypt = false;
+        scan_tmpfs_plan_recursive(
+            tmpfs_dir,
+            tmpfs_dir,
+            ct_root,
+            prev_index,
+            &mut entries,
+            &mut plan,
+            &mut any_reencrypt,
+        )?;
+    }
 
     // Fast path: nothing needs re-encryption and structural entries match prev_index in place
     // (zero BTreeMap or String cloning).
@@ -1417,7 +1437,10 @@ fn validate_host_dir_in_plan(
     for entry in fs::read_dir(host_dir)? {
         let entry = entry?;
         let sp = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| SandboxError::invalid_arg("non-UTF-8 filename in host source directory"))?;
         let child_rel = if base_rel.is_empty() {
             name
         } else {
@@ -1492,7 +1515,10 @@ fn enc_copy_host_dir_in(
     for entry in fs::read_dir(host_dir)? {
         let entry = entry?;
         let sp = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| SandboxError::invalid_arg("non-UTF-8 filename in host source directory"))?;
         let child_rel = if base_rel.is_empty() {
             name
         } else {

@@ -242,12 +242,17 @@ fn parse_first_question(pkt: &[u8]) -> Option<(String, u16, u16, usize)> {
             return None;
         }
         let label = std::str::from_utf8(raw_label).ok()?;
+        let next_len = qname.len() + usize::from(!qname.is_empty()) + label.len();
+        if next_len > 253 {
+            return None;
+        }
         if !qname.is_empty() {
             qname.push('.');
         }
-        qname.push_str(&label.to_ascii_lowercase());
+        qname.push_str(label);
         idx += len;
     }
+    qname.make_ascii_lowercase();
     if idx + 4 > pkt.len() {
         return None;
     }

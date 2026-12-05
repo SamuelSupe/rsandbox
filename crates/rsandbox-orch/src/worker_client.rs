@@ -35,6 +35,9 @@ const MAX_STREAM_LINE_BYTES: usize = 4 * 1024 * 1024;
 const HTTP1_POOL_MAX_IDLE_PER_HOST: usize = 32;
 const HTTP1_POOL_MAX_IDLE_TOTAL: usize = 128;
 const HTTP1_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+const HTTP1_POOL_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_EXEC_TIMEOUT_MS: u64 = 86_400_000;
+const MAX_RPC_TIMEOUT_SECS: u64 = 86_400 + 60;
 
 struct PooledHttp1Conn {
     sender: hyper::client::conn::http1::SendRequest<axum::body::Body>,
@@ -48,10 +51,28 @@ type Http1PoolKey = (tokio::runtime::Id, String, u16);
 struct Http1ConnPool {
     idle: HashMap<Http1PoolKey, Vec<PooledHttp1Conn>>,
     total_idle: usize,
+    last_sweep: Option<Instant>,
 }
 
 impl Http1ConnPool {
+    fn maybe_sweep_expired(&mut self) {
+        if self
+            .last_sweep
+            .is_none_or(|t| t.elapsed() >= HTTP1_POOL_SWEEP_INTERVAL)
+        {
+            self.sweep_expired();
+            self.last_sweep = Some(Instant::now());
+        }
+    }
+
+    fn purge_key(&mut self, key: &Http1PoolKey) {
+        if let Some(bucket) = self.idle.remove(key) {
+            self.total_idle = self.total_idle.saturating_sub(bucket.len());
+        }
+    }
+
     fn pop(&mut self, key: &Http1PoolKey) -> Option<PooledHttp1Conn> {
+        self.maybe_sweep_expired();
         let bucket = self.idle.get_mut(key)?;
         while let Some(conn) = bucket.pop() {
             self.total_idle = self.total_idle.saturating_sub(1);
@@ -98,6 +119,7 @@ impl Http1ConnPool {
         {
             return;
         }
+        self.maybe_sweep_expired();
         if self.total_idle >= HTTP1_POOL_MAX_IDLE_TOTAL {
             self.sweep_expired();
         }
@@ -134,6 +156,46 @@ fn shared_http1_pool() -> &'static StdMutex<Http1ConnPool> {
     POOL.get_or_init(|| StdMutex::new(Http1ConnPool::default()))
 }
 
+async fn connect_fresh_http1_conn(
+    target: &ParsedHttpTarget,
+    url: &str,
+    deadline: tokio::time::Instant,
+    connect_timeout: Duration,
+) -> Result<PooledHttp1Conn> {
+    let remaining = deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| OrchError::timeout(format!("worker RPC timed out before connect to {url}")))?;
+    let tcp = tokio::time::timeout(
+        connect_timeout.min(remaining),
+        tokio::net::TcpStream::connect((target.connect_host.as_str(), target.port)),
+    )
+    .await
+    .map_err(|_| OrchError::timeout(format!("worker RPC connect timed out calling {url}")))?
+    .map_err(|e| {
+        OrchError::worker_unavailable(format!("worker RPC connect failed for {url}: {e}"))
+    })?;
+    let _ = tcp.set_nodelay(true);
+
+    let (sender, conn) = tokio::time::timeout_at(
+        deadline,
+        hyper::client::conn::http1::handshake(TokioIo::new(tcp)),
+    )
+    .await
+    .map_err(|_| OrchError::timeout(format!("worker RPC HTTP handshake timed out calling {url}")))?
+    .map_err(|e| {
+        OrchError::worker_unavailable(format!("worker RPC HTTP handshake failed for {url}: {e}"))
+    })?;
+    let conn_guard = AbortHandleOnDrop(Some(tokio::spawn(async move {
+        let _ = conn.await;
+    })));
+    Ok(PooledHttp1Conn {
+        sender,
+        conn_guard,
+        returned_at: Instant::now(),
+    })
+}
+
 async fn acquire_http1_conn(
     pool_key: &Http1PoolKey,
     target: &ParsedHttpTarget,
@@ -157,37 +219,8 @@ async fn acquire_http1_conn(
         }
     }
 
-    let tcp = tokio::time::timeout(
-        connect_timeout,
-        tokio::net::TcpStream::connect((target.connect_host.as_str(), target.port)),
-    )
-    .await
-    .map_err(|_| OrchError::timeout(format!("worker RPC connect timed out calling {url}")))?
-    .map_err(|e| {
-        OrchError::worker_unavailable(format!("worker RPC connect failed for {url}: {e}"))
-    })?;
-    let _ = tcp.set_nodelay(true);
-
-    let (sender, conn) = tokio::time::timeout_at(
-        deadline,
-        hyper::client::conn::http1::handshake(TokioIo::new(tcp)),
-    )
-    .await
-    .map_err(|_| OrchError::timeout(format!("worker RPC HTTP handshake timed out calling {url}")))?
-    .map_err(|e| {
-        OrchError::worker_unavailable(format!("worker RPC HTTP handshake failed for {url}: {e}"))
-    })?;
-    let conn_guard = AbortHandleOnDrop(Some(tokio::spawn(async move {
-        let _ = conn.await;
-    })));
-    Ok((
-        PooledHttp1Conn {
-            sender,
-            conn_guard,
-            returned_at: Instant::now(),
-        },
-        false,
-    ))
+    let fresh = connect_fresh_http1_conn(target, url, deadline, connect_timeout).await?;
+    Ok((fresh, false))
 }
 
 fn response_requests_close(resp: &axum::http::Response<hyper::body::Incoming>) -> bool {
@@ -246,7 +279,7 @@ impl WorkerTransport {
                 let timeout_s = req
                     .exec
                     .timeout_ms
-                    .map(|ms| (ms / 1000) + 30)
+                    .map(|ms| (ms.min(MAX_EXEC_TIMEOUT_MS) / 1000).saturating_add(30))
                     .unwrap_or(180);
                 http_post_json(rpc_url, "/internal/v1/exec", cluster_token, &req, timeout_s).await
             }
@@ -266,7 +299,7 @@ impl WorkerTransport {
                 let stream_timeout_secs = req
                     .exec
                     .timeout_ms
-                    .map(|ms| (ms / 1000).saturating_add(60))
+                    .map(|ms| (ms.min(MAX_EXEC_TIMEOUT_MS) / 1000).saturating_add(60))
                     .unwrap_or(3600);
                 let body = serde_json::to_string(&req)?;
                 let (tx, rx) = mpsc::channel::<ExecStreamEvent>(64);
@@ -436,8 +469,9 @@ async fn http_json_rpc_async<Resp: DeserializeOwned>(
     timeout_secs: u64,
 ) -> Result<Resp> {
     let target = parse_http_target(url, default_path)?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let connect_timeout = Duration::from_secs(timeout_secs.min(10));
+    let clamped_timeout_secs = timeout_secs.clamp(1, MAX_RPC_TIMEOUT_SECS);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(clamped_timeout_secs);
+    let connect_timeout = Duration::from_secs(clamped_timeout_secs.min(10));
     let pool_key: Http1PoolKey = (
         tokio::runtime::Handle::current().id(),
         target.connect_host.clone(),
@@ -479,10 +513,13 @@ async fn http_json_rpc_async<Resp: DeserializeOwned>(
             Ok(Ok(r)) => r,
             Ok(Err(mut try_err)) => {
                 if let Some(unsent_req) = try_err.take_message() {
-                    let (fresh_conn, _) =
-                        acquire_http1_conn(&pool_key, &target, url, deadline, connect_timeout)
-                            .await?;
-                    conn = fresh_conn;
+                    // Purge any other stale idle sockets to this worker host and dial a GUARANTEED
+                    // fresh TCP connection instead of popping another stale pooled socket!
+                    shared_http1_pool()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .purge_key(&pool_key);
+                    conn = connect_fresh_http1_conn(&target, url, deadline, connect_timeout).await?;
                     tokio::time::timeout_at(deadline, conn.sender.send_request(unsent_req))
                         .await
                         .map_err(|_| {
@@ -494,10 +531,11 @@ async fn http_json_rpc_async<Resp: DeserializeOwned>(
                             ))
                         })?
                 } else if try_err.error().is_closed() && method == axum::http::Method::GET {
-                    let (fresh_conn, _) =
-                        acquire_http1_conn(&pool_key, &target, url, deadline, connect_timeout)
-                            .await?;
-                    conn = fresh_conn;
+                    shared_http1_pool()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .purge_key(&pool_key);
+                    conn = connect_fresh_http1_conn(&target, url, deadline, connect_timeout).await?;
                     let retry_req = build_req(payload.as_deref())?;
                     tokio::time::timeout_at(deadline, conn.sender.send_request(retry_req))
                         .await
@@ -538,37 +576,22 @@ async fn http_json_rpc_async<Resp: DeserializeOwned>(
     let mut resp_body = resp.into_body();
     if !status.is_success() {
         let mut raw = Vec::new();
-        let mut drained = false;
         let _ = tokio::time::timeout_at(deadline, async {
-            loop {
-                match poll_next_frame(&mut resp_body).await {
-                    Some(Ok(frame)) => {
-                        if let Some(chunk) = frame.data_ref() {
-                            let remain =
-                                (MAX_WORKER_ERR_BODY_BYTES as usize).saturating_sub(raw.len());
-                            if remain > 0 {
-                                raw.extend_from_slice(&chunk[..chunk.len().min(remain)]);
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    Some(Err(_)) => break,
-                    None => {
-                        drained = true;
+            while let Some(Ok(frame)) = poll_next_frame(&mut resp_body).await {
+                if let Some(chunk) = frame.data_ref() {
+                    let remain = (MAX_WORKER_ERR_BODY_BYTES as usize).saturating_sub(raw.len());
+                    if remain > 0 {
+                        raw.extend_from_slice(&chunk[..chunk.len().min(remain)]);
+                    } else {
                         break;
                     }
                 }
             }
         })
         .await;
-        if drained && !should_close {
-            conn.returned_at = Instant::now();
-            shared_http1_pool()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put(pool_key, conn);
-        }
+        // Never recycle connections after non-2xx responses: drop `resp_body` and `conn` cleanly.
+        drop(resp_body);
+        drop(conn);
         return Err(decode_http_status_err(status.as_u16(), &raw, url));
     }
 
@@ -606,6 +629,9 @@ async fn http_json_rpc_async<Resp: DeserializeOwned>(
         }
     }
 
+    // Drop `resp_body` BEFORE returning `conn` to the pool so Hyper marks the response body
+    // completely consumed before any subsequent caller checks `sender.ready()`.
+    drop(resp_body);
     if !should_close {
         conn.returned_at = Instant::now();
         shared_http1_pool()
@@ -795,7 +821,8 @@ fn spawn_async_http_exec_stream(
             }
         };
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(stream_timeout_secs);
+        let clamped_stream_secs = stream_timeout_secs.clamp(1, MAX_RPC_TIMEOUT_SECS);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(clamped_stream_secs);
         let sleep_deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(sleep_deadline);
 
@@ -1795,6 +1822,123 @@ mod tests {
             0,
             "normal Exit must clear local_exec_id and never dispatch a spurious kill_exec RPC"
         );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pass7_http1_pool_stale_retry_dials_fresh_and_timeout_clamp_no_panic() {
+        use axum::Router;
+        use axum::routing::post;
+        use hyper::server::conn::http1;
+        use hyper_util::service::TowerToHyperService;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let ok_hits_srv = Arc::clone(&ok_hits);
+        let app = Router::new().route(
+            "/internal/v1/exec",
+            post(move || {
+                let hits = Arc::clone(&ok_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    axum::Json(ExecResponse {
+                        sandbox_id: "sbx_p7".to_string(),
+                        exec_id: "ex_p7".to_string(),
+                        node_id: "n_p7".to_string(),
+                        lease_epoch: 1,
+                        exit_code: Some(0),
+                        signal: None,
+                        timed_out: false,
+                        oom_killed: false,
+                        duration_ms: 1,
+                        stdout: "ok".to_string(),
+                        stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        sync_revision: None,
+                        resource_usage: None,
+                    })
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let svc = TowerToHyperService::new(app.clone());
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        // Pre-populate 2 dead/half-closed pooled connections for `addr` so the retry MUST purge
+        // the stale bucket and dial a fresh TCP socket instead of popping the 2nd stale socket!
+        let pool_key: Http1PoolKey = (
+            tokio::runtime::Handle::current().id(),
+            addr.ip().to_string(),
+            addr.port(),
+        );
+        for _ in 0..2 {
+            let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_addr = dead_listener.local_addr().unwrap();
+            let accept_and_drop = tokio::spawn(async move {
+                let (s, _) = dead_listener.accept().await.unwrap();
+                drop(s);
+            });
+            let tcp = tokio::net::TcpStream::connect(dead_addr).await.unwrap();
+            let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .unwrap();
+            let conn_guard = AbortHandleOnDrop(Some(tokio::spawn(async move {
+                let _ = conn.await;
+            })));
+            accept_and_drop.await.unwrap();
+            shared_http1_pool()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(
+                    pool_key.clone(),
+                    PooledHttp1Conn {
+                        sender,
+                        conn_guard,
+                        returned_at: Instant::now(),
+                    },
+                );
+        }
+
+        // Also test `timeout_ms: Some(u64::MAX)` does NOT overflow `Instant + Duration`!
+        let transport = WorkerTransport::Http {
+            rpc_url: format!("http://{addr}"),
+            cluster_token: "tok".to_string(),
+        };
+        let resp = transport
+            .exec(WorkerExecRpcRequest {
+                sandbox_id: "sbx_p7".to_string(),
+                rsandbox_id: "rsbx_p7".to_string(),
+                lease_epoch: 1,
+                exec: crate::model::ExecRequest {
+                    command: vec!["true".to_string()],
+                    workdir: "/workspace".to_string(),
+                    env: std::collections::BTreeMap::new(),
+                    stdin: None,
+                    timeout_ms: Some(u64::MAX),
+                    max_output_bytes: Some(1024 * 1024),
+                    auto_wake: false,
+                    extra_mounts: Vec::new(),
+                    keychain_keys: None,
+                },
+                kek_b64: None,
+            })
+            .await
+            .expect("stale pooled retry must purge bucket and dial fresh TCP connection");
+        assert_eq!(resp.stdout, "ok");
+        assert_eq!(ok_hits.load(Ordering::Acquire), 1);
 
         srv.abort();
     }

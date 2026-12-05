@@ -4,8 +4,9 @@ use crate::mcp;
 use crate::model::{
     CreateSandboxRequest, DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest,
     ExecStreamEvent, FsPathRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
-    LeaseTicketRequest, MigrateSandboxRequest, SandboxProfile, SandboxType, ShutdownSandboxRequest,
-    StartSandboxRequest, UpdateSandboxRequest, WorkerCheckpointRpcRequest, WorkerDbRpcRequest,
+    LeaseTicketRequest, MigrateSandboxRequest, PullImageRequest, SandboxProfile, SandboxType,
+    ShutdownSandboxRequest, StartSandboxRequest, UpdateSandboxRequest, WorkerCheckpointRpcRequest,
+    WorkerDbRpcRequest,
     WorkerExecRpcRequest, WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerKeychainRpcRequest,
     WorkerKillExecRpcRequest, WorkerRegisterRequest, WorkerShutdownRpcRequest, WorkerWakeRequest,
 };
@@ -68,6 +69,9 @@ pub fn build_controller_router_with_mcp(ctrl: Arc<ControllerEngine>, expose_mcp:
         // Metrics (JSON snapshot + Prometheus exposition format on `/metrics`)
         .route("/v1/metrics", get(ctrl_metrics))
         .route("/metrics", get(ctrl_prometheus_metrics))
+        // Images (Admin-only; never exposed on /mcp)
+        .route("/v1/images", get(ctrl_list_images))
+        .route("/v1/images/pull", post(ctrl_pull_image))
         // Profiles
         .route("/v1/profiles", post(ctrl_upsert_profile).get(ctrl_list_profiles))
         .route(
@@ -862,6 +866,18 @@ async fn ctrl_prometheus_metrics(State(ctrl): State<Arc<ControllerEngine>>) -> R
         lw.refresh_prometheus_gauges().await;
     }
     render_prometheus_response(true)
+}
+
+async fn ctrl_list_images(State(ctrl): State<Arc<ControllerEngine>>) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.list_images().await?))
+}
+
+async fn ctrl_pull_image(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Json(req): Json<PullImageRequest>,
+) -> Result<impl IntoResponse> {
+    let manifest = ctrl.pull_image(req).await?;
+    Ok((StatusCode::OK, Json(manifest)))
 }
 
 async fn ctrl_upsert_profile(

@@ -16,6 +16,7 @@ pub enum OrchErrorCode {
     TooManyRequests,
     NoCapacity,
     WorkerUnavailable,
+    UpstreamError,
     OutcomeUnknown,
     Timeout,
     Internal,
@@ -33,6 +34,7 @@ impl OrchErrorCode {
             Self::TooManyRequests => "TOO_MANY_REQUESTS",
             Self::NoCapacity => "NO_CAPACITY",
             Self::WorkerUnavailable => "WORKER_UNAVAILABLE",
+            Self::UpstreamError => "UPSTREAM_ERROR",
             Self::OutcomeUnknown => "OUTCOME_UNKNOWN",
             Self::Timeout => "TIMEOUT",
             Self::Internal => "INTERNAL",
@@ -48,7 +50,7 @@ impl OrchErrorCode {
             Self::Conflict | Self::LeaseFenced => StatusCode::CONFLICT,
             Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             Self::NoCapacity | Self::WorkerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::OutcomeUnknown => StatusCode::BAD_GATEWAY,
+            Self::UpstreamError | Self::OutcomeUnknown => StatusCode::BAD_GATEWAY,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -157,6 +159,7 @@ impl From<rsandbox::error::SandboxError> for OrchError {
             | Sc::CryptoAuthFailed
             | Sc::QuotaExceeded => OrchErrorCode::Forbidden,
             Sc::ExecTimeout => OrchErrorCode::Timeout,
+            Sc::RegistryError | Sc::ObjectStoreError => OrchErrorCode::UpstreamError,
             _ => OrchErrorCode::Internal,
         };
         Self::new(code, e.message)

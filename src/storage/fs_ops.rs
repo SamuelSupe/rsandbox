@@ -527,7 +527,11 @@ pub fn fs_ls(layout: &SandboxLayout, path: &str) -> Result<Vec<FsEntryInfo>> {
         } else {
             format!("{sbx_path}/{name}")
         };
-        let m = fs::symlink_metadata(entry.path())?;
+        let m = match fs::symlink_metadata(entry.path()) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
         items.push(entry_from_meta(name, child_sbx, &m));
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1006,10 +1010,16 @@ fn validate_confined_tree_in(src: &Path, dst: &Path, rel_prefix: &str) -> Result
                 )
             })?;
             validate_safe_symlink_target(&child_rel, target_str)?;
-            if let Ok(dm) = fs::symlink_metadata(&dp)
-                && dm.file_type().is_file()
-            {
-                replaced = replaced.saturating_add(dm.len());
+            if let Ok(dm) = fs::symlink_metadata(&dp) {
+                if dm.file_type().is_dir() {
+                    return Err(SandboxError::invalid_arg(format!(
+                        "cannot overwrite existing directory '{}' with a symlink",
+                        dp.display()
+                    )));
+                }
+                if dm.file_type().is_file() {
+                    replaced = replaced.saturating_add(dm.len());
+                }
             }
         } else if meta.file_type().is_file() {
             match fs::symlink_metadata(&dp) {

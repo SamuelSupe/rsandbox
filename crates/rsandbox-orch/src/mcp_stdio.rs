@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::time::Duration;
 
-const MAX_STDIO_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STDIO_ERR_BODY_BYTES: u64 = 1024 * 1024;
 
 /// Pure JSON-RPC stdio-to-HTTP protocol bridge for local MCP hosts (Claude Desktop, Cursor,

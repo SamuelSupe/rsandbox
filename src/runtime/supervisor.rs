@@ -123,6 +123,8 @@ pub fn supervise_execution(
     let mut status_open = true;
     let mut timed_out = false;
     let mut flush_deadline: Option<Instant> = None;
+    let mut stdout_mirror_fd: Option<i32> = if stream_stdio { Some(1) } else { None };
+    let mut stderr_mirror_fd: Option<i32> = if stream_stdio { Some(2) } else { None };
 
     while out_open || err_open || status_open {
         let now = Instant::now();
@@ -143,6 +145,7 @@ pub fn supervise_execution(
                 matches!(poll(&mut check, PollTimeout::ZERO), Ok(n) if n > 0)
             });
             if status_buf.len() >= 8 {
+                drop(stdin_w.take());
                 status_open = false;
                 flush_deadline = Some(now + Duration::from_millis(200));
             } else if stage2_already_exited {
@@ -271,7 +274,8 @@ pub fn supervise_execution(
                         &mut stdout_buf,
                         max_output_bytes,
                         &mut stdout_truncated,
-                        if stream_stdio { Some(1) } else { None },
+                        &mut stdout_mirror_fd,
+                        active_deadline,
                     );
                 }
                 3 => {
@@ -281,7 +285,8 @@ pub fn supervise_execution(
                         &mut stderr_buf,
                         max_output_bytes,
                         &mut stderr_truncated,
-                        if stream_stdio { Some(2) } else { None },
+                        &mut stderr_mirror_fd,
+                        active_deadline,
                     );
                 }
                 4 => {
@@ -386,26 +391,26 @@ fn drain_stream_capped(
     buf: &mut Vec<u8>,
     cap: usize,
     truncated: &mut bool,
-    mirror_fd: Option<i32>,
+    mirror_fd: &mut Option<i32>,
+    outer_deadline: Instant,
 ) -> bool {
     let mut drained_pass = 0usize;
+    // Share ONE mirror write budget across the entire drain pass (capped by `outer_deadline`)
+    // so small guest writes against a stalled host pipe can NEVER starve `--timeout-ms`!
+    let pass_mirror_deadline = (Instant::now() + Duration::from_millis(50)).min(outer_deadline);
     while drained_pass < STREAM_DRAIN_BUDGET_BYTES {
         match read(fd, scratch) {
             Ok(0) => return false,
             Ok(n) => {
                 drained_pass += n;
-                if let Some(mfd) = mirror_fd {
-                    // Always poll(POLLOUT) BEFORE writing to `mfd` (capped at 4 KiB PIPE_BUF chunks)
-                    // so a blocking host stdio pipe with a stalled reader never hangs `libc::write`
-                    // and breaks `--timeout-ms` enforcement.
+                if let Some(mfd) = *mirror_fd {
                     let mut off = 0;
-                    let write_deadline = Instant::now() + Duration::from_millis(50);
                     while off < n {
                         let now = Instant::now();
-                        if now >= write_deadline {
+                        if now >= pass_mirror_deadline {
                             break;
                         }
-                        let rem_ms = write_deadline
+                        let rem_ms = pass_mirror_deadline
                             .duration_since(now)
                             .as_millis()
                             .min(50) as i32;
@@ -421,6 +426,10 @@ fn drain_stream_capped(
                             {
                                 continue;
                             }
+                            break;
+                        }
+                        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                            *mirror_fd = None;
                             break;
                         }
                         if prc == 0 || (pfd.revents & libc::POLLOUT) == 0 {
@@ -442,6 +451,12 @@ fn drain_stream_capped(
                                 || err.kind() == std::io::ErrorKind::WouldBlock
                             {
                                 continue;
+                            }
+                            if matches!(
+                                err.raw_os_error(),
+                                Some(libc::EPIPE) | Some(libc::EBADF)
+                            ) {
+                                *mirror_fd = None;
                             }
                             break;
                         } else {

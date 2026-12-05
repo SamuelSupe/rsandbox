@@ -11,7 +11,7 @@ use quick_xml::events::Event;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -407,10 +407,18 @@ impl S3ObjectStore {
         op_name: &str,
     ) -> Result<Vec<ListV2Page>> {
         let (base_url, host, canonical_uri) = self.build_target(None);
+        const MAX_LIST_PAGES: usize = 10_000;
         let mut pages = Vec::new();
         let mut continuation_token: Option<String> = None;
+        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         loop {
+            if pages.len() >= MAX_LIST_PAGES {
+                return Err(SandboxError::new(
+                    ErrorCode::ObjectStoreError,
+                    format!("{op_name} '{full_prefix}' exceeded maximum pagination limit ({MAX_LIST_PAGES} pages)"),
+                ));
+            }
             let mut query = BTreeMap::new();
             query.insert("list-type".to_string(), "2".to_string());
             if !full_prefix.is_empty() {
@@ -520,6 +528,14 @@ impl S3ObjectStore {
                         ),
                     ));
                 };
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err(SandboxError::new(
+                        ErrorCode::ObjectStoreError,
+                        format!(
+                            "{op_name} '{full_prefix}' returned duplicate NextContinuationToken (pagination loop detected)"
+                        ),
+                    ));
+                }
                 continuation_token = Some(tok);
             } else {
                 break;
@@ -587,10 +603,21 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn get_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        const MAX_IN_MEMORY_GET_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cap (use get_to_file for larger blobs)
         self.send_get_with_reader("S3 GET", key, |resp, full_key| {
             let expected_len = resp
                 .header("Content-Length")
                 .and_then(|s| s.trim().parse::<u64>().ok());
+            if let Some(exp) = expected_len
+                && exp > MAX_IN_MEMORY_GET_BYTES
+            {
+                return Err(GetConsumeError::Fatal(SandboxError::new(
+                    ErrorCode::ObjectStoreError,
+                    format!(
+                        "S3 GET '{full_key}' Content-Length ({exp} bytes) exceeds in-memory cap ({MAX_IN_MEMORY_GET_BYTES} bytes)"
+                    ),
+                )));
+            }
             let etag = resp.header("ETag").map(|s| s.trim_matches('"').to_string());
             let mut buf = Vec::with_capacity(
                 expected_len
@@ -598,10 +625,19 @@ impl ObjectStore for S3ObjectStore {
                     .unwrap_or(0),
             );
             resp.into_reader()
+                .take(MAX_IN_MEMORY_GET_BYTES + 1)
                 .read_to_end(&mut buf)
                 .map_err(|e| {
                     GetConsumeError::Retryable(format!("S3 GET '{full_key}' body read error: {e}"))
                 })?;
+            if buf.len() as u64 > MAX_IN_MEMORY_GET_BYTES {
+                return Err(GetConsumeError::Fatal(SandboxError::new(
+                    ErrorCode::ObjectStoreError,
+                    format!(
+                        "S3 GET '{full_key}' body exceeded in-memory cap ({MAX_IN_MEMORY_GET_BYTES} bytes)"
+                    ),
+                )));
+            }
             if let Some(exp) = expected_len
                 && (buf.len() as u64) != exp
             {
@@ -625,9 +661,32 @@ impl ObjectStore for S3ObjectStore {
                 .prefix(".rsbx_s3get_")
                 .tempfile_in(parent)
                 .map_err(|e| GetConsumeError::Fatal(e.into()))?;
-            let copied = std::io::copy(&mut resp.into_reader(), tmp.as_file_mut()).map_err(|e| {
-                GetConsumeError::Retryable(format!("S3 GET_TO_FILE '{full_key}' read error: {e}"))
-            })?;
+            // Separate remote network read errors (Retryable) from local disk write errors
+            // like ENOSPC/EDQUOT (Fatal — retrying would amplify disk pressure 3x!).
+            let mut reader = resp.into_reader();
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, tmp.as_file_mut());
+            let mut buf = [0u8; 64 * 1024];
+            let mut copied: u64 = 0;
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(GetConsumeError::Retryable(format!(
+                            "S3 GET_TO_FILE '{full_key}' read error: {e}"
+                        )));
+                    }
+                };
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| GetConsumeError::Fatal(e.into()))?;
+                copied = copied.saturating_add(n as u64);
+            }
+            writer
+                .flush()
+                .map_err(|e| GetConsumeError::Fatal(e.into()))?;
+            drop(writer);
             if let Some(exp) = expected_len
                 && copied != exp
             {
@@ -1012,16 +1071,7 @@ fn parse_http_endpoint(raw: &str) -> Result<(String, String, String)> {
 }
 
 pub fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-        if unreserved || (!encode_slash && b == b'/') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    crate::util::percent_encode(input, encode_slash)
 }
 
 fn hmac_sha256_array(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
@@ -1085,7 +1135,9 @@ fn mutation_error(
 fn map_ureq_err(op: &str, key: &str, err: ureq::Error) -> SandboxError {
     match err {
         ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
+            let mut buf = Vec::new();
+            let _ = resp.into_reader().take(4096).read_to_end(&mut buf);
+            let body = String::from_utf8_lossy(&buf);
             SandboxError::new(
                 ErrorCode::ObjectStoreError,
                 format!("{op} '{key}' failed with HTTP {code}: {body}"),

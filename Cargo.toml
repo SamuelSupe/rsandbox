@@ -46,6 +46,7 @@ opentelemetry_sdk = { version = "0.29", default-features = false, features = ["t
 quick-xml = "0.36"
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled", "serialize", "hooks"] }
+ruzstd = "0.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

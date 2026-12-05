@@ -241,6 +241,47 @@ pub enum ImageSubcommand {
         #[arg(long)]
         force: bool,
     },
+    /// Pull an OCI / Docker image directly from a registry without Docker daemon
+    Pull {
+        /// OCI image reference (e.g. oci://python:3.12-slim, ghcr.io/org/tool:v1, ubuntu:24.04@sha256:...)
+        reference: String,
+        /// Local image name alias (optional; derived automatically from reference when omitted)
+        #[arg(long = "as", visible_alias = "name")]
+        name: Option<String>,
+        /// Target platform in os/arch[/variant] form (defaults to linux/<host_arch>)
+        #[arg(long)]
+        platform: Option<String>,
+        /// Registry username for private repositories
+        #[arg(long, env = "RSANDBOX_OCI_USERNAME")]
+        username: Option<String>,
+        /// Registry password (prefer --password-stdin or RSANDBOX_OCI_PASSWORD over CLI arg)
+        #[arg(long, env = "RSANDBOX_OCI_PASSWORD")]
+        password: Option<String>,
+        /// Read registry password from stdin
+        #[arg(long)]
+        password_stdin: bool,
+        /// Registry bearer/identity token for private repositories
+        #[arg(long, env = "RSANDBOX_OCI_TOKEN")]
+        registry_token: Option<String>,
+        /// Path to Docker/OCI auth config.json (defaults to $DOCKER_CONFIG/config.json or ~/.docker/config.json)
+        #[arg(long, env = "RSANDBOX_OCI_AUTH_FILE")]
+        auth_file: Option<PathBuf>,
+        /// Disable automatic credential lookup from ~/.docker/config.json
+        #[arg(long)]
+        no_docker_config: bool,
+        /// Allow plain HTTP registries (e.g. local/air-gapped dev registries; disabled by default)
+        #[arg(long)]
+        insecure_http: bool,
+        /// Maximum cumulative unpacked rootfs size in MiB (default: 2048, hard cap: 8192)
+        #[arg(long, default_value_t = 2048)]
+        max_unpacked_mb: u64,
+        /// Bypass local OCI layer blob cache
+        #[arg(long)]
+        no_cache: bool,
+        /// Overwrite local image if it already exists
+        #[arg(long)]
+        force: bool,
+    },
     /// Import an independent rootfs image from a local .tar/.tar.gz archive or directory
     Import {
         /// Image name

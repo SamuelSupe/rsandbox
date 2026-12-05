@@ -28,6 +28,9 @@ struct RoDatasetEntry {
     local_dir: PathBuf,
     meta_file: PathBuf,
     size_bytes: u64,
+    /// Monotonic generation bumped on every cache install so a stale `!exists` check from an
+    /// older generation can never evict a freshly refreshed entry.
+    generation: u64,
     /// Set of active holder keys (e.g. `sandbox_id` or `sandbox_id:ep:<epoch>` / `sandbox_id:exec:<exec_id>`).
     /// Replacing integer refcounts with a holder set makes acquire/release strictly idempotent and
     /// structurally prevents double-release use-after-delete underflow.
@@ -47,6 +50,7 @@ pub struct VolumeManager {
     /// Per-dataset download/eviction singleflight locks (auto-pruned Weak entries).
     download_locks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     evict_seq: AtomicU64,
+    ro_gen: AtomicU64,
 }
 
 impl VolumeManager {
@@ -59,6 +63,7 @@ impl VolumeManager {
         let volumes_dir = worker_home.join("volumes");
         fs::create_dir_all(&datasets_dir)?;
         fs::create_dir_all(&volumes_dir)?;
+        fs::create_dir_all(volumes_dir.join(".locks"))?;
 
         let mut canonical_roots = Vec::new();
         for r in allowed_host_roots {
@@ -70,6 +75,7 @@ impl VolumeManager {
         // Startup hygiene: prune partial crash `.dl_*` / `.evict_*` dirs, reload valid warm RO datasets,
         // and sweep any unreferenced orphan dataset directories lacking a valid `.meta.json`.
         let mut initial_ro = BTreeMap::new();
+        let mut init_gen = 1u64;
         let mut valid_stems: HashSet<String> = HashSet::new();
         let mut orphan_dirs: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(rd) = fs::read_dir(&datasets_dir) {
@@ -89,6 +95,8 @@ impl VolumeManager {
                         let (_, bytes) = count_tree_stats(&data_dir);
                         let norm_key = normalize_ro_key(&meta.source);
                         valid_stems.insert(stem.to_string());
+                        let generation = init_gen;
+                        init_gen += 1;
                         initial_ro.insert(
                             norm_key.clone(),
                             RoDatasetEntry {
@@ -96,6 +104,7 @@ impl VolumeManager {
                                 local_dir: data_dir,
                                 meta_file: p,
                                 size_bytes: bytes,
+                                generation,
                                 holders: HashSet::new(),
                                 last_used_at: meta.cached_at,
                             },
@@ -122,6 +131,7 @@ impl VolumeManager {
             ro_entries: Arc::new(Mutex::new(initial_ro)),
             download_locks: Mutex::new(BTreeMap::new()),
             evict_seq: AtomicU64::new(1),
+            ro_gen: AtomicU64::new(init_gen),
         })
     }
 
@@ -349,13 +359,14 @@ impl VolumeManager {
         };
         // Deduplicate by volume name and sort deterministically so multi-volume lock acquisition
         // is strictly ordered and cannot deadlock.
-        let mut by_name: BTreeMap<String, (PathBuf, PathBuf, String)> = BTreeMap::new();
+        let mut by_name: BTreeMap<String, (PathBuf, PathBuf, PathBuf, String)> = BTreeMap::new();
         for req in requests {
             if req.kind == VolumeKind::ObjectStoreRw {
                 by_name.entry(req.name.clone()).or_insert_with(|| {
                     (
                         self.rw_volume_dir(sandbox_id, &req.name),
                         self.rw_sync_state_path(sandbox_id, &req.name),
+                        rw_lock_path(&self.volumes_dir, sandbox_id, &req.name),
                         normalize_prefix(&req.source),
                     )
                 });
@@ -364,9 +375,9 @@ impl VolumeManager {
         if by_name.is_empty() {
             return Ok(0);
         }
-        let rw_items: Vec<(String, PathBuf, PathBuf, String)> = by_name
+        let rw_items: Vec<(String, PathBuf, PathBuf, PathBuf, String)> = by_name
             .into_iter()
-            .map(|(name, (dir, state, prefix))| (name, dir, state, prefix))
+            .map(|(name, (dir, state, lock, prefix))| (name, dir, state, lock, prefix))
             .collect();
         let owner_owned = owner.map(|(id, epoch)| (id.to_string(), epoch));
 
@@ -411,10 +422,27 @@ impl VolumeManager {
         }
         if evict_rw_local {
             let sbx_vol_root = self.volumes_dir.join(sandbox_id);
+            let mut lock_paths: Vec<PathBuf> = requests
+                .iter()
+                .filter(|r| r.kind == VolumeKind::ObjectStoreRw)
+                .map(|r| r.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|name| rw_lock_path(&self.volumes_dir, sandbox_id, name))
+                .collect();
             let _ = tokio::task::spawn_blocking(move || {
+                // Acquire per-volume external locks (under `volumes/.locks/`) in sorted order so
+                // removing `volumes/<sandbox_id>` never unlinks live lockfiles or races with sync.
+                let mut guards = Vec::with_capacity(lock_paths.len());
+                for lp in lock_paths.drain(..) {
+                    if let Ok(g) = rsandbox::storage::SandboxLock::exclusive_blocking(&lp) {
+                        guards.push(g);
+                    }
+                }
                 if sbx_vol_root.exists() {
                     let _ = force_remove_dir_all(&sbx_vol_root);
                 }
+                drop(guards);
             })
             .await;
         }
@@ -549,10 +577,10 @@ impl VolumeManager {
             ro.get_mut(source).map(|entry| {
                 let inserted = entry.holders.insert(holder_key.to_string());
                 entry.last_used_at = Utc::now();
-                (entry.local_dir.clone(), inserted)
+                (entry.local_dir.clone(), inserted, entry.generation)
             })
         };
-        let (dir, inserted) = hit?;
+        let (dir, inserted, seen_gen) = hit?;
         let dir_check = dir.clone();
         let exists = tokio::task::spawn_blocking(move || dir_check.is_dir())
             .await
@@ -560,9 +588,12 @@ impl VolumeManager {
         if exists {
             return Some((dir, inserted));
         }
-        // Directory vanished externally: drop stale cache entry and fall through to re-download.
+        // Directory vanished externally: drop stale cache entry ONLY if its generation still
+        // matches `seen_gen` so a concurrent re-download is never clobbered.
         let mut ro = self.ro_entries.lock().await;
-        if let Some(entry) = ro.get_mut(source) {
+        if let Some(entry) = ro.get_mut(source)
+            && entry.generation == seen_gen
+        {
             if inserted {
                 entry.holders.remove(holder_key);
             }
@@ -589,7 +620,7 @@ impl VolumeManager {
         self.evict_lru_if_needed_skip(Some(source)).await;
 
         let dl_lock = self.download_lock_for(source).await;
-        let _dl_guard = dl_lock.lock().await;
+        let dl_guard = dl_lock.lock_owned().await;
 
         if let Some(hit) = self.try_hit_ro_cache(source, holder_key).await {
             return Ok(hit);
@@ -599,17 +630,18 @@ impl VolumeManager {
         let stem = &key_hash[..24];
         let target_dir = self.datasets_dir.join(stem);
         let meta_file = self.datasets_dir.join(format!("{stem}.meta.json"));
-        let staging_dir = self
-            .datasets_dir
-            .join(format!(".dl_{}_{}", &key_hash[..16], std::process::id()));
+        let datasets_dir = self.datasets_dir.clone();
         let prefix = normalize_prefix(source);
 
-        let st_dir_clone = staging_dir.clone();
         let target_clone = target_dir.clone();
         let meta_clone = meta_file.clone();
         let source_owned = source.to_string();
         let now = Utc::now();
-        let size_bytes = tokio::task::spawn_blocking(move || -> Result<u64> {
+        // Move `dl_guard` INTO `spawn_blocking` and return it on completion so cancelling this
+        // async future NEVER releases the singleflight lock while the blocking download thread is
+        // still writing/renaming into `target_dir`!
+        let (size_bytes, _dl_guard) = tokio::task::spawn_blocking(move || -> Result<(u64, tokio::sync::OwnedMutexGuard<()>)> {
+            let _hold_guard = dl_guard;
             struct StagingDirGuard(Option<PathBuf>);
             impl Drop for StagingDirGuard {
                 fn drop(&mut self) {
@@ -619,16 +651,16 @@ impl VolumeManager {
                 }
             }
 
-            if st_dir_clone.exists() {
-                let _ = force_remove_dir_all(&st_dir_clone);
-            }
-            fs::create_dir_all(&st_dir_clone)?;
-            let mut staging_guard = StagingDirGuard(Some(st_dir_clone.clone()));
-            download_prefix_parallel(&prefix, &st_dir_clone, store.as_ref())?;
+            let tmp_dir = tempfile::Builder::new()
+                .prefix(".dl_")
+                .tempdir_in(&datasets_dir)?;
+            let st_dir = tmp_dir.keep();
+            let mut staging_guard = StagingDirGuard(Some(st_dir.clone()));
+            download_prefix_parallel(&prefix, &st_dir, store.as_ref())?;
             if target_clone.exists() {
                 let _ = force_remove_dir_all(&target_clone);
             }
-            fs::rename(&st_dir_clone, &target_clone)?;
+            fs::rename(&st_dir, &target_clone)?;
             staging_guard.0 = None;
             let meta = DatasetCacheMeta {
                 source: source_owned,
@@ -641,7 +673,7 @@ impl VolumeManager {
                 false,
             )?;
             let (_, bytes) = count_tree_stats(&target_clone);
-            Ok(bytes)
+            Ok((bytes, _hold_guard))
         })
         .await
         .map_err(|e| OrchError::internal(format!("dataset download join error: {e}")))??;
@@ -650,6 +682,7 @@ impl VolumeManager {
         // Preserve any concurrent holders if the cache entry was refreshed after an external vanish.
         let mut holders = ro.remove(source).map(|e| e.holders).unwrap_or_default();
         let inserted = holders.insert(holder_key.to_string());
+        let generation = self.ro_gen.fetch_add(1, Ordering::Relaxed);
         ro.insert(
             source.to_string(),
             RoDatasetEntry {
@@ -657,6 +690,7 @@ impl VolumeManager {
                 local_dir: target_dir.clone(),
                 meta_file,
                 size_bytes,
+                generation,
                 holders,
                 last_used_at: now,
             },
@@ -674,12 +708,11 @@ impl VolumeManager {
     ) -> Result<(PathBuf, bool)> {
         let stage_dir = self.rw_volume_dir(sandbox_id, vol_name);
         let state_path = self.rw_sync_state_path(sandbox_id, vol_name);
+        let lock_path = rw_lock_path(&self.volumes_dir, sandbox_id, vol_name);
         let prefix = normalize_prefix(source);
         let dir_clone = stage_dir.clone();
         let newly_created = tokio::task::spawn_blocking(move || -> Result<bool> {
-            let _guard = rsandbox::storage::SandboxLock::exclusive_blocking(
-                &state_path.with_extension("lock"),
-            )?;
+            let _guard = rsandbox::storage::SandboxLock::exclusive_blocking(&lock_path)?;
             if restore_existing_lease && dir_clone.is_dir() && state_path.is_file() {
                 return Ok(false);
             }
@@ -775,12 +808,21 @@ impl VolumeManager {
     }
 }
 
+fn rw_lock_path(volumes_dir: &Path, sandbox_id: &str, vol_name: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(sandbox_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(vol_name.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    volumes_dir.join(".locks").join(format!("{}.lock", &digest[..24]))
+}
+
 async fn evict_rw_volume_dirs_in(
     volumes_dir: &Path,
     sandbox_id: &str,
     requests: &[VolumeMountRequest],
 ) {
-    let mut by_name: BTreeMap<&str, (PathBuf, PathBuf)> = BTreeMap::new();
+    let mut by_name: BTreeMap<&str, (PathBuf, PathBuf, PathBuf)> = BTreeMap::new();
     for req in requests {
         if req.kind == VolumeKind::ObjectStoreRw {
             by_name.entry(req.name.as_str()).or_insert_with(|| {
@@ -789,6 +831,7 @@ async fn evict_rw_volume_dirs_in(
                     volumes_dir
                         .join(sandbox_id)
                         .join(format!(".sync_{}.json", req.name)),
+                    rw_lock_path(volumes_dir, sandbox_id, &req.name),
                 )
             });
         }
@@ -796,14 +839,13 @@ async fn evict_rw_volume_dirs_in(
     if by_name.is_empty() {
         return;
     }
-    let paths: Vec<(PathBuf, PathBuf)> = by_name.into_values().collect();
+    let paths: Vec<(PathBuf, PathBuf, PathBuf)> = by_name.into_values().collect();
     let _ = tokio::task::spawn_blocking(move || {
-        for (dir, state_file) in paths {
-            let lock_file = state_file.with_extension("lock");
+        for (dir, state_file, lock_file) in paths {
+            let _lock = rsandbox::storage::SandboxLock::exclusive_blocking(&lock_file).ok();
             if !dir.exists() && !state_file.exists() {
                 continue;
             }
-            let _lock = rsandbox::storage::SandboxLock::exclusive_blocking(&lock_file).ok();
             if dir.exists() {
                 let _ = force_remove_dir_all(&dir);
             }
@@ -885,7 +927,7 @@ type VolDigestMap = BTreeMap<String, CachedFileDigest>;
 /// `volume_write::publish` transaction (eliminating concurrent manifest `409 SyncConflict` when
 /// >=2 RW volumes are modified and cutting manifest S3 round-trips from `2N` to `2`).
 fn sync_rw_volumes_batch(
-    rw_items: &[(String, PathBuf, PathBuf, String)],
+    rw_items: &[(String, PathBuf, PathBuf, PathBuf, String)],
     store: &dyn ObjectStore,
     owner: Option<&(String, u64)>,
 ) -> Result<usize> {
@@ -902,24 +944,22 @@ fn sync_rw_volumes_batch(
     };
     check_owner()?;
 
-    // Lock all volumes in deterministic name order before inspecting directories.
+    // Acquire all external volume locks in deterministic name order BEFORE inspecting directories.
     let mut locks = Vec::with_capacity(rw_items.len());
-    for (vol_name, stage_dir, state_path, _) in rw_items {
+    for (vol_name, stage_dir, _, lock_path, _) in rw_items {
+        locks.push(rsandbox::storage::SandboxLock::exclusive_blocking(lock_path)?);
         if !stage_dir.is_dir() {
             return Err(OrchError::conflict(format!(
                 "RW volume {vol_name} is missing from local storage"
             )));
         }
-        locks.push(rsandbox::storage::SandboxLock::exclusive_blocking(
-            &state_path.with_extension("lock"),
-        )?);
     }
 
     let mut to_upload: Vec<(String, PathBuf)> = Vec::new();
     let mut to_delete: Vec<String> = Vec::new();
     let mut states_to_save: Vec<(&PathBuf, VolDigestMap)> = Vec::new();
 
-    for (_, stage_dir, state_path, prefix) in rw_items {
+    for (_, stage_dir, state_path, _, prefix) in rw_items {
         let prev_digests = load_vol_digests(state_path)?;
         let cur_digests = compute_dir_digests_cached(stage_dir, &prev_digests)?;
 

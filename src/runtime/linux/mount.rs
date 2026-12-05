@@ -601,7 +601,14 @@ fn ensure_empty_ro_file(sandbox_root: &Path) -> Result<PathBuf> {
 /// a `--writable-rootfs` guest cannot hijack a `CliBound` binary via shared-library replacement,
 /// forged `ld.so.cache`, or `/etc/ld.so.preload`.
 fn lock_system_libs_readonly_for_cli_bound(sandbox_root: &Path, merged: &Path) -> Result<()> {
-    for rel_dir in ["lib", "lib64", "usr/lib", "usr/lib64"] {
+    for rel_dir in [
+        "lib",
+        "lib64",
+        "usr/lib",
+        "usr/lib64",
+        "usr/local/lib",
+        "usr/local/lib64",
+    ] {
         let p = merged.join(rel_dir);
         // Skip symlinks (e.g. usrmerge `/lib -> usr/lib`): their real target directory is locked directly.
         if let Ok(meta) = fs::symlink_metadata(&p)
@@ -670,23 +677,71 @@ fn lock_system_libs_readonly_for_cli_bound(sandbox_root: &Path, merged: &Path) -
         })?;
         remount_bind_flags(&ld_cache_dst, true, true)?;
 
-        // Always mask `/etc/ld.so.preload` with a read-only 0-byte regular file so `open(O_WRONLY)`
-        // returns `EROFS` and `unlink`/`rename` return `EBUSY`.
-        let preload_dst = ensure_confined_mount_target(merged, Path::new("etc/ld.so.preload"), false)?;
-        mount(
-            Some(&empty_ro),
-            &preload_dst,
-            None::<&str>,
-            MsFlags::MS_BIND,
-            None::<&str>,
-        )
-        .map_err(|e| {
-            SandboxError::new(
-                ErrorCode::IsolationFailed,
-                format!("mask '/etc/ld.so.preload' read-only failed: {e}"),
+        // Lock `/etc/ld.so.conf`, `/etc/ld.so.conf.d`, and `/etc/ssl/openssl.cnf` read-only when present
+        // so `--writable-rootfs` guests cannot inject dynamic linker search dirs or OpenSSL engine `.so`s.
+        for (rel_path, is_dir) in [
+            ("etc/ld.so.conf", false),
+            ("etc/ld.so.conf.d", true),
+            ("etc/ssl/openssl.cnf", false),
+        ] {
+            let p = merged.join(rel_path);
+            if let Ok(meta) = fs::symlink_metadata(&p)
+                && !meta.file_type().is_symlink()
+                && ((is_dir && meta.file_type().is_dir())
+                    || (!is_dir && meta.file_type().is_file()))
+            {
+                let flags = if is_dir {
+                    MsFlags::MS_BIND | MsFlags::MS_REC
+                } else {
+                    MsFlags::MS_BIND
+                };
+                if mount(Some(&p), &p, None::<&str>, flags, None::<&str>).is_ok() {
+                    let _ = if is_dir {
+                        remount_rdonly(&p)
+                    } else {
+                        remount_bind_flags(&p, true, true)
+                    };
+                }
+            }
+        }
+
+        // Always mask `/etc/ld.so.preload` and musl loader search path files (`/etc/ld-musl-*.path`)
+        // with a read-only 0-byte regular file so guests cannot redirect dynamic library resolution.
+        let mut mask_files: Vec<String> = vec![
+            "etc/ld.so.preload".to_string(),
+            "etc/ld-musl-x86_64.path".to_string(),
+            "etc/ld-musl-aarch64.path".to_string(),
+        ];
+        if let Ok(entries) = fs::read_dir(merged.join("etc")) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with("ld-musl-")
+                    && name.ends_with(".path")
+                {
+                    let rel = format!("etc/{name}");
+                    if !mask_files.contains(&rel) {
+                        mask_files.push(rel);
+                    }
+                }
+            }
+        }
+        for rel_mask in mask_files {
+            let dst = ensure_confined_mount_target(merged, Path::new(&rel_mask), false)?;
+            mount(
+                Some(&empty_ro),
+                &dst,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
             )
-        })?;
-        remount_bind_flags(&preload_dst, true, true)?;
+            .map_err(|e| {
+                SandboxError::new(
+                    ErrorCode::IsolationFailed,
+                    format!("mask '/{rel_mask}' read-only failed: {e}"),
+                )
+            })?;
+            remount_bind_flags(&dst, true, true)?;
+        }
     }
     Ok(())
 }

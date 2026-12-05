@@ -387,6 +387,7 @@ fn map_lookup_error(id: Value, err: &OrchError) -> Value {
     let code = match err.code {
         OrchErrorCode::Internal
         | OrchErrorCode::WorkerUnavailable
+        | OrchErrorCode::UpstreamError
         | OrchErrorCode::Timeout
         | OrchErrorCode::NoCapacity
         | OrchErrorCode::OutcomeUnknown => -32603,

@@ -11,7 +11,8 @@ use crate::config::{
 };
 use crate::crypto::{Dek, Kek, KeychainCipher};
 use crate::error::{ErrorCode, Result, SandboxError};
-use crate::image::bootstrap::build_filtered_command_rootfs;
+use crate::image::bootstrap::build_filtered_command_rootfs_with_extra_dirs;
+use crate::image::oci::{merge_safe_oci_env, safe_readonly_path_dirs};
 use crate::image::sealed_cli::{
     install_host_elf_to_sealed_layer, materialize_and_seal_sandbox_cli,
     resolve_rootfs_parent_cli_path,
@@ -248,6 +249,17 @@ impl SandboxManager {
 
         let (image_digest, base_rootfs) =
             ImageManager::resolve_generation(&self.ctx, &args.image, None, self.store_ref())?;
+        let env_map = match ImageManager::load_manifest(
+            &self.ctx,
+            &args.image,
+            Some(&image_digest),
+            self.store_ref(),
+        )? {
+            Some(manifest) if !manifest.default_env.is_empty() => {
+                merge_safe_oci_env(&manifest.default_env, env_map)
+            }
+            _ => env_map,
+        };
         let layout = SandboxLayout::new(&self.ctx, &id);
         let _lock = SandboxLock::exclusive_blocking(&layout.lock_path())?;
         let mut rollback = CreateRollbackGuard::new(layout.root.clone());
@@ -282,7 +294,16 @@ impl SandboxManager {
         }
 
         let effective_base = if let Some(allow_cmds) = &args.allow_cmds {
-            build_filtered_command_rootfs(&base_rootfs, allow_cmds, &layout.cmd_base_dir())?;
+            let extra_dirs = env_map
+                .get("PATH")
+                .map(|p| safe_readonly_path_dirs(p))
+                .unwrap_or_default();
+            build_filtered_command_rootfs_with_extra_dirs(
+                &base_rootfs,
+                allow_cmds,
+                &extra_dirs,
+                &layout.cmd_base_dir(),
+            )?;
             layout.cmd_base_dir()
         } else {
             base_rootfs
@@ -500,10 +521,17 @@ impl SandboxManager {
         let effective_base = self.effective_base_rootfs(&layout, &cfg)?;
 
         let layers = vec![layout.sealed_bins_dir(), effective_base];
-        let scanned = ImageManager::scan_commands(&layers);
+        let extra_dirs = cfg
+            .env
+            .get("PATH")
+            .map(|p| safe_readonly_path_dirs(p))
+            .unwrap_or_default();
+        let scanned = ImageManager::scan_commands_with_extra_dirs(&layers, &extra_dirs);
 
-        let mut infos = Vec::with_capacity(scanned.len());
+        let mut infos = Vec::with_capacity(scanned.len() + cfg.cli_net_bindings.len());
+        let mut seen_paths = std::collections::BTreeSet::new();
         for (name, path) in scanned {
+            seen_paths.insert(path.clone());
             if let Some(binding) = cfg.cli_net_bindings.get(&path) {
                 infos.push(SandboxCliInfo {
                     name,
@@ -524,6 +552,25 @@ impl SandboxManager {
                 });
             }
         }
+        // Also surface any network-bound CLIs installed at custom paths outside `PATH`.
+        for (path, binding) in &cfg.cli_net_bindings {
+            if seen_paths.insert(path.clone()) {
+                let name = Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path.as_str())
+                    .to_string();
+                infos.push(SandboxCliInfo {
+                    name,
+                    path: path.clone(),
+                    net_bound: true,
+                    sha256: Some(binding.sha256.clone()),
+                    allowed_targets: binding.rules.iter().map(|r| r.raw.clone()).collect(),
+                    max_net_bytes: Some(binding.limits.max_bytes),
+                });
+            }
+        }
+        infos.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
 
         Ok((cfg.id, infos))
     }
@@ -1608,7 +1655,17 @@ impl SandboxManager {
                     &layout.root.join(".rsbx_cmd_base.lock"),
                 )?;
                 if !layout.cmd_base_dir().is_dir() {
-                    build_filtered_command_rootfs(&base_rootfs, allow_cmds, &layout.cmd_base_dir())?;
+                    let extra_dirs = cfg
+                        .env
+                        .get("PATH")
+                        .map(|p| safe_readonly_path_dirs(p))
+                        .unwrap_or_default();
+                    build_filtered_command_rootfs_with_extra_dirs(
+                        &base_rootfs,
+                        allow_cmds,
+                        &extra_dirs,
+                        &layout.cmd_base_dir(),
+                    )?;
                 }
             }
             Ok(layout.cmd_base_dir())

@@ -301,12 +301,36 @@ impl ControllerEngine {
             {
                 return true;
             }
-            let _ = pg.heartbeat_controller().await;
-            let won = pg
+            let hb_ok = match pg.heartbeat_controller().await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        controller_id = %pg.controller_id,
+                        error = %e,
+                        "PostgreSQL controller HA heartbeat failed"
+                    );
+                    false
+                }
+            };
+            let (leader_ok, won) = match pg
                 .try_acquire_or_renew_leader("reconciler", pg.lease_ttl_secs)
                 .await
-                .unwrap_or(false);
-            *last = Some(Instant::now());
+            {
+                Ok(w) => (true, w),
+                Err(e) => {
+                    tracing::warn!(
+                        controller_id = %pg.controller_id,
+                        error = %e,
+                        "PostgreSQL reconciler leader lease renewal failed"
+                    );
+                    (false, false)
+                }
+            };
+            // Only advance debounce timestamp when both HA operations succeeded so transient PG
+            // errors retry immediately on the next tick instead of sitting debounced.
+            if hb_ok && leader_ok {
+                *last = Some(Instant::now());
+            }
             return won;
         }
         true
@@ -534,6 +558,18 @@ impl ControllerEngine {
             .unwrap_or_else(|e| e.into_inner())
             .insert(name.to_string(), (digest.clone(), Instant::now()));
         Ok(digest)
+    }
+
+    pub(super) fn peek_cached_image_digest(&self, name: &str) -> Option<String> {
+        self.image_digest_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .and_then(|(cached, fetched_at)| {
+                (fetched_at.elapsed() < IMAGE_DIGEST_CACHE_TTL)
+                    .then(|| cached.clone())
+                    .flatten()
+            })
     }
 
     pub(super) fn invalidate_image_digest_cache(&self, name: &str) {

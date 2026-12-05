@@ -207,6 +207,22 @@ pub fn generate_tool_schema(format: SchemaFormat, include_admin: bool) -> Value 
 
     if include_admin {
         tools.push(tool_def(
+            "rsandbox_admin_image_pull",
+            "[Admin] Pull an OCI / Docker image directly from a registry without Docker daemon and publish it locally (and to Object Storage when configured).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "reference": { "type": "string", "description": "OCI image reference (e.g. oci://python:3.12-slim)" },
+                    "name": { "type": "string", "description": "Optional local image alias (--as)" },
+                    "platform": { "type": "string", "description": "Target platform (e.g. linux/amd64, linux/arm64)" },
+                    "force": { "type": "boolean", "default": false }
+                },
+                "required": ["reference"],
+                "additionalProperties": false
+            }),
+            "rsandbox --json image pull <reference> [--as <name>] [--platform <os/arch>] [--force]",
+        ));
+        tools.push(tool_def(
             "rsandbox_admin_create",
             "[Admin] Create a new isolated sandbox instance with optional command allowlist and per-CLI network bindings.",
             json!({

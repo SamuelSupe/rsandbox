@@ -1,7 +1,7 @@
 use crate::error::{ErrorCode, Result, SandboxError};
 use crate::storage::object_store::{
-    ObjectMeta, ObjectStore, copy_file_and_sha256, default_list_prefixes, normalize_list_prefix,
-    normalize_object_key, strip_store_prefix,
+    ObjectMeta, ObjectStore, default_list_prefixes, normalize_list_prefix, normalize_object_key,
+    strip_store_prefix,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -10,9 +10,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const ETAG_CACHE_MAX_ENTRIES: usize = 4096;
 
 struct StagedTempGuard(Option<PathBuf>);
@@ -98,21 +96,24 @@ impl LocalBucketStore {
 
     fn stage_bytes_temp(&self, path: &Path, body: &[u8]) -> Result<PathBuf> {
         for attempt in 0..2 {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = path.with_extension(format!("objtmp_{}_{seq}", std::process::id()));
-            match fs::write(&tmp, body) {
-                Ok(()) => return Ok(tmp),
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp);
-                    if attempt == 0 && e.kind() == ErrorKind::NotFound {
-                        continue;
-                    }
-                    return Err(e.into());
+            let parent = path.parent().unwrap_or(&self.root);
+            fs::create_dir_all(parent)?;
+            let tmp_res = tempfile::Builder::new()
+                .prefix(".objtmp_")
+                .tempfile_in(parent);
+            let mut tmp = match tmp_res {
+                Ok(t) => t,
+                Err(e) if attempt == 0 && e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if let Err(e) = std::io::Write::write_all(tmp.as_file_mut(), body) {
+                if attempt == 0 && e.kind() == ErrorKind::NotFound {
+                    continue;
                 }
+                return Err(e.into());
             }
+            let (_file, kept_path) = tmp.keep().map_err(|e| e.error)?;
+            return Ok(kept_path);
         }
         unreachable!()
     }
@@ -124,24 +125,37 @@ impl LocalBucketStore {
         known_sha256: Option<&str>,
     ) -> Result<(PathBuf, u64, String)> {
         for attempt in 0..2 {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = path.with_extension(format!("objtmp_{}_{seq}", std::process::id()));
+            let parent = path.parent().unwrap_or(&self.root);
+            fs::create_dir_all(parent)?;
+            let tmp_res = tempfile::Builder::new()
+                .prefix(".objtmp_")
+                .tempfile_in(parent);
+            let mut tmp = match tmp_res {
+                Ok(t) => t,
+                Err(e) if attempt == 0 && e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             let copy_res: std::io::Result<(u64, String)> = (|| {
                 if let Some(sha) = known_sha256 {
-                    let size = fs::copy(local_path, &tmp)?;
+                    let mut src = fs::File::open(local_path)?;
+                    let size = std::io::copy(&mut src, tmp.as_file_mut())?;
                     Ok((size, sha.to_string()))
                 } else {
-                    let tmp_f = fs::File::create(&tmp)?;
-                    copy_file_and_sha256(local_path, tmp_f).map_err(std::io::Error::other)
+                    let src = fs::File::open(local_path)?;
+                    let mut hr = crate::crypto::HashingReader::new(src);
+                    let mut bw = std::io::BufWriter::with_capacity(64 * 1024, tmp.as_file_mut());
+                    let size = std::io::copy(&mut hr, &mut bw)?;
+                    std::io::Write::flush(&mut bw)?;
+                    let (_, sha) = hr.finalize_hex();
+                    Ok((size, sha))
                 }
             })();
             match copy_res {
-                Ok((size, sha)) => return Ok((tmp, size, sha)),
+                Ok((size, sha)) => {
+                    let (_file, kept_path) = tmp.keep().map_err(|e| e.error)?;
+                    return Ok((kept_path, size, sha));
+                }
                 Err(e) => {
-                    let _ = fs::remove_file(&tmp);
                     if attempt == 0 && e.kind() == ErrorKind::NotFound && local_path.exists() {
                         continue;
                     }
@@ -258,8 +272,10 @@ impl ObjectStore for LocalBucketStore {
         known_sha256: Option<&str>,
     ) -> Result<ObjectMeta> {
         let (_, dst_path) = self.key_to_fs_path(key)?;
-        // Copy and hash into sibling temp file BEFORE taking `.rsandbox-cas.lock`.
+        // Copy and hash into sibling temp file AND pre-warm existing ETag cache BEFORE taking
+        // `.rsandbox-cas.lock` so full-file hashing never stalls other sandboxes under the global lock.
         let (tmp, size, etag) = self.stage_file_temp(&dst_path, local_path, known_sha256)?;
+        let _ = self.head(key);
         let mut tmp_guard = StagedTempGuard(Some(tmp));
         let _guard =
             crate::storage::SandboxLock::exclusive_blocking(&self.root.join(".rsandbox-cas.lock"))?;
@@ -504,15 +520,31 @@ fn walk_files(
     filter_full_prefix: &str,
     out: &mut Vec<ObjectMeta>,
 ) -> Result<()> {
-    for entry in fs::read_dir(cur).map_err(|e| SandboxError::new(ErrorCode::ObjectStoreError, e.to_string()))? {
-        let entry = entry?;
+    let entries = match fs::read_dir(cur) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(SandboxError::new(ErrorCode::ObjectStoreError, e.to_string())),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
         let fname = entry.file_name();
         let fname_str = fname.to_string_lossy();
-        if fname_str.contains(".objtmp_") || fname_str == ".rsandbox-cas.lock" {
+        if fname_str.starts_with(".objtmp_")
+            || fname_str.contains(".objtmp_")
+            || fname_str == ".rsandbox-cas.lock"
+        {
             continue;
         }
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
         if meta.is_dir() {
             walk_files(root, &path, store_prefix, filter_full_prefix, out)?;
         } else if meta.is_file() {

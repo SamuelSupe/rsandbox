@@ -6,9 +6,9 @@ use crate::error::{OrchError, Result};
 use crate::model::{
     CreateSandboxRequest, DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest,
     ExecStreamEvent, FsReadRequest, FsWriteRequest, KeychainSetRequest, LeaseTicketRequest,
-    MigrateSandboxRequest, SandboxProfile, SandboxType, ShutdownMode, ShutdownSandboxRequest,
-    StartSandboxRequest, SyncStrategy, TypeSessionMode, UpdateSandboxRequest, VolumeKind,
-    VolumeMountRequest,
+    MigrateSandboxRequest, PullImageRequest, SandboxProfile, SandboxType, ShutdownMode,
+    ShutdownSandboxRequest, StartSandboxRequest, SyncStrategy, TypeSessionMode,
+    UpdateSandboxRequest, VolumeKind, VolumeMountRequest,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use rsandbox::config::{
@@ -49,6 +49,11 @@ pub struct CtlArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CtlCommand {
+    /// Manage cluster/standalone OCI images (pull, list)
+    Image {
+        #[command(subcommand)]
+        sub: CtlImageCmd,
+    },
     /// Manage Sandbox Profiles (templates)
     Profile {
         #[command(subcommand)]
@@ -73,6 +78,50 @@ pub enum CtlCommand {
     Metrics,
     /// Query Controller HA readiness status (`/v1/readyz`)
     Ready,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CtlImageCmd {
+    /// Pull an OCI / Docker image via the Controller (no Docker daemon required)
+    Pull {
+        /// OCI image reference (e.g. oci://python:3.12-slim, ghcr.io/org/tool:v1)
+        reference: String,
+        /// Local/cluster image alias (optional; derived automatically from reference when omitted)
+        #[arg(long = "as", visible_alias = "name")]
+        name: Option<String>,
+        /// Target platform in os/arch[/variant] form (defaults to linux/<host_arch>)
+        #[arg(long)]
+        platform: Option<String>,
+        /// Registry username for private repositories
+        #[arg(long, env = "RSANDBOX_OCI_USERNAME")]
+        username: Option<String>,
+        /// Registry password (prefer --password-stdin or RSANDBOX_OCI_PASSWORD)
+        #[arg(long, env = "RSANDBOX_OCI_PASSWORD")]
+        password: Option<String>,
+        /// Read registry password from stdin
+        #[arg(long)]
+        password_stdin: bool,
+        /// Registry bearer/identity token
+        #[arg(long, env = "RSANDBOX_OCI_TOKEN")]
+        registry_token: Option<String>,
+        /// Allow plain HTTP registries (disabled by default)
+        #[arg(long)]
+        insecure_http: bool,
+        /// Maximum cumulative unpacked rootfs size in MiB (default: 2048, hard cap: 8192)
+        #[arg(long)]
+        max_unpacked_mb: Option<u64>,
+        /// Bypass local OCI layer blob cache
+        #[arg(long)]
+        no_cache: bool,
+        /// Overwrite existing image alias
+        #[arg(long)]
+        force: bool,
+        /// HTTP timeout in seconds for the remote pull request (default: 600)
+        #[arg(long, default_value_t = 600)]
+        timeout_secs: u64,
+    },
+    /// List published images available on the Controller / Standalone node
+    List,
 }
 
 #[derive(Debug, Args)]
@@ -685,6 +734,68 @@ pub fn run_ctl(args: CtlArgs) -> Result<()> {
     match args.command {
         CtlCommand::Metrics => emit_pretty(&client.get("/v1/metrics")?)?,
         CtlCommand::Ready => emit_pretty(&client.get("/v1/readyz")?)?,
+        CtlCommand::Image { sub } => match sub {
+            CtlImageCmd::Pull {
+                reference,
+                name,
+                platform,
+                username,
+                password,
+                password_stdin,
+                registry_token,
+                insecure_http,
+                max_unpacked_mb,
+                no_cache,
+                force,
+                timeout_secs,
+            } => {
+                if password_stdin && password.is_some() {
+                    return Err(OrchError::bad_request(
+                        "cannot specify both --password and --password-stdin",
+                    ));
+                }
+                let resolved_password = if password_stdin {
+                    let mut buf = zeroize::Zeroizing::new(Vec::new());
+                    std::io::stdin()
+                        .take(4097)
+                        .read_to_end(&mut buf)?;
+                    if buf.len() > 4096 {
+                        return Err(OrchError::bad_request(
+                            "registry password stdin exceeds 4096 bytes",
+                        ));
+                    }
+                    let s = zeroize::Zeroizing::new(
+                        String::from_utf8(std::mem::take(&mut *buf)).map_err(|e| {
+                            OrchError::bad_request(format!(
+                                "registry password stdin is not valid UTF-8: {e}"
+                            ))
+                        })?,
+                    );
+                    Some(s.trim_end_matches(&['\r', '\n'][..]).to_string())
+                } else {
+                    password
+                };
+                let req = PullImageRequest {
+                    reference,
+                    name,
+                    platform,
+                    username,
+                    password: resolved_password,
+                    registry_token,
+                    insecure_http,
+                    max_unpacked_mb,
+                    use_blob_cache: !no_cache,
+                    force,
+                };
+                let resp = client.post_mut_with_timeout(
+                    "/v1/images/pull",
+                    &req,
+                    timeout_secs.max(10),
+                )?;
+                emit_pretty(&resp)?;
+            }
+            CtlImageCmd::List => emit_pretty(&client.get("/v1/images")?)?,
+        },
         CtlCommand::Profile { sub } => match sub {
             CtlProfileCmd::Apply(args) => {
                 let CtlProfileApplyArgs {

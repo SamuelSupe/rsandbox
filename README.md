@@ -46,6 +46,17 @@ rsandbox --json image bootstrap default
 rsandbox --json create --name agent-01 --quota-mb 256
 ```
 
+也可以从 OCI 或 Docker Registry 拉取 Linux 镜像，宿主机无需启动 Docker 服务。
+
+```bash
+rsandbox --json image pull docker.io/library/python:3.12-slim --as python
+rsandbox --json create --name python-agent --image python
+```
+
+默认选择宿主机对应的 Linux 架构，可用 `--platform` 显式指定。只有受信任的测试或内网 Registry 才应使用 `--insecure-http`。私有 Registry 凭据可通过 `RSANDBOX_OCI_USERNAME` 和 `--password-stdin` 提供。
+
+更新已有镜像名需要 `--force`。镜像层或 OCI 配置变化后，新建和新预热的沙箱使用新版本，已有沙箱保留创建时的镜像与环境。配置对象存储时，Worker 从共享存储拉取固定摘要对应的镜像。
+
 ### 3. 安装/绑定受信任 CLI 的专属网络白名单
 
 ```bash

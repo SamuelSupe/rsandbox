@@ -421,6 +421,7 @@ impl ControllerEngine {
         enforce_running_limit: bool,
         allow_migrating: bool,
     ) -> Result<PgWakeDecision> {
+        let has_store = self.store_backend.is_some();
         if let Some(ref pg) = self.pg {
             return pg
                 .begin_wake_tx(
@@ -430,6 +431,8 @@ impl ControllerEngine {
                     enforce_running_limit,
                     self.cfg.max_running_sandboxes,
                     allow_migrating,
+                    has_store,
+                    None,
                 )
                 .await;
         }
@@ -495,13 +498,20 @@ impl ControllerEngine {
             // Compute authoritative live counts per node (excluding Stopped and `sbx_id` itself).
             let live_counts = st.live_node_counts(Some(sbx_id));
 
-            let preferred = req.target_node.as_deref().or_else(|| {
-                if sbx.state == SandboxState::Stopped {
-                    sbx.assigned_node.as_deref()
-                } else {
-                    None
-                }
-            });
+            let stopped_on_local_only =
+                sbx.state == SandboxState::Stopped && (!has_store || sbx.rsandbox_id.is_none());
+            let preferred = req.target_node.as_deref().or(stopped_on_local_only
+                .then_some(sbx.assigned_node.as_deref())
+                .flatten());
+            let soft_preferred = if req.target_node.is_none()
+                && sbx.state == SandboxState::Stopped
+                && !stopped_on_local_only
+            {
+                sbx.assigned_node.as_deref()
+            } else {
+                None
+            };
+            let cached_digest = self.peek_cached_image_digest(&profile.image);
             let req_cg_controllers = profile.limits.required_controllers();
             let require_cg_v2 =
                 profile.limits.cgroup_mode == rsandbox::config::CgroupMode::Required;
@@ -512,12 +522,16 @@ impl ControllerEngine {
                     sandbox_id: &sbx.id,
                     rsandbox_id: sbx.rsandbox_id.as_deref(),
                     image: &profile.image,
+                    expected_image_digest: cached_digest
+                        .as_deref()
+                        .or(sbx.image_digest.as_deref()),
                     node_selector: &sbx.node_selector,
                     mounts: &mounts,
                     require_linux_exec: req.require_linux_exec,
                     require_cgroup_v2: require_cg_v2,
                     required_cgroup_controllers: &req_cg_controllers,
                     preferred_node: preferred,
+                    soft_preferred_node: soft_preferred,
                     exclude_node,
                 },
             )?

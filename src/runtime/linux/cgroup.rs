@@ -1201,7 +1201,16 @@ pub fn detect_capabilities(explicit_root: Option<&Path>) -> CgroupCapabilities {
                     Err(e) => return CgroupCapabilities::unavailable(e.message),
                 }
             } else if is_root_uid {
-                match exp.parent().map(validate_path_under_cgroup2) {
+                // Walk up ancestors to find the nearest existing directory (matching `ensure_explicit_root_chain`
+                // for multi-level uncreated paths like `/sys/fs/cgroup/rsandbox/workers/node-1`).
+                let mut ancestor = exp.parent();
+                while let Some(a) = ancestor {
+                    if a.exists() {
+                        break;
+                    }
+                    ancestor = a.parent();
+                }
+                match ancestor.map(validate_path_under_cgroup2) {
                     Some(Ok(p)) => p,
                     Some(Err(e)) => return CgroupCapabilities::unavailable(e.message),
                     None => return CgroupCapabilities::unavailable("invalid --cgroup-root"),

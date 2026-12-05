@@ -322,7 +322,25 @@ async fn spawn_pg_controller(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = build_controller_router(Arc::clone(&ctrl));
+    let ctrl_hb = Arc::clone(&ctrl);
     let handle = tokio::spawn(async move {
+        let hb_task = tokio::spawn(async move {
+            let interval_ms = (lease_ttl_secs.max(2) * 1000 / 3).clamp(300, 2_000);
+            let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let _ = ctrl_hb.run_ha_heartbeat_tick().await;
+            }
+        });
+        struct AbortGuard(tokio::task::JoinHandle<()>);
+        impl Drop for AbortGuard {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _hb_guard = AbortGuard(hb_task);
         let _ = axum::serve(listener, app).await;
     });
     (ctrl, url, handle)
@@ -523,6 +541,7 @@ async fn test_pg_ha_concurrent_boot_active_active_mcp_sse_and_secret_guard() {
                 cache_budget_bytes: w.cfg.cache_budget_bytes,
                 labels: BTreeMap::new(),
                 images: w.list_local_images(),
+                image_digests: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -774,6 +793,7 @@ async fn test_pg_ha_cross_replica_429_singleflight_failover_and_idle_mcp_wake() 
                 cache_budget_bytes: w.cfg.cache_budget_bytes,
                 labels: BTreeMap::new(),
                 images: w.list_local_images(),
+                image_digests: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -1227,6 +1247,7 @@ async fn test_pg_ha_ungraceful_crash_lease_expiry_orphan_recovery_and_cli_migrat
             cache_budget_bytes: w1.cfg.cache_budget_bytes,
             labels: BTreeMap::new(),
             images: w1.list_local_images(),
+            image_digests: BTreeMap::new(),
         })
         .await
         .unwrap();
@@ -1482,6 +1503,7 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
             cache_budget_bytes: 0,
             labels: BTreeMap::new(),
             images: vec!["default".to_string()],
+            image_digests: BTreeMap::new(),
         })
         .await
         .unwrap();
@@ -1525,6 +1547,8 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
             true,
             None,
             false,
+            true,
+            None,
         )
         .await
         .unwrap();

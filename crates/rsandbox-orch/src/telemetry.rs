@@ -250,6 +250,18 @@ fn describe_all_metrics() {
         "Total sandbox executions terminated by cgroups v2 OOM killer"
     );
     metrics::describe_counter!(
+        "rsandbox_oci_image_pulls_total",
+        "Total OCI/Docker image pull operations by outcome"
+    );
+    metrics::describe_histogram!(
+        "rsandbox_oci_pull_duration_seconds",
+        "OCI/Docker image pull duration in seconds"
+    );
+    metrics::describe_counter!(
+        "rsandbox_oci_blob_cache_total",
+        "OCI layer blob local cache lookups (hit vs miss)"
+    );
+    metrics::describe_counter!(
         "rsandboxd_exec_pids_rejected_total",
         "Total fork/clone attempts rejected by cgroups v2 pids.max"
     );

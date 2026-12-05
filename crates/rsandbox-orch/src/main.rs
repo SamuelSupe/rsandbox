@@ -302,6 +302,9 @@ struct StandaloneArgs {
     /// Orchestrator state & local worker sandbox root directory
     #[arg(long, env = "RSANDBOXD_DATA_DIR")]
     data_dir: Option<PathBuf>,
+    /// Optional externally reachable HTTP URL advertised for direct Worker Lease Tickets
+    #[arg(long, env = "RSANDBOXD_ADVERTISE_URL")]
+    advertise_url: Option<String>,
     #[arg(long, default_value_t = 2048)]
     max_cache_mb: u64,
     /// Internal cluster / lease-ticket signing secret (auto-generated 256-bit random token when omitted in local standalone mode)
@@ -519,6 +522,8 @@ fn validate_listener(
 fn validate_controller_timings(
     node_timeout_secs: u64,
     default_idle_ttl_secs: Option<u64>,
+    controller_lease_ttl_secs: u64,
+    db_max_connections: usize,
 ) -> Result<()> {
     if node_timeout_secs == 0 || node_timeout_secs > MAX_IDLE_TTL_SECS {
         return Err(OrchError::bad_request(format!(
@@ -530,6 +535,16 @@ fn validate_controller_timings(
     {
         return Err(OrchError::bad_request(format!(
             "--default-idle-ttl-secs ({ttl}) exceeds maximum allowed ({MAX_IDLE_TTL_SECS})"
+        )));
+    }
+    if !(2..=300).contains(&controller_lease_ttl_secs) {
+        return Err(OrchError::bad_request(format!(
+            "--controller-lease-ttl-secs ({controller_lease_ttl_secs}) must be between 2 and 300"
+        )));
+    }
+    if !(2..=256).contains(&db_max_connections) {
+        return Err(OrchError::bad_request(format!(
+            "--db-max-connections ({db_max_connections}) must be between 2 and 256"
         )));
     }
     Ok(())
@@ -686,7 +701,12 @@ async fn serve_controller_plane(
 }
 
 async fn run_standalone(args: StandaloneArgs) -> Result<()> {
-    validate_controller_timings(30, args.common.default_idle_ttl_secs)?;
+    validate_controller_timings(
+        30,
+        args.common.default_idle_ttl_secs,
+        args.common.controller_lease_ttl_secs,
+        args.common.db_max_connections,
+    )?;
     let cluster_token = match args.cluster_token {
         Some(t) => t,
         None if args.common.database_url.is_some() => {
@@ -725,7 +745,10 @@ async fn run_standalone(args: StandaloneArgs) -> Result<()> {
 
     let listener = TcpListener::bind(args.common.listen).await?;
     let local_addr = listener.local_addr()?;
-    let direct_url = format!("http://{local_addr}");
+    let direct_url = args
+        .advertise_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| format!("http://{local_addr}"));
 
     let reconcile_interval_secs = args.common.reconcile_interval_secs;
     let controller_lease_ttl_secs = args.common.controller_lease_ttl_secs;
@@ -752,7 +775,12 @@ async fn run_standalone(args: StandaloneArgs) -> Result<()> {
 }
 
 async fn run_controller(args: ControllerArgs) -> Result<()> {
-    validate_controller_timings(args.node_timeout_secs, args.common.default_idle_ttl_secs)?;
+    validate_controller_timings(
+        args.node_timeout_secs,
+        args.common.default_idle_ttl_secs,
+        args.common.controller_lease_ttl_secs,
+        args.common.db_max_connections,
+    )?;
     validate_listener(
         args.common.listen,
         &args.cluster_token,
@@ -835,7 +863,7 @@ async fn run_worker(args: WorkerArgs) -> Result<()> {
     let ctrl_pool = Arc::new(EndpointPool::parse(&args.controller_url)?);
 
     // Register with Controller using exponential backoff + multi-endpoint failover
-    let (local_images, _) = worker.scan_local_images_async().await;
+    let (local_images, local_digests) = worker.scan_local_images_async().await;
     let reg_req = WorkerRegisterRequest {
         node_id: args.node_id.clone(),
         rpc_url: advertise.clone(),
@@ -845,6 +873,7 @@ async fn run_worker(args: WorkerArgs) -> Result<()> {
         cache_budget_bytes: worker.cfg.cache_budget_bytes,
         labels: worker.cfg.labels.clone(),
         images: local_images,
+        image_digests: local_digests,
     };
     register_with_retry(&ctrl_pool, &args.cluster_token, &reg_req).await?;
 

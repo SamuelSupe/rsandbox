@@ -1100,7 +1100,12 @@ fn stage2_pid1_main(
     // Isolate `/proc/self/cgroup` view (captures the attached exec leaf as `/`, hiding host hierarchy).
     let _ = unshare(CloneFlags::CLONE_NEWCGROUP);
 
-    let resolved_prog = resolve_command_in_sandbox(&command[0], cfg.allow_cmds.as_deref())?;
+    let effective_path = extra_env
+        .get("PATH")
+        .or_else(|| cfg.env.get("PATH"))
+        .map(String::as_str);
+    let resolved_prog =
+        resolve_command_in_sandbox(&command[0], cfg.allow_cmds.as_deref(), effective_path)?;
 
     // Apply resource limits, drop all userns capabilities, lock `PR_SET_NO_NEW_PRIVS`, Landlock, and Seccomp
     rlimit::apply_rlimits_caps_and_no_new_privs(&cfg.limits)?;
@@ -1171,7 +1176,7 @@ fn is_regular_executable(p: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-const TRUSTED_BIN_DIRS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const TRUSTED_BIN_DIRS: &[&str] = crate::util::STANDARD_SYSTEM_BIN_DIRS;
 
 #[cfg(target_os = "linux")]
 fn is_under_trusted_bin_dir(path: &Path) -> bool {
@@ -1181,7 +1186,11 @@ fn is_under_trusted_bin_dir(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_command_in_sandbox(cmd0: &str, allow_cmds: Option<&[String]>) -> Result<String> {
+fn resolve_command_in_sandbox(
+    cmd0: &str,
+    allow_cmds: Option<&[String]>,
+    path_env: Option<&str>,
+) -> Result<String> {
     if let Some(allowed) = allow_cmds {
         let base = Path::new(cmd0)
             .file_name()
@@ -1241,9 +1250,39 @@ fn resolve_command_in_sandbox(cmd0: &str, allow_cmds: Option<&[String]>) -> Resu
         return Ok(cmd0.to_string());
     }
 
+    if allow_cmds.is_none()
+        && let Some(path_str) = path_env
+    {
+        for dir in crate::image::oci::safe_readonly_path_dirs(path_str) {
+            let candidate = format!("{dir}/{cmd0}");
+            if is_regular_executable(Path::new(&candidate)) {
+                return Ok(candidate);
+            }
+        }
+    }
+
     for dir in TRUSTED_BIN_DIRS {
         let candidate = format!("{dir}/{cmd0}");
-        if is_regular_executable(Path::new(&candidate)) {
+        let cand_path = Path::new(&candidate);
+        if is_regular_executable(cand_path) {
+            if allow_cmds.is_some() {
+                // Canonicalize bare command target as well so a symlink in `/usr/local/bin/<cmd>`
+                // pointing into `/workspace` or `/tmp` cannot bypass `--allow-cmds`.
+                let canon_target = std::fs::canonicalize(cand_path).map_err(|_| {
+                    SandboxError::new(
+                        ErrorCode::CommandNotAllowed,
+                        format!("command '{candidate}' target cannot be resolved"),
+                    )
+                })?;
+                if !is_under_trusted_bin_dir(&canon_target) {
+                    return Err(SandboxError::new(
+                        ErrorCode::CommandNotAllowed,
+                        format!(
+                            "command '{cmd0}' resolves outside trusted system bin directories under --allow-cmds"
+                        ),
+                    ));
+                }
+            }
             return Ok(candidate);
         }
     }
@@ -1267,7 +1306,7 @@ fn build_sandbox_env(
     let mut env_map = BTreeMap::new();
     env_map.insert(
         "PATH".to_string(),
-        "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
+        crate::util::STANDARD_SYSTEM_BIN_DIRS.join(":"),
     );
     env_map.insert("HOME".to_string(), "/root".to_string());
     env_map.insert("USER".to_string(), "root".to_string());
@@ -1275,6 +1314,16 @@ fn build_sandbox_env(
     env_map.insert("PWD".to_string(), workdir.to_string());
     env_map.insert("TERM".to_string(), "xterm".to_string());
     env_map.insert("LANG".to_string(), "C.UTF-8".to_string());
+
+    for (k, v) in &cfg.env {
+        env_map.insert(k.clone(), v.clone());
+    }
+    for (k, v) in extra_env {
+        env_map.insert(k.clone(), v.clone());
+    }
+
+    // Enforce authoritative sandbox identity and CliBound NetGateway proxy env vars AFTER
+    // `cfg.env` / `extra_env` so image defaults or caller overrides can never hijack routing.
     env_map.insert("SANDBOX_ID".to_string(), cfg.id.clone());
 
     if matches!(cfg.network_policy, NetworkPolicy::CliBound) {
@@ -1310,13 +1359,6 @@ fn build_sandbox_env(
         let no_proxy = no_proxy_entries.join(",");
         env_map.insert("NO_PROXY".to_string(), no_proxy.clone());
         env_map.insert("no_proxy".to_string(), no_proxy);
-    }
-
-    for (k, v) in &cfg.env {
-        env_map.insert(k.clone(), v.clone());
-    }
-    for (k, v) in extra_env {
-        env_map.insert(k.clone(), v.clone());
     }
 
     // Inject ephemeral in-sandbox read-only Keychain HTTP API coordinates when enabled

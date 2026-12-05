@@ -107,14 +107,22 @@ impl DataMountSpec {
             opts.push("exec".to_string());
         }
         if self.encrypted {
-            let derived;
+            let derived: String;
             let vid = match self.volume_id.as_deref() {
                 Some(v) => v,
                 None => {
                     derived = self
                         .target
                         .trim_start_matches("/data/")
-                        .replace('/', "_");
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
                     &derived
                 }
             };
@@ -390,6 +398,9 @@ impl NetRule {
             return false;
         }
         let d = domain.trim_end_matches('.').to_ascii_lowercase();
+        if d.is_empty() || d.len() > 253 {
+            return false;
+        }
         match &self.target {
             NetTargetMatcher::DomainExact { domain: exact } => d == *exact,
             NetTargetMatcher::DomainWildcard { suffix } => {

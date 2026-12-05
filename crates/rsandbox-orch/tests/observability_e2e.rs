@@ -299,6 +299,7 @@ async fn test_observability_prometheus_metrics_toggle_request_id_and_otlp_propag
         cache_budget_bytes: 256 * 1024 * 1024,
         labels: BTreeMap::new(),
         images: worker.list_local_images(),
+        image_digests: BTreeMap::new(),
     };
     let (st, _, body) = http_call_raw(
         "POST",

@@ -395,7 +395,10 @@ impl ControllerEngine {
                         }
                         Err(e)
                             if remote_attempt == 0
-                                && e.message.contains("remote controller crashed mid-wake") =>
+                                && (e.message.contains("remote controller crashed mid-wake")
+                                    || e.message.contains(
+                                        "owning controller crashed before Provisioning",
+                                    )) =>
                         {
                             continue;
                         }
@@ -550,6 +553,11 @@ impl ControllerEngine {
             ));
         }
         let profile = self.get_profile(&sbx.profile).await?;
+        let expected_digest = self
+            .published_image_digest(&profile.image)
+            .await
+            .ok()
+            .flatten();
         let req_cg_controllers = profile.limits.required_controllers();
         let require_cg_v2 = profile.limits.cgroup_mode == rsandbox::config::CgroupMode::Required;
         Scheduler::select_node(
@@ -558,12 +566,16 @@ impl ControllerEngine {
                 sandbox_id: &sbx.id,
                 rsandbox_id: sbx.rsandbox_id.as_deref(),
                 image: &profile.image,
+                expected_image_digest: expected_digest
+                    .as_deref()
+                    .or(sbx.image_digest.as_deref()),
                 node_selector: &sbx.node_selector,
                 mounts: &sbx.mounts,
                 require_linux_exec: false,
                 require_cgroup_v2: require_cg_v2,
                 required_cgroup_controllers: &req_cg_controllers,
                 preferred_node: req.target_node.as_deref(),
+                soft_preferred_node: None,
                 exclude_node: old_node.as_deref(),
             },
         )?;

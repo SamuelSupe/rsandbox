@@ -951,6 +951,7 @@ async fn test_cluster_multi_node_drain_migration_direct_ticket_and_lease_fencing
                 cache_budget_bytes: 256 * 1024 * 1024,
                 labels: wk.cfg.labels.clone(),
                 images: wk.list_local_images(),
+                image_digests: BTreeMap::new(),
             })
             .unwrap(),
             cluster_hdr.clone(),
@@ -2230,6 +2231,7 @@ async fn test_pass5_worker_router_ndjson_stream_silent_disconnect_and_delete_war
         cache_budget_bytes: 32 * 1024 * 1024,
         labels: BTreeMap::new(),
         images: worker.list_local_images(),
+        image_digests: BTreeMap::new(),
     })
     .await
     .unwrap();
@@ -2647,4 +2649,512 @@ async fn test_cgroups_v2_profile_validation_capabilities_and_worker_lifecycle() 
             let _ = sbx_res;
         }
     }
+}
+
+#[tokio::test]
+async fn test_orchestrator_oci_image_pull_list_profile_and_mcp_isolation() {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead as StdBufRead, BufReader as StdBufReader, Write as StdWrite};
+
+    fn build_ustar_single_file(rel_path: &str, mode: u32, body: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; 512];
+        let name_b = rel_path.as_bytes();
+        hdr[..name_b.len()].copy_from_slice(name_b);
+        let mode_s = format!("{mode:07o}\0");
+        hdr[100..108].copy_from_slice(mode_s.as_bytes());
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_s = format!("{:011o}\0", body.len());
+        hdr[124..136].copy_from_slice(size_s.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let cksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let ck_s = format!("{cksum:06o}\0 ");
+        hdr[148..156].copy_from_slice(ck_s.as_bytes());
+
+        let mut out = Vec::with_capacity(512 + body.len().div_ceil(512) * 512 + 1024);
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(body);
+        let rem = body.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let layer_tar = build_ustar_single_file(
+        "usr/local/bin/hello-oci",
+        0o755,
+        b"#!/bin/sh\necho HELLO_FROM_OCI\n",
+    );
+    let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(&layer_tar)));
+
+    let host_plat = rsandbox::image::oci::OciPlatform::default_linux_host();
+    let config_json = serde_json::to_vec(&serde_json::json!({
+        "architecture": host_plat.architecture,
+        "os": "linux",
+        "config": {
+            "Env": [
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "OCI_ORCH_TAG=v1",
+                "LD_PRELOAD=/tmp/bad.so"
+            ]
+        },
+        "rootfs": { "type": "layers", "diff_ids": [layer_digest] }
+    }))
+    .unwrap();
+    let config_digest = format!("sha256:{}", hex::encode(Sha256::digest(&config_json)));
+
+    let manifest_json = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "size": config_json.len(),
+            "digest": config_digest
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "size": layer_tar.len(),
+                "digest": layer_digest
+            }
+        ]
+    }))
+    .unwrap();
+
+    // Minimal local mock OCI Distribution v2 registry over loopback HTTP
+    let reg_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let reg_addr = reg_listener.local_addr().unwrap();
+    let m_bytes = manifest_json.clone();
+    let c_dig = config_digest.clone();
+    let c_bytes = config_json.clone();
+    let l_dig = layer_digest.clone();
+    let l_bytes = layer_tar.clone();
+    std::thread::spawn(move || {
+        for stream in reg_listener.incoming().flatten() {
+            let mb = m_bytes.clone();
+            let cd = c_dig.clone();
+            let cb = c_bytes.clone();
+            let ld = l_dig.clone();
+            let lb = l_bytes.clone();
+            std::thread::spawn(move || {
+                let mut reader = StdBufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let (status, ct, body): (u16, &str, Vec<u8>) =
+                    if path == "/v2/team/py-demo/manifests/3.12" {
+                        (200, "application/vnd.oci.image.manifest.v1+json", mb)
+                    } else if path == format!("/v2/team/py-demo/blobs/{cd}") {
+                        (200, "application/vnd.oci.image.config.v1+json", cb)
+                    } else if path == format!("/v2/team/py-demo/blobs/{ld}") {
+                        (200, "application/octet-stream", lb)
+                    } else {
+                        (404, "text/plain", b"not found".to_vec())
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let mut s = stream;
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(&body);
+                let _ = s.flush();
+            });
+        }
+    });
+
+    let home = tmp.path().join("worker");
+    let state_dir = tmp.path().join("controller");
+    let bucket = tmp.path().join("bucket");
+    fs::create_dir_all(&bucket).unwrap();
+    let store_url = format!("file://{}", bucket.display());
+
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "oci-e2e-node".to_string(),
+            rsandbox_bin: rsandbox_bin(),
+            home_dir: home.clone(),
+            store: Some(WorkerStoreConfig {
+                store_url: store_url.clone(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".into(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes: 4,
+            cache_budget_bytes: 0,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            lease_ttl_secs: 0,
+            cgroup_root: None,
+            cgroup_mode: rsandbox::config::CgroupMode::Auto,
+        })
+        .unwrap(),
+    );
+    let kms: Arc<dyn rsandbox_orch::kms::KeyProvider> =
+        Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir,
+            store_url: Some(store_url),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: Some("admin-oci-tok".to_string()),
+            mcp_token: Some("mcp-oci-tok".to_string()),
+            cluster_token: "cluster-oci-tok".to_string(),
+            node_timeout_secs: 30,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: None,
+            db_max_connections: 8,
+            controller_id: None,
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        Some(Arc::clone(&worker)),
+    )
+    .unwrap();
+
+    let app = build_controller_router(Arc::clone(&ctrl));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1) MCP token MUST be rejected on Admin `POST /v1/images/pull` (401 Unauthorized)
+    let pull_url = format!("http://{api_addr}/v1/images/pull");
+    let list_url = format!("http://{api_addr}/v1/images");
+    let mcp_url = format!("http://{api_addr}/mcp");
+    let oci_ref = format!("oci://{reg_addr}/team/py-demo:3.12");
+
+    let (mcp_reject_status, pulled_json, listed_json, mcp_tools_json) =
+        tokio::task::spawn_blocking(move || {
+            let pull_body = serde_json::json!({
+                "reference": oci_ref,
+                "name": "py-demo",
+                "insecure_http": true
+            })
+            .to_string();
+            let reject_status = match ureq::post(&pull_url)
+                .set("Authorization", "Bearer mcp-oci-tok")
+                .set("Content-Type", "application/json")
+                .send_string(&pull_body)
+            {
+                Ok(r) => r.status(),
+                Err(ureq::Error::Status(code, _)) => code,
+                Err(e) => panic!("unexpected transport error: {e}"),
+            };
+
+            // 2) Admin token pulls OCI image cleanly via `POST /v1/images/pull`
+            let pull_str = ureq::post(&pull_url)
+                .set("Authorization", "Bearer admin-oci-tok")
+                .set("Content-Type", "application/json")
+                .send_string(&pull_body)
+                .unwrap()
+                .into_string()
+                .unwrap();
+            let pull_resp: Value = serde_json::from_str(&pull_str).unwrap();
+
+            // 3) Admin `GET /v1/images` lists the newly pulled OCI image
+            let list_str = ureq::get(&list_url)
+                .set("Authorization", "Bearer admin-oci-tok")
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap();
+            let list_resp: Value = serde_json::from_str(&list_str).unwrap();
+
+            // 4) MCP `tools/list` never exposes image pull/admin operations
+            let mcp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            })
+            .to_string();
+            let mcp_str = ureq::post(&mcp_url)
+                .set("Authorization", "Bearer mcp-oci-tok")
+                .set("Content-Type", "application/json")
+                .send_string(&mcp_body)
+                .unwrap()
+                .into_string()
+                .unwrap();
+            let mcp_resp: Value = serde_json::from_str(&mcp_str).unwrap();
+
+            (reject_status, pull_resp, list_resp, mcp_resp)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(mcp_reject_status, 401);
+    assert_eq!(pulled_json["name"], "py-demo");
+    assert_eq!(pulled_json["default_env"]["OCI_ORCH_TAG"], "v1");
+    assert!(pulled_json["default_env"].get("LD_PRELOAD").is_none());
+    assert!(pulled_json["oci_digest"].as_str().unwrap().starts_with("sha256:"));
+    assert!(
+        listed_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "py-demo")
+    );
+    let mcp_tools = mcp_tools_json["result"]["tools"].as_array().unwrap();
+    assert!(
+        !mcp_tools
+            .iter()
+            .any(|t| t["name"].as_str().unwrap_or("").contains("image"))
+    );
+
+    // 5) Bind Profile to the OCI-pulled image, create a sandbox, and perform FS roundtrip
+    let prof: SandboxProfile = serde_json::from_value(serde_json::json!({
+        "name": "py-oci-prof",
+        "image": "py-demo"
+    }))
+    .unwrap();
+    ctrl.upsert_profile(prof).await.unwrap();
+
+    let sbx = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "py-oci-prof".to_string(),
+                sandbox_type: None,
+                name: Some("py-oci-sbx".to_string()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sbx.state, SandboxState::Running);
+
+    ctrl.fs_write(
+        &sbx.id,
+        FsWriteRequest {
+            path: "/workspace/oci.txt".to_string(),
+            content: "pulled-via-controller".to_string(),
+            append: false,
+            auto_wake: true,
+        },
+    )
+    .await
+    .unwrap();
+    let read_back = ctrl
+        .fs_read(
+            &sbx.id,
+            FsReadRequest {
+                path: "/workspace/oci.txt".to_string(),
+                max_bytes: 4096,
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_back["content"], "pulled-via-controller");
+
+    // 6) Pass 7: Multi-node Controller (no local worker) pulls OCI image -> publishes to S3,
+    //    leaves ZERO unpacked rootfs staging dirs behind, caches compressed blobs under `oci-blobs`,
+    //    maps upstream registry failures to HTTP 502 `UPSTREAM_ERROR`, and rejects invalid env keys.
+    let mn_state = tmp.path().join("multinode-ctrl");
+    let mn_bucket = tmp.path().join("multinode-bucket");
+    fs::create_dir_all(&mn_bucket).unwrap();
+    let mn_ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: mn_state.clone(),
+            store_url: Some(format!("file://{}", mn_bucket.display())),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: Some("mn-admin-tok".to_string()),
+            mcp_token: None,
+            cluster_token: "mn-cluster-tok".to_string(),
+            node_timeout_secs: 30,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: None,
+            db_max_connections: 8,
+            controller_id: None,
+            controller_lease_ttl_secs: 6,
+        },
+        Arc::new(LocalKeyProvider::from_sources(None, None).unwrap()),
+        None,
+    )
+    .unwrap();
+
+    let mn_manifest = mn_ctrl
+        .pull_image(rsandbox_orch::model::PullImageRequest {
+            reference: format!("oci://{reg_addr}/team/py-demo:3.12"),
+            name: Some("_py-mn".to_string()),
+            platform: None,
+            username: None,
+            password: None,
+            registry_token: None,
+            insecure_http: true,
+            max_unpacked_mb: None,
+            use_blob_cache: true,
+            force: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(mn_manifest.name, "_py-mn");
+    let listed = mn_ctrl.list_images().await.unwrap();
+    assert!(listed.iter().any(|image| image.name == "_py-mn"));
+    // Staging dir MUST have zero residual unpacked rootfs directories!
+    let leftover_staging = fs::read_dir(mn_state.join("oci-staging"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(
+        leftover_staging, 0,
+        "multi-node controller must delete ephemeral unpacked staging dirs after S3 publish"
+    );
+    assert!(
+        mn_state.join("oci-blobs").join("sha256").is_dir(),
+        "multi-node controller must persist bounded shared blob cache under state_dir/oci-blobs"
+    );
+
+    let cold_worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "cold-oci-worker".into(),
+            home_dir: tmp.path().join("cold-worker"),
+            store: Some(WorkerStoreConfig {
+                store_url: format!("file://{}", mn_bucket.display()),
+                ..worker.cfg.store.clone().unwrap()
+            }),
+            ..worker.cfg.clone()
+        })
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = build_worker_router(
+        Arc::clone(&cold_worker),
+        "mn-cluster-tok".into(),
+        TicketSigner::new("mn-cluster-tok"),
+    );
+    let cold_server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    mn_ctrl
+        .register_node(WorkerRegisterRequest {
+            node_id: cold_worker.cfg.node_id.clone(),
+            rpc_url: url,
+            direct_url: None,
+            capabilities: cold_worker.capabilities.clone(),
+            max_sandboxes: cold_worker.cfg.max_sandboxes,
+            cache_budget_bytes: cold_worker.cfg.cache_budget_bytes,
+            labels: BTreeMap::new(),
+            images: Vec::new(),
+            image_digests: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    mn_ctrl
+        .upsert_profile(make_profile("remote-oci", "_py-mn", false, 0, 0))
+        .await
+        .unwrap();
+    let remote = mn_ctrl
+        .create_sandbox(
+            serde_json::from_value(serde_json::json!({
+                "profile": "remote-oci", "auto_start": true
+            }))
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote.image_digest, mn_manifest.digest);
+    let heartbeat = cold_worker.snapshot_heartbeat_request().await;
+    assert!(heartbeat.images.iter().any(|image| image == "_py-mn"));
+    assert_eq!(heartbeat.image_digests.get("_py-mn"), mn_manifest.digest.as_ref());
+    mn_ctrl.heartbeat_node(heartbeat).await.unwrap();
+    let nodes = mn_ctrl.list_nodes().await;
+    assert_eq!(nodes[0].image_digests.get("_py-mn"), mn_manifest.digest.as_ref());
+    cold_server.abort();
+
+    // Missing tag on upstream registry (HTTP 404) MUST map to 404 NOT_FOUND;
+    // unreachable/failing upstream registry MUST map to HTTP 502 UPSTREAM_ERROR (not 500)!
+    let not_found_err = mn_ctrl
+        .pull_image(rsandbox_orch::model::PullImageRequest {
+            reference: format!("oci://{reg_addr}/team/nonexistent:v9"),
+            name: Some("py-missing".to_string()),
+            platform: None,
+            username: None,
+            password: None,
+            registry_token: None,
+            insecure_http: true,
+            max_unpacked_mb: None,
+            use_blob_cache: true,
+            force: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        not_found_err.code,
+        rsandbox_orch::error::OrchErrorCode::NotFound
+    );
+
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_reg_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let bad_pull_err = mn_ctrl
+        .pull_image(rsandbox_orch::model::PullImageRequest {
+            reference: format!("oci://{dead_reg_addr}/team/unreachable:v1"),
+            name: Some("py-dead".to_string()),
+            platform: None,
+            username: None,
+            password: None,
+            registry_token: None,
+            insecure_http: true,
+            max_unpacked_mb: None,
+            use_blob_cache: true,
+            force: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_pull_err.code,
+        rsandbox_orch::error::OrchErrorCode::UpstreamError
+    );
+    assert_eq!(
+        bad_pull_err.code.http_status(),
+        axum::http::StatusCode::BAD_GATEWAY
+    );
+
+    // Invalid env key containing '=' MUST be rejected with 400 BAD_REQUEST!
+    let mut bad_prof: SandboxProfile = serde_json::from_value(serde_json::json!({
+        "name": "bad-env-prof",
+        "image": "py-mn"
+    }))
+    .unwrap();
+    bad_prof.env.insert("BAD=KEY".to_string(), "1".to_string());
+    let env_err = mn_ctrl.upsert_profile(bad_prof).await.unwrap_err();
+    assert_eq!(env_err.code, rsandbox_orch::error::OrchErrorCode::BadRequest);
+
+    srv.abort();
 }

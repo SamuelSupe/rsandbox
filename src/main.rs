@@ -9,6 +9,7 @@ use rsandbox::error::{ErrorCode, Result, SandboxError};
 use rsandbox::image::ImageManager;
 use rsandbox::image::bootstrap::bootstrap_image;
 use rsandbox::image::import::import_image;
+use rsandbox::image::oci::{OciPullOptions, pull_oci_image};
 use rsandbox::output::{emit_error, emit_success};
 use rsandbox::runtime::SandboxManager;
 use rsandbox::schema::generate_tool_schema;
@@ -255,6 +256,68 @@ fn dispatch(cli: &Cli, json_mode: bool, cmd_label: &str, owner_epoch: Option<u64
                     format!(
                         "bootstrapped image '{}' ({} files, {} bytes) from {}",
                         m.name, m.file_count, m.total_bytes, m.source
+                    )
+                });
+            }
+            ImageSubcommand::Pull {
+                reference,
+                name,
+                platform,
+                username,
+                password,
+                password_stdin,
+                registry_token,
+                auth_file,
+                no_docker_config,
+                insecure_http,
+                max_unpacked_mb,
+                no_cache,
+                force,
+            } => {
+                let resolved_password = if *password_stdin {
+                    let raw = Zeroizing::new(read_stdin_bounded(4096, "registry password")?);
+                    let mut s = Zeroizing::new(
+                        String::from_utf8(raw.to_vec()).map_err(|e| {
+                            SandboxError::invalid_arg(format!(
+                                "registry password stdin is not valid UTF-8: {e}"
+                            ))
+                        })?,
+                    );
+                    while s.ends_with(['\r', '\n']) {
+                        s.pop();
+                    }
+                    Some(s)
+                } else {
+                    password.clone().map(Zeroizing::new)
+                };
+                let max_unpacked_bytes = max_unpacked_mb
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| SandboxError::invalid_arg("--max-unpacked-mb overflow"))?;
+                let opts = OciPullOptions {
+                    reference: reference.clone(),
+                    name: name.clone(),
+                    platform: platform.clone(),
+                    username: username.clone(),
+                    password: resolved_password,
+                    registry_token: registry_token.clone().map(Zeroizing::new),
+                    auth_file: auth_file.clone(),
+                    use_docker_config: !*no_docker_config,
+                    insecure_http: *insecure_http,
+                    max_unpacked_bytes,
+                    use_blob_cache: !*no_cache,
+                    shared_blob_cache_dir: None,
+                    pull_timeout: None,
+                    force: *force,
+                };
+                let manifest = pull_oci_image(&mgr.ctx, &opts, mgr.store_ref())?;
+                emit_success(json_mode, cmd_label, None, None, manifest, |m| {
+                    format!(
+                        "pulled OCI image '{}' ({} files, {} bytes, platform {}) from {}",
+                        m.name,
+                        m.file_count,
+                        m.total_bytes,
+                        m.oci_platform.as_deref().unwrap_or(&m.arch),
+                        m.source
                     )
                 });
             }
@@ -877,6 +940,7 @@ fn command_label(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Image { sub } => match sub {
             ImageSubcommand::Bootstrap { .. } => "image.bootstrap",
+            ImageSubcommand::Pull { .. } => "image.pull",
             ImageSubcommand::Import { .. } => "image.import",
             ImageSubcommand::List => "image.list",
             ImageSubcommand::Rm { .. } => "image.rm",

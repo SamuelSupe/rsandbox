@@ -41,10 +41,10 @@ impl TicketSigner {
         // Derive a dedicated 32-byte domain-separated HMAC key so raw cluster_token is never reused directly.
         let mut mac = HmacSha256::new_from_slice(TICKET_KEY_DOMAIN).expect("static HMAC key");
         mac.update(raw);
-        let mut derived = [0u8; 32];
+        let mut derived = Zeroizing::new([0u8; 32]);
         derived.copy_from_slice(&mac.finalize().into_bytes());
         Self {
-            key: Some(Arc::new(Zeroizing::new(derived))),
+            key: Some(Arc::new(derived)),
         }
     }
 

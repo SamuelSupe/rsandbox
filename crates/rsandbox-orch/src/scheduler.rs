@@ -9,12 +9,14 @@ pub struct PlacementRequest<'a> {
     pub sandbox_id: &'a str,
     pub rsandbox_id: Option<&'a str>,
     pub image: &'a str,
+    pub expected_image_digest: Option<&'a str>,
     pub node_selector: &'a BTreeMap<String, String>,
     pub mounts: &'a [VolumeMountRequest],
     pub require_linux_exec: bool,
     pub require_cgroup_v2: bool,
     pub required_cgroup_controllers: &'a [&'static str],
     pub preferred_node: Option<&'a str>,
+    pub soft_preferred_node: Option<&'a str>,
     pub exclude_node: Option<&'a str>,
 }
 
@@ -118,10 +120,10 @@ impl Scheduler {
     ) -> i64 {
         let mut score: i64 = 0;
 
-        // 1) Sandbox local cache locality affinity (+50)
+        // 1) Sandbox local cache / soft locality affinity (+50)
         let has_sbx_cache = node.cached_sandboxes.iter().any(|id| {
             id == req.sandbox_id || req.rsandbox_id == Some(id.as_str())
-        });
+        }) || req.soft_preferred_node == Some(node.node_id.as_str());
         if has_sbx_cache {
             score += 50;
         }
@@ -139,8 +141,13 @@ impl Scheduler {
         let free_slots = node.max_sandboxes.saturating_sub(active_sandboxes);
         score += (free_slots.saturating_mul(30) / node.max_sandboxes.max(1)) as i64;
 
-        // 4) Image already present locally (+15)
-        if node.images.iter().any(|img| img == req.image) {
+        // 4) Image already present locally (+15); when expected_image_digest is known, require exact
+        //    digest match so stale local image caches do not steal locality from up-to-date nodes.
+        let has_matching_image = match req.expected_image_digest {
+            Some(exp) => node.image_digests.get(req.image).is_some_and(|d| d == exp),
+            None => node.images.iter().any(|img| img == req.image),
+        };
+        if has_matching_image {
             score += 15;
         }
 
@@ -237,12 +244,14 @@ mod tests {
                 sandbox_id: "orch_1",
                 rsandbox_id: Some("sbx_1"),
                 image: "default",
+                expected_image_digest: None,
                 node_selector: &empty,
                 mounts: &[],
                 require_linux_exec: true,
                 require_cgroup_v2: false,
                 required_cgroup_controllers: &[],
                 preferred_node: None,
+                soft_preferred_node: None,
                 exclude_node: None,
             },
         )
@@ -256,12 +265,14 @@ mod tests {
                 sandbox_id: "orch_2",
                 rsandbox_id: None,
                 image: "default",
+                expected_image_digest: None,
                 node_selector: &empty,
                 mounts: &[],
                 require_linux_exec: true,
                 require_cgroup_v2: false,
                 required_cgroup_controllers: &[],
                 preferred_node: None,
+                soft_preferred_node: None,
                 exclude_node: None,
             },
         )
@@ -294,12 +305,14 @@ mod tests {
                 sandbox_id: "orch_cg1",
                 rsandbox_id: None,
                 image: "default",
+                expected_image_digest: None,
                 node_selector: &empty,
                 mounts: &[],
                 require_linux_exec: true,
                 require_cgroup_v2: true,
                 required_cgroup_controllers: &["cpu", "memory", "pids"],
                 preferred_node: None,
+                soft_preferred_node: None,
                 exclude_node: None,
             },
         )
@@ -313,12 +326,14 @@ mod tests {
                 sandbox_id: "orch_cg2",
                 rsandbox_id: None,
                 image: "default",
+                expected_image_digest: None,
                 node_selector: &empty,
                 mounts: &[],
                 require_linux_exec: true,
                 require_cgroup_v2: true,
                 required_cgroup_controllers: &["cpu", "memory", "pids"],
                 preferred_node: Some("worker-partial"),
+                soft_preferred_node: None,
                 exclude_node: None,
             },
         )
@@ -332,16 +347,102 @@ mod tests {
                 sandbox_id: "orch_cg3",
                 rsandbox_id: None,
                 image: "default",
+                expected_image_digest: None,
                 node_selector: &empty,
                 mounts: &[],
                 require_linux_exec: true,
                 require_cgroup_v2: false,
                 required_cgroup_controllers: &["cpu", "memory", "pids"],
                 preferred_node: None,
+                soft_preferred_node: None,
                 exclude_node: None,
             },
         )
         .unwrap();
         assert_eq!(auto_picked.node_id, "worker-full");
+    }
+
+    #[test]
+    fn test_pass7_scheduler_image_digest_locality_and_soft_preferred() {
+        let mut nodes = BTreeMap::new();
+        let mut n_stale = make_node("worker-a", 1, 10, true);
+        n_stale.images = vec!["py-app".to_string()];
+        n_stale
+            .image_digests
+            .insert("py-app".to_string(), "sha256:old-digest".to_string());
+
+        let mut n_fresh = make_node("worker-b", 1, 10, true);
+        n_fresh.images = vec!["py-app".to_string()];
+        n_fresh
+            .image_digests
+            .insert("py-app".to_string(), "sha256:new-digest".to_string());
+
+        nodes.insert(n_stale.node_id.clone(), n_stale);
+        nodes.insert(n_fresh.node_id.clone(), n_fresh);
+
+        let empty = BTreeMap::new();
+        // 1) When `expected_image_digest` is provided, stale local cache on worker-a MUST NOT
+        //    win the +15 locality bonus over worker-b carrying the current digest!
+        let picked = Scheduler::select_node(
+            &nodes,
+            &PlacementRequest {
+                sandbox_id: "orch_dig",
+                rsandbox_id: None,
+                image: "py-app",
+                expected_image_digest: Some("sha256:new-digest"),
+                node_selector: &empty,
+                mounts: &[],
+                require_linux_exec: true,
+                require_cgroup_v2: false,
+                required_cgroup_controllers: &[],
+                preferred_node: None,
+                soft_preferred_node: None,
+                exclude_node: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(picked.node_id, "worker-b");
+
+        // 2) `soft_preferred_node` prefers an eligible node even without `cached_sandboxes`,
+        //    and falls back cleanly to another Ready node if the soft-preferred node is absent/offline!
+        let picked_soft = Scheduler::select_node(
+            &nodes,
+            &PlacementRequest {
+                sandbox_id: "orch_soft1",
+                rsandbox_id: None,
+                image: "py-app",
+                expected_image_digest: Some("sha256:new-digest"),
+                node_selector: &empty,
+                mounts: &[],
+                require_linux_exec: true,
+                require_cgroup_v2: false,
+                required_cgroup_controllers: &[],
+                preferred_node: None,
+                soft_preferred_node: Some("worker-a"),
+                exclude_node: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(picked_soft.node_id, "worker-a");
+
+        let picked_fallback = Scheduler::select_node(
+            &nodes,
+            &PlacementRequest {
+                sandbox_id: "orch_soft2",
+                rsandbox_id: None,
+                image: "py-app",
+                expected_image_digest: Some("sha256:new-digest"),
+                node_selector: &empty,
+                mounts: &[],
+                require_linux_exec: true,
+                require_cgroup_v2: false,
+                required_cgroup_controllers: &[],
+                preferred_node: None,
+                soft_preferred_node: Some("worker-offline"),
+                exclude_node: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(picked_fallback.node_id, "worker-b");
     }
 }

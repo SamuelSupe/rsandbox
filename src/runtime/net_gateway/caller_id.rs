@@ -555,8 +555,25 @@ fn read_argv0_basename(pid: i32) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn check_process_tampering(pid: i32) -> Option<&'static str> {
+    const MAX_PROC_ENVIRON_BYTES: usize = 1024 * 1024;
+    const LOCKED_RO_LIB_PREFIXES: &[&str] = &[
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/local/lib",
+        "/usr/local/lib64",
+    ];
+
     // Fail closed if `/proc/{pid}/environ` or `/proc/{pid}/maps` cannot be inspected.
-    let Ok(env_bytes) = fs::read(format!("/proc/{pid}/environ")) else {
+    let Ok(env_file) = fs::File::open(format!("/proc/{pid}/environ")) else {
+        return Some("CLI_PROC_UNREADABLE");
+    };
+    let Ok(env_bytes) = crate::util::read_bounded_bytes(
+        env_file,
+        MAX_PROC_ENVIRON_BYTES,
+        "/proc/pid/environ",
+    ) else {
         return Some("CLI_PROC_UNREADABLE");
     };
     for kv in env_bytes.split(|&b| b == 0) {
@@ -572,24 +589,19 @@ fn check_process_tampering(pid: i32) -> Option<&'static str> {
                 return Some("CLI_TAMPERED_LD_PRELOAD");
             }
         } else if key == "LD_LIBRARY_PATH" {
-            // Reject relative paths, empty CWD segments, traversal components, or writable/mounted paths
-            // while allowing legitimate absolute system dirs containing dots (e.g. /usr/lib/python3.12).
+            // Strict allowlist: only locked read-only system library dirs are permitted so
+            // `--writable-rootfs` guests cannot load rogue `.so` from `/opt`, `/root`, `/etc`, etc.
             let suspicious = val.split(':').any(|seg| {
-                seg.is_empty()
-                    || !seg.starts_with('/')
-                    || seg.split('/').any(|c| c == "." || c == "..")
-                    || seg == "/workspace"
-                    || seg.starts_with("/workspace/")
-                    || seg == "/tmp"
-                    || seg.starts_with("/tmp/")
-                    || seg == "/var/tmp"
-                    || seg.starts_with("/var/tmp/")
-                    || seg == "/data"
-                    || seg.starts_with("/data/")
-                    || seg == "/dev"
-                    || seg.starts_with("/dev/")
-                    || seg == "/run"
-                    || seg.starts_with("/run/")
+                let norm = seg.trim_end_matches('/');
+                norm.is_empty()
+                    || !norm.starts_with('/')
+                    || norm.split('/').any(|c| c == "." || c == "..")
+                    || !LOCKED_RO_LIB_PREFIXES.iter().any(|p| {
+                        norm == *p
+                            || norm
+                                .strip_prefix(p)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
             });
             if suspicious {
                 return Some("CLI_TAMPERED_LD_LIBRARY_PATH");
@@ -605,7 +617,9 @@ fn check_process_tampering(pid: i32) -> Option<&'static str> {
     for line in maps.lines() {
         // /proc/pid/maps has 5 whitespace-separated fields followed by optional path (which may contain spaces).
         let mut fields = line.split_whitespace();
-        let _addr = fields.next();
+        let Some(addr_range) = fields.next() else {
+            continue;
+        };
         let Some(perms) = fields.next() else {
             continue;
         };
@@ -649,6 +663,15 @@ fn check_process_tampering(pid: i32) -> Option<&'static str> {
             || mapped_path.ends_with(" (deleted)")
             || mapped_path.contains("/workspace/")
             || mapped_path.contains("/upper/")
+        {
+            return Some("CLI_TAMPERED_WRITABLE_SHARED_OBJECT");
+        }
+        // When `/proc/{pid}/map_files/{addr}` is inspectable (privileged host or same userns),
+        // enforce kernel-verified `ST_RDONLY` on every file-backed executable mapping (catches
+        // VFS `--writable-rootfs` `.so` hijacks under arbitrary directories like `/opt` or `/root`).
+        let map_file = format!("/proc/{pid}/map_files/{addr_range}");
+        if let Ok(vfs) = nix::sys::statvfs::statvfs(map_file.as_str())
+            && !vfs.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY)
         {
             return Some("CLI_TAMPERED_WRITABLE_SHARED_OBJECT");
         }

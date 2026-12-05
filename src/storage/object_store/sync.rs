@@ -3,7 +3,8 @@ use crate::crypto::{
     Dek, Kek, decrypt_bytes, encrypt_bytes, manifest_domain_aad, snapshot_index_domain_aad,
 };
 use crate::error::{ErrorCode, Result, SandboxError};
-use crate::image::bootstrap::build_filtered_command_rootfs;
+use crate::image::bootstrap::build_filtered_command_rootfs_with_extra_dirs;
+use crate::image::oci::safe_readonly_path_dirs;
 use crate::image::{
     ImageManager, force_remove_dir_all, pack_dir_targz_with_sha256, sha256_file,
     unpack_overlay_upper_targz, unpack_targz_to_dir,
@@ -466,10 +467,8 @@ impl SyncEngine {
     }
 
     fn save_local_sync_state(layout: &SandboxLayout, state: &LocalSyncState) -> Result<()> {
-        let mut tmp = tempfile::NamedTempFile::new_in(&layout.root)?;
-        serde_json::to_writer_pretty(tmp.as_file_mut(), state)?;
-        tmp.persist(layout.sync_state_path()).map_err(|e| e.error)?;
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(state)?;
+        atomic_write_file(&layout.sync_state_path(), &bytes, None, false)
     }
 
     pub fn scan_local_workspace(
@@ -1430,16 +1429,38 @@ impl SyncEngine {
 
         layout.ensure_dirs()?;
 
+        let prev_cfg_opt = layout.load_config().ok();
         let (_, base_rootfs) = ImageManager::resolve_generation(
             ctx,
             &cfg.image,
             cfg.image_digest.as_deref(),
             Some(store),
         )?;
-        if let Some(allow_cmds) = &cfg.allow_cmds
-            && !layout.cmd_base_dir().is_dir()
-        {
-            build_filtered_command_rootfs(&base_rootfs, allow_cmds, &layout.cmd_base_dir())?;
+        let cmd_base_stale = match prev_cfg_opt.as_ref() {
+            Some(prev) => {
+                prev.allow_cmds != cfg.allow_cmds
+                    || prev.image != cfg.image
+                    || prev.image_digest != cfg.image_digest
+                    || prev.env.get("PATH") != cfg.env.get("PATH")
+            }
+            None => false,
+        };
+        if let Some(allow_cmds) = &cfg.allow_cmds {
+            if !layout.cmd_base_dir().is_dir() || cmd_base_stale {
+                let extra_dirs = cfg
+                    .env
+                    .get("PATH")
+                    .map(|p| safe_readonly_path_dirs(p))
+                    .unwrap_or_default();
+                build_filtered_command_rootfs_with_extra_dirs(
+                    &base_rootfs,
+                    allow_cmds,
+                    &extra_dirs,
+                    &layout.cmd_base_dir(),
+                )?;
+            }
+        } else if layout.cmd_base_dir().exists() {
+            let _ = force_remove_dir_all(&layout.cmd_base_dir());
         }
 
         // Phase 1: Stage & integrity-verify `sealed` / `upper` layers BEFORE touching live files.
@@ -1960,21 +1981,24 @@ impl SyncEngine {
         )?;
 
         if dek.is_some() {
-            let idx_dst = stage_dir.join(".encrypted_index.json");
-            let got_idx = store.get_to_file(&format!("{base_prefix}/encrypted_index.enc"), &idx_dst)?;
-            if !got_idx {
-                return Err(SandboxError::new(
-                    ErrorCode::ObjectStoreError,
-                    format!("encrypted snapshot '{snap_name}' is missing encrypted_index.enc"),
-                ));
-            }
-            if let Some(exp) = &exp_enc_idx_sha
-                && sha256_file(&idx_dst)? != *exp
-            {
-                return Err(SandboxError::new(
-                    ErrorCode::ObjectStoreError,
-                    format!("snapshot '{snap_name}' encrypted_index.enc checksum mismatch"),
-                ));
+            if !is_v2 || exp_enc_idx_sha.is_some() {
+                let idx_dst = stage_dir.join(".encrypted_index.json");
+                let got_idx =
+                    store.get_to_file(&format!("{base_prefix}/encrypted_index.enc"), &idx_dst)?;
+                if !got_idx {
+                    return Err(SandboxError::new(
+                        ErrorCode::ObjectStoreError,
+                        format!("encrypted snapshot '{snap_name}' is missing encrypted_index.enc"),
+                    ));
+                }
+                if let Some(exp) = &exp_enc_idx_sha
+                    && sha256_file(&idx_dst)? != *exp
+                {
+                    return Err(SandboxError::new(
+                        ErrorCode::ObjectStoreError,
+                        format!("snapshot '{snap_name}' encrypted_index.enc checksum mismatch"),
+                    ));
+                }
             }
             if !is_v2 || exp_upper_sha.is_some() {
                 let up_dst = stage_dir.join("upper.enc");
@@ -2621,11 +2645,24 @@ where
             }
         }
     }
+    // Include all ancestor directories of `desired_keys` so a manifest referencing `sub/file`
+    // without an explicit `sub` Dir entry never purges `sub/` (and its reused children!).
+    let mut keep_paths: BTreeSet<String> = BTreeSet::new();
+    for k in &desired_keys {
+        keep_paths.insert((*k).clone());
+        let mut cur = k.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if parent.is_empty() || !keep_paths.insert(parent.to_string()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
     purge_untracked_workspace_entries(
         target_root,
         target_root,
         stage_dir.path(),
-        &desired_keys,
+        &keep_paths,
         is_encrypted,
     );
     if !is_encrypted {
@@ -2721,7 +2758,7 @@ fn purge_untracked_workspace_entries(
     root: &Path,
     cur: &Path,
     skip_path: &Path,
-    desired_keys: &BTreeSet<&String>,
+    desired_keys: &BTreeSet<String>,
     is_encrypted: bool,
 ) {
     let Ok(rd) = fs::read_dir(cur) else {
@@ -2755,7 +2792,7 @@ fn purge_untracked_workspace_entries(
                 .strip_suffix("-wal")
                 .or_else(|| rel.strip_suffix("-shm"))
                 .or_else(|| rel.strip_suffix("-journal"))
-            && desired_keys.contains(&base.to_string())
+            && desired_keys.contains(base)
         {
             continue;
         }

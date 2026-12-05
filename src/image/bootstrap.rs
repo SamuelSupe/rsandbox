@@ -3,11 +3,12 @@ use crate::error::{ErrorCode, Result, SandboxError};
 use crate::image::import::{
     ensure_fhs_skeleton, ensure_no_symlink_ancestors, unpack_archive_rootless,
 };
-use crate::image::sealed_cli::resolve_rootfs_symlink;
+use crate::image::sealed_cli::{
+    resolve_existing_confined_dir, resolve_rootfs_components, resolve_rootfs_symlink,
+};
 use crate::image::{ImageManifest, ImageManager, count_tree_stats, force_remove_dir_all};
 use crate::storage::object_store::ObjectStore;
 use crate::storage::swap_dir_atomic;
-use chrono::Utc;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
@@ -58,15 +59,13 @@ pub fn bootstrap_image(
         };
 
         let (file_count, total_bytes) = count_tree_stats(rootfs);
-        Ok(ImageManifest {
-            name: name.to_string(),
-            created_at: Utc::now(),
-            digest: None,
-            arch: std::env::consts::ARCH.to_string(),
+        Ok(ImageManifest::new(
+            name.to_string(),
+            std::env::consts::ARCH.to_string(),
             source,
             file_count,
             total_bytes,
-        })
+        ))
     })
 }
 
@@ -135,11 +134,20 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
 }
 
 /// Builds a sandbox-private hardlinked base rootfs view atomically in a sibling staging directory
-/// whose `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/local/bin` only contain commands in
-/// `allow_cmds` (plus their confined symlink target binaries).
+/// whose standard bin dirs (plus any sanitized extra OCI `PATH` dirs and their confined symlink
+/// targets) only contain commands in `allow_cmds` (plus their confined symlink target binaries).
 pub fn build_filtered_command_rootfs(
     base_rootfs: &Path,
     allow_cmds: &[String],
+    dest_dir: &Path,
+) -> Result<()> {
+    build_filtered_command_rootfs_with_extra_dirs(base_rootfs, allow_cmds, &[], dest_dir)
+}
+
+pub fn build_filtered_command_rootfs_with_extra_dirs(
+    base_rootfs: &Path,
+    allow_cmds: &[String],
+    extra_bin_dirs: &[String],
     dest_dir: &Path,
 ) -> Result<()> {
     let allowed: BTreeSet<String> = allow_cmds
@@ -158,9 +166,42 @@ pub fn build_filtered_command_rootfs(
         .tempdir_in(parent)?;
     let stage_dir = stage.path();
 
-    let bin_dirs: BTreeSet<&str> = ["bin", "sbin", "usr/bin", "usr/sbin", "usr/local/bin"]
-        .into_iter()
+    let mut raw_bin_dirs: BTreeSet<String> = crate::util::STANDARD_SYSTEM_BIN_REL_DIRS
+        .iter()
+        .map(|s| (*s).to_string())
         .collect();
+    for extra in extra_bin_dirs {
+        let abs = if extra.starts_with('/') {
+            extra.clone()
+        } else {
+            format!("/{extra}")
+        };
+        if crate::util::is_forbidden_system_path(&abs) {
+            continue;
+        }
+        let rel = abs.trim_start_matches('/').trim_end_matches('/');
+        if !rel.is_empty() && !rel.contains("..") {
+            raw_bin_dirs.insert(rel.to_string());
+        }
+    }
+
+    // Also include the confined symlink targets of every bin dir (e.g. `/bin -> /opt/bin` or
+    // usrmerge `/bin -> usr/bin`) so symlinked bin directories are NEVER copied unfiltered!
+    let mut bin_dirs = raw_bin_dirs.clone();
+    for rel_str in &raw_bin_dirs {
+        if let Ok((stack, _)) =
+            resolve_rootfs_components(base_rootfs, Path::new(rel_str), 16, false, true)
+        {
+            let resolved_rel: String = stack
+                .iter()
+                .filter_map(|s| s.to_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !resolved_rel.is_empty() {
+                bin_dirs.insert(resolved_rel);
+            }
+        }
+    }
 
     hardlink_tree_filtered(base_rootfs, stage_dir, Path::new(""), &bin_dirs, &allowed)?;
 
@@ -168,14 +209,10 @@ pub fn build_filtered_command_rootfs(
     // through multi-hop relative/usrmerge symlinks), ensure the final target binary exists at its
     // confined path inside `stage_dir` without traversing symlink ancestors.
     for bin_rel in &bin_dirs {
-        let dir = stage_dir.join(bin_rel);
-        // Never follow an absolute/escaping symlink bin dir onto the host filesystem!
-        if !fs::symlink_metadata(&dir)
-            .map(|m| m.file_type().is_dir())
-            .unwrap_or(false)
-        {
+        // Resolve strictly confined within `stage_dir` (never follow intermediate symlinks onto host!).
+        let Some(dir) = resolve_existing_confined_dir(stage_dir, Path::new(bin_rel)) else {
             continue;
-        }
+        };
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -237,9 +274,6 @@ fn materialize_symlink_chain_confined(
             if fs::symlink_metadata(&dst_cur).is_err()
                 && ensure_no_symlink_ancestors(stage_dir, &cur_rel).is_ok()
             {
-                if let Some(parent) = dst_cur.parent() {
-                    fs::create_dir_all(parent)?;
-                }
                 symlink(&target, &dst_cur)?;
             }
             // Advance to next hop relative to rootfs root (absolute) or current parent (relative).
@@ -276,13 +310,9 @@ fn materialize_symlink_chain_confined(
             let dst_target = stage_dir.join(&cur_rel);
             if fs::symlink_metadata(&dst_target).is_err()
                 && ensure_no_symlink_ancestors(stage_dir, &cur_rel).is_ok()
+                && fs::hard_link(&src_cur, &dst_target).is_err()
             {
-                if let Some(parent) = dst_target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if fs::hard_link(&src_cur, &dst_target).is_err() {
-                    fs::copy(&src_cur, &dst_target)?;
-                }
+                fs::copy(&src_cur, &dst_target)?;
             }
             return Ok(());
         } else {
@@ -311,7 +341,7 @@ fn hardlink_tree_filtered(
     src_root: &Path,
     dst_root: &Path,
     rel: &Path,
-    bin_dirs: &BTreeSet<&str>,
+    bin_dirs: &BTreeSet<String>,
     allowed: &BTreeSet<String>,
 ) -> Result<()> {
     let cur_src = src_root.join(rel);

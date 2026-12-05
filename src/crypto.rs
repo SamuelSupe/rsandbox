@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const ENCRYPTION_ALGORITHM_V1: &str = "aes-256-gcm-v1";
@@ -34,9 +35,14 @@ pub const fn encrypted_framed_size(plain_bytes: u64) -> u64 {
 
 /// Constant-time byte slice equality for Bearer tokens and MAC tags (hides both length and content).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"rsandbox-ct-eq-v1");
-    let tag = ring::hmac::sign(&key, a);
-    ring::hmac::verify(&key, b, tag.as_ref()).is_ok()
+    static CT_EQ_KEY: OnceLock<ring::hmac::Key> = OnceLock::new();
+    let key = CT_EQ_KEY.get_or_init(|| {
+        let mut seed = [0u8; 32];
+        let _ = SystemRandom::new().fill(&mut seed);
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &seed)
+    });
+    let tag = ring::hmac::sign(key, a);
+    ring::hmac::verify(key, b, tag.as_ref()).is_ok()
 }
 
 fn fill_random(buf: &mut [u8], ctx: &str) -> Result<()> {
@@ -232,12 +238,39 @@ impl Kek {
         }
 
         if let Some(path) = key_file {
-            let mut raw = Zeroizing::new(fs::read(path).map_err(|e| {
+            let file = fs::File::open(path).map_err(|e| {
                 SandboxError::new(
                     ErrorCode::CryptoKeyRequired,
                     format!("failed to read --key-file '{}': {e}", path.display()),
                 )
-            })?);
+            })?;
+            let meta = file.metadata().map_err(|e| {
+                SandboxError::new(
+                    ErrorCode::CryptoKeyRequired,
+                    format!("failed to stat --key-file '{}': {e}", path.display()),
+                )
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(SandboxError::invalid_arg(format!(
+                    "--key-file '{}' must be a regular file",
+                    path.display()
+                )));
+            }
+            let mut raw = Zeroizing::new(Vec::new());
+            file.take(MAX_KEY_FD_BYTES + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| {
+                    SandboxError::new(
+                        ErrorCode::CryptoKeyRequired,
+                        format!("failed to read --key-file '{}': {e}", path.display()),
+                    )
+                })?;
+            if raw.len() as u64 > MAX_KEY_FD_BYTES {
+                return Err(SandboxError::invalid_arg(format!(
+                    "--key-file '{}' exceeds maximum allowed size ({MAX_KEY_FD_BYTES} bytes)",
+                    path.display()
+                )));
+            }
             while raw.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
                 raw.pop();
             }
@@ -337,6 +370,9 @@ impl Kek {
         match fs::hard_link(tmp.path(), fallback_path) {
             Ok(()) => {
                 drop(tmp); // unlinks temporary path, leaving only `fallback_path`
+                if let Ok(dir_f) = fs::File::open(parent) {
+                    let _ = dir_f.sync_all();
+                }
                 Self::from_raw_material(encoded.as_bytes())
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -734,7 +770,6 @@ struct FrameDecoder<R: std::io::BufRead> {
     reader: R,
     aead: LessSafeKey,
     base_nonce: [u8; NONCE_LEN],
-    domain_aad: String,
     aad_buf: String,
     aad_prefix_len: usize,
     chunk_idx: u64,
@@ -769,11 +804,10 @@ impl<R: std::io::BufRead> FrameDecoder<R> {
             reader,
             aead,
             base_nonce,
-            domain_aad: domain_aad.to_string(),
             aad_buf,
             aad_prefix_len,
             chunk_idx: 0,
-            plain_buf: Zeroizing::new(Vec::with_capacity(CHUNK_SIZE + TAG_LEN)),
+            plain_buf: Zeroizing::new(Vec::new()),
             plain_len: 0,
             done: false,
         })
@@ -820,11 +854,12 @@ impl<R: std::io::BufRead> FrameDecoder<R> {
             .aead
             .open_in_place(nonce, Aad::from(self.aad_buf.as_bytes()), &mut self.plain_buf)
             .map_err(|_| {
+                let domain = &self.aad_buf[..self.aad_prefix_len.saturating_sub(1)];
                 SandboxError::new(
                     ErrorCode::CryptoAuthFailed,
                     format!(
-                        "AEAD authentication failed for '{}' chunk {} (tampered or swapped ciphertext)",
-                        self.domain_aad, self.chunk_idx
+                        "AEAD authentication failed for '{domain}' chunk {} (tampered or swapped ciphertext)",
+                        self.chunk_idx
                     ),
                 )
             })?;

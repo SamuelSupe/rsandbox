@@ -703,6 +703,7 @@ fn inspect_plain_http<R: Read>(
         expected_port,
         rest_body,
         true,
+        version == "HTTP/1.1",
     ) {
         Ok((Some(h), kept, gate)) => (h, kept, gate),
         Ok((None, _, _)) => {
@@ -740,6 +741,7 @@ fn validate_http_header_lines<'a>(
     expected_port: u16,
     buffered_body: &[u8],
     require_host: bool,
+    allow_transfer_encoding: bool,
 ) -> std::result::Result<(Option<String>, Vec<&'a str>, HttpRequestBodyGate), &'static str> {
     let mut host_value: Option<String> = None;
     let mut content_length: Option<u64> = None;
@@ -800,8 +802,11 @@ fn validate_http_header_lines<'a>(
             content_length = Some(cl);
             kept_headers.push(line);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            // Reject duplicate Transfer-Encoding headers or any non-`chunked` encoding (TE.TE smuggling).
-            if has_transfer_encoding || !val_trim.eq_ignore_ascii_case("chunked") {
+            // RFC 9112 §6.1: HTTP/1.0 does not define Transfer-Encoding; reject duplicate or non-chunked TE.
+            if !allow_transfer_encoding
+                || has_transfer_encoding
+                || !val_trim.eq_ignore_ascii_case("chunked")
+            {
                 return Err("L7_INVALID_HTTP");
             }
             has_transfer_encoding = true;
@@ -859,6 +864,7 @@ pub fn validate_http_proxy_headers(
         &norm_expected,
         expected_port,
         buffered_body,
+        version == "HTTP/1.1",
         version == "HTTP/1.1",
     )?;
     Ok((kept.into_iter().map(|h| format!("{h}\r\n")).collect(), body_gate))

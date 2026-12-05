@@ -758,10 +758,6 @@ impl WorkerEngine {
         }
     }
 
-    pub fn local_image_digests(&self) -> BTreeMap<String, String> {
-        scan_local_images_and_digests(&self.cfg.home_dir).1
-    }
-
     pub fn list_local_images(&self) -> Vec<String> {
         scan_local_images_and_digests(&self.cfg.home_dir).0
     }
@@ -841,8 +837,9 @@ impl WorkerEngine {
 
         let _transition = self.transition(&req.sandbox_id).await;
         let mut supersede_slot: Option<Arc<Mutex<LocalSandboxSlot>>> = None;
-        // Check existing slot epoch fence
-        if let Some(existing) = self.slots.read().await.get(&req.sandbox_id).cloned() {
+        // Check existing slot epoch fence (drop `self.slots.read()` BEFORE awaiting slot lock or blocking I/O).
+        let existing_opt = self.slots.read().await.get(&req.sandbox_id).cloned();
+        if let Some(existing) = existing_opt {
             let slot = existing.lock().await;
             if req.lease_epoch < slot.lease_epoch {
                 return Err(OrchError::lease_fenced(format!(
@@ -995,7 +992,7 @@ impl WorkerEngine {
                 req.sandbox_id.clone(),
                 mount_holder_key.clone(),
                 req.mounts.clone(),
-                false,
+                req.rsandbox_id.is_none(),
             );
 
             struct FreshSandboxGuard(Option<PathBuf>);
@@ -1436,7 +1433,7 @@ impl WorkerEngine {
     pub async fn exec(&self, req: WorkerExecRpcRequest) -> Result<ExecResponse> {
         let started = Instant::now();
         let exec_id = self.next_exec_id();
-        let mut prep = self.prepare_exec_slot(&req, &exec_id).await?;
+        let prep = self.prepare_exec_slot(&req, &exec_id).await?;
 
         self.verify_same_slot(
             &req.sandbox_id,
@@ -1456,6 +1453,7 @@ impl WorkerEngine {
             .prepare_exec_cgroup_leaf(&req.sandbox_id, &exec_id, &prep.profile.limits, eff_cg_mode)
             .await?;
 
+        let mut extra_guard = Some(prep.extra_guard);
         let res = self
             .spawn_and_collect_exec(
                 &req.sandbox_id,
@@ -1469,19 +1467,20 @@ impl WorkerEngine {
                 Arc::clone(&prep.active_execs),
                 &prep.slot_closing,
                 &prep.slot_mtx,
-                &mut prep.extra_guard,
+                &mut extra_guard,
                 leaf_guard,
                 eff_cg_mode,
             )
             .await;
 
-        if prep.extra_guard.was_spawned() {
+        let mut extra_guard = extra_guard.expect("extra_guard restored on normal completion");
+        if extra_guard.was_spawned() {
             if let Err(mount_err) = self
                 .finish_exec_mounts(
                     &req,
                     &prep.extra_holder_key,
                     &prep.slot_mtx,
-                    &mut prep.extra_guard,
+                    &mut extra_guard,
                     prep.profile.sync_strategy == SyncStrategy::WriteThrough,
                 )
                 .await
@@ -1504,7 +1503,7 @@ impl WorkerEngine {
         } else if !req.exec.extra_mounts.is_empty() {
             // Spawn failed before launching a child: clean up untouched staging dirs synchronously
             // while holding `op_lock`.
-            prep.extra_guard.disarm();
+            extra_guard.disarm();
             self.volumes
                 .release_mounts_for_holder(
                     &req.sandbox_id,
@@ -2364,7 +2363,7 @@ impl WorkerEngine {
             .or_else(|| slot_kek.as_deref().map(String::as_str));
 
         let mut sync_revision = None;
-        let mut evicted = false;
+        let evicted = false;
 
         match req.mode {
             ShutdownMode::Hibernate => {
@@ -2411,7 +2410,10 @@ impl WorkerEngine {
                         let _ = tokio::task::spawn_blocking(move || m.remove_sandbox(&sid)).await;
                     }
                     evict_res?;
-                    evicted = true;
+                    return Ok(WorkerShutdownRpcResponse {
+                        sync_revision,
+                        evicted: true,
+                    });
                 } else {
                     self.slots.write().await.remove(&req.sandbox_id);
                     closing_guard.0 = None;
@@ -2516,7 +2518,10 @@ impl WorkerEngine {
                     let _ = tokio::task::spawn_blocking(move || m.remove_sandbox(&sid)).await;
                 }
                 destroy_res?;
-                evicted = true;
+                return Ok(WorkerShutdownRpcResponse {
+                    sync_revision,
+                    evicted: true,
+                });
             }
         }
 
@@ -2539,7 +2544,6 @@ impl WorkerEngine {
             lease_epoch = epoch,
             "quarantining stale local sandbox slot"
         );
-        // Look up slot without holding `slots.write()` across per-slot mutex acquisition.
         let Some(mtx) = self.slots.read().await.get(sandbox_id).cloned() else {
             return;
         };
@@ -2557,12 +2561,6 @@ impl WorkerEngine {
                 slot.mount_holder_key.clone(),
             )
         };
-        {
-            let mut slots = self.slots.write().await;
-            if slots.get(sandbox_id).is_some_and(|cur| Arc::ptr_eq(cur, &mtx)) {
-                slots.remove(sandbox_id);
-            }
-        }
         let running: Vec<(u32, Option<PathBuf>)> = active_execs
             .lock()
             .await
@@ -2575,38 +2573,68 @@ impl WorkerEngine {
             }
             kill_process_group(pid, true);
         }
-        // Wait for all in-flight ops holding `op_lock` to finish unwinding BEFORE releasing
-        // RO dataset holders (prevents LRU eviction from deleting a mounted directory mid-exit).
-        // If `op_lock` is currently contended, offload the drain waiter so heartbeat acks never block.
-        if let Ok(_guard) = op_lock.try_write() {
-            // A lease revocation does not attest that local dirty data has been replicated.
-            self.volumes
-                .release_mounts_for_holder(sandbox_id, &holder_key, &mount_requests, false)
-                .await;
-            if let Some(ref mgr) = self.cgroup_mgr {
-                remove_sandbox_cgroup_if_unloaded(
-                    mgr.clone(),
-                    Arc::clone(&self.transitions),
-                    Arc::clone(&self.slots),
-                    sandbox_id.to_string(),
-                )
-                .await;
+
+        // Fast synchronous path when neither a lifecycle transition nor any in-flight exec holds
+        // locks: acquire `transition_lock` + `op_lock` BEFORE removing the slot so `wake`/`shutdown`
+        // can never overlap with a draining quarantined slot, and RO mounts stay pinned until drained.
+        let tlock = get_or_create_transition_lock(&self.transitions, sandbox_id).await;
+        if let Ok(_tguard) = tlock.clone().try_lock_owned()
+            && let Ok(_op_guard) = op_lock.clone().try_write_owned()
+        {
+            let still_same = {
+                let mut slots = self.slots.write().await;
+                if slots.get(sandbox_id).is_some_and(|cur| Arc::ptr_eq(cur, &mtx)) {
+                    slots.remove(sandbox_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if still_same {
+                // A lease revocation does not attest that local dirty data has been replicated.
+                self.volumes
+                    .release_mounts_for_holder(sandbox_id, &holder_key, &mount_requests, false)
+                    .await;
+                if let Some(ref mgr) = self.cgroup_mgr
+                    && !self.slots.read().await.contains_key(sandbox_id)
+                {
+                    let m = mgr.clone();
+                    let sid = sandbox_id.to_string();
+                    let _ = tokio::task::spawn_blocking(move || m.remove_sandbox(&sid)).await;
+                }
             }
-        } else {
-            let vols = Arc::clone(&self.volumes);
-            let cg_mgr = self.cgroup_mgr.clone();
-            let transitions = Arc::clone(&self.transitions);
-            let slots = Arc::clone(&self.slots);
-            let sbx_owned = sandbox_id.to_string();
-            crate::telemetry::spawn_traced(async move {
-                let _guard = drain_op_lock_write(op_lock, active_execs, 0).await;
+            return;
+        }
+
+        // Contended path: offload transition-serialized drain + slot removal + cleanup so
+        // heartbeat acks never block while still strictly synchronizing with `wake`/`shutdown`.
+        let vols = Arc::clone(&self.volumes);
+        let cg_mgr = self.cgroup_mgr.clone();
+        let slots = Arc::clone(&self.slots);
+        let sbx_owned = sandbox_id.to_string();
+        crate::telemetry::spawn_traced(async move {
+            let _tguard = tlock.lock_owned().await;
+            let _op_guard = drain_op_lock_write(op_lock, active_execs, 0).await;
+            let removed = {
+                let mut map = slots.write().await;
+                if map.get(&sbx_owned).is_some_and(|cur| Arc::ptr_eq(cur, &mtx)) {
+                    map.remove(&sbx_owned);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
                 vols.release_mounts_for_holder(&sbx_owned, &holder_key, &mount_requests, false)
                     .await;
-                if let Some(mgr) = cg_mgr {
-                    remove_sandbox_cgroup_if_unloaded(mgr, transitions, slots, sbx_owned).await;
+                if let Some(mgr) = cg_mgr
+                    && !slots.read().await.contains_key(&sbx_owned)
+                {
+                    let _ = tokio::task::spawn_blocking(move || mgr.remove_sandbox(&sbx_owned))
+                        .await;
                 }
-            });
-        }
+            }
+        });
     }
 
     async fn kill_all_active_execs(&self) {
@@ -2994,11 +3022,11 @@ impl WorkerEngine {
         active_execs: Arc<Mutex<HashMap<String, RunningExec>>>,
         slot_closing: &AtomicBool,
         slot_mtx: &Arc<Mutex<LocalSandboxSlot>>,
-        extra_guard: &mut MountsRollbackGuard,
+        extra_guard: &mut Option<MountsRollbackGuard>,
         leaf_guard: ExecLeafGuard,
         cgroup_mode: CgroupMode,
     ) -> Result<ExecResponse> {
-        let (child, mut active_guard) = self
+        let (mut child, mut active_guard) = self
             .spawn_tracked_exec(
                 sandbox_id,
                 rsandbox_id,
@@ -3017,21 +3045,101 @@ impl WorkerEngine {
             .await?;
         // Transition to dirty/post-spawn recovery ONLY after the child actually spawned.
         slot_mtx.lock().await.dirty = true;
-        extra_guard.mark_spawned(Arc::clone(slot_mtx));
+        if let Some(g) = extra_guard.as_mut() {
+            g.mark_spawned(Arc::clone(slot_mtx));
+        }
 
-        let output = child.wait_with_output().await;
+        // Cancellation-safe child reaper: if the unary `exec()` future is cancelled mid-command,
+        // kill the process group/cgroup leaf and WAIT until the child is fully reaped BEFORE
+        // dropping `extra_guard` (which holds `op_lock` and RO mount pins).
+        struct UnaryExecCancelGuard {
+            child: Option<tokio::process::Child>,
+            pid: Option<u32>,
+            leaf_path: Option<PathBuf>,
+            active_execs: Arc<Mutex<HashMap<String, RunningExec>>>,
+            exec_id: String,
+            leaf_guard: Option<ExecLeafGuard>,
+            extra_guard: Option<MountsRollbackGuard>,
+        }
+        impl Drop for UnaryExecCancelGuard {
+            fn drop(&mut self) {
+                let Some(mut child) = self.child.take() else {
+                    return;
+                };
+                let pid = self.pid;
+                let leaf_path = self.leaf_path.take();
+                let active_execs = Arc::clone(&self.active_execs);
+                let exec_id = std::mem::take(&mut self.exec_id);
+                let leaf_guard = self.leaf_guard.take();
+                let extra_guard = self.extra_guard.take();
+                if let Some(ref lp) = leaf_path {
+                    kill_cgroup_dir(lp);
+                }
+                if let Some(p) = pid {
+                    kill_process_group(p, true);
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = child.wait().await;
+                        active_execs.lock().await.remove(&exec_id);
+                        if let Some(lg) = leaf_guard {
+                            let _ = lg.finish_and_remove().await;
+                        }
+                        // Drop `extra_guard` (and its `op_lock` permit) ONLY AFTER the child is reaped!
+                        drop(extra_guard);
+                    });
+                }
+            }
+        }
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let child_pid = child.id();
+        let leaf_path = leaf_guard.leaf_path().map(Path::to_path_buf);
         active_guard.disarm();
+        let mut cancel_guard = UnaryExecCancelGuard {
+            child: Some(child),
+            pid: child_pid,
+            leaf_path,
+            active_execs: Arc::clone(&active_execs),
+            exec_id: exec_id.to_string(),
+            leaf_guard: Some(leaf_guard),
+            extra_guard: extra_guard.take(),
+        };
+
+        let out_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_pipe {
+                let _ = r.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_pipe {
+                let _ = r.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+
+        let status_res = cancel_guard.child.as_mut().unwrap().wait().await;
+        // Normal exit: disarm cancel reaper and restore `extra_guard` to caller.
+        let _ = cancel_guard.child.take();
+        *extra_guard = cancel_guard.extra_guard.take();
+        let leaf_guard = cancel_guard.leaf_guard.take().unwrap();
         active_execs.lock().await.remove(exec_id);
         let fallback_usage = leaf_guard.finish_and_remove().await;
-        let output = output
+        let stdout_bytes = out_task.await.unwrap_or_default();
+        let stderr_bytes = err_task.await.unwrap_or_default();
+        let status = status_res
             .map_err(|e| OrchError::internal(format!("rsandbox exec wait failed: {e}")))?;
 
-        let raw_out = String::from_utf8_lossy(&output.stdout);
+        let raw_out = String::from_utf8_lossy(&stdout_bytes);
         let parsed: Value = serde_json::from_str(raw_out.trim()).map_err(|_| {
-            let err_s = String::from_utf8_lossy(&output.stderr);
+            let err_s = String::from_utf8_lossy(&stderr_bytes);
             OrchError::internal(format!(
                 "rsandbox exec non-JSON output (status={:?}): stdout='{raw_out}' stderr='{err_s}'",
-                output.status.code()
+                status.code()
             ))
         })?;
 
@@ -3090,21 +3198,26 @@ impl WorkerEngine {
     }
 }
 
+async fn get_or_create_transition_lock(
+    transitions: &TransitionMap,
+    id: &str,
+) -> Arc<Mutex<()>> {
+    let mut entries = transitions.lock().await;
+    entries.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(existing) = entries.get(id).and_then(std::sync::Weak::upgrade) {
+        existing
+    } else {
+        let lock = Arc::new(Mutex::new(()));
+        entries.insert(id.into(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
 async fn transition_lock(
     transitions: &TransitionMap,
     id: &str,
 ) -> tokio::sync::OwnedMutexGuard<()> {
-    let lock = {
-        let mut entries = transitions.lock().await;
-        entries.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(existing) = entries.get(id).and_then(std::sync::Weak::upgrade) {
-            existing
-        } else {
-            let lock = Arc::new(Mutex::new(()));
-            entries.insert(id.into(), Arc::downgrade(&lock));
-            lock
-        }
-    };
+    let lock = get_or_create_transition_lock(transitions, id).await;
     lock.lock_owned().await
 }
 
@@ -3215,23 +3328,66 @@ fn decode_kek_b64(kek_b64: Option<&str>) -> Result<Option<Kek>> {
 }
 
 fn scan_local_images_and_digests(home_dir: &Path) -> (Vec<String>, BTreeMap<String, String>) {
-    let mut images = Vec::new();
-    let mut digests = BTreeMap::new();
+    let mut digests = rsandbox::image::ImageManager::hydrated_image_digests(home_dir);
+    let mut images: Vec<_> = digests.keys().cloned().collect();
     let img_dir = home_dir.join("images");
     if let Ok(rd) = fs::read_dir(&img_dir) {
         for ent in rd.flatten() {
-            let manifest_path = ent.path().join("manifest.json");
-            if manifest_path.is_file()
-                && let Some(name) = ent.file_name().to_str()
+            let Some(name) = ent.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if digests.contains_key(&name)
+                || name.starts_with('.')
+                || rsandbox::image::validate_identifier(&name, "image").is_err()
             {
-                let name_owned = name.to_string();
+                continue;
+            }
+            let manifest_path = ent.path().join("manifest.json");
+            if manifest_path.is_file() {
                 if let Ok(raw) = fs::read(&manifest_path)
                     && let Ok(manifest) = serde_json::from_slice::<rsandbox::image::ImageManifest>(&raw)
                     && let Some(digest) = manifest.digest
                 {
-                    digests.insert(name_owned.clone(), digest);
+                    digests.insert(name.clone(), digest);
                 }
-                images.push(name_owned);
+                images.push(name);
+                continue;
+            }
+            // Also detect S3-hydrated versioned image generations cached under
+            // `images/<name>/.versions/<digest>/rootfs` so workers report accurate locality.
+            let versions_dir = ent.path().join(".versions");
+            if let Ok(vrd) = fs::read_dir(&versions_dir) {
+                let mut newest: Option<(std::time::SystemTime, String)> = None;
+                for vent in vrd.flatten() {
+                    let vpath = vent.path();
+                    if !vpath.join("rootfs").is_dir() {
+                        continue;
+                    }
+                    let Some(vname) = vent.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if vname.starts_with('.') {
+                        continue;
+                    }
+                    let vdigest = fs::read(vpath.join("manifest.json"))
+                        .ok()
+                        .and_then(|raw| {
+                            serde_json::from_slice::<rsandbox::image::ImageManifest>(&raw).ok()
+                        })
+                        .and_then(|m| m.digest)
+                        .unwrap_or(vname);
+                    let mtime = vent
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    if newest.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+                        newest = Some((mtime, vdigest));
+                    }
+                }
+                if let Some((_, digest)) = newest {
+                    digests.insert(name.clone(), digest);
+                    images.push(name);
+                }
             }
         }
     }
@@ -3430,11 +3586,16 @@ fn apply_unix_pre_exec(cmd: &mut Command, key_pipe_r: Option<&std::os::fd::Owned
 
 #[cfg(unix)]
 fn kill_process_group(pid: u32, force: bool) {
+    if pid == 0 {
+        return;
+    }
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return;
+    };
     let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
     unsafe {
-        let pgid = -(pid as libc::pid_t);
-        let _ = libc::kill(pgid, sig);
-        let _ = libc::kill(pid as libc::pid_t, sig);
+        let _ = libc::kill(-pid_t, sig);
+        let _ = libc::kill(pid_t, sig);
     }
 }
 
