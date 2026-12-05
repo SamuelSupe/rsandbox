@@ -1,0 +1,80 @@
+[workspace]
+members = [".", "crates/rsandbox-orch"]
+resolver = "3"
+
+[package]
+name = "rsandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Daemonless rootless Linux sandbox in Rust with isolated 1:1 object-backed storage, independent command layers, and kernel-verified per-CLI network whitelisting."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rsandbox"
+path = "src/main.rs"
+
+[lib]
+name = "rsandbox"
+path = "src/lib.rs"
+
+[features]
+default = []
+otlp-grpc = [
+    "opentelemetry_sdk/rt-tokio",
+    "opentelemetry_sdk/experimental_trace_batch_span_processor_with_async_runtime",
+    "opentelemetry-otlp/grpc-tonic",
+    "dep:tokio",
+    "dep:tonic",
+]
+
+[dependencies]
+tempfile = "3.12"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+flate2 = "1.0"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+metrics = "0.25"
+opentelemetry = { version = "0.29", default-features = false, features = ["trace"] }
+opentelemetry-http = { version = "0.29", default-features = false }
+opentelemetry-otlp = { version = "0.29", default-features = false, features = ["trace", "http-proto", "http-json"] }
+opentelemetry_sdk = { version = "0.29", default-features = false, features = ["trace"] }
+quick-xml = "0.36"
+ring = "0.17"
+rusqlite = { version = "0.32", features = ["bundled", "serialize", "hooks"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2.0"
+tokio = { version = "1", optional = true, features = ["rt-multi-thread"] }
+tonic = { version = "0.12", optional = true, default-features = false }
+tracing = "0.1"
+tracing-opentelemetry = { version = "0.30", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "registry", "std"] }
+ureq = { version = "2.10", default-features = false, features = ["tls", "native-certs"] }
+zeroize = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+nix = { version = "0.29", features = [
+    "fs",
+    "hostname",
+    "ioctl",
+    "mount",
+    "poll",
+    "process",
+    "resource",
+    "sched",
+    "signal",
+    "socket",
+    "uio",
+    "user",
+] }

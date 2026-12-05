@@ -1,0 +1,49 @@
+[package]
+name = "rsandbox-orch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Unified single-node and multi-node cluster orchestration plane (rsandboxd) for rsandbox."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rsandboxd"
+path = "src/main.rs"
+
+[lib]
+name = "rsandbox_orch"
+path = "src/lib.rs"
+
+[dependencies]
+tempfile = "3.12"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-graceful", "service"] }
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+opentelemetry = { version = "0.29", default-features = false, features = ["trace"] }
+rsandbox = { path = "../..", features = ["otlp-grpc"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "process", "signal", "io-util"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+tokio-postgres-rustls = "0.13"
+tokio-stream = "0.1"
+tracing = "0.1"
+tracing-opentelemetry = { version = "0.30", default-features = false }
+ureq = { version = "2.10", default-features = false, features = ["tls", "native-certs"] }
+zeroize = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

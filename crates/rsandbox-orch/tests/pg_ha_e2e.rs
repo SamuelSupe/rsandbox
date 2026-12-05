@@ -1,0 +1,1605 @@
+use rsandbox::config::{NetworkPolicy, ResourceLimits, StorageDriverKind};
+use rsandbox_orch::api::{build_controller_router, build_worker_router};
+use rsandbox_orch::controller::{ControllerConfig, ControllerEngine};
+use rsandbox_orch::endpoint_pool::EndpointPool;
+use rsandbox_orch::kms::LocalKeyProvider;
+use rsandbox_orch::model::{
+    CreateSandboxRequest, MetricsSnapshot, MigrateSandboxRequest, ReadinessResponse,
+    SandboxInstance, SandboxProfile, SandboxState, SandboxType, ShutdownMode,
+    ShutdownSandboxRequest, SyncStrategy, TypeSessionMode, WorkerRegisterRequest,
+};
+use rsandbox_orch::pg_store::PgStore;
+use rsandbox_orch::state::{ClusterState, IdempotencyRecord, StateStore};
+use rsandbox_orch::ticket::TicketSigner;
+use rsandbox_orch::worker::{WorkerConfig, WorkerEngine, WorkerStoreConfig};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+struct TestPostgresInstance {
+    url: String,
+    container_id: Option<String>,
+    admin_url_and_db: Option<(String, String)>,
+}
+
+static TEST_DB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn replace_pg_db_in_url(base_url: &str, new_db: &str) -> String {
+    let (without_query, query) = match base_url.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (base_url, None),
+    };
+    let prefix = match without_query.rfind('/') {
+        Some(idx) if idx > "postgres://".len() => &without_query[..idx],
+        _ => without_query.trim_end_matches('/'),
+    };
+    match query {
+        Some(q) => format!("{prefix}/{new_db}?{q}"),
+        None => format!("{prefix}/{new_db}"),
+    }
+}
+
+impl TestPostgresInstance {
+    async fn start() -> Option<Self> {
+        if let Ok(base_url) = std::env::var("RSANDBOXD_TEST_POSTGRES_URL")
+            && !base_url.trim().is_empty()
+        {
+            let seq = TEST_DB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let db_name = format!("rsb_ha_{}_{seq}", std::process::id());
+            let (client, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+                .await
+                .expect("connect to RSANDBOXD_TEST_POSTGRES_URL");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            client
+                .batch_execute(&format!("CREATE DATABASE {db_name}"))
+                .await
+                .expect("create isolated test database");
+            let test_url = replace_pg_db_in_url(&base_url, &db_name);
+            return Some(Self {
+                url: test_url,
+                container_id: None,
+                admin_url_and_db: Some((base_url, db_name)),
+            });
+        }
+
+        let docker_ok = Command::new("docker")
+            .args(["info", "--format", "{{.ServerVersion}}"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !docker_ok {
+            eprintln!("SKIP pg_ha_e2e: docker unavailable and RSANDBOXD_TEST_POSTGRES_URL unset");
+            return None;
+        }
+
+        let seq = TEST_DB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let db_name = format!("rsb_ha_{}_{seq}", std::process::id());
+        let out = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "-e",
+                "POSTGRES_USER=postgres",
+                "-e",
+                "POSTGRES_PASSWORD=postgres",
+                "-e",
+                &format!("POSTGRES_DB={db_name}"),
+                "-p",
+                "127.0.0.1::5432",
+                "postgres:16-alpine",
+            ])
+            .output()
+            .expect("spawn ephemeral postgres:16-alpine container");
+        assert!(
+            out.status.success(),
+            "docker run postgres failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+        let port_out = Command::new("docker")
+            .args(["port", &cid, "5432/tcp"])
+            .output()
+            .expect("docker port");
+        let port_str = String::from_utf8_lossy(&port_out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .rsplit(':')
+            .next()
+            .expect("parse mapped postgres port")
+            .to_string();
+
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port_str}/{db_name}");
+
+        // Wait up to 25s for PostgreSQL to accept SQL queries
+        let mut ready = false;
+        for _ in 0..100 {
+            if let Ok((client, conn)) =
+                tokio_postgres::connect(&url, tokio_postgres::NoTls).await
+            {
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                if client.simple_query("SELECT 1").await.is_ok() {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(ready, "ephemeral postgres container did not become ready in time");
+
+        Some(Self {
+            url,
+            container_id: Some(cid),
+            admin_url_and_db: None,
+        })
+    }
+}
+
+impl Drop for TestPostgresInstance {
+    fn drop(&mut self) {
+        if let Some(ref cid) = self.container_id {
+            let _ = Command::new("docker").args(["rm", "-f", cid]).output();
+        }
+        if let Some((admin_url, db_name)) = self.admin_url_and_db.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                if let Ok((client, conn)) =
+                    tokio_postgres::connect(&admin_url, tokio_postgres::NoTls).await
+                {
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let _ = client
+                        .batch_execute(&format!(
+                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'; \
+                             DROP DATABASE IF EXISTS {db_name};"
+                        ))
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+fn rsandbox_bin() -> PathBuf {
+    let cur = std::env::current_exe().unwrap();
+    let target_dir = cur.parent().unwrap().parent().unwrap();
+    let candidate = target_dir.join("rsandbox");
+    if candidate.is_file() {
+        return candidate;
+    }
+    PathBuf::from("rsandbox")
+}
+
+fn prepare_test_image(worker_homes: &[&Path], store_url: &str, image_name: &str, tmp_root: &Path) {
+    let rootfs_src = tmp_root.join(format!("rootfs-{image_name}"));
+    fs::create_dir_all(rootfs_src.join("bin")).unwrap();
+    fs::create_dir_all(rootfs_src.join("workspace")).unwrap();
+    fs::write(rootfs_src.join("hello.txt"), "pg-ha-rootfs\n").unwrap();
+
+    for (idx, wh) in worker_homes.iter().enumerate() {
+        let out = Command::new(rsandbox_bin())
+            .args([
+                "--home",
+                wh.to_str().unwrap(),
+                "--store-url",
+                store_url,
+                "--json",
+                "image",
+                "import",
+                image_name,
+                "--from",
+                rootfs_src.to_str().unwrap(),
+                "--force",
+            ])
+            .output()
+            .expect("rsandbox image import");
+        assert!(
+            out.status.success(),
+            "image import on worker {idx} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn make_profile(name: &str, image: &str, idle_ttl_secs: u64) -> SandboxProfile {
+    SandboxProfile {
+        name: name.to_string(),
+        image: image.to_string(),
+        writable_rootfs: false,
+        storage_driver: StorageDriverKind::Auto,
+        allow_cmds: None,
+        network_policy: NetworkPolicy::Isolated,
+        bind_cli_net: Vec::new(),
+        max_net_mb: 64,
+        allow_private_net: false,
+        limits: ResourceLimits::default(),
+        encrypted: false,
+        key_ref: None,
+        sync_strategy: SyncStrategy::WriteBack,
+        checkpoint_interval_secs: 60,
+        idle_ttl_secs,
+        min_warm_pool: 0,
+        env: BTreeMap::new(),
+        default_mounts: Vec::new(),
+        node_selector: BTreeMap::new(),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+async fn http_req_json<T: DeserializeOwned + Send + 'static>(
+    method: &'static str,
+    url: String,
+    body: Option<Value>,
+    headers: Vec<(String, String)>,
+) -> (u16, T) {
+    tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build();
+        let mut req = agent.request(method, &url);
+        for (k, v) in headers {
+            req = req.set(&k, &v);
+        }
+        let res = if let Some(b) = body {
+            req.set("Content-Type", "application/json")
+                .send_string(&serde_json::to_string(&b).unwrap())
+        } else {
+            req.call()
+        };
+        match res {
+            Ok(resp) => {
+                let code = resp.status();
+                let txt = resp.into_string().unwrap();
+                (code, serde_json::from_str(&txt).expect(&txt))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let txt = resp.into_string().unwrap();
+                (code, serde_json::from_str(&txt).expect(&txt))
+            }
+            Err(e) => panic!("{method} {url} transport error: {e}"),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_pg_controller(
+    db_url: &str,
+    state_dir: PathBuf,
+    store_url: &str,
+    controller_id: &str,
+    cluster_token: &str,
+    api_token: Option<&str>,
+    max_running: Option<usize>,
+    default_idle_ttl: Option<u64>,
+    lease_ttl_secs: u64,
+    kms: Arc<dyn rsandbox_orch::kms::KeyProvider>,
+) -> (Arc<ControllerEngine>, String, tokio::task::JoinHandle<()>) {
+    let ctrl = ControllerEngine::new_async(
+        ControllerConfig {
+            state_dir,
+            store_url: Some(store_url.to_string()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: api_token.map(str::to_string),
+            mcp_token: None,
+            cluster_token: cluster_token.to_string(),
+            node_timeout_secs: 30,
+            standalone_direct_url: None,
+            max_running_sandboxes: max_running,
+            default_idle_ttl_secs: default_idle_ttl,
+            database_url: Some(db_url.to_string()),
+            db_max_connections: 12,
+            controller_id: Some(controller_id.to_string()),
+            controller_lease_ttl_secs: lease_ttl_secs,
+        },
+        kms,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = build_controller_router(Arc::clone(&ctrl));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (ctrl, url, handle)
+}
+
+async fn spawn_cluster_worker(
+    node_id: &str,
+    home_dir: PathBuf,
+    store_url: &str,
+    cluster_token: &str,
+    max_sandboxes: usize,
+) -> (Arc<WorkerEngine>, String, tokio::task::JoinHandle<()>) {
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: node_id.to_string(),
+            rsandbox_bin: rsandbox_bin(),
+            home_dir,
+            store: Some(WorkerStoreConfig {
+                store_url: store_url.to_string(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".to_string(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes,
+            cache_budget_bytes: 512 * 1024 * 1024,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            lease_ttl_secs: 0,
+            cgroup_root: None,
+            cgroup_mode: rsandbox::config::CgroupMode::Auto,
+        })
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = build_worker_router(
+        Arc::clone(&worker),
+        cluster_token.to_string(),
+        TicketSigner::new(cluster_token),
+    );
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (worker, url, handle)
+}
+
+#[tokio::test]
+async fn test_pg_ha_concurrent_boot_active_active_mcp_sse_and_secret_guard() {
+    let Some(pg) = TestPostgresInstance::start().await else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let bucket_dir = tmp.path().join("bucket");
+    let w1_home = tmp.path().join("w1");
+    let w2_home = tmp.path().join("w2");
+    fs::create_dir_all(&bucket_dir).unwrap();
+    let store_url = format!("file://{}", bucket_dir.display());
+    prepare_test_image(&[&w1_home, &w2_home], &store_url, "haimg", tmp.path());
+
+    let cluster_tok = "ha-shared-cluster-secret";
+    let api_tok = "ha-api-token";
+    let auth = vec![("Authorization".to_string(), format!("Bearer {api_tok}"))];
+    let kms: Arc<dyn rsandbox_orch::kms::KeyProvider> = Arc::new(LocalKeyProvider::default());
+
+    // 1) Concurrent cold-start schema migration race across 3 Controller replicas!
+    let (r1, r2, r3) = tokio::join!(
+        spawn_pg_controller(
+            &pg.url,
+            tmp.path().join("c1"),
+            &store_url,
+            "ctrl-1",
+            cluster_tok,
+            Some(api_tok),
+            None,
+            Some(45),
+            6,
+            Arc::clone(&kms),
+        ),
+        spawn_pg_controller(
+            &pg.url,
+            tmp.path().join("c2"),
+            &store_url,
+            "ctrl-2",
+            cluster_tok,
+            Some(api_tok),
+            None,
+            Some(45),
+            6,
+            Arc::clone(&kms),
+        ),
+        spawn_pg_controller(
+            &pg.url,
+            tmp.path().join("c3"),
+            &store_url,
+            "ctrl-3",
+            cluster_tok,
+            Some(api_tok),
+            None,
+            Some(45),
+            6,
+            Arc::clone(&kms),
+        ),
+    );
+    let (ctrl1, url1, h1) = r1;
+    let (ctrl2, url2, h2) = r2;
+    let (ctrl3, url3, h3) = r3;
+
+    // 2) Cluster secret fingerprint guard: wrong cluster_token OR mismatched KEK MUST fail fast!
+    let bad_tok_res = ControllerEngine::new_async(
+        ControllerConfig {
+            state_dir: tmp.path().join("bad-tok"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: "WRONG-TOKEN".to_string(),
+            node_timeout_secs: 30,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: Some(pg.url.clone()),
+            db_max_connections: 4,
+            controller_id: Some("ctrl-bad-tok".to_string()),
+            controller_lease_ttl_secs: 6,
+        },
+        Arc::clone(&kms),
+        None,
+    )
+    .await;
+    assert!(
+        bad_tok_res.is_err(),
+        "controller with mismatched cluster_token must be rejected"
+    );
+
+    let bad_kek_res = ControllerEngine::new_async(
+        ControllerConfig {
+            state_dir: tmp.path().join("bad-kek"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: cluster_tok.to_string(),
+            node_timeout_secs: 30,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: Some(pg.url.clone()),
+            db_max_connections: 4,
+            controller_id: Some("ctrl-bad-kek".to_string()),
+            controller_lease_ttl_secs: 6,
+        },
+        Arc::new(LocalKeyProvider::from_sources(None, Some("unexpected-kek-123")).unwrap()),
+        None,
+    )
+    .await;
+    assert!(
+        bad_kek_res.is_err(),
+        "controller with mismatched master KEK must be rejected"
+    );
+
+    // 3) Verify /v1/readyz: all 3 ready, active_controllers == 3, EXACTLY ONE reconcile leader!
+    let mut leaders = 0usize;
+    for u in [&url1, &url2, &url3] {
+        let (st, rz): (u16, ReadinessResponse) =
+            http_req_json("GET", format!("{u}/v1/readyz"), None, Vec::new()).await;
+        assert_eq!(st, 200);
+        assert!(rz.ok);
+        assert_eq!(rz.ha_mode, "postgres_active_active");
+        assert_eq!(rz.active_controllers, 3);
+        if rz.is_reconcile_leader {
+            leaders += 1;
+        }
+    }
+    assert_eq!(leaders, 1, "exactly one replica must hold the reconciler leader lease");
+
+    // 4) Spawn 2 cluster Workers and register worker-1 via ctrl-1, worker-2 via ctrl-2!
+    let (w1, w1_url, wh1) = spawn_cluster_worker("worker-1", w1_home, &store_url, cluster_tok, 8).await;
+    let (w2, w2_url, wh2) = spawn_cluster_worker("worker-2", w2_home, &store_url, cluster_tok, 8).await;
+    for (ctrl_ref, w, wu) in [(&ctrl1, &w1, &w1_url), (&ctrl2, &w2, &w2_url)] {
+        ctrl_ref
+            .register_node(WorkerRegisterRequest {
+                node_id: w.cfg.node_id.clone(),
+                rpc_url: wu.clone(),
+                direct_url: Some(wu.clone()),
+                capabilities: w.capabilities.clone(),
+                max_sandboxes: w.cfg.max_sandboxes,
+                cache_budget_bytes: w.cfg.cache_budget_bytes,
+                labels: BTreeMap::new(),
+                images: w.list_local_images(),
+            })
+            .await
+            .unwrap();
+    }
+    // ctrl-3 must immediately see both workers!
+    assert_eq!(ctrl3.list_nodes().await.len(), 2);
+
+    // 5) Profile created on ctrl-1 (inheriting default_idle_ttl_secs=45) -> visible on ctrl-2!
+    let (st, prof): (u16, SandboxProfile) = http_req_json(
+        "POST",
+        format!("{url1}/v1/profiles"),
+        Some(json!({ "name": "ha-prof", "image": "haimg" })),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(prof.idle_ttl_secs, 45);
+
+    let (st, prof_from_c2): (u16, SandboxProfile) = http_req_json(
+        "GET",
+        format!("{url2}/v1/profiles/ha-prof"),
+        None,
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(prof_from_c2.name, "ha-prof");
+
+    // 6) Cross-replica MCP SSE broadcast via PG LISTEN/NOTIFY:
+    // Subscribe GET /mcp on ctrl-1, register SandboxType on ctrl-2 -> ctrl-1 pushes listChanged!
+    let sse_url = format!("{url1}/mcp");
+    let sse_tok = format!("Bearer {api_tok}");
+    let sse_task = tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_read(Duration::from_secs(10))
+            .build();
+        let resp = agent
+            .get(&sse_url)
+            .set("Authorization", &sse_tok)
+            .call()
+            .expect("connect SSE on ctrl-1");
+        assert_eq!(resp.status(), 200);
+        let reader = BufReader::new(resp.into_reader());
+        for line in reader.lines().take(12) {
+            let l = line.unwrap();
+            if l.contains("notifications/tools/list_changed") {
+                return true;
+            }
+        }
+        false
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let stype = SandboxType::standard_workspace(
+        "ha_ws",
+        "ha-prof",
+        TypeSessionMode::Stateful,
+        false,
+        true,
+        "/workspace/data.db",
+    );
+    let (st, _): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url2}/v1/types"),
+        Some(serde_json::to_value(&stype).unwrap()),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(
+        sse_task.await.unwrap(),
+        "ctrl-1 SSE subscriber must receive notifications/tools/list_changed from ctrl-2 via PG LISTEN/NOTIFY"
+    );
+
+    // 7) Active-Active cross-replica CRUD + Keychain sharing + Cross-Worker migration!
+    let (st, sbx): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url1}/v1/sandboxes"),
+        Some(
+            serde_json::to_value(CreateSandboxRequest {
+                profile: String::new(),
+                sandbox_type: Some("ha_ws".to_string()),
+                name: Some("ha-sbx-1".to_string()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: Some(300),
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let first_node = sbx.assigned_node.clone().unwrap();
+
+    // Write file via MCP on ctrl-1 & set Keychain secret via ctrl-1
+    let (st, w_res): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url1}/mcp/sandboxes/{}", sbx.id),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "fs_write", "arguments": { "path": "cross.txt", "content": "FROM_CTRL_1" } }
+        })),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(w_res["result"]["isError"], false);
+
+    let (st, _): (u16, Value) = http_req_json(
+        "PUT",
+        format!("{url1}/v1/sandboxes/{}/keychain/api.secret", sbx.id),
+        Some(json!({ "value": "shared_ha_secret_777" })),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Read file via MCP on ctrl-2 AND read Keychain secret via ctrl-3 (verifying shared KEK!)
+    let (st, r_res): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url2}/mcp/sandboxes/{}", sbx.id),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "fs_read", "arguments": { "path": "cross.txt" } }
+        })),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(r_res["result"]["content"][0]["text"], "FROM_CTRL_1");
+
+    let (st, kc_res): (u16, Value) = http_req_json(
+        "GET",
+        format!("{url3}/v1/sandboxes/{}/keychain/api.secret", sbx.id),
+        None,
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(kc_res["value"], "shared_ha_secret_777");
+
+    // Migrate to the OTHER worker via ctrl-2 and verify both file & Keychain survive!
+    let other_node = if first_node == "worker-1" {
+        "worker-2"
+    } else {
+        "worker-1"
+    };
+    let (st, migrated): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url2}/v1/sandboxes/{}/migrate", sbx.id),
+        Some(
+            serde_json::to_value(MigrateSandboxRequest {
+                target_node: Some(other_node.to_string()),
+                grace_ms: 2_000,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(migrated.assigned_node.as_deref(), Some(other_node));
+
+    let (st, kc_after_mig): (u16, Value) = http_req_json(
+        "GET",
+        format!("{url1}/v1/sandboxes/{}/keychain/api.secret", sbx.id),
+        None,
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(kc_after_mig["value"], "shared_ha_secret_777");
+
+    ctrl1.flush_state().await.unwrap();
+    ctrl2.flush_state().await.unwrap();
+    ctrl3.flush_state().await.unwrap();
+    h1.abort();
+    h2.abort();
+    h3.abort();
+    wh1.abort();
+    wh2.abort();
+}
+
+#[tokio::test]
+async fn test_pg_ha_cross_replica_429_singleflight_failover_and_idle_mcp_wake() {
+    let Some(pg) = TestPostgresInstance::start().await else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let bucket_dir = tmp.path().join("bucket");
+    let w1_home = tmp.path().join("w1");
+    let w2_home = tmp.path().join("w2");
+    fs::create_dir_all(&bucket_dir).unwrap();
+    let store_url = format!("file://{}", bucket_dir.display());
+    prepare_test_image(&[&w1_home, &w2_home], &store_url, "capimg", tmp.path());
+
+    let cluster_tok = "ha-failover-cluster-tok";
+    let api_tok = "ha-failover-api-tok";
+    let auth = vec![("Authorization".to_string(), format!("Bearer {api_tok}"))];
+    let kms: Arc<dyn rsandbox_orch::kms::KeyProvider> = Arc::new(LocalKeyProvider::default());
+
+    // 2 Active-Active Controllers enforcing global `max_running_sandboxes = 3`, short 2s lease TTL
+    let (ctrl1, url1, h1) = spawn_pg_controller(
+        &pg.url,
+        tmp.path().join("c1"),
+        &store_url,
+        "ctrl-alpha",
+        cluster_tok,
+        Some(api_tok),
+        Some(3),
+        None,
+        2,
+        Arc::clone(&kms),
+    )
+    .await;
+    let (ctrl2, url2, h2) = spawn_pg_controller(
+        &pg.url,
+        tmp.path().join("c2"),
+        &store_url,
+        "ctrl-beta",
+        cluster_tok,
+        Some(api_tok),
+        Some(3),
+        None,
+        2,
+        Arc::clone(&kms),
+    )
+    .await;
+
+    let (w1, w1_url, wh1) = spawn_cluster_worker("w-alpha", w1_home, &store_url, cluster_tok, 16).await;
+    let (w2, w2_url, wh2) = spawn_cluster_worker("w-beta", w2_home, &store_url, cluster_tok, 16).await;
+    for (w, wu) in [(&w1, &w1_url), (&w2, &w2_url)] {
+        ctrl1
+            .register_node(WorkerRegisterRequest {
+                node_id: w.cfg.node_id.clone(),
+                rpc_url: wu.clone(),
+                direct_url: Some(wu.clone()),
+                capabilities: w.capabilities.clone(),
+                max_sandboxes: w.cfg.max_sandboxes,
+                cache_budget_bytes: w.cfg.cache_budget_bytes,
+                labels: BTreeMap::new(),
+                images: w.list_local_images(),
+            })
+            .await
+            .unwrap();
+    }
+
+    // Register Profile + SandboxType
+    let prof = make_profile("cap-prof", "capimg", 300);
+    let (st, _): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url1}/v1/profiles"),
+        Some(serde_json::to_value(&prof).unwrap()),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let stype = SandboxType::standard_workspace(
+        "cap_ws",
+        "cap-prof",
+        TypeSessionMode::Stateful,
+        false,
+        false,
+        "/workspace/data.db",
+    );
+    let (st, _): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url2}/v1/types"),
+        Some(serde_json::to_value(&stype).unwrap()),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 1) Cross-replica atomic `max_running_sandboxes = 3` burst:
+    // Fire 8 concurrent `POST /v1/sandboxes` (4 -> ctrl1, 4 -> ctrl2) -> EXACT 3x 201 + 5x 429!
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let target_url = if i % 2 == 0 {
+            format!("{url1}/v1/sandboxes")
+        } else {
+            format!("{url2}/v1/sandboxes")
+        };
+        let a = auth.clone();
+        handles.push(tokio::spawn(async move {
+            http_req_json::<Value>(
+                "POST",
+                target_url,
+                Some(json!({
+                    "sandbox_type": "cap_ws",
+                    "name": format!("burst-{i}"),
+                    "auto_start": true
+                })),
+                a,
+            )
+            .await
+        }));
+    }
+    let mut created_ids = Vec::new();
+    let mut rejected_429 = 0usize;
+    for h in handles {
+        let (code, body) = h.await.unwrap();
+        if code == 201 {
+            created_ids.push(body["id"].as_str().unwrap().to_string());
+        } else if code == 429 {
+            rejected_429 += 1;
+        } else {
+            panic!("unexpected status {code}: {body}");
+        }
+    }
+    assert_eq!(created_ids.len(), 3, "exact 3 running sandboxes must succeed across replicas");
+    assert_eq!(rejected_429, 5, "exact 5 excess requests must receive 429 Too Many Requests");
+    assert_eq!(
+        ctrl1.list_sandboxes().await.len(),
+        3,
+        "429 rollbacks must leave zero orphan Created records in PostgreSQL"
+    );
+
+    // 2) Write marker file into sbx[0], Hibernate via ctrl-2, verify Hibernated excluded from 429!
+    let sbx0 = created_ids[0].clone();
+    let (st, wr): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url1}/mcp/sandboxes/{sbx0}"),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "fs_write", "arguments": { "path": "ha.txt", "content": "SURVIVED_HA_FAILOVER" } }
+        })),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(wr["result"]["isError"], false);
+
+    let (st, hib0): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url2}/v1/sandboxes/{sbx0}/shutdown"),
+        Some(
+            serde_json::to_value(ShutdownSandboxRequest {
+                mode: ShutdownMode::Hibernate,
+                grace_ms: 2_000,
+                keep_remote: false,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(hib0.state, SandboxState::Hibernated);
+    let epoch_before_wake = hib0.lease_epoch;
+
+    // 3) Cross-replica Singleflight wake storm: 6 concurrent MCP calls (3 -> ctrl1, 3 -> ctrl2)!
+    let mut wake_futs = Vec::new();
+    for i in 0..6 {
+        let u = if i % 2 == 0 {
+            format!("{url1}/mcp/sandboxes/{sbx0}")
+        } else {
+            format!("{url2}/mcp/sandboxes/{sbx0}")
+        };
+        let a = auth.clone();
+        wake_futs.push(tokio::spawn(async move {
+            http_req_json::<Value>(
+                "POST",
+                u,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 10 + i,
+                    "method": "tools/call",
+                    "params": { "name": "fs_read", "arguments": { "path": "ha.txt" } }
+                })),
+                a,
+            )
+            .await
+        }));
+    }
+    for f in wake_futs {
+        let (code, body) = f.await.unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body["result"]["isError"], false, "singleflight read failed: {body}");
+        assert_eq!(body["result"]["content"][0]["text"], "SURVIVED_HA_FAILOVER");
+    }
+    let woken0 = ctrl2.get_sandbox(&sbx0).await.unwrap();
+    assert_eq!(woken0.state, SandboxState::Running);
+    assert_eq!(
+        woken0.lease_epoch,
+        epoch_before_wake + 1,
+        "cross-replica Singleflight must perform exactly ONE Worker wake & epoch increment"
+    );
+
+    // 4) Configure `idle_ttl_secs = 1` on sbx0 via PATCH, then KILL the current Reconciler Leader!
+    let (st, patched): (u16, SandboxInstance) = http_req_json(
+        "PATCH",
+        format!("{url2}/v1/sandboxes/{sbx0}"),
+        Some(json!({ "idle_ttl_secs": 1 })),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(patched.idle_ttl_secs, 1);
+
+    let r1_ready = ctrl1.readiness().await.unwrap();
+    let (dead_url, live_ctrl, live_url, dead_ctrl, dead_handle, live_handle) =
+        if r1_ready.is_reconcile_leader {
+            (url1.clone(), Arc::clone(&ctrl2), url2.clone(), Arc::clone(&ctrl1), h1, h2)
+        } else {
+            (url2.clone(), Arc::clone(&ctrl1), url1.clone(), Arc::clone(&ctrl2), h2, h1)
+        };
+
+    // Simulate Leader stopping (graceful flush releases lease immediately; abort listener immediately!)
+    dead_handle.abort();
+    dead_ctrl.flush_state().await.unwrap();
+
+    // Wait > 1.2s so sbx0 expires its 1s idle_ttl_secs, then tick surviving replica!
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    live_ctrl.run_reconcile_tick().await;
+
+    // Surviving replica MUST have promoted to Reconciler Leader AND auto-hibernated sbx0!
+    let live_rz = live_ctrl.readiness().await.unwrap();
+    assert!(
+        live_rz.is_reconcile_leader,
+        "surviving controller must take over Reconciler Leader lease"
+    );
+    let sbx0_hib = live_ctrl.get_sandbox(&sbx0).await.unwrap();
+    assert_eq!(
+        sbx0_hib.state,
+        SandboxState::Hibernated,
+        "new Reconciler Leader must auto-hibernate idle sandbox after failover"
+    );
+    let m_live: MetricsSnapshot = live_ctrl.try_metrics().await.unwrap();
+    assert!(m_live.is_reconcile_leader);
+    assert!(m_live.auto_hibernations_total >= 1);
+
+    // 5) EndpointPool failover from dead Leader -> live Controller + Agent MCP auto-activation!
+    let pool = EndpointPool::parse(&format!("{dead_url},{live_url}")).unwrap();
+    let sbx0_for_mcp = sbx0.clone();
+    let mcp_failover_resp: Value = tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout(Duration::from_secs(15))
+            .build();
+        let payload = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "fs_read", "arguments": { "path": "ha.txt" } }
+        }))
+        .unwrap();
+        let resp = pool
+            .execute_ureq(|base| {
+                agent
+                    .post(&format!("{base}/mcp/sandboxes/{sbx0_for_mcp}"))
+                    .set("Authorization", &format!("Bearer {api_tok}"))
+                    .set("Content-Type", "application/json")
+                    .send_string(&payload)
+                    .map_err(Box::new)
+            })
+            .expect("EndpointPool must automatically fail over from dead leader to live replica");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(pool.primary_or_current(), live_url);
+        serde_json::from_str(&resp.into_string().unwrap()).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(mcp_failover_resp["result"]["isError"], false);
+    assert_eq!(
+        mcp_failover_resp["result"]["content"][0]["text"],
+        "SURVIVED_HA_FAILOVER"
+    );
+    assert_eq!(
+        live_ctrl.get_sandbox(&sbx0).await.unwrap().state,
+        SandboxState::Running,
+        "Agent MCP call via failover replica must reactivate Hibernated sandbox to Running"
+    );
+
+    live_ctrl.flush_state().await.unwrap();
+    live_handle.abort();
+    wh1.abort();
+    wh2.abort();
+}
+
+#[tokio::test]
+async fn test_pg_ha_state_json_migration_roundtrip() {
+    let Some(pg) = TestPostgresInstance::start().await else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let local_dir = tmp.path().join("legacy-state");
+    let local_store = StateStore::new(&local_dir).unwrap();
+
+    let mut st = ClusterState::default();
+    let prof = make_profile("mig-prof", "default", 120);
+    st.profiles.insert(prof.name.clone(), prof);
+    let stype = SandboxType::standard_workspace(
+        "mig_ws",
+        "mig-prof",
+        TypeSessionMode::Stateful,
+        false,
+        false,
+        "/workspace/data.db",
+    );
+    st.types.insert(stype.name.clone(), stype);
+    let now = chrono::Utc::now();
+    st.sandboxes.insert(
+        "orch_mig_1".to_string(),
+        SandboxInstance {
+            pending_shutdown: None,
+            is_warm_provisioning: false,
+            profile_updated_at: None,
+            image_digest: None,
+            id: "orch_mig_1".to_string(),
+            name: Some("legacy-agent".to_string()),
+            profile: "mig-prof".to_string(),
+            sandbox_type: Some("mig_ws".to_string()),
+            state: SandboxState::Hibernated,
+            rsandbox_id: Some("sbx_legacy_001".to_string()),
+            assigned_node: None,
+            last_node: Some("old-worker".to_string()),
+            lease_epoch: 5,
+            sync_revision: Some(9),
+            encrypted: false,
+            sync_strategy: SyncStrategy::WriteBack,
+            idle_ttl_secs: 120,
+            mounts: Vec::new(),
+            env: BTreeMap::new(),
+            node_selector: BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+            last_active_at: now,
+            last_error: None,
+        },
+    );
+    st.idempotency.insert(
+        "idem-legacy-1".to_string(),
+        IdempotencyRecord {
+            sandbox_id: "orch_mig_1".to_string(),
+            request_hash: Some("deadbeef".to_string()),
+            created_at: now,
+        },
+    );
+    local_store.import_state(&st).unwrap();
+
+    // Migrate state.json -> PostgreSQL
+    let loaded = local_store.export_state().unwrap();
+    let (tx, _) = tokio::sync::broadcast::channel(8);
+    let (pg_store, _) = PgStore::connect_and_init(
+        &pg.url,
+        4,
+        "migrator-test".to_string(),
+        None,
+        6,
+        "mig-cluster-tok",
+        None,
+        tx,
+    )
+    .await
+    .unwrap();
+    let (p, t, s) = pg_store.import_cluster_state(&loaded).await.unwrap();
+    assert_eq!((p, t, s), (1, 1, 1));
+    pg_store.shutdown().await;
+
+    // Boot fresh PG Controller and verify migrated records are live!
+    let ctrl = ControllerEngine::new_async(
+        ControllerConfig {
+            state_dir: tmp.path().join("pg-ctrl"),
+            store_url: None,
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: "mig-cluster-tok".to_string(),
+            node_timeout_secs: 30,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: Some(pg.url.clone()),
+            db_max_connections: 4,
+            controller_id: Some("post-mig-ctrl".to_string()),
+            controller_lease_ttl_secs: 6,
+        },
+        Arc::new(LocalKeyProvider::default()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(ctrl.get_profile("mig-prof").await.unwrap().idle_ttl_secs, 120);
+    assert_eq!(ctrl.get_type("mig_ws").await.unwrap().profile, "mig-prof");
+    let mig_sbx = ctrl.get_sandbox("legacy-agent").await.unwrap();
+    assert_eq!(mig_sbx.id, "orch_mig_1");
+    assert_eq!(mig_sbx.lease_epoch, 5);
+    assert_eq!(mig_sbx.state, SandboxState::Hibernated);
+    ctrl.flush_state().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_pg_ha_ungraceful_crash_lease_expiry_orphan_recovery_and_cli_migrate() {
+    let Some(pg) = TestPostgresInstance::start().await else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let bucket_dir = tmp.path().join("bucket");
+    let w1_home = tmp.path().join("w1");
+    fs::create_dir_all(&bucket_dir).unwrap();
+    let store_url = format!("file://{}", bucket_dir.display());
+    prepare_test_image(&[&w1_home], &store_url, "crashimg", tmp.path());
+
+    // 1) Verify `rsandboxd migrate-state` CLI subcommand imports local state.json into PG cleanly
+    let local_dir = tmp.path().join("cli-state");
+    let local_store = StateStore::new(&local_dir).unwrap();
+    let mut legacy = ClusterState::default();
+    let prof = make_profile("crash-prof", "crashimg", 300);
+    legacy.profiles.insert(prof.name.clone(), prof);
+    let stype = SandboxType::standard_workspace(
+        "crash_ws",
+        "crash-prof",
+        TypeSessionMode::Stateful,
+        false,
+        false,
+        "/workspace/data.db",
+    );
+    legacy.types.insert(stype.name.clone(), stype);
+    local_store.import_state(&legacy).unwrap();
+
+    let rsandboxd_bin = rsandbox_bin().with_file_name("rsandboxd");
+    let mig_out = Command::new(&rsandboxd_bin)
+        .args([
+            "migrate-state",
+            "--from-state-dir",
+            local_dir.to_str().unwrap(),
+            "--database-url",
+            &pg.url,
+            "--cluster-token",
+            "crash-cluster-tok",
+        ])
+        .output()
+        .expect("run rsandboxd migrate-state");
+    assert!(
+        mig_out.status.success(),
+        "rsandboxd migrate-state failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mig_out.stdout),
+        String::from_utf8_lossy(&mig_out.stderr)
+    );
+    let mig_json: Value = serde_json::from_slice(&mig_out.stdout).unwrap();
+    assert_eq!(mig_json["ok"], true);
+    assert_eq!(mig_json["imported_profiles"], 1);
+    assert_eq!(mig_json["imported_types"], 1);
+
+    // 2) Boot 2 Active-Active Controllers with short 2s lease TTL (simulating SIGKILL on leader)
+    let kms: Arc<dyn rsandbox_orch::kms::KeyProvider> = Arc::new(LocalKeyProvider::default());
+    let (ctrl1, url1, h1) = spawn_pg_controller(
+        &pg.url,
+        tmp.path().join("c1"),
+        &store_url,
+        "ctrl-crash-1",
+        "crash-cluster-tok",
+        None,
+        None,
+        None,
+        2,
+        Arc::clone(&kms),
+    )
+    .await;
+    let (ctrl2, url2, h2) = spawn_pg_controller(
+        &pg.url,
+        tmp.path().join("c2"),
+        &store_url,
+        "ctrl-crash-2",
+        "crash-cluster-tok",
+        None,
+        None,
+        None,
+        2,
+        Arc::clone(&kms),
+    )
+    .await;
+
+    let (w1, w1_url, wh1) =
+        spawn_cluster_worker("w-crash", w1_home, &store_url, "crash-cluster-tok", 8).await;
+    ctrl1
+        .register_node(WorkerRegisterRequest {
+            node_id: w1.cfg.node_id.clone(),
+            rpc_url: w1_url.clone(),
+            direct_url: Some(w1_url.clone()),
+            capabilities: w1.capabilities.clone(),
+            max_sandboxes: w1.cfg.max_sandboxes,
+            cache_budget_bytes: w1.cfg.cache_budget_bytes,
+            labels: BTreeMap::new(),
+            images: w1.list_local_images(),
+        })
+        .await
+        .unwrap();
+
+    // Identify leader vs standby
+    let c1_is_leader = ctrl1.readiness().await.unwrap().is_reconcile_leader;
+    let (leader_id, dead_url, live_ctrl, live_url, dead_handle, live_handle) = if c1_is_leader {
+        (
+            "ctrl-crash-1",
+            url1.clone(),
+            Arc::clone(&ctrl2),
+            url2.clone(),
+            h1,
+            h2,
+        )
+    } else {
+        (
+            "ctrl-crash-2",
+            url2.clone(),
+            Arc::clone(&ctrl1),
+            url1.clone(),
+            h2,
+            h1,
+        )
+    };
+
+    // Create a sandbox and inject a simulated SIGKILL mid-Provisioning orphan owned by `leader_id`
+    let sbx = live_ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: String::new(),
+                sandbox_type: Some("crash_ws".to_string()),
+                name: Some("orphan-sbx".to_string()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: Some(300),
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Simulate leader dying abruptly WITHOUT calling flush_state() (SIGKILL) while holding an orphan transition
+    dead_handle.abort();
+    {
+        let (client, conn) = tokio_postgres::connect(&pg.url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+            .execute(
+                "UPDATE orch_sandboxes \
+                 SET state = 'provisioning', transition_owner = $2, \
+                     spec = jsonb_set(spec, '{state}', '\"provisioning\"'::jsonb) \
+                 WHERE id = $1",
+                &[&sbx.id, &leader_id],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Before 2s lease expiry, live_ctrl is NOT leader yet; after 2.3s expiry, live_ctrl MUST seize leadership
+    // AND automatically recover the orphaned `provisioning` sandbox owned by dead `leader_id`!
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    live_ctrl.run_reconcile_tick().await;
+
+    let rz = live_ctrl.readiness().await.unwrap();
+    assert!(
+        rz.is_reconcile_leader,
+        "surviving controller must seize reconciler lease automatically after SIGKILL lease expiry"
+    );
+    let recovered = live_ctrl.get_sandbox(&sbx.id).await.unwrap();
+    assert_eq!(
+        recovered.state,
+        SandboxState::Failed,
+        "orphaned Provisioning sandbox from crashed replica must be recovered to Failed"
+    );
+
+    // Worker heartbeat via EndpointPool (dead_url, live_url) seamlessly fails over to live_url!
+    let hb_req = w1.snapshot_heartbeat_request().await;
+    let pool = EndpointPool::parse(&format!("{dead_url},{live_url}")).unwrap();
+    let expected_live_url = live_url.clone();
+    let hb_ok: Value = tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout(Duration::from_secs(10))
+            .build();
+        let payload = serde_json::to_string(&hb_req).unwrap();
+        let resp = pool
+            .execute_ureq(|base| {
+                agent
+                    .post(&format!("{base}/internal/v1/nodes/heartbeat"))
+                    .set("Content-Type", "application/json")
+                    .set("X-Cluster-Token", "crash-cluster-tok")
+                    .send_string(&payload)
+                    .map_err(Box::new)
+            })
+            .expect("worker heartbeat must fail over to surviving controller");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(pool.primary_or_current(), expected_live_url);
+        serde_json::from_str(&resp.into_string().unwrap()).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(hb_ok["node_state"], "ready");
+
+    // Next Agent MCP call cleanly reactivates the recovered sandbox back to Running!
+    let (st, mcp_res): (u16, Value) = http_req_json(
+        "POST",
+        format!("{}/mcp/sandboxes/{}", live_url, sbx.id),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "fs_write", "arguments": { "path": "after_crash.txt", "content": "RECOVERED_OK" } }
+        })),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(mcp_res["result"]["isError"], false, "post-crash MCP wake failed: {mcp_res}");
+    assert_eq!(
+        live_ctrl.get_sandbox(&sbx.id).await.unwrap().state,
+        SandboxState::Running
+    );
+
+    live_ctrl.flush_state().await.unwrap();
+    live_handle.abort();
+    wh1.abort();
+}
+
+#[tokio::test]
+async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard() {
+    let Some(pg) = TestPostgresInstance::start().await else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let rsandboxd_bin = env!("CARGO_BIN_EXE_rsandboxd");
+
+    // 1) `migrate-state` MUST fail closed on a nonexistent state dir and MUST NOT create it!
+    let missing_dir = tmp.path().join("does-not-exist-state");
+    let out_missing = Command::new(rsandboxd_bin)
+        .args([
+            "migrate-state",
+            "--from-state-dir",
+            missing_dir.to_str().unwrap(),
+            "--database-url",
+            &pg.url,
+            "--cluster-token",
+            "p5-mig-tok",
+        ])
+        .output()
+        .expect("run rsandboxd migrate-state on missing dir");
+    assert!(
+        !out_missing.status.success(),
+        "migrate-state must fail on missing state dir"
+    );
+    assert!(
+        !missing_dir.exists(),
+        "migrate-state must not create nonexistent state directory"
+    );
+
+    // 2) `migrate-state` with an existing `.keychain_master.key` MUST preserve that exact KEK
+    //    into PostgreSQL `orch_cluster_kv` (`default_keychain_kek_b64`)!
+    let local_dir = tmp.path().join("local-state");
+    let store = StateStore::new(&local_dir).unwrap();
+    let mut st = ClusterState::default();
+    st.profiles.insert(
+        "mig-prof".to_string(),
+        SandboxProfile {
+            name: "mig-prof".to_string(),
+            image: "default".to_string(),
+            writable_rootfs: false,
+            storage_driver: StorageDriverKind::Auto,
+            allow_cmds: None,
+            network_policy: NetworkPolicy::Isolated,
+            bind_cli_net: Vec::new(),
+            max_net_mb: 64,
+            allow_private_net: false,
+            limits: ResourceLimits::default(),
+            encrypted: false,
+            key_ref: None,
+            sync_strategy: SyncStrategy::WriteBack,
+            checkpoint_interval_secs: 60,
+            idle_ttl_secs: 300,
+            min_warm_pool: 0,
+            env: BTreeMap::new(),
+            default_mounts: Vec::new(),
+            node_selector: BTreeMap::new(),
+            updated_at: chrono::Utc::now(),
+        },
+    );
+    store.save(&st).unwrap();
+    let expected_kek_b64 =
+        rsandbox_orch::kms::load_or_init_keychain_kek_b64(&local_dir.join(".keychain_master.key"))
+            .unwrap();
+
+    let out_ok = Command::new(rsandboxd_bin)
+        .args([
+            "migrate-state",
+            "--from-state-dir",
+            local_dir.to_str().unwrap(),
+            "--database-url",
+            &pg.url,
+            "--cluster-token",
+            "p5-mig-tok",
+        ])
+        .output()
+        .expect("run rsandboxd migrate-state");
+    assert!(
+        out_ok.status.success(),
+        "migrate-state failed: stdout='{}' stderr='{}'",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let mig_json: Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert_eq!(mig_json["imported_keychain_kek"], true);
+
+    // Connecting a PG Store replica MUST load the exact migrated `default_keychain_kek_b64`!
+    let (mcp_tx, _) = tokio::sync::broadcast::channel(16);
+    let (pg_store, loaded_kek) = PgStore::connect_and_init(
+        &pg.url,
+        8,
+        "ctrl-p5-check".to_string(),
+        None,
+        6,
+        "p5-mig-tok",
+        None,
+        mcp_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        loaded_kek,
+        expected_kek_b64.as_str(),
+        "PG HA cluster must preserve migrated local .keychain_master.key"
+    );
+
+    // 3) `complete_wake_tx` MUST reject committing `Running` onto a node already marked `offline`!
+    pg_store
+        .register_node(WorkerRegisterRequest {
+            node_id: "node-off".to_string(),
+            rpc_url: "http://127.0.0.1:1".to_string(),
+            direct_url: None,
+            capabilities: rsandbox_orch::model::NodeCapabilities::detect_local(),
+            max_sandboxes: 4,
+            cache_budget_bytes: 0,
+            labels: BTreeMap::new(),
+            images: vec!["default".to_string()],
+        })
+        .await
+        .unwrap();
+    let prof = pg_store.get_profile("mig-prof").await.unwrap();
+    let now = chrono::Utc::now();
+    let cand = SandboxInstance {
+        id: "sbx_p5_off".to_string(),
+        name: Some("p5-off".to_string()),
+        profile: "mig-prof".to_string(),
+        sandbox_type: None,
+        state: SandboxState::Created,
+        rsandbox_id: None,
+        assigned_node: None,
+        last_node: None,
+        lease_epoch: 0,
+        sync_revision: None,
+        encrypted: false,
+        sync_strategy: SyncStrategy::WriteBack,
+        idle_ttl_secs: 300,
+        mounts: Vec::new(),
+        env: BTreeMap::new(),
+        node_selector: BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+        last_active_at: now,
+        last_error: None,
+        profile_updated_at: Some(prof.updated_at),
+        image_digest: None,
+        is_warm_provisioning: false,
+        pending_shutdown: None,
+    };
+    pg_store
+        .create_or_claim_sandbox_tx(cand, true, false, false, None, &prof, None, "", None)
+        .await
+        .unwrap();
+    let wake_dec = pg_store
+        .begin_wake_tx(
+            "sbx_p5_off",
+            &rsandbox_orch::model::StartSandboxRequest::default(),
+            None,
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let new_epoch = match wake_dec {
+        rsandbox_orch::pg_store::PgWakeDecision::Leader(p) => p.new_epoch,
+        _ => panic!("expected Leader decision"),
+    };
+
+    // Simulate node going offline while wake RPC was in flight!
+    {
+        let (client, conn) = tokio_postgres::connect(&pg.url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+            .execute(
+                "UPDATE orch_nodes SET state = 'offline', spec = jsonb_set(spec, '{state}', '\"offline\"'::jsonb) WHERE node_id = 'node-off'",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+
+    let complete_err = pg_store
+        .complete_wake_tx(
+            "sbx_p5_off",
+            new_epoch,
+            "node-off",
+            prof.updated_at,
+            Ok(("rsbx_123456".to_string(), Some(1), None)),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        complete_err.code,
+        rsandbox_orch::error::OrchErrorCode::WorkerUnavailable,
+        "complete_wake_tx must reject committing Running onto an offline node: {complete_err:?}"
+    );
+    let after = pg_store.get_sandbox("sbx_p5_off").await.unwrap();
+    assert_eq!(after.state, SandboxState::Failed);
+    assert!(after.assigned_node.is_none());
+
+    // 4) Even if a row is already `Running` on an already-`offline` node, `reconcile_housekeeping_tx`
+    //    MUST sweep it to `Hibernated` (with store) / `Failed` (without store) and clear `assigned_node`!
+    {
+        let (client, conn) = tokio_postgres::connect(&pg.url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+            .execute(
+                "UPDATE orch_sandboxes SET state = 'running', assigned_node = 'node-off', \
+                 spec = spec || '{\"state\":\"running\",\"assigned_node\":\"node-off\"}'::jsonb \
+                 WHERE id = 'sbx_p5_off'",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    pg_store
+        .reconcile_housekeeping_tx(30, true, None)
+        .await
+        .unwrap();
+    let swept = pg_store.get_sandbox("sbx_p5_off").await.unwrap();
+    assert_eq!(
+        swept.state,
+        SandboxState::Hibernated,
+        "reconcile_housekeeping_tx must sweep sandboxes stuck on already-offline nodes"
+    );
+    assert!(swept.assigned_node.is_none());
+
+    pg_store.shutdown().await;
+}

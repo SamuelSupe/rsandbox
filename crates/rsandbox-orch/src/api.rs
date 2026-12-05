@@ -1,0 +1,1654 @@
+use crate::controller::ControllerEngine;
+use crate::error::{OrchError, Result};
+use crate::mcp;
+use crate::model::{
+    CreateSandboxRequest, DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest,
+    ExecStreamEvent, FsPathRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
+    LeaseTicketRequest, MigrateSandboxRequest, SandboxProfile, SandboxType, ShutdownSandboxRequest,
+    StartSandboxRequest, UpdateSandboxRequest, WorkerCheckpointRpcRequest, WorkerDbRpcRequest,
+    WorkerExecRpcRequest, WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerKeychainRpcRequest,
+    WorkerKillExecRpcRequest, WorkerRegisterRequest, WorkerShutdownRpcRequest, WorkerWakeRequest,
+};
+use crate::ticket::{LeaseTicketClaims, TicketSigner};
+use crate::worker::WorkerEngine;
+use axum::body::Body;
+use axum::extract::{
+    DefaultBodyLimit, FromRequestParts, MatchedPath, Path as AxumPath, Query, Request, State,
+};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use futures_util::stream;
+use hyper::body::Body as _;
+use rsandbox::storage::fs_ops::{MAX_FS_READ_BYTES, workspace_rel_path};
+use rsandbox::storage::sqlite::{DEFAULT_SQLITE_DB_PATH, SqlitePayload};
+use rsandbox::telemetry::{
+    HEADER_REQUEST_ID, sanitize_or_generate_request_id, set_span_parent_from_http,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use tracing::Instrument;
+
+const CTRL_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const FS_WRITE_BODY_LIMIT: usize = 20 * 1024 * 1024;
+const KEYCHAIN_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const CTRL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const LARGE_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
+
+#[derive(Clone)]
+pub struct WorkerAppState {
+    pub worker: Arc<WorkerEngine>,
+    pub cluster_token: String,
+    pub ticket_signer: TicketSigner,
+    pub shutdown_rx: watch::Receiver<bool>,
+}
+
+pub fn build_controller_router(ctrl: Arc<ControllerEngine>) -> Router {
+    build_controller_router_with_mcp(ctrl, true)
+}
+
+pub fn build_controller_router_with_mcp(ctrl: Arc<ControllerEngine>, expose_mcp: bool) -> Router {
+    let public = Router::new()
+        .route("/v1/healthz", get(ctrl_healthz))
+        .route("/v1/readyz", get(ctrl_readyz))
+        .with_state(Arc::clone(&ctrl));
+
+    let api_routes = Router::new()
+        // Metrics (JSON snapshot + Prometheus exposition format on `/metrics`)
+        .route("/v1/metrics", get(ctrl_metrics))
+        .route("/metrics", get(ctrl_prometheus_metrics))
+        // Profiles
+        .route("/v1/profiles", post(ctrl_upsert_profile).get(ctrl_list_profiles))
+        .route(
+            "/v1/profiles/{name}",
+            get(ctrl_get_profile).delete(ctrl_delete_profile),
+        )
+        // Sandbox Types & MCP Tool Registry
+        .route("/v1/types", post(ctrl_upsert_type).get(ctrl_list_types))
+        .route(
+            "/v1/types/{name}",
+            get(ctrl_get_type).delete(ctrl_delete_type),
+        )
+        // Sandboxes
+        .route(
+            "/v1/sandboxes",
+            post(ctrl_create_sandbox).get(ctrl_list_sandboxes),
+        )
+        .route(
+            "/v1/sandboxes/{id}",
+            get(ctrl_get_sandbox)
+                .patch(ctrl_update_sandbox)
+                .delete(ctrl_delete_sandbox),
+        )
+        .route("/v1/sandboxes/{id}/start", post(ctrl_start_sandbox))
+        .route("/v1/sandboxes/{id}/wake", post(ctrl_start_sandbox))
+        .route("/v1/sandboxes/{id}/exec", post(ctrl_exec_sandbox))
+        .route("/v1/sandboxes/{id}/exec/stream", post(ctrl_exec_stream))
+        .route("/v1/sandboxes/{id}/execs", get(ctrl_list_execs))
+        .route(
+            "/v1/sandboxes/{id}/execs/{exec_id}/kill",
+            post(ctrl_kill_exec),
+        )
+        .route("/v1/sandboxes/{id}/fs/read", post(ctrl_fs_read))
+        .route(
+            "/v1/sandboxes/{id}/fs/write",
+            post(ctrl_fs_write).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)),
+        )
+        .route("/v1/sandboxes/{id}/fs/list", post(ctrl_fs_list))
+        .route("/v1/sandboxes/{id}/fs/delete", post(ctrl_fs_delete))
+        .route("/v1/sandboxes/{id}/db/query", post(ctrl_db_query))
+        .route("/v1/sandboxes/{id}/db/exec", post(ctrl_db_exec))
+        .route("/v1/sandboxes/{id}/db/schema", post(ctrl_db_schema))
+        // Non-MCP Keychain REST API (never exposed on /mcp or /mcp/sandboxes/{id})
+        .route("/v1/sandboxes/{id}/keychain", get(ctrl_keychain_list))
+        .route(
+            "/v1/sandboxes/{id}/keychain/{*key}",
+            get(ctrl_keychain_get)
+                .put(ctrl_keychain_set)
+                .delete(ctrl_keychain_delete)
+                .layer(DefaultBodyLimit::max(KEYCHAIN_BODY_LIMIT)),
+        )
+        .route("/v1/sandboxes/{id}/checkpoint", post(ctrl_checkpoint))
+        .route("/v1/sandboxes/{id}/lease-ticket", post(ctrl_lease_ticket))
+        .route("/v1/sandboxes/{id}/shutdown", post(ctrl_shutdown))
+        .route("/v1/sandboxes/{id}/migrate", post(ctrl_migrate))
+        // Nodes
+        .route("/v1/nodes", get(ctrl_list_nodes))
+        .route("/v1/nodes/{id}/drain", post(ctrl_drain_node))
+        .route("/v1/nodes/{id}/uncordon", post(ctrl_uncordon_node))
+        .layer(DefaultBodyLimit::max(CTRL_BODY_LIMIT))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&ctrl),
+            require_api_auth,
+        ))
+        .with_state(Arc::clone(&ctrl));
+
+    let cluster_routes = Router::new()
+        .route("/internal/v1/nodes/register", post(ctrl_register_node))
+        .route("/internal/v2/nodes/register", post(ctrl_register_node))
+        .route("/internal/v1/nodes/heartbeat", post(ctrl_heartbeat_node))
+        .layer(DefaultBodyLimit::max(CTRL_BODY_LIMIT))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&ctrl),
+            require_ctrl_cluster_auth,
+        ))
+        .with_state(Arc::clone(&ctrl));
+
+    let mut router = public.merge(api_routes).merge(cluster_routes);
+
+    if expose_mcp {
+        let mcp_routes = Router::new()
+            .route(
+                "/mcp",
+                post(ctrl_mcp_post)
+                    .get(ctrl_mcp_sse)
+                    .delete(ctrl_mcp_delete),
+            )
+            .route(
+                "/mcp/sandboxes/{sandbox_id}",
+                post(ctrl_mcp_sandbox_post)
+                    .get(ctrl_mcp_sandbox_sse)
+                    .delete(ctrl_mcp_sandbox_delete),
+            )
+            .layer(DefaultBodyLimit::max(CTRL_BODY_LIMIT))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::clone(&ctrl),
+                require_mcp_auth,
+            ))
+            .with_state(Arc::clone(&ctrl));
+        router = router.merge(mcp_routes);
+    }
+
+    // In standalone mode, also expose `/worker/v1/*` direct ticket routes on the same HTTP server!
+    if let Some(lw) = ctrl.local_worker() {
+        let ws = WorkerAppState {
+            worker: Arc::clone(lw),
+            cluster_token: ctrl.cfg.cluster_token.clone(),
+            ticket_signer: ctrl.ticket_signer.clone(),
+            shutdown_rx: ctrl.subscribe_shutdown(),
+        };
+        router = router.merge(build_direct_worker_data_routes(ws));
+    }
+
+    router
+        .route_layer(middleware::from_fn(capture_matched_route))
+        .layer(middleware::from_fn(observe_controller_http))
+        .layer(middleware::from_fn(apply_request_body_timeout))
+}
+
+pub fn build_worker_router(
+    worker: Arc<WorkerEngine>,
+    cluster_token: String,
+    ticket_signer: TicketSigner,
+) -> Router {
+    // Keep a static Sender alive so `shutdown_rx.changed()` stays pending instead of immediately
+    // returning `Err(RecvError)` and truncating NDJSON streams.
+    static NEVER_SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
+    let shutdown_rx = NEVER_SHUTDOWN_TX
+        .get_or_init(|| watch::channel(false).0)
+        .subscribe();
+    build_worker_router_with_shutdown(worker, cluster_token, ticket_signer, shutdown_rx)
+}
+
+pub fn build_worker_router_with_shutdown(
+    worker: Arc<WorkerEngine>,
+    cluster_token: String,
+    ticket_signer: TicketSigner,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Router {
+    let st = WorkerAppState {
+        worker,
+        cluster_token,
+        ticket_signer,
+        shutdown_rx,
+    };
+
+    let public = Router::new()
+        .route("/internal/v1/healthz", get(wk_healthz))
+        .with_state(st.clone());
+
+    let internal = Router::new()
+        .route("/metrics", get(wk_prometheus_metrics))
+        .route("/internal/v2/wake", post(wk_internal_wake))
+        .route("/internal/v1/exec", post(wk_internal_exec))
+        .route("/internal/v1/exec/stream", post(wk_internal_exec_stream))
+        .route("/internal/v1/execs/{sandbox_id}", get(wk_internal_list_execs))
+        .route("/internal/v1/exec/kill", post(wk_internal_kill_exec))
+        .route(
+            "/internal/v1/fs",
+            post(wk_internal_fs).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)),
+        )
+        .route("/internal/v1/db", post(wk_internal_db))
+        .route(
+            "/internal/v1/keychain",
+            post(wk_internal_keychain).layer(DefaultBodyLimit::max(KEYCHAIN_BODY_LIMIT)),
+        )
+        .route("/internal/v1/checkpoint", post(wk_internal_checkpoint))
+        .route("/internal/v1/shutdown", post(wk_internal_shutdown))
+        .layer(DefaultBodyLimit::max(CTRL_BODY_LIMIT))
+        .route_layer(middleware::from_fn_with_state(
+            st.clone(),
+            require_worker_cluster_auth,
+        ))
+        .with_state(st.clone());
+
+    public
+        .merge(internal)
+        .merge(build_direct_worker_data_routes(st))
+        .route_layer(middleware::from_fn(capture_matched_route))
+        .layer(middleware::from_fn(observe_worker_http))
+        .layer(middleware::from_fn(apply_request_body_timeout))
+}
+
+fn build_direct_worker_data_routes(st: WorkerAppState) -> Router {
+    Router::new()
+        .route("/worker/v1/sandboxes/{id}/exec", post(wk_direct_exec))
+        .route(
+            "/worker/v1/sandboxes/{id}/exec/stream",
+            post(wk_direct_exec_stream),
+        )
+        .route("/worker/v1/sandboxes/{id}/execs", get(wk_direct_list_execs))
+        .route(
+            "/worker/v1/sandboxes/{id}/execs/{exec_id}/kill",
+            post(wk_direct_kill_exec),
+        )
+        .route("/worker/v1/sandboxes/{id}/fs/read", post(wk_direct_fs_read))
+        .route(
+            "/worker/v1/sandboxes/{id}/fs/write",
+            post(wk_direct_fs_write).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)),
+        )
+        .route("/worker/v1/sandboxes/{id}/fs/list", post(wk_direct_fs_list))
+        .route(
+            "/worker/v1/sandboxes/{id}/fs/delete",
+            post(wk_direct_fs_delete),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/db/query",
+            post(wk_direct_db_query),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/db/exec",
+            post(wk_direct_db_exec),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/db/schema",
+            post(wk_direct_db_schema),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/keychain",
+            get(wk_direct_keychain_list),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/keychain/{*key}",
+            get(wk_direct_keychain_get)
+                .put(wk_direct_keychain_set)
+                .delete(wk_direct_keychain_delete)
+                .layer(DefaultBodyLimit::max(KEYCHAIN_BODY_LIMIT)),
+        )
+        .layer(DefaultBodyLimit::max(CTRL_BODY_LIMIT))
+        .with_state(st)
+}
+
+// ---------------- Observability Middleware (Tracing / OTLP / Request-ID / Prometheus) ----------------
+
+#[derive(Clone)]
+struct MatchedRoute(Arc<str>);
+
+async fn capture_matched_route(req: Request, next: Next) -> Response {
+    let matched: Option<Arc<str>> = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| Arc::from(m.as_str()));
+    if let Some(ref route) = matched {
+        tracing::Span::current().record("http.route", route.as_ref());
+    }
+    let mut resp = next.run(req).await;
+    if let Some(route) = matched {
+        resp.extensions_mut().insert(MatchedRoute(route));
+    }
+    resp
+}
+
+async fn observe_controller_http(req: Request, next: Next) -> Response {
+    observe_http_inner("controller", req, next).await
+}
+
+async fn observe_worker_http(req: Request, next: Next) -> Response {
+    observe_http_inner("worker", req, next).await
+}
+
+struct InFlightGuard(Option<&'static str>);
+
+impl InFlightGuard {
+    fn enter(role: &'static str) -> Self {
+        if crate::telemetry::is_metrics_enabled() {
+            metrics::gauge!("rsandboxd_http_requests_in_flight", "role" => role).increment(1.0);
+            Self(Some(role))
+        } else {
+            Self(None)
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(role) = self.0 {
+            metrics::gauge!("rsandboxd_http_requests_in_flight", "role" => role).decrement(1.0);
+        }
+    }
+}
+
+async fn observe_http_inner(role: &'static str, req: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = crate::telemetry::normalize_http_method(req.method().as_str());
+    let (path_sandbox_id, path_node_id) = crate::telemetry::extract_ids_from_path(req.uri().path());
+    let inbound_req_id = req
+        .headers()
+        .get(HEADER_REQUEST_ID)
+        .and_then(|v| v.to_str().ok());
+    let req_id = sanitize_or_generate_request_id(inbound_req_id);
+
+    let span = tracing::info_span!(
+        "http.request",
+        role = role,
+        request_id = %req_id,
+        sandbox_id = tracing::field::Empty,
+        node_id = tracing::field::Empty,
+        lease_epoch = tracing::field::Empty,
+        http.method = method,
+        http.route = tracing::field::Empty,
+        http.status_code = tracing::field::Empty
+    );
+    if let Some(ref sid) = path_sandbox_id {
+        span.record("sandbox_id", sid.as_str());
+    }
+    if let Some(ref nid) = path_node_id {
+        span.record("node_id", nid.as_str());
+    }
+    if req.headers().contains_key("traceparent") {
+        set_span_parent_from_http(&span, req.headers());
+    }
+
+    let _in_flight = InFlightGuard::enter(role);
+
+    let mut resp = crate::telemetry::CURRENT_REQUEST_ID
+        .scope(req_id.clone(), next.run(req))
+        .instrument(span.clone())
+        .await;
+
+    let route = resp
+        .extensions_mut()
+        .remove::<MatchedRoute>()
+        .map(|r| r.0)
+        .unwrap_or_else(|| {
+            span.record("http.route", "unmatched");
+            Arc::from("unmatched")
+        });
+
+    let status = resp.status().as_u16();
+    let elapsed = started.elapsed();
+    span.record("http.status_code", status);
+
+    if let Ok(hv) = HeaderValue::from_str(&req_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(HEADER_REQUEST_ID), hv);
+    }
+
+    crate::telemetry::record_http_request(role, method, &route, status, elapsed.as_secs_f64());
+
+    let is_probe = matches!(
+        route.as_ref(),
+        "/v1/healthz" | "/v1/readyz" | "/internal/v1/healthz" | "/metrics"
+    );
+    let _enter = span.enter();
+    if status >= 500 {
+        tracing::error!(
+            status,
+            duration_ms = elapsed.as_millis() as u64,
+            "http request failed"
+        );
+    } else if status >= 400 {
+        tracing::warn!(
+            status,
+            duration_ms = elapsed.as_millis() as u64,
+            "http request client error"
+        );
+    } else if is_probe {
+        tracing::debug!(
+            status,
+            duration_ms = elapsed.as_millis() as u64,
+            "http probe request completed"
+        );
+    } else {
+        tracing::info!(
+            status,
+            duration_ms = elapsed.as_millis() as u64,
+            "http request completed"
+        );
+    }
+
+    resp
+}
+
+// ---------------- Request-Body Timeout, CSRF/DNS-Rebinding, & Auth Middleware ----------------
+
+/// Wraps an incoming request body with a hard read deadline (preventing Slowloris body-trickle
+/// connection exhaustion) while delegating `size_hint()` to Axum's `DefaultBodyLimit` and
+/// leaving handler execution and long-lived SSE/NDJSON response streams completely unaffected.
+struct TimeoutBody {
+    inner: Body,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl hyper::body::Body for TimeoutBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Poll::Ready(res) = Pin::new(&mut self.inner).poll_frame(cx) {
+            return Poll::Ready(res);
+        }
+        if self.deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request body read timed out",
+            )))));
+        }
+        Poll::Pending
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn apply_request_body_timeout(req: Request, next: Next) -> Response {
+    if req.body().is_end_stream() {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    let timeout = if path.ends_with("/fs/write")
+        || path == "/internal/v1/fs"
+        || path.contains("/keychain/")
+        || path == "/internal/v1/keychain"
+    {
+        LARGE_BODY_READ_TIMEOUT
+    } else {
+        CTRL_BODY_READ_TIMEOUT
+    };
+    let (parts, body) = req.into_parts();
+    let wrapped = Body::new(TimeoutBody {
+        inner: body,
+        deadline: Box::pin(tokio::time::sleep(timeout)),
+    });
+    next.run(Request::from_parts(parts, wrapped)).await
+}
+
+fn is_loopback_host(host_port: &str) -> bool {
+    let trimmed = host_port.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty()
+            && !tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        h
+    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        trimmed
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let rest = origin
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &origin[7..])
+        .or_else(|| {
+            origin
+                .get(..8)
+                .filter(|p| p.eq_ignore_ascii_case("https://"))
+                .map(|_| &origin[8..])
+        });
+    let Some(authority) = rest else {
+        return false;
+    };
+    if authority.contains('/') || authority.contains('?') || authority.contains('#') || authority.contains('@') {
+        return false;
+    }
+    is_loopback_host(authority)
+}
+
+fn check_origin_and_dns_rebinding(
+    headers: &HeaderMap,
+    enforce_origin: bool,
+    unauthenticated: bool,
+) -> Result<()> {
+    if enforce_origin || unauthenticated {
+        for origin_val in headers.get_all(header::ORIGIN) {
+            let origin_str = origin_val
+                .to_str()
+                .map_err(|_| OrchError::forbidden("invalid Origin header"))?;
+            if !is_loopback_origin(origin_str) {
+                return Err(OrchError::forbidden(format!(
+                    "cross-origin request from '{origin_str}' is forbidden"
+                )));
+            }
+        }
+    }
+    if unauthenticated {
+        let mut host_count = 0usize;
+        for host_val in headers.get_all(header::HOST) {
+            host_count += 1;
+            if host_count > 1 {
+                return Err(OrchError::forbidden(
+                    "multiple Host headers rejected on unauthenticated endpoint",
+                ));
+            }
+            let host_str = host_val
+                .to_str()
+                .map_err(|_| OrchError::forbidden("invalid Host header"))?;
+            if !is_loopback_host(host_str) {
+                return Err(OrchError::forbidden(format!(
+                    "non-loopback Host header '{host_str}' rejected on unauthenticated endpoint (DNS rebinding protection)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn require_api_auth(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    req: Request,
+    next: Next,
+) -> Result<Response> {
+    let expected = ctrl.cfg.api_token.as_deref();
+    check_origin_and_dns_rebinding(req.headers(), false, expected.is_none())?;
+    check_bearer(expected, req.headers())?;
+    Ok(next.run(req).await)
+}
+
+async fn require_mcp_auth(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    req: Request,
+    next: Next,
+) -> Result<Response> {
+    let expected = ctrl
+        .cfg
+        .mcp_token
+        .as_deref()
+        .or(ctrl.cfg.api_token.as_deref());
+    // MCP Streamable HTTP spec: validate Origin header (always) and Host header (when unauthenticated)
+    // to block browser CSRF and DNS-rebinding attacks against local/remote MCP endpoints.
+    check_origin_and_dns_rebinding(req.headers(), true, expected.is_none())?;
+    check_bearer(expected, req.headers())?;
+
+    // Require `Content-Type: application/json` on `POST /mcp*` to block browser simple-request CSRF.
+    if *req.method() == Method::POST {
+        let is_json = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|ct| ct.split(';').next())
+            .map(str::trim)
+            .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"));
+        if !is_json {
+            return Ok((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Json(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "BAD_REQUEST",
+                        "message": "POST /mcp requires Content-Type: application/json"
+                    }
+                })),
+            )
+                .into_response());
+        }
+    }
+    Ok(next.run(req).await)
+}
+
+async fn require_ctrl_cluster_auth(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    req: Request,
+    next: Next,
+) -> Result<Response> {
+    check_cluster_auth(&ctrl.cfg.cluster_token, req.headers())?;
+    Ok(next.run(req).await)
+}
+
+async fn require_worker_cluster_auth(
+    State(st): State<WorkerAppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response> {
+    check_cluster_auth(&st.cluster_token, req.headers())?;
+    Ok(next.run(req).await)
+}
+
+fn check_bearer(expected: Option<&str>, headers: &HeaderMap) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if expected.is_empty() {
+        return Err(OrchError::unauthorized(
+            "API token is misconfigured (empty expected token)",
+        ));
+    }
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            let (scheme, tok) = s.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(tok.trim())
+        })
+        .filter(|t| !t.is_empty());
+    if supplied.is_some_and(|s| rsandbox::crypto::constant_time_eq(s.as_bytes(), expected.as_bytes()))
+    {
+        Ok(())
+    } else {
+        Err(OrchError::unauthorized(
+            "missing or invalid Bearer API token",
+        ))
+    }
+}
+
+fn check_cluster_auth(expected: &str, headers: &HeaderMap) -> Result<()> {
+    if expected.is_empty() {
+        return Err(OrchError::unauthorized(
+            "cluster token is misconfigured (empty expected token)",
+        ));
+    }
+    let supplied = headers
+        .get("X-Cluster-Token")
+        .and_then(|v| v.to_str().ok());
+    if supplied.is_some_and(|s| rsandbox::crypto::constant_time_eq(s.as_bytes(), expected.as_bytes()))
+    {
+        Ok(())
+    } else {
+        Err(OrchError::unauthorized(
+            "missing or invalid X-Cluster-Token",
+        ))
+    }
+}
+
+/// Verifies `X-Lease-Ticket` (signature, expiry, node scope, and path `{id}` scope) in
+/// `FromRequestParts` — guaranteed to run BEFORE Axum buffers or deserializes any JSON body.
+struct DirectTicket(LeaseTicketClaims);
+
+#[derive(Deserialize)]
+struct SandboxIdPath {
+    id: String,
+}
+
+impl FromRequestParts<WorkerAppState> for DirectTicket {
+    type Rejection = OrchError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &WorkerAppState,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        let AxumPath(SandboxIdPath { id }) =
+            AxumPath::<SandboxIdPath>::from_request_parts(parts, state)
+                .await
+                .map_err(|e| OrchError::bad_request(format!("invalid sandbox path: {e}")))?;
+        verify_direct_ticket(state, &parts.headers, &id).map(Self)
+    }
+}
+
+fn verify_direct_ticket(
+    st: &WorkerAppState,
+    headers: &HeaderMap,
+    path_sandbox_id: &str,
+) -> Result<LeaseTicketClaims> {
+    let tok = headers
+        .get("X-Lease-Ticket")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| OrchError::unauthorized("missing X-Lease-Ticket header"))?;
+    let claims = st.ticket_signer.verify(tok)?;
+    if claims.node_id != st.worker.cfg.node_id {
+        return Err(OrchError::forbidden(format!(
+            "lease ticket is scoped to node '{}', not '{}'",
+            claims.node_id, st.worker.cfg.node_id
+        )));
+    }
+    if claims.sandbox_id != path_sandbox_id {
+        return Err(OrchError::forbidden(format!(
+            "lease ticket is scoped to sandbox '{}', not '{path_sandbox_id}'",
+            claims.sandbox_id
+        )));
+    }
+    crate::telemetry::record_span_context(
+        Some(&claims.sandbox_id),
+        Some(&claims.node_id),
+        Some(claims.lease_epoch),
+    );
+    Ok(claims)
+}
+
+// ---------------- Boundary Validation & Response Helpers ----------------
+
+fn validate_fs_path(path: &str) -> Result<String> {
+    let (canonical, _) = workspace_rel_path(path)?;
+    Ok(canonical)
+}
+
+fn validate_fs_read_max_bytes(max_bytes: usize) -> Result<usize> {
+    if max_bytes == 0 || max_bytes > MAX_FS_READ_BYTES {
+        return Err(OrchError::bad_request(format!(
+            "max_bytes ({max_bytes}) must be between 1 and {MAX_FS_READ_BYTES}"
+        )));
+    }
+    Ok(max_bytes)
+}
+
+fn validate_keychain_path_key(raw: &str) -> Result<String> {
+    let key = raw.trim_start_matches('/');
+    rsandbox::config::validate_keychain_key(key).map_err(|e| OrchError::bad_request(e.message))?;
+    Ok(key.to_string())
+}
+
+fn ndjson_stream_response(
+    rx: mpsc::Receiver<ExecStreamEvent>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Response {
+    let stream_guard = crate::telemetry::track_active_stream("exec_ndjson");
+    let stream = stream::unfold(
+        (rx, shutdown_rx, stream_guard),
+        |(mut rx, mut sd, guard)| async move {
+            let ev = loop {
+                if *sd.borrow() {
+                    return None;
+                }
+                tokio::select! {
+                    biased;
+                    changed = sd.changed() => {
+                        if changed.is_err() || *sd.borrow() {
+                            return None;
+                        }
+                    }
+                    maybe_ev = rx.recv() => break maybe_ev?,
+                }
+            };
+            let mut line = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+            line.push('\n');
+            Some((
+                Ok::<Bytes, std::io::Error>(Bytes::from(line)),
+                (rx, sd, guard),
+            ))
+        },
+    );
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson"),
+    );
+    resp
+}
+
+fn render_prometheus_response(enabled: bool) -> Result<Response> {
+    if !enabled {
+        return Err(OrchError::not_found(
+            "prometheus metrics endpoint is disabled",
+        ));
+    }
+    let body = crate::telemetry::render_prometheus_metrics()
+        .ok_or_else(|| OrchError::internal("prometheus metrics recorder unavailable"))?;
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(crate::telemetry::PROMETHEUS_CONTENT_TYPE),
+    );
+    Ok(resp)
+}
+
+// ---------------- Controller Handlers ----------------
+
+async fn ctrl_healthz() -> impl IntoResponse {
+    Json(json!({ "ok": true, "status": "healthy" }))
+}
+
+async fn ctrl_readyz(State(ctrl): State<Arc<ControllerEngine>>) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.readiness().await?))
+}
+
+async fn ctrl_metrics(State(ctrl): State<Arc<ControllerEngine>>) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.try_metrics().await?))
+}
+
+async fn ctrl_prometheus_metrics(State(ctrl): State<Arc<ControllerEngine>>) -> Result<Response> {
+    if !ctrl.metrics_enabled() {
+        return render_prometheus_response(false);
+    }
+    if let Ok(snap) = ctrl.try_metrics().await {
+        crate::telemetry::refresh_controller_gauges(&snap, ctrl.pg_pool_stats());
+    }
+    if let Some(lw) = ctrl.local_worker() {
+        lw.refresh_prometheus_gauges().await;
+    }
+    render_prometheus_response(true)
+}
+
+async fn ctrl_upsert_profile(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Json(mut raw): Json<Value>,
+) -> Result<impl IntoResponse> {
+    if let Some(default_ttl) = ctrl.cfg.default_idle_ttl_secs
+        && let Some(obj) = raw.as_object_mut()
+        && !obj.contains_key("idle_ttl_secs")
+    {
+        obj.insert("idle_ttl_secs".to_string(), json!(default_ttl));
+    }
+    let profile: SandboxProfile = serde_json::from_value(raw)
+        .map_err(|e| OrchError::bad_request(format!("invalid sandbox profile: {e}")))?;
+    Ok(Json(ctrl.upsert_profile(profile).await?))
+}
+
+async fn ctrl_list_profiles(State(ctrl): State<Arc<ControllerEngine>>) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.try_list_profiles().await?))
+}
+
+async fn ctrl_get_profile(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.get_profile(&name).await?))
+}
+
+async fn ctrl_delete_profile(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    ctrl.delete_profile(&name).await?;
+    Ok(Json(json!({ "ok": true, "deleted": name })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteTypeQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn ctrl_upsert_type(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Json(stype): Json<SandboxType>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.upsert_type(stype).await?))
+}
+
+async fn ctrl_list_types(State(ctrl): State<Arc<ControllerEngine>>) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.try_list_types().await?))
+}
+
+async fn ctrl_get_type(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.get_type(&name).await?))
+}
+
+async fn ctrl_delete_type(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(name): AxumPath<String>,
+    Query(q): Query<DeleteTypeQuery>,
+) -> Result<impl IntoResponse> {
+    ctrl.delete_type(&name, q.force).await?;
+    Ok(Json(json!({ "ok": true, "deleted": name })))
+}
+
+// ---------------- Native MCP Streamable HTTP Handlers ----------------
+
+async fn ctrl_mcp_post(State(ctrl): State<Arc<ControllerEngine>>, body: Bytes) -> Response {
+    mcp::handle_mcp_post(ctrl, None, body).await
+}
+
+async fn ctrl_mcp_sse(State(ctrl): State<Arc<ControllerEngine>>) -> Result<Response> {
+    mcp::handle_mcp_sse(ctrl, None).await
+}
+
+async fn ctrl_mcp_delete() -> Response {
+    mcp::handle_mcp_delete().await
+}
+
+async fn ctrl_mcp_sandbox_post(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(sandbox_id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    mcp::handle_mcp_post(ctrl, Some(sandbox_id), body).await
+}
+
+async fn ctrl_mcp_sandbox_sse(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(sandbox_id): AxumPath<String>,
+) -> Result<Response> {
+    mcp::handle_mcp_sse(ctrl, Some(sandbox_id)).await
+}
+
+async fn ctrl_mcp_sandbox_delete(AxumPath(_sandbox_id): AxumPath<String>) -> Response {
+    mcp::handle_mcp_delete().await
+}
+
+// ---------------- Controller Sandbox & Node Handlers ----------------
+
+async fn ctrl_create_sandbox(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateSandboxRequest>,
+) -> Result<impl IntoResponse> {
+    let idem_owned = match headers.get("Idempotency-Key") {
+        None => None,
+        Some(v) => {
+            let s = v
+                .to_str()
+                .map_err(|_| OrchError::bad_request("Idempotency-Key must be valid ASCII/UTF-8"))?;
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_IDEMPOTENCY_KEY_BYTES
+                || trimmed.chars().any(|c| c.is_control())
+            {
+                return Err(OrchError::bad_request(format!(
+                    "Idempotency-Key must be 1..={MAX_IDEMPOTENCY_KEY_BYTES} printable characters"
+                )));
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    let sbx = ctrl.create_sandbox(req, idem_owned.as_deref()).await?;
+    Ok((StatusCode::CREATED, Json(sbx)))
+}
+
+async fn ctrl_list_sandboxes(
+    State(ctrl): State<Arc<ControllerEngine>>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.try_list_sandboxes().await?))
+}
+
+async fn ctrl_get_sandbox(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.get_sandbox(&id).await?))
+}
+
+async fn ctrl_update_sandbox(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateSandboxRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.update_sandbox(&id, req).await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteQuery {
+    #[serde(default)]
+    keep_remote: bool,
+}
+
+async fn ctrl_delete_sandbox(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.delete_sandbox(&id, q.keep_remote).await?))
+}
+
+async fn ctrl_start_sandbox(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<StartSandboxRequest>>,
+) -> Result<impl IntoResponse> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(ctrl.start_sandbox(&id, req).await?))
+}
+
+async fn ctrl_exec_sandbox(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ExecRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.exec_sandbox(&id, req).await?))
+}
+
+async fn ctrl_exec_stream(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ExecRequest>,
+) -> Result<Response> {
+    let rx = ctrl.exec_sandbox_stream(&id, req).await?;
+    Ok(ndjson_stream_response(rx, ctrl.subscribe_shutdown()))
+}
+
+async fn ctrl_list_execs(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.list_execs(&id).await?))
+}
+
+async fn ctrl_kill_exec(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, exec_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse> {
+    let killed = ctrl.kill_exec(&id, &exec_id).await?;
+    Ok(Json(json!({ "ok": true, "exec_id": exec_id, "killed": killed })))
+}
+
+async fn ctrl_fs_read(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<FsReadRequest>,
+) -> Result<impl IntoResponse> {
+    req.path = validate_fs_path(&req.path)?;
+    req.max_bytes = validate_fs_read_max_bytes(req.max_bytes)?;
+    Ok(Json(ctrl.fs_read(&id, req).await?))
+}
+
+async fn ctrl_fs_write(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<FsWriteRequest>,
+) -> Result<impl IntoResponse> {
+    req.path = validate_fs_path(&req.path)?;
+    Ok(Json(ctrl.fs_write(&id, req).await?))
+}
+
+async fn ctrl_fs_list(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<FsPathRequest>,
+) -> Result<impl IntoResponse> {
+    req.path = validate_fs_path(&req.path)?;
+    Ok(Json(ctrl.fs_list(&id, req).await?))
+}
+
+async fn ctrl_fs_delete(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<FsPathRequest>,
+) -> Result<impl IntoResponse> {
+    req.path = validate_fs_path(&req.path)?;
+    Ok(Json(ctrl.fs_delete(&id, req).await?))
+}
+
+async fn ctrl_db_query(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DbQueryRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.db_query(&id, req).await?))
+}
+
+async fn ctrl_db_exec(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DbExecRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.db_exec(&id, req).await?))
+}
+
+async fn ctrl_db_schema(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DbSchemaRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.db_schema(&id, req).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct KeychainQuery {
+    #[serde(default)]
+    db_path: Option<String>,
+    #[serde(default = "default_kc_auto_wake")]
+    auto_wake: bool,
+}
+
+fn default_kc_auto_wake() -> bool {
+    true
+}
+
+async fn ctrl_keychain_list(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<KeychainQuery>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.keychain_list(&id, q.db_path, q.auto_wake).await?))
+}
+
+async fn ctrl_keychain_set(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, key)): AxumPath<(String, String)>,
+    Json(req): Json<KeychainSetRequest>,
+) -> Result<impl IntoResponse> {
+    let key = validate_keychain_path_key(&key)?;
+    Ok(Json(ctrl.keychain_set(&id, &key, req).await?))
+}
+
+async fn ctrl_keychain_get(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, key)): AxumPath<(String, String)>,
+    Query(q): Query<KeychainQuery>,
+) -> Result<impl IntoResponse> {
+    let key = validate_keychain_path_key(&key)?;
+    Ok(Json(
+        ctrl.keychain_get(&id, &key, q.db_path, q.auto_wake).await?,
+    ))
+}
+
+async fn ctrl_keychain_delete(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, key)): AxumPath<(String, String)>,
+    Query(q): Query<KeychainQuery>,
+) -> Result<impl IntoResponse> {
+    let key = validate_keychain_path_key(&key)?;
+    Ok(Json(
+        ctrl.keychain_delete(&id, &key, q.db_path, q.auto_wake)
+            .await?,
+    ))
+}
+
+async fn ctrl_checkpoint(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.checkpoint_sandbox(&id).await?))
+}
+
+async fn ctrl_lease_ticket(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<LeaseTicketRequest>>,
+) -> Result<impl IntoResponse> {
+    let req = body
+        .map(|b| b.0)
+        .unwrap_or(LeaseTicketRequest { ttl_secs: 60 });
+    Ok(Json(ctrl.issue_lease_ticket(&id, req).await?))
+}
+
+async fn ctrl_shutdown(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ShutdownSandboxRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.shutdown_sandbox(&id, req).await?))
+}
+
+async fn ctrl_migrate(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<MigrateSandboxRequest>>,
+) -> Result<impl IntoResponse> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(ctrl.migrate_sandbox(&id, req).await?))
+}
+
+async fn ctrl_list_nodes(State(ctrl): State<Arc<ControllerEngine>>) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.try_list_nodes().await?))
+}
+
+async fn ctrl_drain_node(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.drain_node(&id).await?))
+}
+
+async fn ctrl_uncordon_node(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.uncordon_node(&id).await?))
+}
+
+async fn ctrl_register_node(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Json(req): Json<WorkerRegisterRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.register_node(req).await?))
+}
+
+async fn ctrl_heartbeat_node(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Json(req): Json<WorkerHeartbeatRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.heartbeat_node(req).await?))
+}
+
+// ---------------- Worker Internal RPC Handlers ----------------
+
+async fn wk_healthz(State(st): State<WorkerAppState>) -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "node_id": st.worker.cfg.node_id,
+        "fenced": st.worker.is_fenced(),
+    }))
+}
+
+async fn wk_internal_wake(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerWakeRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.wake(req).await?))
+}
+
+async fn wk_internal_exec(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerExecRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.exec(req).await?))
+}
+
+async fn wk_internal_exec_stream(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerExecRpcRequest>,
+) -> Result<Response> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    let rx = st.worker.exec_stream(req).await?;
+    Ok(ndjson_stream_response(rx, st.shutdown_rx.clone()))
+}
+
+async fn wk_internal_list_execs(
+    State(st): State<WorkerAppState>,
+    AxumPath(sandbox_id): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(Some(&sandbox_id), Some(&st.worker.cfg.node_id), None);
+    Ok(Json(st.worker.list_active_execs(&sandbox_id).await?))
+}
+
+async fn wk_internal_kill_exec(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerKillExecRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    let killed = st.worker.kill_exec(req).await?;
+    Ok(Json(json!({ "ok": true, "killed": killed })))
+}
+
+async fn wk_internal_fs(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerFsRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.fs_op(req).await?))
+}
+
+async fn wk_internal_db(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerDbRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.db_op(req).await?))
+}
+
+async fn wk_internal_keychain(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerKeychainRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.keychain_op(req).await?))
+}
+
+async fn wk_internal_checkpoint(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerCheckpointRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.checkpoint(req).await?))
+}
+
+async fn wk_prometheus_metrics(State(st): State<WorkerAppState>) -> Result<Response> {
+    if !st.worker.metrics_enabled() {
+        return render_prometheus_response(false);
+    }
+    st.worker.refresh_prometheus_gauges().await;
+    render_prometheus_response(true)
+}
+
+async fn wk_internal_shutdown(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerShutdownRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.shutdown(req).await?))
+}
+
+// ---------------- Worker Direct Lease-Ticket Data-Plane Handlers ----------------
+
+#[allow(clippy::too_many_arguments)]
+async fn direct_fs_op(
+    st: &WorkerAppState,
+    claims: LeaseTicketClaims,
+    op: &str,
+    path: String,
+    content: Option<String>,
+    append: bool,
+    recursive: bool,
+    max_bytes: usize,
+) -> Result<Json<Value>> {
+    let canonical = validate_fs_path(&path)?;
+    Ok(Json(
+        st.worker
+            .fs_op(WorkerFsRpcRequest {
+                sandbox_id: claims.sandbox_id,
+                rsandbox_id: claims.rsandbox_id,
+                lease_epoch: claims.lease_epoch,
+                op: op.to_string(),
+                path: canonical,
+                content,
+                append,
+                recursive,
+                max_bytes,
+                kek_b64: None,
+            })
+            .await?,
+    ))
+}
+
+async fn direct_db_op(
+    st: &WorkerAppState,
+    claims: LeaseTicketClaims,
+    op: &str,
+    payload: SqlitePayload,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        st.worker
+            .db_op(WorkerDbRpcRequest {
+                sandbox_id: claims.sandbox_id,
+                rsandbox_id: claims.rsandbox_id,
+                lease_epoch: claims.lease_epoch,
+                op: op.to_string(),
+                payload,
+                kek_b64: None,
+            })
+            .await?,
+    ))
+}
+
+async fn direct_keychain_op(
+    st: &WorkerAppState,
+    claims: LeaseTicketClaims,
+    op: &str,
+    db_path: String,
+    key: Option<String>,
+    value: Option<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        st.worker
+            .keychain_op(WorkerKeychainRpcRequest {
+                sandbox_id: claims.sandbox_id,
+                rsandbox_id: claims.rsandbox_id,
+                lease_epoch: claims.lease_epoch,
+                op: op.to_string(),
+                db_path,
+                key,
+                keys: Vec::new(),
+                value,
+                kek_b64: None,
+            })
+            .await?,
+    ))
+}
+
+async fn wk_direct_exec(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(exec): Json<ExecRequest>,
+) -> Result<impl IntoResponse> {
+    let resp = st
+        .worker
+        .exec(WorkerExecRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            rsandbox_id: claims.rsandbox_id,
+            lease_epoch: claims.lease_epoch,
+            exec,
+            kek_b64: None,
+        })
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn wk_direct_exec_stream(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(exec): Json<ExecRequest>,
+) -> Result<Response> {
+    let rx = st
+        .worker
+        .exec_stream(WorkerExecRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            rsandbox_id: claims.rsandbox_id,
+            lease_epoch: claims.lease_epoch,
+            exec,
+            kek_b64: None,
+        })
+        .await?;
+    Ok(ndjson_stream_response(rx, st.shutdown_rx.clone()))
+}
+
+async fn wk_direct_list_execs(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+) -> Result<impl IntoResponse> {
+    Ok(Json(
+        st.worker
+            .list_active_execs_fenced(&claims.sandbox_id, claims.lease_epoch)
+            .await?,
+    ))
+}
+
+async fn wk_direct_kill_exec(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, exec_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse> {
+    let killed = st
+        .worker
+        .kill_exec(WorkerKillExecRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            exec_id: exec_id.clone(),
+            lease_epoch: claims.lease_epoch,
+        })
+        .await?;
+    Ok(Json(json!({ "ok": true, "exec_id": exec_id, "killed": killed })))
+}
+
+async fn wk_direct_fs_read(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<FsReadRequest>,
+) -> Result<impl IntoResponse> {
+    let max_bytes = validate_fs_read_max_bytes(req.max_bytes)?;
+    direct_fs_op(&st, claims, "read", req.path, None, false, false, max_bytes).await
+}
+
+async fn wk_direct_fs_write(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<FsWriteRequest>,
+) -> Result<impl IntoResponse> {
+    direct_fs_op(
+        &st,
+        claims,
+        "write",
+        req.path,
+        Some(req.content),
+        req.append,
+        false,
+        0,
+    )
+    .await
+}
+
+async fn wk_direct_fs_list(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<FsPathRequest>,
+) -> Result<impl IntoResponse> {
+    direct_fs_op(&st, claims, "list", req.path, None, false, false, 0).await
+}
+
+async fn wk_direct_fs_delete(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<FsPathRequest>,
+) -> Result<impl IntoResponse> {
+    direct_fs_op(
+        &st,
+        claims,
+        "delete",
+        req.path,
+        None,
+        false,
+        req.recursive,
+        0,
+    )
+    .await
+}
+
+async fn wk_direct_db_query(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<DbQueryRequest>,
+) -> Result<impl IntoResponse> {
+    direct_db_op(&st, claims, "query", req.into_sqlite_payload()).await
+}
+
+async fn wk_direct_db_exec(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<DbExecRequest>,
+) -> Result<impl IntoResponse> {
+    direct_db_op(&st, claims, "exec", req.into_sqlite_payload()).await
+}
+
+async fn wk_direct_db_schema(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<DbSchemaRequest>,
+) -> Result<impl IntoResponse> {
+    direct_db_op(&st, claims, "schema", req.into_sqlite_payload()).await
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectKeychainQuery {
+    #[serde(default)]
+    db_path: Option<String>,
+}
+
+impl DirectKeychainQuery {
+    fn resolved_db_path(self) -> String {
+        self.db_path
+            .unwrap_or_else(|| DEFAULT_SQLITE_DB_PATH.to_string())
+    }
+}
+
+async fn wk_direct_keychain_list(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Query(q): Query<DirectKeychainQuery>,
+) -> Result<impl IntoResponse> {
+    direct_keychain_op(&st, claims, "list", q.resolved_db_path(), None, None).await
+}
+
+async fn wk_direct_keychain_set(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, key)): AxumPath<(String, String)>,
+    Json(req): Json<KeychainSetRequest>,
+) -> Result<impl IntoResponse> {
+    let key = validate_keychain_path_key(&key)?;
+    direct_keychain_op(&st, claims, "set", req.db_path, Some(key), Some(req.value)).await
+}
+
+async fn wk_direct_keychain_get(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, key)): AxumPath<(String, String)>,
+    Query(q): Query<DirectKeychainQuery>,
+) -> Result<impl IntoResponse> {
+    let key = validate_keychain_path_key(&key)?;
+    direct_keychain_op(&st, claims, "get", q.resolved_db_path(), Some(key), None).await
+}
+
+async fn wk_direct_keychain_delete(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, key)): AxumPath<(String, String)>,
+    Query(q): Query<DirectKeychainQuery>,
+) -> Result<impl IntoResponse> {
+    let key = validate_keychain_path_key(&key)?;
+    direct_keychain_op(&st, claims, "delete", q.resolved_db_path(), Some(key), None).await
+}

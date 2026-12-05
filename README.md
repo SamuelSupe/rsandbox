@@ -1,0 +1,401 @@
+# `rsandbox`
+
+`rsandbox` 是一个面向 AI Agent 设计的 **Linux 原生无守护进程（Daemonless）、无特权（Rootless）安全沙箱**，基于纯 Rust 实现（零外部 C 库编译依赖）。
+
+[项目架构图（系统总览与 Linux 执行边界）](docs/architecture.html)
+
+它聚焦于解决 AI Agent 代码/命令执行场景中的四大核心诉求：
+
+1. **独立的存储 + 1:1 对象存储直映（Isolated Storage Mapped 1:1 to Object Storage）**：
+   - 本地执行层：每个沙箱拥有独立的本地 POSIX 缓存层（Rootless OverlayFS `userxattr` + 独立 `/workspace` 数据卷 + `vfs` 自动降级驱动），执行期享受原生磁盘 I/O 与完整 POSIX 语义。
+   - 远端持久层同时维护可浏览的 1:1 路径与按摘要保存的恢复对象。工作区、配置和选配的根层准备完成后，通过 ETag 条件写提交 `_meta/workspace_manifest.json`。拉取始终读取已提交版本。提交后更新可浏览路径，遇到中断由下一次推送补齐。S3 兼容后端须支持 ETag、条件 PUT 和可写数据卷使用的条件 DELETE。
+   - 新沙箱在配置中记录镜像归档的 SHA-256。重新导入同名镜像会影响后续创建的实例，已有实例继续使用固定版本。旧配置在首次迁移时固定当时可获得的版本。
+2. **独立的命令（Independent Sealed Command Layer）**：
+   - 通过 `pivot_root(".", ".")` + `MNT_DETACH` 彻底剥离宿主机根文件系统，宿主机 `/bin`、`/usr` 对沙箱完全不可见。
+   - 支持一键引导 Alpine minirootfs、导入自定义工具归档、安装独立 ELF 工具（`cli install`）以及通过 `--allow-cmds` 物理裁剪沙箱内可见命令白名单。
+3. **与沙箱内部具体 CLI 强绑定的受限白名单网络（Per-CLI Kernel-Verified Network Firewall）**：
+   - 沙箱始终运行在独立的 `CLONE_NEWNET` 中（无外网路由，直连任意外部 IP 触发 `ENETUNREACH`）。
+   - 网络权限**精确绑定到只读命令层中的具体受信任 ELF 二进制**（Inode + 固化 `SHA-256` + `argv[0]` + `/proc/<pid>/maps` 动态库完整性校验）。即使在 `sh -c "gh ... | grep ... && ./untrusted"` 混合脚本中执行，只有被授权的特定 CLI 能访问其专属域名/泛域名/CIDR/端口与流量配额，沙箱内其他命令（如 `sh`、`nc`、`python` 或 `/workspace` 下的程序）及 `LD_PRELOAD` 劫持尝试均被内核网关实时阻断。
+4. **仅向外部 Agent 暴露精简结构化 CLI（Agent-First CLI Boundary）**：
+   - 无常驻守护进程或开放监听端口，全部子命令支持 `--json` 确定性响应信封、单调时钟超时强杀、输出字节截断以及 `tool-schema --agent-safe` 工具定义导出。
+
+---
+
+## 快速上手（Linux 环境）
+
+### 1. 编译
+
+```bash
+cargo build --release
+```
+
+### 2. 初始化独立基础命令层并创建沙箱
+
+```bash
+export RSANDBOX_HOME=/var/tmp/rsandbox-home
+# 可选：映射至 S3 / MinIO / OSS 或本地 file:// 存储桶
+export RSANDBOX_STORE_URL=s3://my-agent-bucket/prod
+export RSANDBOX_S3_ENDPOINT=http://127.0.0.1:9000
+export RSANDBOX_S3_ACCESS_KEY=minioadmin
+export RSANDBOX_S3_SECRET_KEY=minioadmin
+
+# 拉取官方 Alpine minirootfs (~3MB) 作为独立基础命令层
+rsandbox --json image bootstrap default
+
+# 创建默认只读 '/' + 持久可写 '/workspace' 的隔离沙箱
+rsandbox --json create --name agent-01 --quota-mb 256
+```
+
+### 3. 安装/绑定受信任 CLI 的专属网络白名单
+
+```bash
+# 方式 A：为沙箱内已有的 /usr/bin/wget 绑定专属域名与流量上限（自动物化独立只读 Inode 并固化 SHA-256）
+rsandbox --json cli bind-net agent-01 /usr/bin/wget \
+  --allow "dl-cdn.alpinelinux.org:80,443" \
+  --max-net-mb 16
+
+# 方式 B：将宿主机编译好的业务 ELF 工具注入沙箱只读命令层并绑定 API 白名单
+rsandbox --json cli install agent-01 ./my-crm-cli \
+  --as /usr/local/bin/crm-cli \
+  --allow-net "api.crm.example.com:443" \
+  --max-net-mb 10
+```
+
+### 4. 供外部 AI Agent 调用的安全 CLI 集合
+
+```bash
+# 导出仅包含执行期安全操作的 OpenAI / MCP Tool Schema（不含绑定网络等管理命令）
+rsandbox --json tool-schema --format openai --agent-safe
+
+# 查看沙箱内可用命令及各自网络绑定状态
+rsandbox --json cli list agent-01
+
+# 免 Shell 转义风险直接读写 /workspace（Linux 内核 openat2 RESOLVE_BENEATH 防软链逃逸）
+rsandbox --json fs mkdir agent-01 /workspace/logs
+rsandbox --json fs write agent-01 /workspace/task.txt --content "hello sandbox"
+rsandbox --json fs stat  agent-01 /workspace/task.txt
+rsandbox --json fs read  agent-01 /workspace/task.txt --start-line 1 --end-line 20
+rsandbox --json fs ls    agent-01 /workspace
+
+# 在多命名空间 + Landlock + Seccomp-BPF 沙箱内执行命令（附带超时与网络审计输出）
+rsandbox --json exec agent-01 --timeout-ms 10000 -- sh -c "
+  wget -qO /workspace/mirrors.txt http://dl-cdn.alpinelinux.org/alpine/MIRRORS.txt
+  head -n 3 /workspace/mirrors.txt
+"
+
+# 快照、回滚与重置
+rsandbox --json snapshot create  agent-01 step-1
+rsandbox --json snapshot restore agent-01 step-1
+rsandbox --json reset            agent-01
+
+# 无状态计算节点回收本地 POSIX 缓存（下次在任意节点调用时自动从对象存储恢复）
+rsandbox --json sync evict agent-01
+```
+
+### 5. 端到端全密文存储 + 沙箱私有 `tmpfs` 内存态解密（`--encrypted`）
+
+开启 `--encrypted` 后，对象存储与宿主机本地磁盘中均只保存 **AES-256-GCM (`RSBXENC1`)** 密文（且绑定路径 AAD 防 1:1 密文调包），明文仅在沙箱隔离挂载命名空间的匿名 `tmpfs` 内存中存在，执行完即由内核销毁，且沙箱内部进程完全接触不到加密密钥：
+
+```bash
+# 生成主密钥 KEK（也可通过环境变量 RSANDBOX_MASTER_KEY 传入）
+head -c 32 /dev/urandom | base64 > /var/tmp/master.key
+
+# 创建端到端加密沙箱（为该沙箱生成独立 256-bit DEK 并信封加密保存在 config.json）
+rsandbox --key-file /var/tmp/master.key --json create --name vault-01 --encrypted
+
+# 沙箱内 /workspace 为隔离内存盘 tmpfs，外部对象存储与宿主机磁盘全程 0 明文
+rsandbox --key-file /var/tmp/master.key --json exec vault-01 -- \
+  sh -c "grep ' /workspace tmpfs ' /proc/mounts && echo CLASSIFIED > /workspace/secret.txt"
+
+# 宿主机侧 fs 命令凭主密钥纯内存流式加解密（仍不落盘任何明文）
+rsandbox --key-file /var/tmp/master.key --json fs read vault-01 /workspace/secret.txt
+
+# 毫秒级在线轮换主密钥（无需重加密对象存储中的海量文件）
+head -c 32 /dev/urandom | base64 > /var/tmp/master-v2.key
+rsandbox --key-file /var/tmp/master.key --json key-rotate vault-01 --new-key-file /var/tmp/master-v2.key
+```
+
+---
+
+## 纵深防御安全矩阵
+
+| 安全维度 | 内核 / 运行时机制 |
+| :--- | :--- |
+| **文件系统与命令隔离** | `CLONE_NEWNS` (`MS_REC\|MS_PRIVATE`) + OverlayFS/VFS + `pivot_root(".", ".")` + `MNT_DETACH`；系统根 `/` 默认只读，受信任 CLI 单独 `MS_RDONLY` 绑定挂载锁定 |
+| **宿主机路径防逃逸** | 宿主机 `fs` 子命令采用 Linux `SYS_openat2` (`RESOLVE_BENEATH`) + 词法边界前置校验，阻断相对/绝对恶意软链逃逸及宿主机文件存在性探测 |
+| **进程与权限隔离** | Rootless `CLONE_NEWUSER` (`setgroups=deny`, 单 UID 映射) + 双阶段 `fork` `CLONE_NEWPID` (PID 1 退出内核自动清理全部后台孤儿进程) + `PR_SET_NO_NEW_PRIVS` + 环境变量全量清洗 |
+| **CLI 级网络防火墙** | 独立 `CLONE_NEWNET` + `SCM_RIGHTS` 套接字桥接；每次 DNS (`127.0.0.53:53`) 与 TCP (`127.88.x.y` / Proxy) 均经 `/proc/<ns>/net/{tcp,udp}` 反查发起进程 `(st_dev, st_ino)`、固化 `SHA-256`、`argv[0]` 与 `/proc/<pid>/maps`（拦截 `LD_PRELOAD` 可写区动态库注入），内置私网/IMDS SSRF 默认拦截 |
+| **内核系统调用收敛** | Landlock LSM 自适应路径最小权限 + 纯 Rust Seccomp-BPF（同时支持 `aarch64` 与 `x86_64`）封禁 `mount`、`unshare`、`setns`、`pivot_root`、`bpf`、`io_uring_*`、`perf_event_open`、`kexec_load`、`ptrace`、`process_vm_writev` 等 26 项高危系统调用 |
+
+---
+
+## 运行测试
+
+```bash
+# CLI、Linux 内核隔离、对象存储、Controller、Worker 和 MCP
+cargo test --locked --workspace --all-targets -- --nocapture
+```
+
+需要实际验证 PostgreSQL HA 时，设置 `RSANDBOXD_TEST_POSTGRES_URL` 指向允许创建临时数据库的测试实例。未配置该变量时，测试会尝试使用 Docker 启动 PostgreSQL。验证 cgroup 硬限制时，在拥有 `cpu`、`memory` 和 `pids` 控制器的委派子树中运行测试，并将 `RSANDBOX_CGROUP_ROOT` 指向该子树。环境不足时，相关测试会输出跳过原因。
+
+
+## 6. On-Demand Data Volume Mounting & Storage Fencing (`rsandbox`)
+
+Mount external read-only datasets or encrypted read-write volumes under `/data/<name>` with kernel-enforced `MS_NOEXEC | MS_NOSUID | MS_NODEV` (and `MS_RDONLY` for `:ro`), inject KEKs via anonymous pipe `--key-fd`, and protect object storage writes with `--lease-epoch`:
+
+```bash
+# Mount a read-only dataset + an encrypted read-write volume (decrypted only in Stage 1 RAM tmpfs)
+rsandbox --key-fd 3 exec my-agent \
+  --mount /srv/datasets/wiki:/data/wiki:ro \
+  --mount /var/lib/vols/job1:/data/out:rw,enc=job1 \
+  -- /bin/sh -c 'cat /data/wiki/doc.txt && echo secret > /data/out/res.txt'
+
+# The manifest records the current owner epoch for conditional publication.
+rsandbox sync push my-agent --lease-epoch 2
+```
+
+## 7. Single-Node & Multi-Node Cluster Orchestration (`rsandboxd`)
+
+Build both binaries in the Cargo workspace (`rsandbox` + `rsandboxd`):
+
+```bash
+cargo build --workspace --release
+```
+
+### Single-Node All-in-One Mode (`standalone`)
+
+```bash
+export RSANDBOX_MASTER_KEY="replace-with-strong-32-byte-secret"
+export RSANDBOX_STORE_URL="file:///var/lib/rsandbox-bucket" # or s3://bucket/prefix
+
+rsandboxd standalone \
+  --listen 127.0.0.1:8080 \
+  --data-dir /var/lib/rsandboxd \
+  --max-sandboxes 32 \
+  --max-running-sandboxes 32 \
+  --max-cache-mb 4096
+```
+
+使用同一个数据目录重启 `standalone` 时，服务会在接收请求前恢复本地节点上运行中和预热的沙箱，并沿用现有租约。已有本地缓存且租约仍有效时，待写回的工作区和已挂载可写卷可继续使用。正常退出会尝试提交待写数据。主机或本地数据目录丢失后，从对象存储恢复到最近一次成功提交的检查点。
+
+### Multi-Node Cluster Mode (`controller` + N `worker` nodes)
+
+```bash
+# Control plane with persistent state and a storage-backed owner epoch
+RSANDBOXD_API_TOKEN="$ADMIN_TOKEN" \
+RSANDBOXD_MCP_TOKEN="$TOOL_TOKEN" \
+RSANDBOXD_CLUSTER_TOKEN="$CLUSTER_TOKEN" \
+RSANDBOX_MASTER_KEY="cluster-kek" \
+rsandboxd controller \
+  --listen 0.0.0.0:8080 \
+  --state-dir /var/lib/rsandboxd-ctrl \
+  --max-running-sandboxes 100 \
+  --store-url s3://my-bucket/rsandbox
+
+# Worker Nodes (run on each Linux execution host)
+RSANDBOXD_CLUSTER_TOKEN="$CLUSTER_TOKEN" \
+rsandboxd worker \
+  --node-id worker-1 \
+  --listen 0.0.0.0:8081 \
+  --advertise-url http://10.0.0.11:8081 \
+  --controller-url http://10.0.0.10:8080 \
+  --store-url s3://my-bucket/rsandbox \
+  --max-sandboxes 64 \
+  --max-cache-mb 8192
+```
+
+Controller 和 Worker 默认只监听回环地址。对外提供服务时须设置私有集群令牌，Controller 和 standalone 还需要管理 API 令牌。非回环监听仅在配置独立的 `RSANDBOXD_MCP_TOKEN` 后开放 MCP 端点，工具令牌仅可访问 MCP。仅监听回环地址的旧部署仍可用管理令牌连接 MCP。
+
+可写对象卷需要独立前缀，系统保留 `sandboxes/` 和 `images/`。Worker 将待写批次登记在租约清单上，接手节点会先完成遗留批次。对象存储持续不可写时，交接会返回错误，修复存储后可重试。
+
+创建请求的幂等键绑定请求内容。更改内容后重用同一键会返回冲突。执行命令或写操作遇到无法确定结果的 Worker 回复时，Controller 返回 `OUTCOME_UNKNOWN`。调用方应先核对业务结果。关停操作的方式及 `keep_remote` 会保存到控制面状态，重启后重试未确认的操作。
+
+### 滚动升级与对象存储验收
+
+使用共享对象存储的集群应先升级 Controller，保留原状态目录与主密钥，然后启动至少一个新版 Worker。升级前仍在旧节点上的实例可以继续读写。新建、唤醒和迁移的目标必须支持 Worker 协议 2。指定旧节点作为迁移目标会在源实例停服前返回冲突。旧节点不能执行带 Keychain 范围的命令，也不能领取新的直连票据。
+
+从旧节点逐个迁移实例，或执行节点 drain 并确认成功后再替换该节点的一对 `rsandboxd` 和 `rsandbox`，然后 uncordon。旧节点失联期间需恢复其连接，完成休眠确认后才能交接。升级期间运行中的 Controller 必须唯一。此流程支持从旧版向新版迁移；回滚控制面应使用升级前一致的状态与存储备份。
+
+S3 验收需要测试前缀的读、写和删除权限。客户端首次执行条件删除时，在配置前缀的 `_rsandbox_checks/` 下创建随机对象，校验过期 ETag 不能删除它，并清理测试对象。若服务忽略条件，客户端会拒绝业务对象的条件删除，涉及该删除的同步会报错。启用桶版本控制时，测试对象的历史版本遵循桶的生命周期规则。
+
+在 Linux 中可通过以下命令复验。S3 测试从 AWS 环境变量读取凭据，可通过 `RSANDBOX_S3_ENDPOINT` 指定兼容服务。滚动测试默认使用独立临时文件桶；设置 `RSANDBOX_ROLL_STORE_URL` 可切换到专用、可丢弃的测试桶，它会输出本次使用的唯一前缀。
+
+```bash
+RSANDBOX_TEST_S3_URL=s3://test-bucket/test-prefix cargo test --test live_s3 -- --ignored
+python3 tests/rolling_upgrade.py /path/to/old/bin /path/to/new/bin
+python3 tests/rolling_upgrade.py /path/to/old/bin /path/to/new/bin --encrypted
+```
+
+### Dynamic Lifecycle Control via `rsandboxd ctl`
+
+```bash
+export RSANDBOXD_URL="http://127.0.0.1:8080"
+
+# 1) Apply an encrypted Profile with Write-Back caching, Idle TTL auto-hibernate, and Warm Pool
+rsandboxd ctl profile apply \
+  --name agent-prod --image default --encrypted \
+  --sync-strategy write-back --idle-ttl-secs 300 --min-warm-pool 2
+
+# 2) Spawn & mount RO dataset + encrypted RW volume on demand
+rsandboxd ctl sandbox up --profile agent-prod --name task-42 \
+  --mount ro_store:wiki:datasets/wiki \
+  --mount rw_store:out:volumes/task-42
+
+# 3) Stream command output in real time (auto-wakes if hibernated; Singleflight coalesces bursts)
+rsandboxd ctl sandbox exec task-42 --stream -- /bin/sh -c 'cat /data/wiki/info.txt'
+
+# 4) Issue 1-hop direct Worker HMAC Lease Ticket or Checkpoint on demand
+rsandboxd ctl sandbox lease-ticket task-42 --ttl-secs 60
+rsandboxd ctl sandbox checkpoint task-42
+
+# 5) Dynamically shutdown (hibernate / stop / destroy) or drain & migrate across nodes
+rsandboxd ctl sandbox shutdown task-42 --mode hibernate
+rsandboxd ctl node drain worker-1
+rsandboxd ctl sandbox migrate task-42 --to-node worker-2
+```
+
+## Native MCP Server & `SandboxType` Tool Registry
+
+`rsandboxd` exposes a native **Model Context Protocol (MCP)** server (`2025-03-26` + `2024-11-05` compatibility) directly on the Orchestrator (`standalone` and `controller`):
+
+- **Strict Orchestration-Only Forwarding**: MCP never exposes sandbox lifecycle/admin controls (`up`, `shutdown`, `migrate`, `destroy`, raw `exec`) and never invokes `rsandbox` directly. Every `tools/call` routes through `ControllerEngine`, transparently inheriting Warm Pool claims, Singleflight `auto_wake`, Lease Epoch fencing, encrypted storage, and cross-node failover.
+- **Declarative `SandboxType` Tool Catalogs**: Define typed sandboxes (`POST /v1/types` or `rsandboxd ctl type apply --file ...`) referencing a `SandboxProfile`, default mounts, `session_mode` (`stateful` | `ephemeral`), and injection-safe tool bindings (`exec_argv` with discrete `argv` array, `fs_read`, `fs_write`, `fs_list` confined under `base_dir` with `{{param}}` placeholders).
+- **Dynamic Catalog Notifications**: Connected MCP clients on `GET /mcp` (SSE) receive real-time `notifications/tools/listChanged` events whenever `SandboxType` definitions are created, updated, or removed.
+
+### MCP Endpoints & Transports
+
+- **Global Streamable HTTP**: `POST / GET / DELETE /mcp`
+  - Exposes tools as `<sandbox_type>__<tool_name>`.
+  - `stateful` tools automatically inject required `sandbox_id` into `inputSchema` and enforce strict type matching; `ephemeral` tools omit `sandbox_id`, claim/create a sandbox on demand, and destroy it immediately after execution.
+- **Pinned Sandbox Streamable HTTP**: `POST / GET / DELETE /mcp/sandboxes/{sandbox_id}`
+  - Exposes only that sandbox's `SandboxType` tools with local `<tool_name>` and no `sandbox_id` parameter (session/tenant isolation).
+- **Local `stdio` Protocol Bridge**:
+  ```bash
+  # Pure JSON-RPC stdio-to-HTTP forwarder (zero direct rsandbox calls)
+  rsandboxd mcp-stdio --url http://127.0.0.1:8080 --sandbox task-42 --token "$RSANDBOXD_MCP_TOKEN"
+  ```
+
+### Example Workflow
+
+```bash
+# 1) Register a SandboxType and its business tools from JSON
+rsandboxd ctl type apply --file doc_analyst_type.json
+rsandboxd ctl type list
+
+# 2) Spawn a typed stateful sandbox via the external control plane
+rsandboxd ctl sandbox up --type doc_analyst --name session-42
+
+# 3) Point your MCP host (Claude Desktop / Cursor / Antigravity) at:
+#    - Streamable HTTP: http://127.0.0.1:8080/mcp/sandboxes/session-42
+#    - Or stdio bridge: rsandboxd mcp-stdio --url http://127.0.0.1:8080 --sandbox session-42
+```
+
+### Standard Built-in `/workspace` Files + SQLite MCP
+
+Every sandbox natively supports confined `/workspace` file operations and embedded SQLite 3 databases inside `/workspace/*.db` (powered by bundled `rusqlite` — zero external `sqlite3` binary dependency in guest images, full zero-plaintext RAM serialize/deserialize for `--encrypted` sandboxes, single-file `journal_mode=DELETE` for atomic Object Store sync & cross-node migration, strict SQLite Authorizer blocking `ATTACH`/`DETACH`/mutations in read-only queries, and watchdog interrupt timeouts):
+
+```bash
+# 1) Register the standard all-in-one /workspace + SQLite MCP SandboxType:
+#    Exposes: fs_list, fs_read, fs_write, fs_delete + sqlite_schema, sqlite_query, sqlite_exec
+#    (Pass `--no-sqlite` for files-only MCP, or `--read-only` to omit write/delete/exec tools.)
+rsandboxd ctl type init-standard \
+  --name standard_workspace \
+  --profile agent-prod \
+  --db /workspace/data.db
+
+#    Or register a SQLite-only MCP SandboxType:
+rsandboxd ctl type init-sqlite \
+  --name sqlite_workspace \
+  --profile agent-prod \
+  --db /workspace/data.db
+
+# 2) Spawn a typed sandbox (encrypted, auto-hibernating, cluster-roaming)
+rsandboxd ctl sandbox up --type standard_workspace --name ws-session-1
+
+# 3) Connect any MCP client (Streamable HTTP or stdio bridge):
+#    - Streamable HTTP: http://127.0.0.1:8080/mcp/sandboxes/ws-session-1
+#    - Local stdio bridge: rsandboxd mcp-stdio --url http://127.0.0.1:8080 --sandbox ws-session-1
+#
+#    Direct CLI/REST access is also available:
+rsandboxd ctl sandbox db-exec ws-session-1 --sql "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"
+rsandboxd ctl sandbox db-exec ws-session-1 --sql "INSERT INTO notes (body) VALUES (?1)" --params '["hello"]'
+rsandboxd ctl sandbox db-query ws-session-1 --sql "SELECT * FROM notes"
+rsandboxd ctl sandbox db-schema ws-session-1
+```
+
+## Sandbox Keychain (Zero-LLM-Exposure Secret Vault)
+
+默认 Keychain 的 SQLite 数据随沙箱私有元数据提交和恢复。旧版工作区隐藏表中的密文会在首次访问时迁移。替换或删除 `/workspace/data.db` 只会改变业务库。显式指定其他 `--db` 路径时，密钥仍存入所选 SQLite 库的隐藏表。快照包含当时的默认 Keychain，`reset` 会清空它。
+
+- **Invisible & Unreadable via Ordinary SQL**: The SQLite Authorizer blocks all `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`DROP`/`PRAGMA` operations on any `__rsandbox_*` table, and `db schema` / `sqlite_master` catalog queries filter it out completely.
+- **Mandatory Field-Level `AES-256-GCM` Encryption**: Every value is always encrypted (`RSBKC1` header + 12B nonce + ciphertext + 16B tag, AAD bound to `sandbox_id` + `key_name`) — even on non-`--encrypted` sandboxes — ensuring zero plaintext in `/workspace/data.db` or S3.
+- **Strictly Non-MCP API**: Keychain CRUD is **never** registered on `/mcp` or `/mcp/sandboxes/{id}`, preventing LLM models from querying secrets via MCP.
+  - Orchestrator REST API: `PUT /v1/sandboxes/{id}/keychain/{*key}`, `GET /v1/sandboxes/{id}/keychain/{*key}`, `GET /v1/sandboxes/{id}/keychain` (keys only), `DELETE /v1/sandboxes/{id}/keychain/{*key}`
+  - Direct CLI: `rsandbox keychain {set|get|list|rm}` and `rsandboxd ctl sandbox keychain-{set|get|ls|rm}`
+- **Declarative CLI Secret Injection & Output Redaction**: `SandboxType` `ExecArgv` tools can bind keychain secrets directly into `keychain_env` or `ArgSpec::Keychain` (`{"kind": "keychain", "key": "gitlab.password", "prefix": "--token="}`). The Orchestrator injects the secret right before execution without sending it to the LLM API and automatically redacts any accidental echo (`[REDACTED:keychain:<key>]`) in MCP tool outputs.
+- MCP 工具内的 Keychain HTTP 端点仅提供该工具通过 `keychain_env` 或 `ArgSpec::Keychain` 声明的键。管理端 exec 可通过 `keychain_keys`（CLI 为 `--keychain-keys-json`）限定可见范围，空数组禁用全部键。
+- **In-Sandbox Read-Only Local HTTP API (Linux)**: During `rsandbox exec`, the Host Supervisor serves a per-exec loopback HTTP server (`127.0.0.2:<port>`, passed into the sandbox `CLONE_NEWNET` via `SCM_RIGHTS`) and injects `RSANDBOX_KEYCHAIN_URL` + one-time CSPRNG `RSANDBOX_KEYCHAIN_TOKEN`. Guest apps work even in offline `--net isolated` sandboxes:
+  ```bash
+  # Inside the sandbox (strictly read-only GET; 401 without token, 405 on PUT/POST/DELETE):
+  curl -fsS -H "Authorization: Bearer $RSANDBOX_KEYCHAIN_TOKEN" \
+    "$RSANDBOX_KEYCHAIN_URL/v1/keychain/gitlab.password?raw=1"
+  ```
+
+## Controller Active-Active High Availability (PostgreSQL) & Global Capacity Cap
+
+By default `rsandboxd` stores cluster state in a local `state.json` file (zero external dependencies). To deploy multiple stateless **Active-Active Controller** replicas behind an L4/L7 Load Balancer (or direct multi-URL client failover), pass `--database-url` (`RSANDBOXD_DATABASE_URL`):
+
+- **Zero-Downtime Active-Active Multi-Replica**: All Controller replicas simultaneously serve REST API, `/mcp` Streamable HTTP/SSE, and Worker registration/heartbeats with 0ms failover window.
+- **Strong Atomic Scheduling & Global `429` Cap**: Warm Pool claims, `lease_epoch` fencing, and `--max-running-sandboxes` (`RSANDBOXD_MAX_RUNNING_SANDBOXES`, counting only `Running`/`Provisioning`/`Migrating` and excluding `Hibernated`/`Stopped`) are serialized in sub-millisecond PostgreSQL advisory-lock transactions (external S3/Worker RPCs never hold DB locks).
+- **Cross-Replica Singleflight & MCP SSE Broadcast**: PostgreSQL `LISTEN / NOTIFY` (`rsandbox_events`) synchronizes cross-replica concurrent wake coalescing and real-time MCP `notifications/tools/listChanged` broadcasts across all replicas.
+- **Singleton Reconciler Leader Lease**: Only the replica holding the `'reconciler'` row lease in `orch_leader_leases` executes dead-node sweeps, orphan transition recovery, Idle-TTL auto-hibernation, and Warm Pool replenishment; failover happens automatically on graceful shutdown or lease expiry.
+- **Health & Readiness Probes**: `GET /v1/healthz` (liveness) and `GET /v1/readyz` (PostgreSQL connectivity + `ha_mode`, `controller_id`, `is_reconcile_leader`, `active_controllers`).
+- **One-Command Migration & Multi-URL Failover**:
+  ```bash
+  # 1) Migrate existing single-node state.json into PostgreSQL
+  rsandboxd migrate-state \
+    --from-state-dir ~/.rsandbox/orch-controller \
+    --database-url postgres://postgres:pass@pg-primary:5432/rsandbox \
+    --cluster-token "$RSANDBOXD_CLUSTER_TOKEN"
+
+  # 2) Launch multiple Active-Active Controller replicas
+  rsandboxd controller --listen 0.0.0.0:8080 --controller-id ctrl-1 \
+    --database-url postgres://postgres:pass@pg-primary:5432/rsandbox \
+    --store-url s3://my-bucket/rsandbox --max-running-sandboxes 100 \
+    --default-idle-ttl-secs 300 --cluster-token "$RSANDBOXD_CLUSTER_TOKEN" \
+    --api-token "$RSANDBOXD_API_TOKEN" --mcp-token "$RSANDBOXD_MCP_TOKEN"
+
+  # 3) Workers, `ctl`, and `mcp-stdio` accept comma-separated failover URLs (or an LB URL)
+  rsandboxd worker --node-id worker-1 --listen 0.0.0.0:8081 \
+    --controller-url http://ctrl-1:8080,http://ctrl-2:8080 \
+    --store-url s3://my-bucket/rsandbox --cluster-token "$RSANDBOXD_CLUSTER_TOKEN"
+  rsandboxd ctl --url http://ctrl-1:8080,http://ctrl-2:8080 ready
+  ```
+
+## Idle Auto-Hibernation & Transparent Agent MCP Auto-Activation
+
+Sandboxes automatically hibernate (flushing `/workspace`, SQLite, and Keychain to Object Storage and releasing Worker RAM/CPU) when inactive, and wake transparently the moment an Agent invokes the sandbox's MCP tools:
+
+- **Three-Level Auto-Hibernation Configuration** (`0` disables auto-hibernation):
+  1. **Controller Global Default**: `--default-idle-ttl-secs <SECS>` (`RSANDBOXD_DEFAULT_IDLE_TTL_SECS`) applies automatically to any Profile omitting `idle_ttl_secs` (default `300s`).
+  2. **Profile Level**: `idle_ttl_secs` in `POST /v1/profiles` or `rsandboxd ctl profile apply --name py --idle-ttl-secs 180`.
+  3. **Per-Sandbox Create & Runtime Update**: `idle_ttl_secs` in `POST /v1/sandboxes` (`ctl sandbox up --idle-ttl-secs 60`) or dynamically updated at runtime via `PATCH /v1/sandboxes/{id}` / `rsandboxd ctl sandbox update <id> --idle-ttl-secs 60` (set `0` to disable).
+- **Agent MCP Auto-Activation**:
+  - Calling `tools/call` on `/mcp/sandboxes/{id}` or global `/mcp` against a `Hibernated`, `Stopped`, or `Created` sandbox transparently wakes it (`Running`) with Singleflight coalescing (and smoothly awaits completion if a hibernation transition is mid-flight).
+  - Sending `initialize` to a pinned `/mcp/sandboxes/{id}` triggers a non-blocking background pre-warm, and `ping` / tool calls / Worker direct traffic continuously refresh `last_active_at` across all HA Controller replicas.
+
+## Per-CLI Layer-7 HTTP & HTTPS Domain Allowlists
+
+When binding network access to a sandbox CLI (`--bind-cli-net`, `rsandbox cli install --allow-net`, `rsandbox cli bind-net --allow`, or Orchestrator `SandboxProfile.bind_cli_net`), **domain rules enforce strict Layer-7 HTTP & HTTPS protocol inspection by default** across all egress paths (transparent synthetic-IP DNS, HTTP Proxy `:3128`, `CONNECT`, and SOCKS5 `:1080`) BEFORE any upstream TCP connection is dialed:
+
+- **`www.google.com`** / **`*.google.com`** (`http+https` default, ports `80,443`): Allows ONLY valid HTTP/1.x (verified `Host` header, forced `Connection: close`, blocking duplicate `Host`, pipelining, and `Upgrade` smuggling) and valid HTTPS (parsed TLS 1.2/1.3 `ClientHello` with verified SNI matching the allowed domain). Non-HTTP/HTTPS protocols (SSH, SMTP, raw TCP) and Host/SNI domain-fronting spoofing are rejected before dialing upstream.
+- **`https://www.google.com`** / **`https://*.google.com:8443`**: Strictly HTTPS (TLS SNI) only (default port `443`; blocks plain HTTP & raw TCP).
+- **`http://api.example.com`** / **`http://api.example.com:8080`**: Strictly plain HTTP only (default port `80`; blocks HTTPS/TLS & raw TCP).
+- **`tcp://db.internal:5432`** or CIDR **`10.20.0.0/16:5432`**: Explicit Layer-4 raw TCP opt-in for non-HTTP protocols.
+
+```bash
+# Allow /usr/bin/curl ONLY HTTP/HTTPS to www.google.com and HTTPS-only to *.github.com:
+rsandbox cli bind-net my-box /usr/bin/curl \
+  --allow www.google.com \
+  --allow https://*.github.com
+```

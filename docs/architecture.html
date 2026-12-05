@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rsandbox 项目架构</title>
+  <style>
+    :root { color-scheme: light; --paper:#f5f5f5; --ink:#2d3142; --muted:#4f5d75; --soft:#5a6580; --accent:#bf4520; --link:#2e5aa8; --line:#c7cbd1; --sans:"Geist","PingFang SC","Microsoft YaHei",system-ui,sans-serif; --serif:"Instrument Serif","Songti SC","Noto Serif CJK SC",Georgia,serif; --mono:"Geist Mono","SFMono-Regular",Consolas,monospace; }
+    * { box-sizing:border-box; }
+    html { background:var(--paper); color:var(--ink); }
+    body { margin:0; font:16px/1.65 var(--sans); }
+    main { max-width:1232px; margin:auto; padding:34px 48px 40px; }
+    header { display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:8px 30px; border-top:3px solid var(--ink); padding:24px 0 22px; border-bottom:1px solid var(--line); }
+    h1,h2,p,figure { margin:0; }
+    h1 { font:500 clamp(34px,4.5vw,58px)/1.18 var(--serif); letter-spacing:-.04em; }
+    header p { color:var(--muted); }
+    nav { display:flex; gap:20px; font-size:14px; }
+    nav a, footer a { color:var(--link); text-underline-offset:4px; }
+    a:focus-visible,.scroll:focus-visible { outline:3px solid var(--link); outline-offset:3px; }
+    section { padding-top:24px; }
+    h2 { font:600 25px/1.4 var(--sans); margin-bottom:4px; }
+    .intro { font-size:15px; color:var(--muted); margin-bottom:16px; }
+    .scroll { width:100%; overflow-x:auto; border:1px solid var(--line); border-radius:6px; background:var(--paper); }
+    svg { display:block; width:100%; min-width:1120px; }
+    svg text { font-family:var(--sans); fill:var(--ink); }
+    svg .zone { fill:#eceef0; stroke:#bfc0c0; stroke-dasharray:5 5; }
+    svg .zone-label { fill:var(--muted); font-weight:600; font-size:15px; }
+    svg .name { font-size:22px; font-weight:600; }
+    svg .sub { font-size:15px; fill:var(--muted); }
+    svg .tech { font-family:var(--mono),var(--sans); font-size:13px; fill:var(--muted); }
+    svg .tag { font-size:13px; fill:var(--soft); font-weight:600; }
+    svg .hot { fill:var(--accent); }
+    svg .flow-label { font-size:13px; font-weight:500; fill:var(--muted); }
+    svg .legend { font-size:13px; fill:var(--muted); }
+    figcaption { margin:14px 0 22px; }
+    dl { margin:0; }
+    .modes { display:grid; grid-template-columns:1fr 1.08fr 1.15fr; gap:22px; }
+    dt { font-size:15px; font-weight:650; margin-bottom:3px; }
+    dd { margin:0; color:var(--muted); font-size:14px; }
+    code { font:0.92em var(--mono); }
+    .notes { display:grid; grid-template-columns:1fr 1fr; gap:24px; }
+    footer { border-top:1px solid var(--line); padding-top:14px; display:flex; align-items:baseline; flex-wrap:wrap; gap:8px 20px; color:var(--muted); font-size:13px; }
+    @media(max-width:740px) { main { padding:16px; } .modes,.notes { grid-template-columns:1fr; gap:10px; } nav { padding-top:4px; } }
+    @media print { @page { size:A4 landscape; margin:10mm; } main { max-width:none; padding:0; } nav,footer { display:none; } header { padding:8px 0; } h1 { font-size:30px; } section { break-inside:avoid; padding-top:10px; } #execution { break-before:page; } .scroll { overflow:visible; } svg { min-width:0; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>rsandbox 项目架构</h1>
+    <nav aria-label="图表导航"><a href="#overview">系统总览</a><a href="#execution">执行边界</a></nav>
+  </header>
+  <section id="overview" aria-labelledby="overview-heading">
+    <h2 id="overview-heading">系统总览</h2>
+    <p class="intro">MCP 客户端通过 HTTP 或 stdio 桥调用已声明的工具。管理端通过 REST 或 ctl 提交请求，两条路径在 Controller 汇合。</p>
+    <figure>
+      <div class="scroll" role="region" aria-label="系统总览，可横向滚动" tabindex="0">
+<svg viewBox="0 0 1120 480" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">rsandbox 系统总览</title>
+  <desc id="arch-desc">MCP 与 REST 请求经 Controller 和 Worker 调用 rsandbox，本地 CLI 可直接运行；控制面状态写本地文件，工作区可同步至对象存储。</desc>
+  <defs><marker id="arch-arrow" viewBox="0 0 8 8" markerWidth="6" markerHeight="6" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 Z" fill="#4f5d75"/></marker><marker id="arch-link" viewBox="0 0 8 8" markerWidth="6" markerHeight="6" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 Z" fill="#2e5aa8"/></marker></defs>
+  <rect width="1120" height="480" fill="#f5f5f5"/>
+  <rect x="248" y="16" width="288" height="416" rx="6" class="zone"/>
+  <text x="264" y="42" class="zone-label">控制面 · rsandboxd</text>
+  <rect x="580" y="16" width="524" height="252" rx="6" class="zone"/>
+  <text x="596" y="42" class="zone-label">执行面 · Linux 节点</text>
+  <path d="M200 176 H270" fill="none" stroke="#2e5aa8" stroke-width="1.8" marker-end="url(#arch-link)"/>
+  <path d="M512 176 H606" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-end="url(#arch-arrow)"/>
+  <path d="M608 216 H514" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-end="url(#arch-arrow)"/>
+  <path d="M796 176 H882" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-end="url(#arch-arrow)"/>
+  <path d="M112 140 V88 Q112 80 120 80 H688 Q696 80 696 88 V138" fill="none" stroke="#2e5aa8" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#arch-link)"/>
+  <path d="M988 86 V138" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-end="url(#arch-arrow)"/>
+  <path d="M340 252 V328" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-end="url(#arch-arrow)"/>
+  <path d="M464 252 V278 Q464 286 472 286 H656 Q664 286 664 294 V328" fill="none" stroke="#4f5d75" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#arch-arrow)"/>
+  <path d="M988 254 V328" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-start="url(#arch-arrow)" marker-end="url(#arch-arrow)"/>
+  <rect x="212" y="154" width="46" height="16" fill="#f5f5f5"/><text x="235" y="167" class="flow-label" text-anchor="middle" style="fill:#2e5aa8">API</text>
+  <rect x="524" y="154" width="72" height="16" fill="#f5f5f5"/><text x="560" y="167" class="flow-label" text-anchor="middle" style="fill:#4f5d75">调度调用</text>
+  <rect x="527" y="225" width="66" height="16" fill="#f5f5f5"/><text x="560" y="238" class="flow-label" text-anchor="middle" style="fill:#4f5d75">注册 / 心跳</text>
+  <rect x="805" y="154" width="72" height="16" fill="#f5f5f5"/><text x="841" y="167" class="flow-label" text-anchor="middle" style="fill:#4f5d75">启动进程</text>
+  <rect x="262" y="55" width="200" height="16" fill="#eceef0"/><text x="362" y="68" class="flow-label" text-anchor="middle" style="fill:#2e5aa8">REST 客户端持租约票据直达</text>
+  <text x="988" y="69" class="zone-label" text-anchor="middle">本地脚本 / 终端</text>
+  <rect x="359" y="296" width="96" height="16" fill="#f5f5f5"/><text x="407" y="309" class="flow-label" text-anchor="middle" style="fill:#4f5d75">持久化状态</text>
+  <rect x="516" y="265" width="116" height="16" fill="#f5f5f5"/><text x="574" y="278" class="flow-label" text-anchor="middle" style="fill:#4f5d75">写入租约版本</text>
+  <rect x="871" y="283" width="112" height="16" fill="#f5f5f5"/><text x="927" y="296" class="flow-label" text-anchor="middle" style="fill:#4f5d75">推送 / 拉取</text>
+  <g>
+    <rect x="24" y="140" width="176" height="112" rx="6" fill="#fff" stroke="#677386" stroke-width="1.3"/>
+    <text x="40" y="163" class="tag">外部入口</text>
+    <text x="40" y="193" class="name" style="font-size:20px">Agent / 客户端</text>
+    <text x="40" y="217" class="sub">MCP 工具调用</text>
+    <text x="40" y="240" class="sub">REST API · ctl</text>
+  </g>
+  <g>
+    <rect x="272" y="140" width="240" height="112" rx="6" fill="#fbefe9" stroke="#bf4520" stroke-width="2"/>
+    <text x="288" y="163" class="tag hot">控制器</text>
+    <text x="288" y="193" class="name" style="font-size:22px">Controller</text>
+    <text x="288" y="217" class="sub">SandboxType 工具目录</text>
+    <text x="288" y="240" class="sub">节点调度、租约、唤醒与迁移</text>
+  </g>
+  <g>
+    <rect x="608" y="140" width="188" height="112" rx="6" fill="#fff" stroke="#677386" stroke-width="1.3"/>
+    <text x="624" y="163" class="tag">节点代理</text>
+    <text x="624" y="193" class="name" style="font-size:22px">Worker</text>
+    <text x="624" y="217" class="sub">校验租约、准备数据卷</text>
+    <text x="624" y="240" class="sub">管理执行与检查点</text>
+  </g>
+  <g>
+    <rect x="884" y="140" width="212" height="112" rx="6" fill="#fff" stroke="#677386" stroke-width="1.3"/>
+    <text x="900" y="163" class="tag">无守护进程 CLI</text>
+    <text x="900" y="193" class="name" style="font-size:22px">rsandbox</text>
+    <text x="900" y="217" class="sub">exec 启动隔离进程</text>
+    <text x="900" y="240" class="sub">fs / db 访问工作区</text>
+  </g>
+  <g>
+    <rect x="272" y="330" width="240" height="94" rx="6" fill="#fff" stroke="#758195" stroke-width="1.3"/>
+    <text x="288" y="353" class="tag">控制器本地磁盘</text>
+    <text x="288" y="383" class="name" style="font-size:20px">编排状态与审计</text>
+    <text x="288" y="407" class="tech">state.json · events.jsonl</text>
+
+  </g>
+  <g>
+    <rect x="608" y="330" width="488" height="94" rx="6" fill="#fff" stroke="#758195" stroke-width="1.3"/>
+    <text x="624" y="353" class="tag">可选持久层 · S3 兼容服务或 file:// 存储桶</text>
+    <text x="624" y="383" class="name" style="font-size:20px">对象存储</text>
+    <text x="624" y="407" class="sub">保存恢复对象、版本清单、快照和工作区路径副本。</text>
+
+  </g>
+  <path d="M24 436 H1096" stroke="#c7cbd1"/><path d="M24 458 h32" stroke="#4f5d75" stroke-width="2"/><path d="M50 454 l7 4 -7 4" fill="none" stroke="#4f5d75" stroke-width="1.5"/><text x="67" y="463" class="legend">主调用与节点上报</text>
+  <path d="M275 458 h32" stroke="#2e5aa8" stroke-width="2" stroke-dasharray="5 4"/><path d="M301 454 l7 4 -7 4" fill="none" stroke="#2e5aa8" stroke-width="1.5"/><text x="318" y="463" class="legend">可选路径（票据直连、远端租约记录）</text>
+  <path d="M740 458 h32" stroke="#4f5d75" stroke-width="2"/><path d="M766 454 l7 4 -7 4" fill="none" stroke="#4f5d75" stroke-width="1.5"/><path d="M747 454 l-7 4 7 4" fill="none" stroke="#4f5d75" stroke-width="1.5"/><text x="783" y="463" class="legend">工作区双向同步</text>
+  </svg>
+</div>
+      <figcaption>
+        <dl class="modes">
+          <div><dt>本机 CLI</dt><dd>直接调用 <code>rsandbox</code> 执行命令、读写文件或操作工作区中的 SQLite 数据库。</dd></div>
+          <div><dt>单机编排</dt><dd><code>rsandboxd standalone</code> 在一个进程内运行 Controller 和 Worker，再由 Worker 启动 CLI 子进程。</dd></div>
+          <div><dt>多节点编排</dt><dd>一个 Controller 通过 HTTP 调用选中的 Worker。Worker 注册并上报心跳，调度会考虑节点容量和缓存位置。</dd></div>
+        </dl>
+      </figcaption>
+    </figure>
+  </section>
+  <section id="execution" aria-labelledby="execution-heading">
+    <h2 id="execution-heading">Linux 执行边界</h2>
+    <p class="intro">以一次 <code>rsandbox exec</code> 为例。上排跟随进程从宿主进入沙箱，下排显示工作区数据与受限网络出口。</p>
+    <figure>
+      <div class="scroll" role="region" aria-label="Linux 执行边界，可横向滚动" tabindex="0">
+<svg viewBox="0 0 1120 468" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="exec-title exec-desc">
+  <title id="exec-title">Linux 执行边界</title>
+  <desc id="exec-desc">宿主监督进程启动两个阶段的隔离执行；加密工作区在私有 tmpfs 展开，绑定网络权限的 CLI 经宿主网关访问获准目标。</desc>
+  <defs><marker id="exec-arrow" viewBox="0 0 8 8" markerWidth="6" markerHeight="6" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 Z" fill="#4f5d75"/></marker><marker id="exec-link" viewBox="0 0 8 8" markerWidth="6" markerHeight="6" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 Z" fill="#2e5aa8"/></marker></defs>
+  <rect width="1120" height="468" fill="#f5f5f5"/>
+  <rect x="264" y="16" width="840" height="240" rx="6" class="zone"/>
+  <text x="280" y="42" class="zone-label">Linux 命名空间 · User / Mount / PID / UTS / IPC，网络依策略隔离</text>
+  <path d="M216 142 H290" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-end="url(#exec-arrow)"/>
+  <path d="M536 160 H604" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-end="url(#exec-arrow)"/>
+  <path d="M408 226 V308" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-start="url(#exec-arrow)" marker-end="url(#exec-arrow)"/>
+  <path d="M672 224 V290 Q672 298 664 298 H508 Q500 298 500 306 V308" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-end="url(#exec-arrow)"/>
+  <path d="M216 370 H290" fill="none" stroke="#4f5d75" stroke-width="1.8" marker-end="url(#exec-arrow)"/>
+  <path d="M932 226 V308" fill="none" stroke="#2e5aa8" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#exec-link)"/>
+  <path d="M784 370 H730" fill="none" stroke="#2e5aa8" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#exec-link)"/>
+  <rect x="230" y="119" width="46" height="16" fill="#f5f5f5"/><text x="253" y="132" class="flow-label" text-anchor="middle" style="fill:#4f5d75">fork</text>
+  <rect x="548" y="137" width="44" height="16" fill="#eceef0"/><text x="570" y="150" class="flow-label" text-anchor="middle" style="fill:#4f5d75">fork</text>
+  <rect x="418" y="268" width="116" height="16" fill="#f5f5f5"/><text x="476" y="281" class="flow-label" text-anchor="middle" style="fill:#4f5d75">加密时解密 / 回写</text>
+  <rect x="539" y="273" width="128" height="16" fill="#f5f5f5"/><text x="603" y="286" class="flow-label" text-anchor="middle" style="fill:#4f5d75">普通模式绑定目录</text>
+  <rect x="227" y="347" width="52" height="16" fill="#f5f5f5"/><text x="253" y="360" class="flow-label" text-anchor="middle" style="fill:#4f5d75">读写</text>
+  <rect x="942" y="269" width="120" height="16" fill="#f5f5f5"/><text x="1002" y="282" class="flow-label" text-anchor="middle" style="fill:#2e5aa8">cli-bound 模式</text>
+  <text x="24" y="43" class="zone-label">Linux 宿主</text>
+  <g>
+    <rect x="24" y="68" width="192" height="156" rx="6" fill="#fff" stroke="#677386" stroke-width="1.3"/>
+    <text x="40" y="91" class="tag">宿主父进程</text>
+    <text x="40" y="121" class="name" style="font-size:22px">执行监督</text>
+    <text x="40" y="153" class="sub">收集标准输出与错误</text>
+    <text x="40" y="176" class="sub">处理超时、退出状态</text>
+  </g>
+  <g>
+    <rect x="292" y="68" width="244" height="156" rx="6" fill="#fff" stroke="#677386" stroke-width="1.3"/>
+    <text x="308" y="91" class="tag">阶段 1 · 准备与回收</text>
+    <text x="308" y="121" class="name" style="font-size:22px">隔离环境</text>
+    <text x="308" y="153" class="sub">创建命名空间，私有化挂载</text>
+    <text x="308" y="176" class="sub">加密时在私有 tmpfs 解密</text>
+  </g>
+  <g>
+    <rect x="606" y="68" width="474" height="156" rx="6" fill="#fbefe9" stroke="#bf4520" stroke-width="2"/>
+    <text x="622" y="91" class="tag hot">阶段 2 · 沙箱内 PID 1</text>
+    <text x="622" y="121" class="name" style="font-size:22px">命令进程</text>
+    <text x="622" y="153" class="sub">切换根文件系统，设置资源上限、权限和系统调用过滤</text>
+    <text x="622" y="176" class="sub">execve 启动目标命令，根目录默认只读，/workspace 可写</text>
+  </g>
+  <g>
+    <rect x="24" y="310" width="192" height="116" rx="6" fill="#fff" stroke="#677386" stroke-width="1.3"/>
+    <text x="40" y="333" class="tag">独立的宿主侧入口</text>
+    <text x="40" y="363" class="name" style="font-size:19px">文件与 SQLite</text>
+    <text x="40" y="387" class="tech">rsandbox fs / db</text>
+    <text x="40" y="410" class="sub">直接操作工作区</text>
+  </g>
+  <g>
+    <rect x="292" y="310" width="244" height="116" rx="6" fill="#fff" stroke="#758195" stroke-width="1.3"/>
+    <text x="308" y="333" class="tag">执行节点本地存储</text>
+    <text x="308" y="363" class="name" style="font-size:20px">工作区缓存</text>
+    <text x="308" y="387" class="sub">普通模式保存文件内容</text>
+    <text x="308" y="410" class="sub">加密模式保存 AES-GCM 密文</text>
+  </g>
+  <g>
+    <rect x="552" y="310" width="176" height="116" rx="6" fill="#fff" stroke="#677386" stroke-width="1.3"/>
+    <text x="568" y="333" class="tag">外部网络</text>
+    <text x="568" y="363" class="name" style="font-size:20px">获准目标</text>
+    <text x="568" y="387" class="sub">匹配域名或 CIDR</text>
+    <text x="568" y="410" class="sub">及允许的端口</text>
+  </g>
+  <g>
+    <rect x="784" y="310" width="296" height="116" rx="6" fill="#fff" stroke="#677386" stroke-width="1.3"/>
+    <text x="800" y="333" class="tag">宿主侧 · 按 CLI 授权</text>
+    <text x="800" y="363" class="name" style="font-size:20px">网络网关</text>
+    <text x="800" y="387" class="sub">核验调用方二进制身份</text>
+    <text x="800" y="410" class="sub">检查目标、端口与流量配额</text>
+  </g>
+  <path d="M24 428 H1096" stroke="#c7cbd1"/><path d="M24 450 h32" stroke="#4f5d75" stroke-width="2"/><path d="M50 446 l7 4 -7 4" fill="none" stroke="#4f5d75" stroke-width="1.5"/><text x="67" y="455" class="legend">进程或数据操作</text>
+  <path d="M310 450 h32" stroke="#2e5aa8" stroke-width="2" stroke-dasharray="5 4"/><path d="M336 446 l7 4 -7 4" fill="none" stroke="#2e5aa8" stroke-width="1.5"/><text x="353" y="455" class="legend">仅 cli-bound 模式的网络请求</text>
+  <path d="M755 450 h32" stroke="#4f5d75" stroke-width="2"/><path d="M781 446 l7 4 -7 4" fill="none" stroke="#4f5d75" stroke-width="1.5"/><path d="M762 446 l-7 4 7 4" fill="none" stroke="#4f5d75" stroke-width="1.5"/><text x="798" y="455" class="legend">工作区载入与写回</text>
+  </svg>
+</div>
+      <figcaption>
+        <dl class="notes">
+          <div><dt>命令与文件</dt><dd>沙箱按摘要固定基础镜像，通过 OverlayFS 或 VFS 提供根文件系统，已封装的 CLI 单独只读挂载。普通工作区绑定本地目录，外部卷挂到 <code>/data/&lt;name&gt;</code>。执行命令前，阶段 2 清除继承的数据密钥，启用 seccomp，并按内核支持程度应用 Landlock。</dd></div>
+          <div><dt>网络策略</dt><dd>默认 <code>isolated</code> 使用独立网络命名空间，无外网路由。<code>cli-bound</code> 通过宿主网关放行已授权的 CLI。显式选择 <code>host</code> 时共享宿主网络命名空间。</dd></div>
+        </dl>
+      </figcaption>
+    </figure>
+  </section>
+  <footer>
+    <strong>对应源码</strong>
+    <a href="../crates/rsandbox-orch/src/main.rs">部署入口</a>
+    <a href="../crates/rsandbox-orch/src/controller.rs">Controller</a>
+    <a href="../crates/rsandbox-orch/src/worker.rs">Worker</a>
+    <a href="../src/runtime/linux/mod.rs">Linux 执行</a>
+    <a href="../src/runtime/net_gateway/mod.rs">网络网关</a>
+    <a href="../src/storage/object_store/sync.rs">存储同步</a>
+  </footer>
+</main>
+</body>
+</html>
