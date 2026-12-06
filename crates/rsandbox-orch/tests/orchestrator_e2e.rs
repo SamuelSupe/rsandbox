@@ -547,6 +547,7 @@ async fn test_standalone_warm_pool_singleflight_idle_ttl_streaming_and_encrypted
         serde_json::to_value(FsWriteRequest {
             path: "/workspace/secret.txt".to_string(),
             content: "ENCRYPTED_ORCH_SECRET_777".to_string(),
+            encoding: Default::default(),
             append: false,
             auto_wake: true,
         })
@@ -1034,6 +1035,7 @@ async fn test_cluster_multi_node_drain_migration_direct_ticket_and_lease_fencing
         serde_json::to_value(FsWriteRequest {
             path: "/workspace/mission.txt".to_string(),
             content: "WRITTEN_ON_WORKER_A_DIRECT".to_string(),
+            encoding: Default::default(),
             append: false,
             auto_wake: false,
         })
@@ -1335,6 +1337,7 @@ async fn test_stability_concurrent_shutdown_direct_activity_and_graceful_drain()
         serde_json::to_value(FsWriteRequest {
             path: "/workspace/live.txt".to_string(),
             content: "GRACEFUL_DRAIN_SURVIVOR".to_string(),
+            encoding: Default::default(),
             append: false,
             auto_wake: false,
         })
@@ -2958,6 +2961,7 @@ async fn test_orchestrator_oci_image_pull_list_profile_and_mcp_isolation() {
         FsWriteRequest {
             path: "/workspace/oci.txt".to_string(),
             content: "pulled-via-controller".to_string(),
+            encoding: Default::default(),
             append: false,
             auto_wake: true,
         },

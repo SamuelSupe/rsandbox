@@ -1,0 +1,69 @@
+{
+  "name": "@rsandbox/sdk",
+  "version": "0.3.0",
+  "description": "Official zero-dependency TypeScript SDK for rsandbox AI Agent Sandboxes (1-Hop LeaseTicket, Persistent Sessions, Managed Services, Multimodal FS, and Vercel AI / OpenAI / Anthropic adapters)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/cjs/index.cjs",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.cjs"
+      }
+    },
+    "./adapters/vercel-ai": {
+      "import": {
+        "types": "./dist/esm/adapters/vercel-ai.d.ts",
+        "default": "./dist/esm/adapters/vercel-ai.js"
+      },
+      "require": {
+        "types": "./dist/cjs/adapters/vercel-ai.d.ts",
+        "default": "./dist/cjs/adapters/vercel-ai.cjs"
+      }
+    },
+    "./adapters/openai": {
+      "import": {
+        "types": "./dist/esm/adapters/openai.d.ts",
+        "default": "./dist/esm/adapters/openai.js"
+      },
+      "require": {
+        "types": "./dist/cjs/adapters/openai.d.ts",
+        "default": "./dist/cjs/adapters/openai.cjs"
+      }
+    },
+    "./adapters/anthropic": {
+      "import": {
+        "types": "./dist/esm/adapters/anthropic.d.ts",
+        "default": "./dist/esm/adapters/anthropic.js"
+      },
+      "require": {
+        "types": "./dist/cjs/adapters/anthropic.d.ts",
+        "default": "./dist/cjs/adapters/anthropic.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node scripts/fix-cjs.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:unit": "npm run build && node --test tests/unit.test.mjs",
+    "test:e2e": "npm run build && node --test tests/e2e.test.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

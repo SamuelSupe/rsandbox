@@ -1641,7 +1641,8 @@ fn test_linux_cgroup_mode_required_fail_closed_and_auto_fallback() {
 
     // 4) If host has NO writable cgroup v2 delegation, `--cgroup-mode required` MUST fail closed
     //    and `--cgroup-mode auto` MUST report `cgroup_enforced: false`.
-    let caps = rsandbox::runtime::linux::cgroup::detect_capabilities(None);
+    let explicit_root = std::env::var_os("RSANDBOX_CGROUP_ROOT").map(std::path::PathBuf::from);
+    let caps = rsandbox::runtime::linux::cgroup::detect_capabilities(explicit_root.as_deref());
     if !caps.available {
         assert_eq!(run_res["data"]["resource_usage"]["cgroup_enforced"], false);
         let (st_req, req_res) = run_sbx(

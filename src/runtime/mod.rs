@@ -20,11 +20,16 @@ use crate::image::sealed_cli::{
 use crate::image::{ImageManager, force_remove_dir_all, validate_identifier};
 use crate::runtime::net_gateway::{NetExecSummary, SandboxNetEventRecord};
 use crate::storage::encrypted_ws::{
-    EncryptedWorkspaceIndex, enc_fs_cp_in, enc_fs_cp_out, enc_fs_ls, enc_fs_mkdir, enc_fs_read,
-    enc_fs_rm, enc_fs_stat, enc_fs_write, save_encrypted_index,
+    EncryptedWorkspaceIndex, enc_fs_cp_in, enc_fs_cp_out, enc_fs_glob, enc_fs_grep, enc_fs_ls,
+    enc_fs_mkdir, enc_fs_patch, enc_fs_read, enc_fs_rm, enc_fs_stat, enc_fs_write,
+    save_encrypted_index,
 };
+use crate::storage::fork::{ForkOptions, populate_fork_storage, resolve_fork_source};
 use crate::storage::object_store::sync::{SyncEngine, SyncStatusReport, SyncTransferSummary};
 use crate::storage::object_store::{ObjectStore, build_object_store};
+use crate::storage::patch::{
+    FsGlobOptions, FsGlobOutput, FsGrepOptions, FsGrepOutput, FsPatchOutput, FsPatchSpec,
+};
 use crate::storage::snapshot::{
     SnapshotMeta, create_snapshot, list_snapshots, remove_snapshot, reset_sandbox_storage,
     restore_snapshot,
@@ -50,6 +55,7 @@ enum LockMode {
 struct CreateRollbackGuard {
     root: Option<PathBuf>,
     alias_path: Option<PathBuf>,
+    lock_path: Option<PathBuf>,
 }
 
 impl CreateRollbackGuard {
@@ -57,6 +63,7 @@ impl CreateRollbackGuard {
         Self {
             root: Some(root),
             alias_path: None,
+            lock_path: None,
         }
     }
 
@@ -64,9 +71,14 @@ impl CreateRollbackGuard {
         self.alias_path = Some(alias_path);
     }
 
+    fn set_lock_path(&mut self, lock_path: PathBuf) {
+        self.lock_path = Some(lock_path);
+    }
+
     fn disarm(&mut self) {
         self.root = None;
         self.alias_path = None;
+        self.lock_path = None;
     }
 }
 
@@ -77,6 +89,9 @@ impl Drop for CreateRollbackGuard {
         }
         if let Some(root) = self.root.take() {
             let _ = force_remove_dir_all(&root);
+        }
+        if let Some(lock_path) = self.lock_path.take() {
+            let _ = fs::remove_file(lock_path);
         }
     }
 }
@@ -369,6 +384,232 @@ impl SandboxManager {
 
         let rev = self.auto_flush_if_enabled(&layout, created_dek.as_ref())?;
         Ok((cfg, rev))
+    }
+
+    /// Clones an existing sandbox (or a named snapshot via `opts.from_snapshot`) into a new
+    /// independent sandbox. Uses CoW reflinks for plaintext sandboxes and generates a fresh
+    /// independent DEK + stream re-encryption for encrypted sandboxes (zero host plaintext).
+    pub fn fork(
+        &self,
+        source_name_or_id: &str,
+        opts: &ForkOptions,
+    ) -> Result<(SandboxConfig, Option<u64>)> {
+        // Acquire ExclusiveNonblock on live forks so concurrent plaintext execs cannot produce
+        // torn files/SQLite databases or race on `.staging`/`.previous` flush recovery.
+        let parent_lock_mode = if opts.from_snapshot.is_none() {
+            LockMode::ExclusiveNonblock
+        } else {
+            LockMode::Shared
+        };
+        let (parent_layout, parent_cfg, _parent_lock) =
+            self.resolve_and_hydrate_locked(source_name_or_id, parent_lock_mode)?;
+
+        // Validate target resource limits upfront BEFORE copying/re-encrypting workspace storage.
+        let mut limits = parent_cfg.limits.clone();
+        if let Some(q) = opts.quota_bytes_override {
+            limits.storage_quota_bytes = q;
+        }
+        limits.validate()?;
+
+        if let Some(alias) = &opts.name {
+            validate_identifier(alias, "sandbox alias")?;
+            if self.find_local_id_by_name_or_id(alias).is_some() {
+                return Err(SandboxError::new(
+                    ErrorCode::SandboxAlreadyExists,
+                    format!("sandbox with alias '{alias}' already exists locally"),
+                ));
+            }
+            if let Some(st) = self.store_ref()
+                && SyncEngine::resolve_remote_alias(alias, st)?.is_some()
+            {
+                return Err(SandboxError::new(
+                    ErrorCode::SandboxAlreadyExists,
+                    format!("sandbox with alias '{alias}' already exists in remote object store"),
+                ));
+            }
+        }
+
+        let parent_dek = self.unwrap_sandbox_dek(&parent_cfg)?;
+        let child_id = generate_sandbox_id()?;
+        let (child_enc_cfg, child_dek) = if parent_cfg.encryption.is_some() {
+            let kek = self.ctx.master_kek.as_ref().ok_or_else(|| {
+                SandboxError::new(
+                    ErrorCode::CryptoKeyRequired,
+                    "forking an --encrypted sandbox requires --key-file or RSANDBOX_MASTER_KEY",
+                )
+            })?;
+            let dek = Dek::generate()?;
+            let wrapped = dek.wrap(kek, &child_id)?;
+            (Some(wrapped), Some(dek))
+        } else {
+            (None, None)
+        };
+
+        let source = resolve_fork_source(
+            &parent_layout,
+            opts.from_snapshot.as_deref(),
+            self.store_ref(),
+            parent_dek.as_ref(),
+        )?;
+
+        // Pre-check estimated source usage against target quota BEFORE allocating child storage.
+        if limits.storage_quota_bytes > 0 && opts.from_snapshot.is_none() {
+            let src_usage = parent_layout.writable_usage_bytes_with_cfg(Some(&parent_cfg));
+            if src_usage > limits.storage_quota_bytes {
+                return Err(SandboxError::new(
+                    ErrorCode::QuotaExceeded,
+                    format!(
+                        "source sandbox usage ({src_usage} bytes) exceeds target fork storage quota ({} bytes)",
+                        limits.storage_quota_bytes
+                    ),
+                ));
+            }
+        }
+
+        // Checkpoint plaintext SQLite WAL sidecars before cloning live plaintext workspace.
+        if opts.from_snapshot.is_none()
+            && parent_dek.is_none()
+            && source.workspace_dir.is_dir()
+        {
+            crate::storage::sqlite::checkpoint_sqlite_wals_in_dir(&source.workspace_dir);
+        }
+
+        let child_layout = SandboxLayout::new(&self.ctx, &child_id);
+        // Declare rollback guard BEFORE `_child_lock` so Rust drops `_child_lock` first,
+        // allowing `CreateRollbackGuard::drop` to remove `.locks/<child_id>.lock` cleanly.
+        let mut rollback = CreateRollbackGuard::new(child_layout.root.clone());
+        rollback.set_lock_path(child_layout.lock_path());
+        let _child_lock = SandboxLock::exclusive_blocking(&child_layout.lock_path())?;
+
+        if let Some(alias) = &opts.name {
+            fs::create_dir_all(self.ctx.aliases_dir())?;
+            let alias_path = self.ctx.aliases_dir().join(alias);
+            match fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&alias_path)
+            {
+                Ok(mut f) => {
+                    f.write_all(child_id.as_bytes())?;
+                    rollback.set_alias(alias_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(SandboxError::new(
+                        ErrorCode::SandboxAlreadyExists,
+                        format!("sandbox with alias '{alias}' already exists locally"),
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        child_layout.ensure_dirs()?;
+        populate_fork_storage(
+            &parent_layout,
+            &source,
+            parent_cfg.writable_rootfs,
+            parent_dek.as_ref(),
+            &child_layout,
+            child_dek.as_ref(),
+        )?;
+
+        let mut child_cfg = SandboxConfig {
+            id: child_id.clone(),
+            name: opts.name.clone(),
+            image: parent_cfg.image.clone(),
+            image_digest: parent_cfg.image_digest.clone(),
+            created_at: Utc::now(),
+            writable_rootfs: parent_cfg.writable_rootfs,
+            sync_rootfs_upper: parent_cfg.sync_rootfs_upper,
+            sync_sealed_bins: parent_cfg.sync_sealed_bins,
+            storage_driver: parent_cfg.storage_driver,
+            allow_cmds: parent_cfg.allow_cmds.clone(),
+            env: parent_cfg.env.clone(),
+            limits,
+            network_policy: parent_cfg.network_policy,
+            cli_net_bindings: parent_cfg.cli_net_bindings.clone(),
+            encryption: child_enc_cfg,
+            keychain_encryption: None,
+            keychain_db: Some(String::new()),
+        };
+
+        let child_usage = child_layout.writable_usage_bytes_with_cfg(Some(&child_cfg));
+        if child_cfg.limits.storage_quota_bytes > 0
+            && child_usage > child_cfg.limits.storage_quota_bytes
+        {
+            return Err(SandboxError::new(
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "forked sandbox usage ({child_usage} bytes) exceeds storage quota ({} bytes)",
+                    child_cfg.limits.storage_quota_bytes
+                ),
+            ));
+        }
+
+        child_layout.save_config(&child_cfg)?;
+
+        if opts.copy_keychain
+            && let Some(parent_cipher) =
+                self.resolve_keychain_cipher_ro(&parent_cfg, parent_dek.as_ref())?
+        {
+            let entries = if opts.from_snapshot.is_some() {
+                match source.snapshot_keychain_b64.as_deref() {
+                    Some(b64) if !b64.is_empty() => {
+                        crate::storage::sqlite::keychain_load_all_decrypted_from_metadata_b64(
+                            &parent_layout,
+                            parent_dek.as_ref(),
+                            &parent_cipher,
+                            b64,
+                        )?
+                    }
+                    _ => BTreeMap::new(),
+                }
+            } else {
+                crate::storage::sqlite::keychain_load_all_decrypted(
+                    &parent_layout,
+                    parent_dek.as_ref(),
+                    &parent_cipher,
+                    crate::storage::sqlite::DEFAULT_SQLITE_DB_PATH,
+                )?
+            };
+            if !entries.is_empty() {
+                let child_cipher = self.resolve_keychain_cipher_rw(
+                    &child_layout,
+                    &mut child_cfg,
+                    child_dek.as_ref(),
+                )?;
+                let batch: Vec<(&str, &str)> = entries
+                    .iter()
+                    .map(|(k, e)| (k.as_str(), e.value.as_str()))
+                    .collect();
+                crate::storage::sqlite::keychain_set_many(
+                    &child_layout,
+                    child_dek.as_ref(),
+                    &child_cipher,
+                    crate::storage::sqlite::DEFAULT_SQLITE_DB_PATH,
+                    &batch,
+                    child_cfg.limits.storage_quota_bytes,
+                )?;
+                child_cfg = child_layout.load_config()?;
+            }
+        }
+
+        // Guarantee forked sandbox has /workspace/data.db ready if space permits.
+        match crate::storage::sqlite::init_sqlite_db_if_missing(
+            &child_layout,
+            child_dek.as_ref(),
+            crate::storage::sqlite::DEFAULT_SQLITE_DB_PATH,
+            child_cfg.limits.storage_quota_bytes,
+        ) {
+            Err(err) if err.code == ErrorCode::QuotaExceeded => {}
+            other => {
+                other?;
+            }
+        }
+
+        let rev = self.auto_flush_if_enabled(&child_layout, child_dek.as_ref())?;
+        rollback.disarm();
+        Ok((child_cfg, rev))
     }
 
     pub fn key_rotate(
@@ -770,9 +1011,9 @@ impl SandboxManager {
                 "exec accepts at most one of --stdin, --stdin-file, or --pass-stdin",
             ));
         }
-        if args.tty && (stdin_sources > 0 || args.stream_stdio) {
+        if (args.tty || args.interactive) && (stdin_sources > 0 || args.stream_stdio) {
             return Err(SandboxError::invalid_arg(
-                "--tty cannot be combined with --stdin, --stdin-file, --pass-stdin, or --stream-stdio",
+                "--tty/--interactive cannot be combined with --stdin, --stdin-file, --pass-stdin, or --stream-stdio",
             ));
         }
 
@@ -780,13 +1021,30 @@ impl SandboxManager {
             self.resolve_and_hydrate_locked(&args.sandbox, LockMode::Shared)?;
         // Upgrade to exclusive lock for encrypted OR `--writable-rootfs` sandboxes so Stage 1
         // encrypted tmpfs flushes and OverlayFS `upperdir`/`workdir` mounts never collide/corrupt.
-        let (exec_lock, is_exclusive) = if cfg.encryption.is_some() || cfg.writable_rootfs {
+        // For internal worker-managed long-lived sessions (`--sync-ctrl-fd`), `WorkerEngine`
+        // serializes sandbox operations via its slot `op_lock` and Stage 1 acquires `SandboxLock`
+        // around each live flush/sync/final-flush so host FS/SQLite calls never hit `SandboxBusy`.
+        let worker_managed_session = match args.sync_ctrl_fd {
+            Some(fd) => {
+                if fd <= 2 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                    return Err(SandboxError::invalid_arg(format!(
+                        "invalid --sync-ctrl-fd {fd}: must be an open file descriptor > 2"
+                    )));
+                }
+                true
+            }
+            None => false,
+        };
+        let (exec_lock, is_exclusive) = if worker_managed_session {
+            drop(shared_lock);
+            (None, false)
+        } else if cfg.encryption.is_some() || cfg.writable_rootfs {
             drop(shared_lock);
             let excl = SandboxLock::exclusive_nonblock(&layout.lock_path(), &layout.id)?;
             cfg = layout.load_config()?;
-            (excl, true)
+            (Some(excl), true)
         } else {
-            (shared_lock, false)
+            (Some(shared_lock), false)
         };
         let dek = self.unwrap_sandbox_dek(&cfg)?;
         let effective_base = self.effective_base_rootfs(&layout, &cfg)?;
@@ -843,7 +1101,12 @@ impl SandboxManager {
             }
         }
 
-        let timeout_ms = args.timeout_ms.unwrap_or(cfg.limits.timeout_ms);
+        let raw_timeout = args.timeout_ms.unwrap_or(cfg.limits.timeout_ms);
+        let timeout_ms = if raw_timeout == 0 && (args.interactive || args.sync_ctrl_fd.is_some()) {
+            365 * 86_400 * 1000
+        } else {
+            raw_timeout
+        };
         let max_out = args
             .max_output_bytes
             .unwrap_or(cfg.limits.max_output_bytes);
@@ -935,6 +1198,8 @@ impl SandboxManager {
                 data_mounts: &data_mounts,
                 stream_stdio: args.stream_stdio,
                 tty: args.tty,
+                interactive: args.interactive,
+                sync_ctrl_fd: args.sync_ctrl_fd,
                 encryption_dek: dek.clone(),
                 keychain_enabled,
                 keychain_entries,
@@ -1068,6 +1333,54 @@ impl SandboxManager {
         self.with_sandbox_write(name_or_id, |layout, _cfg, dek| match dek {
             Some(d) => enc_fs_rm(layout, d, path, recursive),
             None => fs_ops::fs_rm(layout, path, recursive),
+        })
+    }
+
+    pub fn fs_patch(
+        &self,
+        name_or_id: &str,
+        path: &str,
+        spec: &FsPatchSpec,
+        dry_run: bool,
+    ) -> Result<(String, FsPatchOutput, Option<u64>)> {
+        if dry_run {
+            self.with_sandbox_read(name_or_id, |layout, cfg, dek| match dek {
+                Some(d) => {
+                    enc_fs_patch(layout, d, path, spec, true, cfg.limits.storage_quota_bytes)
+                }
+                None => fs_ops::fs_patch(layout, path, spec, true, cfg.limits.storage_quota_bytes),
+            })
+        } else {
+            self.with_sandbox_write(name_or_id, |layout, cfg, dek| match dek {
+                Some(d) => {
+                    enc_fs_patch(layout, d, path, spec, false, cfg.limits.storage_quota_bytes)
+                }
+                None => {
+                    fs_ops::fs_patch(layout, path, spec, false, cfg.limits.storage_quota_bytes)
+                }
+            })
+        }
+    }
+
+    pub fn fs_glob(
+        &self,
+        name_or_id: &str,
+        opts: &FsGlobOptions,
+    ) -> Result<(String, FsGlobOutput, Option<u64>)> {
+        self.with_sandbox_read(name_or_id, |layout, _cfg, dek| match dek {
+            Some(d) => enc_fs_glob(layout, d, opts),
+            None => fs_ops::fs_glob(layout, opts),
+        })
+    }
+
+    pub fn fs_grep(
+        &self,
+        name_or_id: &str,
+        opts: &FsGrepOptions,
+    ) -> Result<(String, FsGrepOutput, Option<u64>)> {
+        self.with_sandbox_read(name_or_id, |layout, _cfg, dek| match dek {
+            Some(d) => enc_fs_grep(layout, d, opts),
+            None => fs_ops::fs_grep(layout, opts),
         })
     }
 

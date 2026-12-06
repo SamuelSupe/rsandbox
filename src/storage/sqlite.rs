@@ -1557,29 +1557,69 @@ pub fn keychain_set(
     value: &str,
     quota_bytes: u64,
 ) -> Result<KeychainMeta> {
-    validate_keychain_key(key)?;
-    if value.len() > 256 * 1024 {
-        return Err(SandboxError::invalid_arg(
-            "keychain value exceeds 256 KiB maximum length",
-        ));
+    let mut out = keychain_set_many(
+        layout,
+        ws_dek,
+        cipher,
+        db_path,
+        &[(key, value)],
+        quota_bytes,
+    )?;
+    out.pop().ok_or_else(|| {
+        SandboxError::new(ErrorCode::IoError, "keychain_set_many returned empty result")
+    })
+}
+
+/// Inserts or updates multiple secret keys in a single atomic SQLite transaction and single
+/// encrypted-workspace / `config.json` commit (avoids O(K²) serialization on `fork --copy-keychain`).
+pub fn keychain_set_many(
+    layout: &SandboxLayout,
+    ws_dek: Option<&Dek>,
+    cipher: &KeychainCipher,
+    db_path: &str,
+    entries: &[(&str, &str)],
+    quota_bytes: u64,
+) -> Result<Vec<KeychainMeta>> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
     }
-    let encrypted = cipher.encrypt_value(&layout.id, key, value.as_bytes())?;
     let updated_at = Utc::now().to_rfc3339();
+    let mut prepared: Vec<(&str, Vec<u8>)> = Vec::with_capacity(entries.len());
+    for &(key, value) in entries {
+        validate_keychain_key(key)?;
+        if value.len() > 256 * 1024 {
+            return Err(SandboxError::invalid_arg(
+                "keychain value exceeds 256 KiB maximum length",
+            ));
+        }
+        let encrypted = cipher.encrypt_value(&layout.id, key, value.as_bytes())?;
+        prepared.push((key, encrypted));
+    }
     with_privileged_rw_conn(layout, ws_dek, db_path, quota_bytes, |conn| {
         verify_keychain_table_integrity(conn)?;
         conn.execute_batch(CREATE_KEYCHAIN_TABLE_SQL)
             .map_err(map_sqlite_err)?;
-        conn.execute(
-            "INSERT INTO __rsandbox_keychain (key, value_enc, updated_at) \
-             VALUES (?1, ?2, ?3) \
-             ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = excluded.updated_at",
-            rusqlite::params![key, encrypted, updated_at],
-        )
-        .map_err(map_sqlite_err)?;
-        Ok(KeychainMeta {
-            key: key.to_string(),
-            updated_at,
-        })
+        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        let mut metas = Vec::with_capacity(prepared.len());
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO __rsandbox_keychain (key, value_enc, updated_at) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = excluded.updated_at",
+                )
+                .map_err(map_sqlite_err)?;
+            for (key, encrypted) in &prepared {
+                stmt.execute(rusqlite::params![key, encrypted, &updated_at])
+                    .map_err(map_sqlite_err)?;
+                metas.push(KeychainMeta {
+                    key: (*key).to_string(),
+                    updated_at: updated_at.clone(),
+                });
+            }
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(metas)
     })
 }
 
@@ -1750,6 +1790,39 @@ pub fn keychain_load_all_decrypted(
     db_path: &str,
 ) -> Result<BTreeMap<String, KeychainEntry>> {
     let raw_rows = snapshot_raw_keychain_rows(layout, ws_dek, db_path)?;
+    decrypt_raw_keychain_rows(&layout.id, cipher, &raw_rows)
+}
+
+/// Loads and decrypts all keychain entries from a snapshot's saved `keychain.db.b64` blob
+/// bound to `layout.id` (used when forking from a snapshot with `copy_keychain = true`).
+pub fn keychain_load_all_decrypted_from_metadata_b64(
+    layout: &SandboxLayout,
+    ws_dek: Option<&Dek>,
+    cipher: &KeychainCipher,
+    data: &str,
+) -> Result<BTreeMap<String, KeychainEntry>> {
+    if data.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let conn = metadata_conn(layout, ws_dek, data)?;
+    configure_connection(&conn, true, true)?;
+    if !keychain_table_exists(&conn)? {
+        return Ok(BTreeMap::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT key, value_enc, updated_at FROM __rsandbox_keychain ORDER BY key ASC")
+        .map_err(map_sqlite_err)?;
+    let raw_rows = stmt
+        .query_map([], |r| {
+            Ok(RawKeychainRow {
+                key: r.get(0)?,
+                value_enc: r.get(1)?,
+                updated_at: r.get(2)?,
+            })
+        })
+        .map_err(map_sqlite_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_sqlite_err)?;
     decrypt_raw_keychain_rows(&layout.id, cipher, &raw_rows)
 }
 

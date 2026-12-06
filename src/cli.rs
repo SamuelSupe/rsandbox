@@ -129,6 +129,23 @@ pub enum Commands {
     },
     /// Create a new isolated sandbox instance
     Create(CreateArgs),
+    /// Fork (CoW clone / freshly re-encrypt) an existing sandbox or snapshot into a new sandbox
+    Fork {
+        /// Source sandbox ID or name
+        sandbox: String,
+        /// Optional alias name for the forked child sandbox
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional point-in-time snapshot name on the source sandbox to fork from
+        #[arg(long)]
+        from_snapshot: Option<String>,
+        /// Copy parent keychain secrets into the forked child (re-encrypted under child identity; default: false)
+        #[arg(long)]
+        copy_keychain: bool,
+        /// Optional storage quota override in MiB
+        #[arg(long)]
+        quota_mb: Option<u64>,
+    },
     /// List sandbox instances
     List {
         /// Also query remote object storage for uncached sandboxes
@@ -510,6 +527,14 @@ pub struct ExecArgs {
     #[arg(long)]
     pub tty: bool,
 
+    /// Internal: inherit raw streaming pipes on host stdin/stdout/stderr for persistent REPL sessions (requires Linux)
+    #[arg(long, hide = true)]
+    pub interactive: bool,
+
+    /// Internal: inherited Unix socketpair FD (> 2) for Stage 1 live flush/sync/signal control
+    #[arg(long, hide = true)]
+    pub sync_ctrl_fd: Option<i32>,
+
     /// Explicit delegated Linux cgroups v2 root directory (auto-discovered from `/proc/self/cgroup` when omitted)
     #[arg(long, env = "RSANDBOX_CGROUP_ROOT")]
     pub cgroup_root: Option<PathBuf>,
@@ -567,6 +592,9 @@ pub enum FsSubcommand {
         /// Read file content from host stdin
         #[arg(long)]
         stdin: bool,
+        /// Treat input content as Base64-encoded binary bytes
+        #[arg(long)]
+        base64: bool,
         /// Append instead of overwriting
         #[arg(long)]
         append: bool,
@@ -583,6 +611,74 @@ pub enum FsSubcommand {
         /// Optional octal file mode (e.g. 0755 or 755)
         #[arg(long)]
         mode: Option<String>,
+    },
+    /// Atomically patch a UTF-8 file inside /workspace (search/replace or unified diff JSON payload)
+    Patch {
+        sandbox: String,
+        path: String,
+        /// Read FsPatchSpec JSON from stdin
+        #[arg(long)]
+        payload_stdin: bool,
+        /// Exact string to replace (shortcut for single search_replace edit)
+        #[arg(long)]
+        old: Option<String>,
+        /// Replacement string (paired with --old)
+        #[arg(long)]
+        new: Option<String>,
+        /// Replace all occurrences (paired with --old/--new)
+        #[arg(long)]
+        replace_all: bool,
+        /// Unified diff text (alternative to --old/--new)
+        #[arg(long)]
+        diff: Option<String>,
+        /// Validate and preview patch without modifying the file
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Fast host-confined glob search inside sandbox /workspace
+    Glob {
+        sandbox: String,
+        /// Glob pattern (e.g. "**/*.rs", "src/*.py")
+        pattern: String,
+        /// Base directory inside /workspace
+        #[arg(long)]
+        base_path: Option<String>,
+        /// Include directories in output
+        #[arg(long)]
+        include_dirs: bool,
+        /// Maximum number of entries returned
+        #[arg(long, default_value_t = 500)]
+        max_results: usize,
+    },
+    /// Fast host-confined regex / fixed-string grep inside sandbox /workspace
+    Grep {
+        sandbox: String,
+        /// Search pattern (regex by default, or literal with --fixed-strings)
+        pattern: String,
+        /// Treat pattern as literal text instead of regex
+        #[arg(short = 'F', long)]
+        fixed_strings: bool,
+        /// Case-insensitive matching
+        #[arg(short = 'i', long)]
+        case_insensitive: bool,
+        /// Base directory inside /workspace
+        #[arg(long)]
+        base_path: Option<String>,
+        /// Optional file glob filter (e.g. "*.py")
+        #[arg(long)]
+        glob: Option<String>,
+        /// Context lines before each match (0..=5)
+        #[arg(short = 'B', long, default_value_t = 0)]
+        context_before: usize,
+        /// Context lines after each match (0..=5)
+        #[arg(short = 'A', long, default_value_t = 0)]
+        context_after: usize,
+        /// Maximum matches returned
+        #[arg(long, default_value_t = 100)]
+        max_matches: usize,
+        /// Maximum individual file size scanned in bytes
+        #[arg(long, default_value_t = 2 * 1024 * 1024)]
+        max_file_bytes: usize,
     },
     /// Remove a file or directory inside sandbox /workspace
     Rm {

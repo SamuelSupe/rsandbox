@@ -8,19 +8,25 @@ use crate::error::{OrchError, OrchErrorCode, Result};
 use crate::kms::{KeyProvider, load_or_init_keychain_kek_b64};
 use crate::mcp_schema;
 use crate::model::{
-    ActiveExecInfo, AuditListQuery, AuditListResponse, CreateSandboxRequest, DbExecRequest,
-    DbQueryRequest, DbSchemaRequest, ExecRequest, ExecResponse, ExecStreamEvent, FsMkdirRequest,
+    ActiveExecInfo, AuditListQuery, AuditListResponse, CreateSandboxRequest, CreateSessionRequest,
+    DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest, ExecResponse, ExecStreamEvent,
+    ForkSandboxRequest, FsGlobRequest, FsGrepRequest, FsMkdirRequest, FsPatchRequest,
     FsPathRequest, FsReadRequest, FsWriteRequest, ImagePullStreamEvent, KeychainSetRequest,
-    LeaseTicketRequest, LeaseTicketResponse, MetricsSnapshot, NetEventsQuery, NodeRecord,
-    NodeState, PtyTicketRequest, PtyTicketResponse, PullImageRequest, ReadinessResponse,
-    SandboxInstance, SandboxProfile, SandboxState, SandboxType, ShutdownMode,
-    ShutdownSandboxRequest, SnapshotCreateRequest, StartSandboxRequest, UpdateSandboxRequest,
-    VolumeKind, VolumeMountRequest, WorkerCheckpointRpcRequest, WorkerDbRpcRequest,
-    WorkerExecRpcRequest, WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerHeartbeatResponse,
-    WorkerKeychainRpcRequest, WorkerKillExecRpcRequest, WorkerNetEventsRpcRequest,
-    WorkerRegisterRequest, WorkerSnapshotRpcRequest,
+    LeaseTicketRequest, LeaseTicketResponse, MetricsSnapshot, NetEventsQuery, NodeRecord, NodeState, PtyTicketRequest, PtyTicketResponse, PullImageRequest,
+    ReadinessResponse, SandboxInstance, SandboxProfile, SandboxState, SandboxType, ServiceInfo,
+    ServiceLogsQuery, ServiceLogsResponse, SessionExecRequest, SessionExecResponse, SessionInfo,
+    SessionStreamEvent, ShutdownMode, ShutdownSandboxRequest, SnapshotCreateRequest,
+    StartSandboxRequest, StartServiceRequest, UpdateSandboxRequest, VolumeKind, VolumeMountRequest,
+    WorkerCheckpointRpcRequest, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerForkRpcRequest,
+    WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerKeychainRpcRequest,
+    WorkerKillExecRpcRequest, WorkerNetEventsRpcRequest, WorkerRegisterRequest,
+    WorkerServiceListRpcRequest, WorkerServiceLogsRpcRequest, WorkerServiceStartRpcRequest,
+    WorkerServiceStopRpcRequest, WorkerSessionControlRpcRequest, WorkerSessionCreateRpcRequest,
+    WorkerSessionExecRpcRequest, WorkerSessionListRpcRequest, WorkerSnapshotRpcRequest,
 };
-use crate::pg_store::{MAX_IDLE_TTL_SECS, PgCreateOutcome, PgMetricsCounts, PgStore};
+use crate::pg_store::{
+    MAX_IDLE_TTL_SECS, PgCreateOutcome, PgMetricsCounts, PgStore, PgWakeDecision,
+};
 use crate::state::{AuditEvent, ClusterState, StateStore};
 use crate::ticket::TicketSigner;
 use crate::volume::is_nested_mount_target;
@@ -36,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore, broadcast, mpsc, watch,
 };
@@ -71,6 +77,98 @@ pub struct ControllerConfig {
 
 pub(super) type WakeOutcome = std::result::Result<Option<NodeRecord>, (OrchErrorCode, String)>;
 pub(super) type PreloadedTarget = (SandboxInstance, Option<NodeRecord>, Option<SandboxProfile>);
+
+#[derive(Debug, Clone)]
+pub struct McpProgressEvent {
+    pub session_id: Option<String>,
+    pub sandbox_id: Option<String>,
+    pub progress_token: Value,
+    pub progress: u64,
+    pub total: Option<u64>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum McpCancelTarget {
+    Exec { sandbox_id: String, exec_id: String },
+    Session { sandbox_id: String, session_id: String },
+}
+
+#[derive(Clone)]
+pub(crate) struct McpCallContext {
+    pub session_id: Option<String>,
+    pub progress_token: Option<Value>,
+    pub cancel_rx: watch::Receiver<bool>,
+    pub active_target: Arc<std::sync::Mutex<Option<McpCancelTarget>>>,
+    pub kill_dispatched: Arc<AtomicBool>,
+}
+
+impl McpCallContext {
+    pub(crate) fn set_target(&self, target: McpCancelTarget) {
+        let mut guard = self
+            .active_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(target);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
+    }
+
+    /// Atomically claims responsibility for dispatching `kill_exec` / `session_interrupt`
+    /// so `cancel_mcp_in_flight` and the in-flight streaming loop never double-interrupt.
+    pub(crate) fn try_claim_kill_dispatch(&self) -> bool {
+        !self.kill_dispatched.swap(true, Ordering::AcqRel)
+    }
+}
+
+struct InFlightMcpEntry {
+    seq: u64,
+    cancel_tx: watch::Sender<bool>,
+    active_target: Arc<std::sync::Mutex<Option<McpCancelTarget>>>,
+    kill_dispatched: Arc<AtomicBool>,
+}
+
+pub(crate) struct McpInFlightGuard {
+    ctrl: Arc<ControllerEngine>,
+    key: String,
+    seq: u64,
+}
+
+impl Drop for McpInFlightGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .ctrl
+            .mcp_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = map.get_mut(&self.key) {
+            entries.retain(|e| e.seq != self.seq);
+            if entries.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+const MAX_PENDING_MCP_CANCELS: usize = 4096;
+const PENDING_MCP_CANCEL_TTL: Duration = Duration::from_secs(30);
+
+fn mcp_in_flight_key(
+    session_id: Option<&str>,
+    pinned_sandbox_id: Option<&str>,
+    request_id: &Value,
+) -> String {
+    let sess = session_id.unwrap_or("-");
+    let scope = pinned_sandbox_id.unwrap_or("*");
+    let id_part = match request_id {
+        Value::String(s) => format!("s:{s}"),
+        Value::Number(n) => format!("n:{n}"),
+        _ => "other".to_string(),
+    };
+    format!("{sess}::{scope}::{id_part}")
+}
 
 /// Central Control Plane orchestrating single-node (`standalone`) and multi-node clusters:
 /// - Unified state backend over local JSON (`StateStore`) or Active-Active HA PostgreSQL (`PgStore`)
@@ -109,6 +207,13 @@ pub struct ControllerEngine {
     pub(super) last_local_hb: AsyncMutex<Option<Instant>>,
     /// Broadcast channel notifying connected MCP SSE clients with the changed `SandboxType` name.
     mcp_notify_tx: broadcast::Sender<String>,
+    /// Broadcast channel streaming `notifications/progress` frames to connected MCP SSE clients.
+    mcp_progress_tx: broadcast::Sender<McpProgressEvent>,
+    /// Active in-flight MCP `tools/call` entries keyed by `(session_id, pinned_scope, request_id)`
+    /// (stored as a Vec so duplicate request IDs never overwrite/drop another call's `cancel_tx`).
+    mcp_in_flight: std::sync::Mutex<HashMap<String, Vec<InFlightMcpEntry>>>,
+    /// Short-TTL cache for early `notifications/cancelled` arriving milliseconds before registration.
+    pending_mcp_cancels: std::sync::Mutex<HashMap<String, Instant>>,
     /// Bounded concurrency permit pool for open MCP SSE streams (prevents FD/task exhaustion).
     mcp_sse_semaphore: Arc<Semaphore>,
     /// Bounded concurrency permit pool for remote OCI image pulls on the Controller.
@@ -179,6 +284,7 @@ impl ControllerEngine {
             load_or_init_keychain_kek_b64(&cfg.state_dir.join(".keychain_master.key"))?;
         let ticket_signer = TicketSigner::new(&cfg.cluster_token);
         let (mcp_notify_tx, _) = broadcast::channel(64);
+        let (mcp_progress_tx, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);
         let (audit_tx_opt, audit_task_opt) = Self::maybe_spawn_local_audit(&state_store);
 
@@ -203,6 +309,9 @@ impl ControllerEngine {
             last_ha_tick: AsyncMutex::new(None),
             last_local_hb: AsyncMutex::new(None),
             mcp_notify_tx,
+            mcp_progress_tx,
+            mcp_in_flight: std::sync::Mutex::new(HashMap::new()),
+            pending_mcp_cancels: std::sync::Mutex::new(HashMap::new()),
             mcp_sse_semaphore: Arc::new(Semaphore::new(1024)),
             image_pull_semaphore: Arc::new(Semaphore::new(2)),
             image_pull_locks: AsyncMutex::new(HashMap::new()),
@@ -234,6 +343,7 @@ impl ControllerEngine {
         let state_store = StateStore::new(&cfg.state_dir)?;
         let explicit_kek = kms.resolve_key_b64(None)?;
         let (mcp_notify_tx, _) = broadcast::channel(64);
+        let (mcp_progress_tx, _) = broadcast::channel(256);
 
         let (pg_store, shared_default_kek_b64) = PgStore::connect_and_init(
             db_url,
@@ -291,6 +401,9 @@ impl ControllerEngine {
             last_ha_tick: AsyncMutex::new(None),
             last_local_hb: AsyncMutex::new(None),
             mcp_notify_tx,
+            mcp_progress_tx,
+            mcp_in_flight: std::sync::Mutex::new(HashMap::new()),
+            pending_mcp_cancels: std::sync::Mutex::new(HashMap::new()),
             mcp_sse_semaphore: Arc::new(Semaphore::new(1024)),
             image_pull_semaphore: Arc::new(Semaphore::new(2)),
             image_pull_locks: AsyncMutex::new(HashMap::new()),
@@ -440,6 +553,127 @@ impl ControllerEngine {
         self.mcp_notify_tx.subscribe()
     }
 
+    pub fn subscribe_mcp_progress(&self) -> broadcast::Receiver<McpProgressEvent> {
+        self.mcp_progress_tx.subscribe()
+    }
+
+    pub(crate) fn emit_mcp_progress(&self, ev: McpProgressEvent) {
+        let _ = self.mcp_progress_tx.send(ev);
+    }
+
+    pub(crate) fn register_mcp_in_flight(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        pinned_sandbox_id: Option<&str>,
+        request_id: &Value,
+        progress_token: Option<Value>,
+    ) -> (McpCallContext, McpInFlightGuard) {
+        let key = mcp_in_flight_key(session_id, pinned_sandbox_id, request_id);
+        let seq = self.id_seq.fetch_add(1, Ordering::Relaxed);
+        let pre_cancelled = {
+            let mut pending = self
+                .pending_mcp_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending
+                .remove(&key)
+                .is_some_and(|ts| ts.elapsed() <= PENDING_MCP_CANCEL_TTL)
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(pre_cancelled);
+        let active_target = Arc::new(std::sync::Mutex::new(None));
+        let kill_dispatched = Arc::new(AtomicBool::new(false));
+        {
+            let mut map = self
+                .mcp_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.entry(key.clone()).or_default().push(InFlightMcpEntry {
+                seq,
+                cancel_tx,
+                active_target: Arc::clone(&active_target),
+                kill_dispatched: Arc::clone(&kill_dispatched),
+            });
+        }
+        (
+            McpCallContext {
+                session_id: session_id.map(str::to_string),
+                progress_token,
+                cancel_rx,
+                active_target,
+                kill_dispatched,
+            },
+            McpInFlightGuard {
+                ctrl: Arc::clone(self),
+                key,
+                seq,
+            },
+        )
+    }
+
+    pub(crate) fn cancel_mcp_in_flight(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        pinned_sandbox_id: Option<&str>,
+        request_id: &Value,
+    ) -> bool {
+        let key = mcp_in_flight_key(session_id, pinned_sandbox_id, request_id);
+        let targets: Vec<McpCancelTarget> = {
+            let map = self
+                .mcp_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(entries) = map.get(&key) else {
+                drop(map);
+                let mut pending = self
+                    .pending_mcp_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if pending.len() >= MAX_PENDING_MCP_CANCELS {
+                    pending.retain(|_, ts| now.duration_since(*ts) <= PENDING_MCP_CANCEL_TTL);
+                }
+                if pending.len() < MAX_PENDING_MCP_CANCELS {
+                    pending.insert(key, now);
+                }
+                return false;
+            };
+            let mut to_kill = Vec::new();
+            for entry in entries {
+                let _ = entry.cancel_tx.send(true);
+                if let Some(t) = entry
+                    .active_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    && !entry.kill_dispatched.swap(true, Ordering::AcqRel)
+                {
+                    to_kill.push(t);
+                }
+            }
+            to_kill
+        };
+        for target in targets {
+            let ctrl = Arc::clone(self);
+            crate::telemetry::spawn_traced(async move {
+                match target {
+                    McpCancelTarget::Exec {
+                        sandbox_id,
+                        exec_id,
+                    } => {
+                        let _ = ctrl.kill_exec(&sandbox_id, &exec_id).await;
+                    }
+                    McpCancelTarget::Session {
+                        sandbox_id,
+                        session_id,
+                    } => {
+                        let _ = ctrl.session_interrupt(&sandbox_id, &session_id).await;
+                    }
+                }
+            });
+        }
+        true
+    }
+
     pub(crate) fn try_acquire_sse_permit(&self) -> Result<OwnedSemaphorePermit> {
         Arc::clone(&self.mcp_sse_semaphore)
             .try_acquire_owned()
@@ -456,6 +690,15 @@ impl ControllerEngine {
 
     pub fn notify_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        let map = self
+            .mcp_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for entries in map.values() {
+            for entry in entries {
+                let _ = entry.cancel_tx.send(true);
+            }
+        }
     }
 
     /// Lightweight lookup of a sandbox's canonical ID and bound `SandboxType` name.
@@ -738,20 +981,41 @@ impl ControllerEngine {
 
         let (tx, rx) = mpsc::channel::<ImagePullStreamEvent>(64);
         let ctrl = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::telemetry::spawn_traced(async move {
+            let mut shutdown_rx = ctrl.subscribe_shutdown();
             let per_image_lock = ctrl.image_pull_lock_for(&target_name).await;
-            let per_image_guard = per_image_lock.lock_owned().await;
-            let permit = match ctrl.image_pull_semaphore.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => {
-                    let _ = tx
-                        .send(ImagePullStreamEvent::Error {
-                            code: "INTERNAL_ERROR".to_string(),
-                            message: "image pull semaphore closed".to_string(),
-                        })
-                        .await;
+            let per_image_guard = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    let _ = tx.send(ImagePullStreamEvent::Error {
+                        code: OrchErrorCode::Conflict.as_str().to_string(),
+                        message: "daemon is shutting down".to_string(),
+                    }).await;
                     return;
                 }
+                g = per_image_lock.lock_owned() => g,
+            };
+            let permit = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    let _ = tx.send(ImagePullStreamEvent::Error {
+                        code: OrchErrorCode::Conflict.as_str().to_string(),
+                        message: "daemon is shutting down".to_string(),
+                    }).await;
+                    return;
+                }
+                p = ctrl.image_pull_semaphore.clone().acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = tx
+                            .send(ImagePullStreamEvent::Error {
+                                code: OrchErrorCode::Internal.as_str().to_string(),
+                                message: "image pull semaphore closed".to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                },
             };
 
             let PullImageRequest {
@@ -898,7 +1162,7 @@ impl ControllerEngine {
                 Ok(Err(err)) => {
                     let _ = tx
                         .send(ImagePullStreamEvent::Error {
-                            code: format!("{:?}", err.code),
+                            code: err.code.as_str().to_string(),
                             message: err.message,
                         })
                         .await;
@@ -906,7 +1170,7 @@ impl ControllerEngine {
                 Err(join_err) => {
                     let _ = tx
                         .send(ImagePullStreamEvent::Error {
-                            code: "INTERNAL_ERROR".to_string(),
+                            code: OrchErrorCode::Internal.as_str().to_string(),
                             message: format!("image pull task failed: {join_err}"),
                         })
                         .await;
@@ -1624,6 +1888,8 @@ impl ControllerEngine {
             updated_at: now,
             last_active_at: now,
             last_error: None,
+            forked_from: None,
+            forked_from_snapshot: None,
         };
 
         let outcome = match self
@@ -1737,6 +2003,356 @@ impl ControllerEngine {
         }
     }
 
+    /// Forks an existing sandbox (running or hibernated, or a named point-in-time snapshot) into
+    /// an independent child sandbox. Prefers the parent's assigned worker for fast local CoW
+    /// reflink / re-encryption, seamlessly falling back to cross-node ObjectStore hydration.
+    pub async fn fork_sandbox(
+        self: &Arc<Self>,
+        source_id_or_name: &str,
+        req: ForkSandboxRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<SandboxInstance> {
+        if let Some(ref name) = req.name {
+            validate_name(name, "sandbox name")?;
+        }
+        if let Some(ref snap) = req.from_snapshot {
+            rsandbox::image::validate_identifier(snap, "snapshot name")?;
+        }
+        validate_env_map(&req.env)?;
+
+        let mut source = self.get_sandbox(source_id_or_name).await?;
+        if matches!(
+            source.state,
+            SandboxState::Terminated | SandboxState::Terminating | SandboxState::WarmPooled
+        ) {
+            return Err(OrchError::conflict(format!(
+                "sandbox '{}' in state {:?} cannot be forked",
+                source.id, source.state
+            )));
+        }
+
+        if source.rsandbox_id.is_none() {
+            if req.from_snapshot.is_some() {
+                return Err(OrchError::conflict(format!(
+                    "sandbox '{}' has never been started and has no snapshots to fork from",
+                    source.id
+                )));
+            }
+            source = self
+                .start_sandbox(&source.id, StartSandboxRequest::default())
+                .await?;
+        }
+        let source_rsbx_id = source
+            .rsandbox_id
+            .clone()
+            .ok_or_else(|| OrchError::internal("source sandbox missing rsandbox_id"))?;
+
+        let (profile_name, resolved_sandbox_type) = match (&req.sandbox_type, &req.profile) {
+            (Some(tname), Some(pname)) => {
+                let stype = self.get_type(tname).await?;
+                if pname != &stype.profile {
+                    return Err(OrchError::bad_request(format!(
+                        "sandbox type '{}' requires profile '{}', got '{}'",
+                        stype.name, stype.profile, pname
+                    )));
+                }
+                (pname.clone(), Some(tname.clone()))
+            }
+            (Some(tname), None) => {
+                let stype = self.get_type(tname).await?;
+                (stype.profile, Some(tname.clone()))
+            }
+            (None, Some(pname)) => (pname.clone(), source.sandbox_type.clone()),
+            (None, None) => (source.profile.clone(), source.sandbox_type.clone()),
+        };
+
+        let profile = self.get_profile(&profile_name).await?;
+        let source_profile = self.get_profile(&source.profile).await.ok();
+        if profile.encrypted != source.encrypted {
+            return Err(OrchError::bad_request(format!(
+                "fork target profile '{}' (encrypted={}) must match source sandbox '{}' (encrypted={})",
+                profile.name, profile.encrypted, source.id, source.encrypted
+            )));
+        }
+        if let Some(ref sp) = source_profile {
+            if sp.image != profile.image {
+                return Err(OrchError::bad_request(format!(
+                    "fork target profile '{}' (image='{}') must match source profile '{}' (image='{}')",
+                    profile.name, profile.image, sp.name, sp.image
+                )));
+            }
+            if (profile.encrypted || req.copy_keychain) && sp.key_ref != profile.key_ref {
+                return Err(OrchError::bad_request(format!(
+                    "fork target profile '{}' (key_ref={:?}) must match source profile '{}' (key_ref={:?}) when encrypted or copy_keychain=true",
+                    profile.name, profile.key_ref, sp.name, sp.key_ref
+                )));
+            }
+        }
+
+        let merged_mounts = match &req.mounts {
+            Some(m) => m.clone(),
+            None => source.mounts.clone(),
+        };
+        validate_mount_security(&merged_mounts, profile.encrypted)?;
+
+        let mut merged_env = source.env.clone();
+        merged_env.extend(req.env.clone());
+
+        let mut merged_selector = source.node_selector.clone();
+        merged_selector.extend(req.node_selector.clone());
+
+        let idle_ttl = req.idle_ttl_secs.unwrap_or(source.idle_ttl_secs);
+        validate_idle_ttl_value(idle_ttl)?;
+
+        let request_hash = if idempotency_key.is_some() {
+            let hash_input = serde_json::json!({
+                "op": "fork",
+                "source_id": source.id,
+                "req": req,
+            });
+            hex::encode(Sha256::digest(serde_json::to_vec(&hash_input)?))
+        } else {
+            String::new()
+        };
+
+        let child_id = self.next_sandbox_id();
+        let now = Utc::now();
+        let candidate = SandboxInstance {
+            pending_shutdown: None,
+            is_warm_provisioning: false,
+            profile_updated_at: Some(profile.updated_at),
+            image_digest: source.image_digest.clone(),
+            id: child_id.clone(),
+            name: req.name.clone(),
+            profile: profile.name.clone(),
+            sandbox_type: resolved_sandbox_type,
+            state: SandboxState::Created,
+            rsandbox_id: None,
+            assigned_node: None,
+            last_node: None,
+            lease_epoch: 0,
+            sync_revision: None,
+            encrypted: profile.encrypted,
+            sync_strategy: profile.sync_strategy,
+            idle_ttl_secs: idle_ttl,
+            mounts: merged_mounts.clone(),
+            env: merged_env.clone(),
+            node_selector: merged_selector,
+            created_at: now,
+            updated_at: now,
+            last_active_at: now,
+            last_error: None,
+            forked_from: Some(source.id.clone()),
+            forked_from_snapshot: req.from_snapshot.clone(),
+        };
+
+        let outcome = self
+            .backend_create_or_claim_sandbox(
+                candidate,
+                false,
+                false,
+                req.require_linux_exec,
+                None,
+                &profile,
+                idempotency_key,
+                &request_hash,
+            )
+            .await?;
+
+        let inserted = match outcome {
+            PgCreateOutcome::Existing(existing) => return Ok(existing),
+            PgCreateOutcome::ClaimedWarm(claimed) => return Ok(claimed),
+            PgCreateOutcome::Inserted(ins) => ins,
+        };
+        let ins_id = inserted.id.clone();
+
+        let prefer_node = if source.state == SandboxState::Running {
+            source.assigned_node.clone()
+        } else {
+            source.last_node.clone()
+        };
+        let begin_res = match prefer_node {
+            Some(ref preferred) => {
+                let first = self
+                    .backend_begin_wake(
+                        &ins_id,
+                        &StartSandboxRequest {
+                            mounts: None,
+                            target_node: Some(preferred.clone()),
+                            require_linux_exec: req.require_linux_exec,
+                        },
+                        None,
+                        true,
+                        false,
+                    )
+                    .await;
+                match first {
+                    Ok(dec) => Ok(dec),
+                    Err(e)
+                        if matches!(
+                            e.code,
+                            OrchErrorCode::NoCapacity | OrchErrorCode::WorkerUnavailable
+                        ) =>
+                    {
+                        self.backend_begin_wake(
+                            &ins_id,
+                            &StartSandboxRequest {
+                                mounts: None,
+                                target_node: None,
+                                require_linux_exec: req.require_linux_exec,
+                            },
+                            None,
+                            true,
+                            false,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            None => {
+                self.backend_begin_wake(
+                    &ins_id,
+                    &StartSandboxRequest {
+                        mounts: None,
+                        target_node: None,
+                        require_linux_exec: req.require_linux_exec,
+                    },
+                    None,
+                    true,
+                    false,
+                )
+                .await
+            }
+        };
+
+        let plan = match begin_res {
+            Ok(PgWakeDecision::Leader(plan)) => *plan,
+            Ok(PgWakeDecision::AlreadyRunning(sbx)) => return Ok(*sbx),
+            Ok(PgWakeDecision::JoinRemoteWake) => {
+                let _ = self
+                    .backend_rollback_created_sandbox(&ins_id, idempotency_key)
+                    .await;
+                return Err(OrchError::conflict("unexpected concurrent wake on fresh fork"));
+            }
+            Err(e) => {
+                if e.code == OrchErrorCode::TooManyRequests {
+                    self.metric_rate_limited.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = self
+                    .backend_rollback_created_sandbox(&ins_id, idempotency_key)
+                    .await;
+                return Err(e);
+            }
+        };
+
+        // Execute worker fork + wake completion inside a detached traced task so an HTTP client
+        // disconnect mid-fork never strands the child row in `Provisioning` or leaks a running slot.
+        let ctrl_bg = Arc::clone(self);
+        let ins_id_bg = ins_id.clone();
+        let idem_bg = idempotency_key.map(str::to_string);
+        let source_bg = source.clone();
+        let req_bg = req.clone();
+        let handle = crate::telemetry::spawn_traced(async move {
+            let fork_rpc_res: Result<(String, Option<u64>, Option<String>)> = async {
+                let same_node =
+                    source_bg.assigned_node.as_deref() == Some(plan.chosen_node.node_id.as_str());
+                if source_bg.state == SandboxState::Running
+                    && !same_node
+                    && req_bg.from_snapshot.is_none()
+                {
+                    if ctrl_bg.store_backend.is_none() {
+                        return Err(OrchError::conflict(
+                            "cross-node fork of a running sandbox requires object storage configured",
+                        ));
+                    }
+                    let _ = ctrl_bg.checkpoint_sandbox(&source_bg.id).await?;
+                }
+
+                let kek_b64 = ctrl_bg.resolve_kek_from_profile(&plan.profile)?;
+                let transport = ctrl_bg.transport_for_node(&plan.chosen_node);
+                let wake_resp = transport
+                    .fork(WorkerForkRpcRequest {
+                        sandbox_id: ins_id_bg.clone(),
+                        lease_epoch: plan.new_epoch,
+                        source_sandbox_id: source_bg.id.clone(),
+                        source_rsandbox_id: source_rsbx_id,
+                        source_lease_epoch: if same_node {
+                            Some(source_bg.lease_epoch)
+                        } else {
+                            None
+                        },
+                        from_snapshot: req_bg.from_snapshot.clone(),
+                        copy_keychain: req_bg.copy_keychain,
+                        profile: plan.profile.clone(),
+                        mounts: plan.mounts.clone(),
+                        env: merged_env,
+                        kek_b64,
+                    })
+                    .await?;
+                Ok((
+                    wake_resp.rsandbox_id,
+                    wake_resp.sync_revision,
+                    wake_resp.image_digest,
+                ))
+            }
+            .await;
+
+            let running_child = match ctrl_bg
+                .backend_complete_wake(
+                    &ins_id_bg,
+                    plan.new_epoch,
+                    &plan.chosen_node.node_id,
+                    plan.profile.updated_at,
+                    fork_rpc_res,
+                    false,
+                )
+                .await
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    let _ = ctrl_bg
+                        .backend_rollback_created_sandbox(&ins_id_bg, idem_bg.as_deref())
+                        .await;
+                    return Err(e);
+                }
+            };
+
+            ctrl_bg.audit(
+                "sandbox.fork",
+                Some(&running_child.id),
+                running_child.assigned_node.as_deref(),
+                format!(
+                    "from={}, snapshot={:?}, copy_keychain={}",
+                    source_bg.id, req_bg.from_snapshot, req_bg.copy_keychain
+                ),
+            );
+
+            if !req_bg.start {
+                let mode = if ctrl_bg.store_backend.is_some() {
+                    ShutdownMode::Hibernate
+                } else {
+                    ShutdownMode::Stop
+                };
+                return ctrl_bg
+                    .shutdown_sandbox(
+                        &running_child.id,
+                        ShutdownSandboxRequest {
+                            mode,
+                            grace_ms: 2_000,
+                            keep_remote: true,
+                        },
+                    )
+                    .await;
+            }
+
+            Ok(running_child)
+        });
+        handle
+            .await
+            .map_err(|e| OrchError::internal(format!("fork task join error: {e}")))?
+    }
+
     pub async fn try_list_sandboxes(&self) -> Result<Vec<SandboxInstance>> {
         if let Some(ref pg) = self.pg {
             return pg.list_sandboxes().await;
@@ -1840,9 +2456,14 @@ impl ControllerEngine {
                     .get_type(tname)
                     .await
                     .map(|st| {
-                        st.tools
-                            .iter()
-                            .any(|t| matches!(t.binding, crate::model::ToolBinding::ExecArgv { .. }))
+                        st.tools.iter().any(|t| {
+                            matches!(
+                                t.binding,
+                                crate::model::ToolBinding::ExecArgv { .. }
+                                    | crate::model::ToolBinding::SessionExec { .. }
+                                    | crate::model::ToolBinding::ServiceControl { .. }
+                            )
+                        })
                     })
                     .unwrap_or(false),
                 None => false,
@@ -2004,6 +2625,16 @@ impl ControllerEngine {
         id_or_name: &str,
         req: ExecRequest,
     ) -> Result<mpsc::Receiver<ExecStreamEvent>> {
+        self.exec_sandbox_stream_with_preloaded(id_or_name, None, req)
+            .await
+    }
+
+    pub(super) async fn exec_sandbox_stream_with_preloaded(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        mut preloaded: Option<PreloadedTarget>,
+        req: ExecRequest,
+    ) -> Result<mpsc::Receiver<ExecStreamEvent>> {
         validate_env_map(&req.env)?;
         let auto_wake = req.auto_wake;
         let mut sbx_id = String::new();
@@ -2012,7 +2643,14 @@ impl ControllerEngine {
 
         for attempt in 0..2 {
             let (sbx, node, transport, kek_b64) = self
-                .resolve_running_target(id_or_name, None, auto_wake, true, None, true)
+                .resolve_running_target(
+                    id_or_name,
+                    preloaded.take(),
+                    auto_wake,
+                    true,
+                    None,
+                    true,
+                )
                 .await?;
             if req.keychain_keys.is_some() && !node.capabilities.supports_current_protocol() {
                 return Err(OrchError::conflict(
@@ -2123,7 +2761,7 @@ impl ControllerEngine {
         let (_, transport, _) = self
             .build_active_target(&sbx, node_opt, None, false)
             .await?;
-        transport.list_execs(&sbx.id).await
+        transport.list_execs(&sbx.id, Some(sbx.lease_epoch)).await
     }
 
     pub async fn kill_exec(&self, id_or_name: &str, exec_id: &str) -> Result<bool> {
@@ -2166,16 +2804,116 @@ impl ControllerEngine {
         req: FsWriteRequest,
     ) -> Result<Value> {
         Ok(self
-            .run_fs_with_recovery(
+            .run_fs_with_recovery_ext(
                 id_or_name,
                 None,
                 req.auto_wake,
                 "write",
                 req.path,
                 Some(req.content),
+                req.encoding,
                 req.append,
                 false,
                 0,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await?
+            .0)
+    }
+
+    pub async fn fs_patch(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        req: FsPatchRequest,
+    ) -> Result<Value> {
+        Ok(self
+            .run_fs_with_recovery_ext(
+                id_or_name,
+                None,
+                req.auto_wake,
+                "patch",
+                req.path,
+                None,
+                rsandbox::storage::patch::FsContentEncoding::Utf8,
+                false,
+                false,
+                0,
+                Some(req.spec),
+                req.dry_run,
+                None,
+                None,
+            )
+            .await?
+            .0)
+    }
+
+    pub async fn fs_glob(self: &Arc<Self>, id_or_name: &str, req: FsGlobRequest) -> Result<Value> {
+        let base_path = req
+            .base_path
+            .clone()
+            .unwrap_or_else(|| "/workspace".to_string());
+        let opts = rsandbox::storage::patch::FsGlobOptions {
+            pattern: req.pattern,
+            base_path: req.base_path,
+            include_dirs: req.include_dirs,
+            max_results: req.max_results,
+        };
+        Ok(self
+            .run_fs_with_recovery_ext(
+                id_or_name,
+                None,
+                req.auto_wake,
+                "glob",
+                base_path,
+                None,
+                rsandbox::storage::patch::FsContentEncoding::Utf8,
+                false,
+                false,
+                0,
+                None,
+                false,
+                Some(opts),
+                None,
+            )
+            .await?
+            .0)
+    }
+
+    pub async fn fs_grep(self: &Arc<Self>, id_or_name: &str, req: FsGrepRequest) -> Result<Value> {
+        let base_path = req
+            .base_path
+            .clone()
+            .unwrap_or_else(|| "/workspace".to_string());
+        let opts = rsandbox::storage::patch::FsGrepOptions {
+            pattern: req.pattern,
+            fixed_strings: req.fixed_strings,
+            case_insensitive: req.case_insensitive,
+            base_path: req.base_path,
+            glob: req.glob,
+            context_before: req.context_before,
+            context_after: req.context_after,
+            max_matches: req.max_matches,
+            max_file_bytes: req.max_file_bytes,
+        };
+        Ok(self
+            .run_fs_with_recovery_ext(
+                id_or_name,
+                None,
+                req.auto_wake,
+                "grep",
+                base_path,
+                None,
+                rsandbox::storage::patch::FsContentEncoding::Utf8,
+                false,
+                false,
+                0,
+                None,
+                false,
+                None,
+                Some(opts),
             )
             .await?
             .0)
@@ -2465,6 +3203,375 @@ impl ControllerEngine {
         })
     }
 
+    // ---------------- Stateful Persistent Sessions & Managed Background Services ----------------
+
+    pub async fn session_create(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        req: CreateSessionRequest,
+    ) -> Result<SessionInfo> {
+        validate_env_map(&req.env)?;
+        let auto_wake = req.auto_wake;
+        let (sbx, node, info) = self
+            .run_sandbox_rpc_with_recovery(
+                id_or_name,
+                None,
+                auto_wake,
+                true,
+                false,
+                move |sbx, _node, transport, rsbx_id, kek_b64| {
+                    let req = req.clone();
+                    async move {
+                        let out = transport
+                            .session_create(WorkerSessionCreateRpcRequest {
+                                sandbox_id: sbx.id,
+                                rsandbox_id: rsbx_id,
+                                lease_epoch: sbx.lease_epoch,
+                                req,
+                                kek_b64,
+                            })
+                            .await?;
+                        Ok((out, None))
+                    }
+                },
+            )
+            .await?;
+        self.audit(
+            "session.create",
+            Some(&sbx.id),
+            Some(&node.node_id),
+            format!("session_id={}, kind={}", info.session_id, info.kind.as_str()),
+        );
+        Ok(info)
+    }
+
+    pub async fn session_list(
+        self: &Arc<Self>,
+        id_or_name: &str,
+    ) -> Result<Vec<SessionInfo>> {
+        let sbx = self.get_sandbox(id_or_name).await?;
+        if sbx.state != SandboxState::Running {
+            return Ok(Vec::new());
+        }
+        let (_, _, list) = self
+            .run_sandbox_rpc_with_recovery(
+                &sbx.id,
+                None,
+                false,
+                false,
+                true,
+                move |sbx, _node, transport, _rsbx_id, _kek_b64| async move {
+                    let out = transport
+                        .session_list(WorkerSessionListRpcRequest {
+                            sandbox_id: sbx.id,
+                            lease_epoch: sbx.lease_epoch,
+                        })
+                        .await?;
+                    Ok((out, None))
+                },
+            )
+            .await?;
+        Ok(list)
+    }
+
+    pub async fn session_exec(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        session_id: &str,
+        req: SessionExecRequest,
+    ) -> Result<SessionExecResponse> {
+        let sid = session_id.to_string();
+        let auto_wake = req.auto_wake;
+        let (_, _, resp) = self
+            .run_sandbox_rpc_with_recovery(
+                id_or_name,
+                None,
+                auto_wake,
+                true,
+                false,
+                move |sbx, _node, transport, rsbx_id, kek_b64| {
+                    let req = req.clone();
+                    let sid = sid.clone();
+                    async move {
+                        let out = transport
+                            .session_exec(WorkerSessionExecRpcRequest {
+                                sandbox_id: sbx.id,
+                                rsandbox_id: rsbx_id,
+                                lease_epoch: sbx.lease_epoch,
+                                session_id: sid,
+                                req,
+                                kek_b64,
+                            })
+                            .await?;
+                        Ok((out, None))
+                    }
+                },
+            )
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn session_exec_stream(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        session_id: &str,
+        req: SessionExecRequest,
+    ) -> Result<mpsc::Receiver<SessionStreamEvent>> {
+        let (sbx, _node, transport, kek_b64) = self
+            .resolve_running_target(id_or_name, None, req.auto_wake, true, None, true)
+            .await?;
+        let rsbx_id = sbx
+            .rsandbox_id
+            .clone()
+            .ok_or_else(|| OrchError::internal("running sandbox missing rsandbox_id"))?;
+        self.touch_sandbox(&sbx.id, None).await;
+        let mut inner_rx = transport
+            .session_exec_stream(WorkerSessionExecRpcRequest {
+                sandbox_id: sbx.id.clone(),
+                rsandbox_id: rsbx_id,
+                lease_epoch: sbx.lease_epoch,
+                session_id: session_id.to_string(),
+                req,
+                kek_b64,
+            })
+            .await?;
+        let (tx, rx) = mpsc::channel::<SessionStreamEvent>(64);
+        let ctrl = Arc::clone(self);
+        let sbx_id = sbx.id;
+        crate::telemetry::spawn_traced(async move {
+            while let Some(ev) = tokio::select! {
+                biased;
+                _ = tx.closed() => None,
+                ev = inner_rx.recv() => ev,
+            } {
+                let is_exit = matches!(ev, SessionStreamEvent::Exit { .. });
+                if tx.send(ev).await.is_err() {
+                    break;
+                }
+                if is_exit {
+                    ctrl.touch_sandbox(&sbx_id, None).await;
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    pub async fn session_interrupt(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        let sid = session_id.to_string();
+        let (_, _, interrupted) = self
+            .run_sandbox_rpc_with_recovery(
+                id_or_name,
+                None,
+                false,
+                false,
+                true,
+                move |sbx, _node, transport, _rsbx_id, _kek_b64| {
+                    let sid = sid.clone();
+                    async move {
+                        let ok = transport
+                            .session_interrupt(WorkerSessionControlRpcRequest {
+                                sandbox_id: sbx.id,
+                                lease_epoch: sbx.lease_epoch,
+                                session_id: sid,
+                            })
+                            .await?;
+                        Ok((ok, None))
+                    }
+                },
+            )
+            .await?;
+        Ok(interrupted)
+    }
+
+    pub async fn session_close(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        let sid = session_id.to_string();
+        let (sbx, node, closed) = self
+            .run_sandbox_rpc_with_recovery(
+                id_or_name,
+                None,
+                false,
+                false,
+                false,
+                move |sbx, _node, transport, _rsbx_id, _kek_b64| {
+                    let sid = sid.clone();
+                    async move {
+                        let ok = transport
+                            .session_close(WorkerSessionControlRpcRequest {
+                                sandbox_id: sbx.id,
+                                lease_epoch: sbx.lease_epoch,
+                                session_id: sid,
+                            })
+                            .await?;
+                        Ok((ok, None))
+                    }
+                },
+            )
+            .await?;
+        self.audit(
+            "session.close",
+            Some(&sbx.id),
+            Some(&node.node_id),
+            format!("session_id={session_id}, closed={closed}"),
+        );
+        Ok(closed)
+    }
+
+    pub async fn service_start(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        req: StartServiceRequest,
+    ) -> Result<ServiceInfo> {
+        rsandbox::image::validate_identifier(&req.name, "service name")?;
+        validate_env_map(&req.env)?;
+        if req.command.is_empty() {
+            return Err(OrchError::bad_request(
+                "service start requires a non-empty command",
+            ));
+        }
+        let auto_wake = req.auto_wake;
+        let (sbx, node, info) = self
+            .run_sandbox_rpc_with_recovery(
+                id_or_name,
+                None,
+                auto_wake,
+                true,
+                false,
+                move |sbx, _node, transport, rsbx_id, kek_b64| {
+                    let req = req.clone();
+                    async move {
+                        let out = transport
+                            .service_start(WorkerServiceStartRpcRequest {
+                                sandbox_id: sbx.id,
+                                rsandbox_id: rsbx_id,
+                                lease_epoch: sbx.lease_epoch,
+                                req,
+                                kek_b64,
+                            })
+                            .await?;
+                        Ok((out, None))
+                    }
+                },
+            )
+            .await?;
+        self.audit(
+            "service.start",
+            Some(&sbx.id),
+            Some(&node.node_id),
+            format!("service={}", info.name),
+        );
+        Ok(info)
+    }
+
+    pub async fn service_list(
+        self: &Arc<Self>,
+        id_or_name: &str,
+    ) -> Result<Vec<ServiceInfo>> {
+        let sbx = self.get_sandbox(id_or_name).await?;
+        if sbx.state != SandboxState::Running {
+            return Ok(Vec::new());
+        }
+        let (_, _, list) = self
+            .run_sandbox_rpc_with_recovery(
+                &sbx.id,
+                None,
+                false,
+                false,
+                true,
+                move |sbx, _node, transport, _rsbx_id, _kek_b64| async move {
+                    let out = transport
+                        .service_list(WorkerServiceListRpcRequest {
+                            sandbox_id: sbx.id,
+                            lease_epoch: sbx.lease_epoch,
+                        })
+                        .await?;
+                    Ok((out, None))
+                },
+            )
+            .await?;
+        Ok(list)
+    }
+
+    pub async fn service_logs(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        service_name: &str,
+        query: ServiceLogsQuery,
+    ) -> Result<ServiceLogsResponse> {
+        rsandbox::image::validate_identifier(service_name, "service name")?;
+        let name = service_name.to_string();
+        let (_, _, out) = self
+            .run_sandbox_rpc_with_recovery(
+                id_or_name,
+                None,
+                query.auto_wake,
+                false,
+                true,
+                move |sbx, _node, transport, _rsbx_id, _kek_b64| {
+                    let name = name.clone();
+                    async move {
+                        let logs = transport
+                            .service_logs(WorkerServiceLogsRpcRequest {
+                                sandbox_id: sbx.id,
+                                lease_epoch: sbx.lease_epoch,
+                                name,
+                                tail: query.tail,
+                                since_seq: query.since_seq,
+                            })
+                            .await?;
+                        Ok((logs, None))
+                    }
+                },
+            )
+            .await?;
+        Ok(out)
+    }
+
+    pub async fn service_stop(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        service_name: &str,
+    ) -> Result<bool> {
+        rsandbox::image::validate_identifier(service_name, "service name")?;
+        let name = service_name.to_string();
+        let (sbx, node, stopped) = self
+            .run_sandbox_rpc_with_recovery(
+                id_or_name,
+                None,
+                false,
+                false,
+                false,
+                move |sbx, _node, transport, _rsbx_id, _kek_b64| {
+                    let name = name.clone();
+                    async move {
+                        let ok = transport
+                            .service_stop(WorkerServiceStopRpcRequest {
+                                sandbox_id: sbx.id,
+                                lease_epoch: sbx.lease_epoch,
+                                name,
+                            })
+                            .await?;
+                        Ok((ok, None))
+                    }
+                },
+            )
+            .await?;
+        self.audit(
+            "service.stop",
+            Some(&sbx.id),
+            Some(&node.node_id),
+            format!("service={service_name}, stopped={stopped}"),
+        );
+        Ok(stopped)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_fs_with_recovery(
         self: &Arc<Self>,
@@ -2478,11 +3585,46 @@ impl ControllerEngine {
         recursive: bool,
         max_bytes: usize,
     ) -> Result<(Value, String)> {
-        let is_ro = matches!(op, "read" | "list" | "stat");
+        self.run_fs_with_recovery_ext(
+            id_or_name,
+            preloaded,
+            auto_wake,
+            op,
+            path,
+            content,
+            rsandbox::storage::patch::FsContentEncoding::Utf8,
+            append,
+            recursive,
+            max_bytes,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_fs_with_recovery_ext(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        preloaded: Option<PreloadedTarget>,
+        auto_wake: bool,
+        op: &str,
+        path: String,
+        content: Option<String>,
+        encoding: rsandbox::storage::patch::FsContentEncoding,
+        append: bool,
+        recursive: bool,
+        max_bytes: usize,
+        patch_spec: Option<rsandbox::storage::patch::FsPatchSpec>,
+        dry_run: bool,
+        glob_opts: Option<rsandbox::storage::patch::FsGlobOptions>,
+        grep_opts: Option<rsandbox::storage::patch::FsGrepOptions>,
+    ) -> Result<(Value, String)> {
+        let is_ro = matches!(op, "read" | "list" | "stat" | "glob" | "grep")
+            || (op == "patch" && dry_run);
         let op_owned = op.to_string();
-        // Store large write payload in a shared Arc<Option<String>> / Cell-like slot so the hot
-        // path moves out the multi-MB String when retry isn't possible, avoiding unnecessary clones
-        // on non-auto-wake writes and only keeping a clone if a slot-not-loaded retry occurs.
         let mut content_slot = content;
         let mut attempt_idx = 0usize;
         let (_, node, val) = self
@@ -2495,12 +3637,14 @@ impl ControllerEngine {
                 move |sbx, _node, transport, rsbx_id, kek_b64| {
                     let op_s = op_owned.clone();
                     let path_s = path.clone();
-                    // Move payload zero-copy whenever no second attempt can occur (`!auto_wake` or attempt 1).
                     let content_s = if !auto_wake || attempt_idx > 0 {
                         content_slot.take()
                     } else {
                         content_slot.clone()
                     };
+                    let patch_s = patch_spec.clone();
+                    let glob_s = glob_opts.clone();
+                    let grep_s = grep_opts.clone();
                     attempt_idx += 1;
                     async move {
                         let val = transport
@@ -2511,9 +3655,14 @@ impl ControllerEngine {
                                 op: op_s,
                                 path: path_s,
                                 content: content_s,
+                                encoding,
                                 append,
                                 recursive,
                                 max_bytes,
+                                patch_spec: patch_s,
+                                dry_run,
+                                glob_opts: glob_s,
+                                grep_opts: grep_s,
                                 kek_b64,
                             })
                             .await?;
@@ -3300,7 +4449,7 @@ fn validate_name(name: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_env_map(env: &BTreeMap<String, String>) -> Result<()> {
+pub(crate) fn validate_env_map(env: &BTreeMap<String, String>) -> Result<()> {
     const MAX_ENV_ENTRIES: usize = 512;
     const MAX_ENV_KEY_BYTES: usize = 256;
     const MAX_ENV_VALUE_BYTES: usize = 64 * 1024;

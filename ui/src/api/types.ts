@@ -173,6 +173,26 @@ export interface SandboxInstance {
   profile_updated_at?: string | null;
   pending_shutdown?: ShutdownSandboxRequest | null;
   is_warm_provisioning?: boolean;
+  forked_from?: string | null;
+  forked_from_snapshot?: string | null;
+}
+
+export interface ForkSandboxRequest {
+  name?: string;
+  from_snapshot?: string;
+  profile?: string;
+  sandbox_type?: string;
+  start?: boolean;
+  copy_keychain?: boolean;
+  idle_ttl_secs?: number;
+  require_linux_exec?: boolean;
+}
+
+export interface SandboxTypePreset {
+  id: string;
+  title: string;
+  summary: string;
+  template: SandboxType;
 }
 
 export interface CreateSandboxRequest {
@@ -387,12 +407,160 @@ export interface FsEntryInfo {
 export interface FsReadOutput {
   path: string;
   size: number;
+  size_bytes?: number;
   truncated: boolean;
   encoding: 'utf-8' | 'base64' | string;
+  mime_type?: string | null;
   total_lines?: number;
   start_line?: number;
   end_line?: number;
   content: string;
+}
+
+export interface FsPatchEdit {
+  old_string: string;
+  new_string: string;
+  replace_all?: boolean;
+  expected_occurrences?: number;
+}
+
+export interface FsPatchRequest {
+  path: string;
+  mode: 'search_replace' | 'unified_diff';
+  edits?: FsPatchEdit[];
+  diff?: string;
+  dry_run?: boolean;
+  auto_wake?: boolean;
+}
+
+export interface FsPatchOutput {
+  path: string;
+  applied: boolean;
+  dry_run: boolean;
+  hunks_applied: number;
+  replacements: number;
+  bytes_before: number;
+  bytes_after: number;
+  lines_added: number;
+  lines_removed: number;
+  diff_preview: string;
+}
+
+export interface FsGlobEntry {
+  path: string;
+  kind: string;
+  size: number;
+}
+
+export interface FsGlobOutput {
+  base_path: string;
+  pattern: string;
+  entries: FsGlobEntry[];
+  truncated: boolean;
+}
+
+export interface FsGrepMatch {
+  path: string;
+  line: number;
+  column: number;
+  text: string;
+  context_before?: string[];
+  context_after?: string[];
+}
+
+export interface FsGrepOutput {
+  base_path: string;
+  pattern: string;
+  matches: FsGrepMatch[];
+  files_scanned: number;
+  bytes_scanned: number;
+  truncated: boolean;
+}
+
+export type SessionKind = 'shell' | 'python' | 'node';
+export type SessionStatus = 'running' | 'busy' | 'exited' | 'failed';
+
+export interface SessionInfo {
+  session_id: string;
+  sandbox_id: string;
+  kind: SessionKind;
+  status: SessionStatus;
+  cwd: string;
+  exec_count: number;
+  idle_timeout_secs: number;
+  created_at: string;
+  last_active_at: string;
+  exit_code?: number | null;
+  error?: string | null;
+}
+
+export interface AttachedImage {
+  path: string;
+  mime_type: string;
+  data_base64: string;
+  size_bytes: number;
+}
+
+export interface SessionExecResponse {
+  session_id: string;
+  sandbox_id: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  stdout_truncated: boolean;
+  stderr_truncated: boolean;
+  timed_out: boolean;
+  cwd: string;
+  duration_ms: number;
+  attached_images?: AttachedImage[];
+}
+
+export type ServiceStatus = 'starting' | 'ready' | 'running' | 'exited' | 'failed';
+
+export interface ServiceInfo {
+  name: string;
+  sandbox_id: string;
+  command: string[];
+  workdir: string;
+  status: ServiceStatus;
+  started_at: string;
+  updated_at: string;
+  exit_code?: number | null;
+  log_lines: number;
+  log_bytes: number;
+  ready_matched: boolean;
+  error?: string | null;
+}
+
+export interface ServiceLogEntry {
+  seq: number;
+  timestamp: string;
+  stream: string;
+  line: string;
+}
+
+export interface ServiceLogsResponse {
+  name: string;
+  sandbox_id: string;
+  status: ServiceStatus;
+  next_seq: number;
+  entries: ServiceLogEntry[];
+  truncated: boolean;
+}
+
+export interface McpResourceItem {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+  size?: number;
+}
+
+export interface McpResourceTemplate {
+  uriTemplate: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
 }
 
 export interface FsWriteOutput {

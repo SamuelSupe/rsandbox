@@ -143,38 +143,9 @@ fn set_pty_winsize(master_fd: i32, cols: u16, rows: u16) {
 }
 
 #[cfg(target_os = "linux")]
-async fn write_all_pty(
-    async_master: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
-    data: &[u8],
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let mut guard = async_master.writable().await?;
-        let raw_fd = async_master.get_ref().as_raw_fd();
-        let rc = unsafe {
-            libc::write(
-                raw_fd,
-                data[offset..].as_ptr().cast::<libc::c_void>(),
-                data.len() - offset,
-            )
-        };
-        if rc > 0 {
-            offset += rc as usize;
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                guard.clear_ready();
-            } else if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            } else {
-                return Err(err);
-            }
-        }
-    }
-    Ok(())
-}
+const PTY_MAX_PENDING_INPUT_BYTES: usize = 256 * 1024;
+#[cfg(target_os = "linux")]
+const PTY_MAX_READS_PER_TURN: usize = 4;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_pty_socket(
@@ -208,6 +179,7 @@ pub async fn handle_pty_socket(
     #[cfg(target_os = "linux")]
     {
         use bytes::Bytes;
+        use std::collections::VecDeque;
         use std::os::fd::AsRawFd;
         use tokio::io::unix::AsyncFd;
 
@@ -259,15 +231,66 @@ pub async fn handle_pty_socket(
             }
         };
 
+        // Full-duplex bounded write queue: eliminates >4 KiB paste deadlocks (where PTY echo
+        // fills the kernel buffer while blocking on `write`) AND fair-turn reads prevent output
+        // floods from starving Ctrl+C or graceful daemon shutdown.
         let mut read_buf = [0u8; 8192];
+        let mut pending_writes: VecDeque<Bytes> = VecDeque::new();
+        let mut pending_write_bytes: usize = 0;
+
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
+            let has_pending_write = !pending_writes.is_empty();
+            let can_accept_ws_input = pending_write_bytes < PTY_MAX_PENDING_INPUT_BYTES;
+
             tokio::select! {
                 biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                ready = async_master.writable(), if has_pending_write => {
+                    let mut guard = match ready {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    let raw_fd = async_master.get_ref().as_raw_fd();
+                    let mut fatal = false;
+                    while let Some(mut chunk) = pending_writes.pop_front() {
+                        let rc = unsafe {
+                            libc::write(
+                                raw_fd,
+                                chunk.as_ptr().cast::<libc::c_void>(),
+                                chunk.len(),
+                            )
+                        };
+                        if rc > 0 {
+                            let written = rc as usize;
+                            pending_write_bytes = pending_write_bytes.saturating_sub(written);
+                            if written < chunk.len() {
+                                chunk = chunk.slice(written..);
+                                pending_writes.push_front(chunk);
+                                break;
+                            }
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::WouldBlock {
+                                pending_writes.push_front(chunk);
+                                guard.clear_ready();
+                                break;
+                            }
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                pending_writes.push_front(chunk);
+                                continue;
+                            }
+                            fatal = true;
+                            break;
+                        }
+                    }
+                    if fatal {
                         break;
                     }
                 }
@@ -278,7 +301,8 @@ pub async fn handle_pty_socket(
                     };
                     let raw_fd = async_master.get_ref().as_raw_fd();
                     let mut closed = false;
-                    loop {
+                    let mut reads_this_turn = 0usize;
+                    while reads_this_turn < PTY_MAX_READS_PER_TURN {
                         let rc = unsafe {
                             libc::read(
                                 raw_fd,
@@ -287,6 +311,7 @@ pub async fn handle_pty_socket(
                             )
                         };
                         if rc > 0 {
+                            reads_this_turn += 1;
                             let chunk = Bytes::copy_from_slice(&read_buf[..rc as usize]);
                             if socket.send(Message::Binary(chunk)).await.is_err() {
                                 closed = true;
@@ -309,24 +334,28 @@ pub async fn handle_pty_socket(
                             break;
                         }
                     }
+                    if reads_this_turn >= PTY_MAX_READS_PER_TURN {
+                        guard.retain_ready();
+                    }
                     if closed {
                         break;
                     }
                 }
-                maybe_msg = socket.recv() => {
+                maybe_msg = socket.recv(), if can_accept_ws_input => {
                     match maybe_msg {
                         Some(Ok(Message::Binary(data))) => {
-                            if !data.is_empty() && write_all_pty(&async_master, &data).await.is_err() {
-                                break;
+                            if !data.is_empty() {
+                                pending_write_bytes = pending_write_bytes.saturating_add(data.len());
+                                pending_writes.push_back(data);
                             }
                         }
                         Some(Ok(Message::Text(text))) => {
                             if let Some((c, r)) = parse_pty_resize_frame(&text) {
                                 set_pty_winsize(async_master.get_ref().as_raw_fd(), c, r);
-                            } else if !text.is_empty()
-                                && write_all_pty(&async_master, text.as_bytes()).await.is_err()
-                            {
-                                break;
+                            } else if !text.is_empty() {
+                                let b: Bytes = text.into();
+                                pending_write_bytes = pending_write_bytes.saturating_add(b.len());
+                                pending_writes.push_back(b);
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {

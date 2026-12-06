@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "rsandbox"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Daemonless rootless Linux sandbox in Rust with isolated 1:1 object-backed storage, independent command layers, and kernel-verified per-CLI network whitelisting."
@@ -35,6 +35,7 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 flate2 = "1.0"
+globset = "0.4"
 hex = "0.4"
 hmac = "0.12"
 http = "1"
@@ -44,6 +45,7 @@ opentelemetry-http = { version = "0.29", default-features = false }
 opentelemetry-otlp = { version = "0.29", default-features = false, features = ["trace", "http-proto", "http-json"] }
 opentelemetry_sdk = { version = "0.29", default-features = false, features = ["trace"] }
 quick-xml = "0.36"
+regex = "1"
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled", "serialize", "hooks"] }
 ruzstd = "0.7"

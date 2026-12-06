@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -8,13 +9,20 @@ import {
   Play,
   Plug,
   Plus,
+  RefreshCw,
   Sparkles,
   Terminal,
   Trash2,
   Wrench,
 } from 'lucide-react';
-import { api } from '../api/client';
-import type { SandboxProfile, SandboxToolSpec, SandboxType, TypeSessionMode } from '../api/types';
+import { api, describeError, isAbortError } from '../api/client';
+import type {
+  SandboxProfile,
+  SandboxToolSpec,
+  SandboxType,
+  SandboxTypePreset,
+  TypeSessionMode,
+} from '../api/types';
 import { useI18n } from '../state/i18n';
 import { usePolling } from '../state/polling';
 import { useToast } from '../state/toast';
@@ -23,14 +31,21 @@ import { CopyButton } from '../components/CopyButton';
 import { MountsEditor, cleanVolumeMounts } from '../components/MountsEditor';
 import { McpPlayground } from '../components/McpPlayground';
 import { formatRelativeTime } from '../utils/format';
+import { formatKvLines, parseKvLines } from '../utils/kv';
 
 interface ArgSpecDraft {
   kind: 'literal' | 'param' | 'flag_if_true' | 'keychain';
   value?: string;
   name?: string;
-  prefix?: string;
   flag?: string;
   key?: string;
+}
+
+function parseCsvList(text: string): string[] {
+  return text
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 function buildWorkspacePreset(profileName: string, includeSqlite: boolean): SandboxType {
@@ -174,6 +189,7 @@ function makeToolTemplate(kind: string): SandboxToolSpec {
           path_template: '/workspace/{{path}}',
           max_bytes: 4 * 1024 * 1024,
           allow_subpaths: true,
+          multimodal: true,
         },
       };
     case 'fs_write':
@@ -185,6 +201,7 @@ function makeToolTemplate(kind: string): SandboxToolSpec {
           properties: {
             path: { type: 'string', minLength: 1 },
             content: { type: 'string' },
+            encoding: { type: 'string', enum: ['utf-8', 'base64'] },
           },
           required: ['path', 'content'],
           additionalProperties: false,
@@ -194,7 +211,137 @@ function makeToolTemplate(kind: string): SandboxToolSpec {
           base_dir: '/workspace',
           path_template: '/workspace/{{path}}',
           content_param: 'content',
+          encoding_param: 'encoding',
           allow_subpaths: true,
+        },
+      };
+    case 'fs_patch':
+      return {
+        name: 'fs_patch',
+        description: 'Atomically patch a UTF-8 file in /workspace',
+        input_schema: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', minLength: 1 },
+            mode: { type: 'string', enum: ['search_replace', 'unified_diff'] },
+            edits: { type: 'array' },
+            diff: { type: 'string' },
+            dry_run: { type: 'boolean' },
+          },
+          required: ['path'],
+          additionalProperties: false,
+        },
+        binding: {
+          kind: 'fs_patch',
+          base_dir: '/workspace',
+          path_template: '/workspace/{{path}}',
+          allow_subpaths: true,
+        },
+      };
+    case 'fs_grep':
+      return {
+        name: 'fs_grep',
+        description: 'Search regex or literal patterns across /workspace',
+        input_schema: {
+          type: 'object',
+          properties: {
+            pattern: { type: 'string', minLength: 1 },
+            base_path: { type: 'string' },
+            glob: { type: 'string' },
+            case_insensitive: { type: 'boolean' },
+            fixed_strings: { type: 'boolean' },
+          },
+          required: ['pattern'],
+          additionalProperties: false,
+        },
+        binding: {
+          kind: 'fs_grep',
+          base_dir: '/workspace',
+          max_matches: 100,
+          max_file_bytes: 2 * 1024 * 1024,
+        },
+      };
+    case 'fs_glob':
+      return {
+        name: 'fs_glob',
+        description: 'Match workspace files using a glob pattern',
+        input_schema: {
+          type: 'object',
+          properties: {
+            pattern: { type: 'string', minLength: 1 },
+            base_path: { type: 'string' },
+            include_dirs: { type: 'boolean' },
+          },
+          required: ['pattern'],
+          additionalProperties: false,
+        },
+        binding: {
+          kind: 'fs_glob',
+          base_dir: '/workspace',
+          max_results: 500,
+        },
+      };
+    case 'session_exec':
+      return {
+        name: 'shell_exec',
+        description: 'Run code/commands in a persistent stateful session',
+        input_schema: {
+          type: 'object',
+          properties: {
+            code: { type: 'string', minLength: 1 },
+            reset: { type: 'boolean' },
+            timeout_ms: { type: 'integer', minimum: 100, maximum: 300000 },
+          },
+          required: ['code'],
+          additionalProperties: false,
+        },
+        binding: {
+          kind: 'session_exec',
+          session_kind: 'shell',
+          workdir: '/workspace',
+          timeout_ms: 60000,
+          auto_attach_images: false,
+        },
+      };
+    case 'service_control':
+      return {
+        name: 'service_manage',
+        description: 'Start, list, inspect logs of, or stop managed background services',
+        input_schema: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['start', 'list', 'logs', 'stop'] },
+            name: { type: 'string' },
+            command: { type: 'array', items: { type: 'string' } },
+            ready_regex: { type: 'string' },
+            wait_ready_ms: { type: 'integer', minimum: 100, maximum: 30000 },
+            tail: { type: 'integer', minimum: 1, maximum: 1000 },
+          },
+          required: ['action'],
+          additionalProperties: false,
+        },
+        binding: {
+          kind: 'service_control',
+          workdir: '/workspace',
+          allowed_executables: [],
+        },
+      };
+    case 'sandbox_fork':
+      return {
+        name: 'sandbox_fork',
+        description: 'Fork this sandbox into an independent child sandbox',
+        input_schema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            from_snapshot: { type: 'string' },
+            start: { type: 'boolean' },
+          },
+          additionalProperties: false,
+        },
+        binding: {
+          kind: 'sandbox_fork',
+          allow_copy_keychain: false,
         },
       };
     case 'sqlite_query':
@@ -234,27 +381,10 @@ function makeToolTemplate(kind: string): SandboxToolSpec {
   }
 }
 
-function formatKeychainEnvLines(map?: Record<string, string>): string {
-  if (!map) return '';
-  return Object.entries(map)
-    .map(([k, v]) => `${k}=${v}`)
-    .join('\n');
-}
-
-function parseKeychainEnvLines(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const raw of text.split('\n')) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eq = line.indexOf('=');
-    if (eq > 0) out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
-  }
-  return out;
-}
-
 export function TypesPage() {
   const { t } = useI18n();
-  const { tick, markUpdated } = usePolling();
+  const { tick, markUpdated, triggerRefresh, reportReachabilityFailure, reportReachabilitySuccess } =
+    usePolling();
   const { pushError, pushSuccess } = useToast();
 
   const [view, setView] = useState<'registry' | 'playground'>('registry');
@@ -262,13 +392,17 @@ export function TypesPage() {
 
   const [types, setTypes] = useState<SandboxType[]>([]);
   const [profiles, setProfiles] = useState<SandboxProfile[]>([]);
+  const [presets, setPresets] = useState<SandboxTypePreset[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorMode, setEditorMode] = useState<'form' | 'json'>('form');
   const [draft, setDraft] = useState<SandboxType>(() => buildWorkspacePreset('default', true));
   const [expandedToolIdx, setExpandedToolIdx] = useState<number | null>(0);
   const [schemaTexts, setSchemaTexts] = useState<Record<number, string>>({});
+  const [keychainEnvTexts, setKeychainEnvTexts] = useState<Record<number, string>>({});
+  const [allowedExecTexts, setAllowedExecTexts] = useState<Record<number, string>>({});
   const [rawJson, setRawJson] = useState('');
   const [jsonErr, setJsonErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -277,33 +411,61 @@ export function TypesPage() {
   const [forceDelete, setForceDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  const load = async () => {
-    try {
-      const [tList, pList] = await Promise.all([
-        api.listTypes(),
-        api.listProfiles().catch(() => [] as SandboxProfile[]),
-      ]);
-      setTypes(tList);
-      setProfiles(pList);
-      markUpdated();
-    } catch (err) {
-      pushError('Failed to load sandbox types', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  // Static server presets only need to load once per mount.
+  useEffect(() => {
+    const ac = new AbortController();
+    api
+      .listTypePresets(undefined, ac.signal)
+      .then((list) => {
+        if (!ac.signal.aborted) setPresets(list);
+      })
+      .catch(() => {
+        // Fallback client presets remain available if the server endpoint is unavailable.
+      });
+    return () => ac.abort();
+  }, []);
 
   useEffect(() => {
+    const ac = new AbortController();
+    const load = async () => {
+      try {
+        const [tList, pList] = await Promise.all([
+          api.listTypes(ac.signal),
+          api.listProfiles(ac.signal).catch(() => [] as SandboxProfile[]),
+        ]);
+        if (ac.signal.aborted) return;
+        setTypes(tList);
+        setProfiles(pList);
+        setLoadError(null);
+        markUpdated();
+        reportReachabilitySuccess();
+      } catch (err) {
+        if (ac.signal.aborted || isAbortError(err)) return;
+        setLoadError(describeError(err));
+        reportReachabilityFailure(err);
+        pushError('Failed to load sandbox types', err, 'types-load-error');
+      } finally {
+        if (!ac.signal.aborted) setLoading(false);
+      }
+    };
     void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tick]);
+    return () => ac.abort();
+  }, [tick, markUpdated, pushError, reportReachabilityFailure, reportReachabilitySuccess]);
 
-  const syncSchemaTexts = (st: SandboxType) => {
-    const map: Record<number, string> = {};
+  const syncToolDraftTexts = (st: SandboxType) => {
+    const schemas: Record<number, string> = {};
+    const kc: Record<number, string> = {};
+    const execs: Record<number, string> = {};
     st.tools.forEach((tool, idx) => {
-      map[idx] = JSON.stringify(tool.input_schema ?? { type: 'object', properties: {} }, null, 2);
+      schemas[idx] = JSON.stringify(tool.input_schema ?? { type: 'object', properties: {} }, null, 2);
+      kc[idx] = formatKvLines(tool.binding?.keychain_env as Record<string, string> | undefined);
+      execs[idx] = Array.isArray(tool.binding?.allowed_executables)
+        ? (tool.binding.allowed_executables as string[]).join(', ')
+        : '';
     });
-    setSchemaTexts(map);
+    setSchemaTexts(schemas);
+    setKeychainEnvTexts(kc);
+    setAllowedExecTexts(execs);
   };
 
   const openEditor = (existing?: SandboxType) => {
@@ -311,7 +473,7 @@ export function TypesPage() {
       ? JSON.parse(JSON.stringify(existing))
       : buildWorkspacePreset(profiles[0]?.name ?? 'default', true);
     setDraft(base);
-    syncSchemaTexts(base);
+    syncToolDraftTexts(base);
     setRawJson(JSON.stringify(base, null, 2));
     setJsonErr(null);
     setEditorMode('form');
@@ -326,11 +488,19 @@ export function TypesPage() {
       if (rawSchema !== undefined) {
         parsedSchema = JSON.parse(rawSchema) as Record<string, unknown>;
       }
+      const nextBinding: Record<string, unknown> = { ...tool.binding };
+      if (nextBinding.kind === 'exec_argv' && keychainEnvTexts[idx] !== undefined) {
+        nextBinding.keychain_env = parseKvLines(keychainEnvTexts[idx]);
+      }
+      if (nextBinding.kind === 'service_control' && allowedExecTexts[idx] !== undefined) {
+        nextBinding.allowed_executables = parseCsvList(allowedExecTexts[idx]);
+      }
       return {
         ...tool,
         name: tool.name.trim(),
         description: tool.description.trim(),
         input_schema: parsedSchema,
+        binding: nextBinding,
       };
     });
     return {
@@ -359,7 +529,7 @@ export function TypesPage() {
       try {
         const parsed = JSON.parse(rawJson) as SandboxType;
         setDraft(parsed);
-        syncSchemaTexts(parsed);
+        syncToolDraftTexts(parsed);
         setJsonErr(null);
         setEditorMode('form');
       } catch (err) {
@@ -368,10 +538,22 @@ export function TypesPage() {
     }
   };
 
+  const applyServerPreset = (preset: SandboxTypePreset) => {
+    const cloned: SandboxType = JSON.parse(JSON.stringify(preset.template));
+    if (profiles.length > 0 && !profiles.some((p) => p.name === cloned.profile)) {
+      cloned.profile = profiles[0].name;
+    }
+    setDraft(cloned);
+    syncToolDraftTexts(cloned);
+    setRawJson(JSON.stringify(cloned, null, 2));
+    setJsonErr(null);
+    setExpandedToolIdx(0);
+  };
+
   const applyPreset = (includeSqlite: boolean) => {
     const preset = buildWorkspacePreset(profiles[0]?.name ?? 'default', includeSqlite);
     setDraft(preset);
-    syncSchemaTexts(preset);
+    syncToolDraftTexts(preset);
     setRawJson(JSON.stringify(preset, null, 2));
     setJsonErr(null);
     setExpandedToolIdx(0);
@@ -401,20 +583,52 @@ export function TypesPage() {
       ...prev,
       [nextIdx]: JSON.stringify(tpl.input_schema, null, 2),
     }));
+    setKeychainEnvTexts((prev) => ({
+      ...prev,
+      [nextIdx]: formatKvLines(tpl.binding?.keychain_env as Record<string, string> | undefined),
+    }));
+    setAllowedExecTexts((prev) => ({
+      ...prev,
+      [nextIdx]: Array.isArray(tpl.binding?.allowed_executables)
+        ? (tpl.binding.allowed_executables as string[]).join(', ')
+        : '',
+    }));
     setExpandedToolIdx(nextIdx);
   };
 
   const removeTool = (idx: number) => {
-    setDraft((prev) => {
-      const nextTools = prev.tools.filter((_, i) => i !== idx);
-      const nextSchemas: Record<number, string> = {};
-      nextTools.forEach((tool, i) => {
-        nextSchemas[i] = JSON.stringify(tool.input_schema ?? {}, null, 2);
+    const nextTools = draft.tools.filter((_, i) => i !== idx);
+    const reindex = (map: Record<number, string>, fallback: (tool: SandboxToolSpec) => string) => {
+      const out: Record<number, string> = {};
+      let dst = 0;
+      draft.tools.forEach((tool, src) => {
+        if (src === idx) return;
+        out[dst] = map[src] !== undefined ? map[src] : fallback(tool);
+        dst += 1;
       });
-      setSchemaTexts(nextSchemas);
-      return { ...prev, tools: nextTools };
+      return out;
+    };
+    setDraft((prev) => ({ ...prev, tools: nextTools }));
+    setSchemaTexts(
+      reindex(schemaTexts, (tool) => JSON.stringify(tool.input_schema ?? {}, null, 2)),
+    );
+    setKeychainEnvTexts(
+      reindex(keychainEnvTexts, (tool) =>
+        formatKvLines(tool.binding?.keychain_env as Record<string, string> | undefined),
+      ),
+    );
+    setAllowedExecTexts(
+      reindex(allowedExecTexts, (tool) =>
+        Array.isArray(tool.binding?.allowed_executables)
+          ? (tool.binding.allowed_executables as string[]).join(', ')
+          : '',
+      ),
+    );
+    setExpandedToolIdx((prev) => {
+      if (prev === null) return null;
+      if (prev === idx) return null;
+      return prev > idx ? prev - 1 : prev;
     });
-    if (expandedToolIdx === idx) setExpandedToolIdx(null);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -435,7 +649,7 @@ export function TypesPage() {
       await api.upsertType(parsed);
       pushSuccess('SandboxType saved', `Type '${parsed.name}' published to MCP registry.`);
       setEditorOpen(false);
-      await load();
+      triggerRefresh();
     } catch (err) {
       pushError('Failed to save SandboxType', err);
     } finally {
@@ -450,7 +664,7 @@ export function TypesPage() {
       pushSuccess('SandboxType deleted', `Type '${st.name}' removed.`);
       setDeleteTarget(null);
       setForceDelete(false);
-      await load();
+      triggerRefresh();
     } catch (err) {
       pushError('Delete SandboxType failed', err);
     } finally {
@@ -545,6 +759,26 @@ export function TypesPage() {
               {globalMcpSnippet}
             </pre>
           </div>
+
+          {loadError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span className="break-words">{loadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={triggerRefresh}
+                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 font-medium text-white hover:bg-rose-500 cursor-pointer shrink-0"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Retry
+              </button>
+            </div>
+          )}
 
           {loading && types.length === 0 ? (
             <div className="surface-card rounded-xl p-8 text-center text-xs text-slate-500">
@@ -706,20 +940,40 @@ export function TypesPage() {
               <span className="text-[11px] text-slate-500 inline-flex items-center gap-1">
                 <Sparkles className="h-3 w-3 text-emerald-500" /> Presets:
               </span>
-              <button
-                type="button"
-                onClick={() => applyPreset(false)}
-                className="rounded-lg border border-hairline px-2 py-1 text-[11px] hover:bg-emerald-500/10 cursor-pointer"
-              >
-                Workspace FS
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPreset(true)}
-                className="rounded-lg border border-hairline px-2 py-1 text-[11px] hover:bg-emerald-500/10 cursor-pointer"
-              >
-                FS + SQLite
-              </button>
+              {presets.length > 0 ? (
+                presets.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    title={preset.summary}
+                    onClick={() => applyServerPreset(preset)}
+                    className={`rounded-lg border px-2 py-1 text-[11px] cursor-pointer ${
+                      preset.id === 'coding_agent' || preset.id === 'data_analyst'
+                        ? 'border-emerald-500/35 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/18 font-medium'
+                        : 'border-hairline hover:bg-emerald-500/10'
+                    }`}
+                  >
+                    {preset.title}
+                  </button>
+                ))
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset(false)}
+                    className="rounded-lg border border-hairline px-2 py-1 text-[11px] hover:bg-emerald-500/10 cursor-pointer"
+                  >
+                    Workspace FS
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset(true)}
+                    className="rounded-lg border border-hairline px-2 py-1 text-[11px] hover:bg-emerald-500/10 cursor-pointer"
+                  >
+                    FS + SQLite
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -806,18 +1060,30 @@ export function TypesPage() {
                     <span>Tools ({draft.tools.length})</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {(['exec_argv', 'fs_read', 'fs_write', 'fs_list', 'sqlite_query'] as const).map(
-                      (kind) => (
-                        <button
-                          key={kind}
-                          type="button"
-                          onClick={() => addTool(kind)}
-                          className="inline-flex items-center gap-1 rounded-md border border-hairline px-2 py-1 text-[11px] font-mono hover:bg-emerald-500/10 hover:border-emerald-500/35 cursor-pointer"
-                        >
-                          <Plus className="h-3 w-3" /> {kind}
-                        </button>
-                      ),
-                    )}
+                    {(
+                      [
+                        'exec_argv',
+                        'session_exec',
+                        'service_control',
+                        'fs_read',
+                        'fs_write',
+                        'fs_patch',
+                        'fs_grep',
+                        'fs_glob',
+                        'fs_list',
+                        'sqlite_query',
+                        'sandbox_fork',
+                      ] as const
+                    ).map((kind) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => addTool(kind)}
+                        className="inline-flex items-center gap-1 rounded-md border border-hairline px-2 py-1 text-[11px] font-mono hover:bg-emerald-500/10 hover:border-emerald-500/35 cursor-pointer"
+                      >
+                        <Plus className="h-3 w-3" /> {kind}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -1040,12 +1306,23 @@ export function TypesPage() {
                                   </label>
                                   <textarea
                                     rows={2}
-                                    value={formatKeychainEnvLines(
-                                      tool.binding.keychain_env as Record<string, string> | undefined,
-                                    )}
+                                    value={
+                                      keychainEnvTexts[idx] ??
+                                      formatKvLines(
+                                        tool.binding.keychain_env as
+                                          | Record<string, string>
+                                          | undefined,
+                                      )
+                                    }
                                     onChange={(e) =>
+                                      setKeychainEnvTexts((prev) => ({
+                                        ...prev,
+                                        [idx]: e.target.value,
+                                      }))
+                                    }
+                                    onBlur={(e) =>
                                       updateToolBinding(idx, {
-                                        keychain_env: parseKeychainEnvLines(e.target.value),
+                                        keychain_env: parseKvLines(e.target.value),
                                       })
                                     }
                                     placeholder="GITHUB_TOKEN=github_pat"
@@ -1069,27 +1346,178 @@ export function TypesPage() {
                                     className="w-full rounded border border-hairline bg-white dark:bg-[#12161f] px-2 py-1 font-mono"
                                   />
                                 </div>
+                                {kind !== 'fs_grep' && kind !== 'fs_glob' && (
+                                  <div>
+                                    <label className="block text-[10px] uppercase text-slate-500 mb-0.5">
+                                      path_template
+                                    </label>
+                                    <input
+                                      value={String(tool.binding.path_template ?? '/workspace/{{path}}')}
+                                      onChange={(e) =>
+                                        updateToolBinding(idx, { path_template: e.target.value })
+                                      }
+                                      className="w-full rounded border border-hairline bg-white dark:bg-[#12161f] px-2 py-1 font-mono"
+                                    />
+                                  </div>
+                                )}
+                                {kind === 'fs_grep' && (
+                                  <div>
+                                    <label className="block text-[10px] uppercase text-slate-500 mb-0.5">
+                                      max_matches
+                                    </label>
+                                    <input
+                                      type="number"
+                                      value={Number(tool.binding.max_matches ?? 100)}
+                                      onChange={(e) =>
+                                        updateToolBinding(idx, { max_matches: Number(e.target.value) || 100 })
+                                      }
+                                      className="w-full rounded border border-hairline bg-white dark:bg-[#12161f] px-2 py-1 font-mono"
+                                    />
+                                  </div>
+                                )}
+                                {kind === 'fs_glob' && (
+                                  <div>
+                                    <label className="block text-[10px] uppercase text-slate-500 mb-0.5">
+                                      max_results
+                                    </label>
+                                    <input
+                                      type="number"
+                                      value={Number(tool.binding.max_results ?? 500)}
+                                      onChange={(e) =>
+                                        updateToolBinding(idx, { max_results: Number(e.target.value) || 500 })
+                                      }
+                                      className="w-full rounded border border-hairline bg-white dark:bg-[#12161f] px-2 py-1 font-mono"
+                                    />
+                                  </div>
+                                )}
+                                {kind !== 'fs_grep' && kind !== 'fs_glob' && (
+                                  <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(tool.binding.allow_subpaths)}
+                                      onChange={(e) =>
+                                        updateToolBinding(idx, { allow_subpaths: e.target.checked })
+                                      }
+                                    />
+                                    allow_subpaths
+                                  </label>
+                                )}
+                                {kind === 'fs_read' && (
+                                  <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(tool.binding.multimodal)}
+                                      onChange={(e) =>
+                                        updateToolBinding(idx, { multimodal: e.target.checked })
+                                      }
+                                    />
+                                    multimodal (return MCP ImageContent / Resource)
+                                  </label>
+                                )}
+                              </div>
+                            )}
+
+                            {kind === 'session_exec' && (
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 rounded-lg border border-hairline p-2.5 bg-slate-50/50 dark:bg-[#0d1118]">
                                 <div>
                                   <label className="block text-[10px] uppercase text-slate-500 mb-0.5">
-                                    path_template
+                                    session_kind
+                                  </label>
+                                  <select
+                                    value={String(tool.binding.session_kind ?? 'shell')}
+                                    onChange={(e) =>
+                                      updateToolBinding(idx, { session_kind: e.target.value })
+                                    }
+                                    className="w-full rounded border border-hairline bg-white dark:bg-[#12161f] px-2 py-1 font-mono"
+                                  >
+                                    <option value="shell">shell</option>
+                                    <option value="python">python</option>
+                                    <option value="node">node</option>
+                                  </select>
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] uppercase text-slate-500 mb-0.5">
+                                    workdir
                                   </label>
                                   <input
-                                    value={String(tool.binding.path_template ?? '/workspace/{{path}}')}
+                                    value={String(tool.binding.workdir ?? '/workspace')}
                                     onChange={(e) =>
-                                      updateToolBinding(idx, { path_template: e.target.value })
+                                      updateToolBinding(idx, { workdir: e.target.value })
                                     }
                                     className="w-full rounded border border-hairline bg-white dark:bg-[#12161f] px-2 py-1 font-mono"
                                   />
                                 </div>
+                                <label className="inline-flex items-center gap-1.5 text-[11px] self-end pb-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(tool.binding.auto_attach_images)}
+                                    onChange={(e) =>
+                                      updateToolBinding(idx, {
+                                        auto_attach_images: e.target.checked,
+                                      })
+                                    }
+                                  />
+                                  auto_attach_images
+                                </label>
+                              </div>
+                            )}
+
+                            {kind === 'service_control' && (
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 rounded-lg border border-hairline p-2.5 bg-slate-50/50 dark:bg-[#0d1118]">
+                                <div>
+                                  <label className="block text-[10px] uppercase text-slate-500 mb-0.5">
+                                    workdir
+                                  </label>
+                                  <input
+                                    value={String(tool.binding.workdir ?? '/workspace')}
+                                    onChange={(e) =>
+                                      updateToolBinding(idx, { workdir: e.target.value })
+                                    }
+                                    className="w-full rounded border border-hairline bg-white dark:bg-[#12161f] px-2 py-1 font-mono"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] uppercase text-slate-500 mb-0.5">
+                                    allowed_executables (comma-separated, empty = any)
+                                  </label>
+                                  <input
+                                    value={
+                                      allowedExecTexts[idx] ??
+                                      (Array.isArray(tool.binding.allowed_executables)
+                                        ? (tool.binding.allowed_executables as string[]).join(', ')
+                                        : '')
+                                    }
+                                    onChange={(e) =>
+                                      setAllowedExecTexts((prev) => ({
+                                        ...prev,
+                                        [idx]: e.target.value,
+                                      }))
+                                    }
+                                    onBlur={(e) =>
+                                      updateToolBinding(idx, {
+                                        allowed_executables: parseCsvList(e.target.value),
+                                      })
+                                    }
+                                    placeholder="/usr/bin/python3, /usr/bin/node"
+                                    className="w-full rounded border border-hairline bg-white dark:bg-[#12161f] px-2 py-1 font-mono"
+                                  />
+                                </div>
+                              </div>
+                            )}
+
+                            {kind === 'sandbox_fork' && (
+                              <div className="rounded-lg border border-hairline p-2.5 bg-slate-50/50 dark:bg-[#0d1118]">
                                 <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer">
                                   <input
                                     type="checkbox"
-                                    checked={Boolean(tool.binding.allow_subpaths)}
+                                    checked={Boolean(tool.binding.allow_copy_keychain)}
                                     onChange={(e) =>
-                                      updateToolBinding(idx, { allow_subpaths: e.target.checked })
+                                      updateToolBinding(idx, {
+                                        allow_copy_keychain: e.target.checked,
+                                      })
                                     }
                                   />
-                                  allow_subpaths
+                                  allow_copy_keychain (keep false unless agent is trusted to clone secrets)
                                 </label>
                               </div>
                             )}

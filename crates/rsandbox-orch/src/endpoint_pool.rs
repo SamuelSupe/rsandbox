@@ -165,14 +165,37 @@ fn validate_http_endpoint(url: &str) -> Result<()> {
             "invalid controller URL '{url}': missing host or contains userinfo"
         )));
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
+    let (host, port_opt) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((ipv6, after)) = bracketed.split_once(']') else {
+            return Err(OrchError::bad_request(format!(
+                "invalid controller URL '{url}': unclosed IPv6 bracket"
+            )));
+        };
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(OrchError::bad_request(format!(
+                "invalid controller URL '{url}': malformed authority after IPv6 bracket"
+            )));
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
     } else {
-        authority.split(':').next().unwrap_or("")
+        (authority, None)
     };
     if host.is_empty() {
         return Err(OrchError::bad_request(format!(
             "invalid controller URL '{url}': empty host"
+        )));
+    }
+    if let Some(p) = port_opt
+        && p.parse::<u16>().ok().filter(|&v| v > 0).is_none()
+    {
+        return Err(OrchError::bad_request(format!(
+            "invalid controller URL '{url}': invalid port '{p}'"
         )));
     }
     Ok(())
@@ -193,7 +216,12 @@ pub fn read_ureq_body_bounded(
     max_bytes: u64,
     url: &str,
 ) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
+    let cap_hint = resp
+        .header("content-length")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|n| n.min(max_bytes).min(16 * 1024 * 1024) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap_hint);
     resp.into_reader()
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -224,7 +252,11 @@ pub(crate) fn read_bounded_line<R: std::io::BufRead>(
     buf.clear();
     let mut exceeded = false;
     loop {
-        let avail = reader.fill_buf()?;
+        let avail = match reader.fill_buf() {
+            Ok(a) => a,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if avail.is_empty() {
             return Ok((!buf.is_empty() || exceeded).then_some(exceeded));
         }

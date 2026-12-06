@@ -483,10 +483,13 @@ pub fn record_mcp_request(method: &str, outcome: &'static str) {
     let bounded_method: &'static str = match method {
         "initialize" => "initialize",
         "notifications/initialized" => "notifications/initialized",
+        "notifications/cancelled" => "notifications/cancelled",
         "ping" => "ping",
         "tools/list" => "tools/list",
         "tools/call" => "tools/call",
         "resources/list" => "resources/list",
+        "resources/read" => "resources/read",
+        "resources/templates/list" => "resources/templates/list",
         "prompts/list" => "prompts/list",
         _ => "other",
     };

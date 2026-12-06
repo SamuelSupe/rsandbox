@@ -1,3 +1,4 @@
+import { readNdjsonStream } from './stream';
 import type {
   ActiveExecInfo,
   AuditListResponse,
@@ -7,7 +8,12 @@ import type {
   DbSchemaOutput,
   ExecRequest,
   ExecStreamEvent,
+  ForkSandboxRequest,
   FsEntryInfo,
+  FsGlobOutput,
+  FsGrepOutput,
+  FsPatchOutput,
+  FsPatchRequest,
   FsReadOutput,
   FsWriteOutput,
   ImageManifest,
@@ -25,6 +31,12 @@ import type {
   SandboxNetEventRecord,
   SandboxProfile,
   SandboxType,
+  SandboxTypePreset,
+  ServiceInfo,
+  ServiceLogsResponse,
+  SessionExecResponse,
+  SessionInfo,
+  SessionKind,
   ShutdownSandboxRequest,
   SnapshotMeta,
   UiBootstrapResponse,
@@ -313,35 +325,7 @@ export const api = {
     if (!resp.body) {
       throw new ApiError(500, 'STREAM_UNSUPPORTED', 'Browser returned empty stream body');
     }
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let newlineIdx = buffer.indexOf('\n');
-      while (newlineIdx !== -1) {
-        const line = buffer.slice(0, newlineIdx).trim();
-        buffer = buffer.slice(newlineIdx + 1);
-        if (line.length > 0) {
-          try {
-            onEvent(JSON.parse(line) as ImagePullStreamEvent);
-          } catch {
-            // ignore malformed trailing chunk
-          }
-        }
-        newlineIdx = buffer.indexOf('\n');
-      }
-    }
-    const rest = (buffer + decoder.decode()).trim();
-    if (rest.length > 0) {
-      try {
-        onEvent(JSON.parse(rest) as ImagePullStreamEvent);
-      } catch {
-        // ignore
-      }
-    }
+    await readNdjsonStream<ImagePullStreamEvent>(resp.body, onEvent, signal);
   },
 
   // Profiles
@@ -356,6 +340,11 @@ export const api = {
 
   // Sandbox Types
   listTypes: (signal?: AbortSignal) => requestJson<SandboxType[]>('/v1/types', { signal }),
+  listTypePresets: (profile?: string, signal?: AbortSignal) =>
+    requestJson<SandboxTypePreset[]>(
+      `/v1/types/presets${profile ? `?profile=${encodeURIComponent(profile)}` : ''}`,
+      { signal },
+    ),
   upsertType: (st: SandboxType) =>
     requestJson<SandboxType>('/v1/types', { method: 'POST', body: st }),
   deleteType: (name: string, force = false) =>
@@ -407,6 +396,12 @@ export const api = {
       method: 'POST',
       body: { target_node: target_node || null, grace_ms },
     }),
+  forkSandbox: (id: string, req: ForkSandboxRequest, idempotencyKey?: string) =>
+    requestJson<SandboxInstance>(`/v1/sandboxes/${encodeURIComponent(id)}/fork`, {
+      method: 'POST',
+      body: req,
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+    }),
   issueLeaseTicket: (id: string, ttl_secs: number) =>
     requestJson<LeaseTicketResponse>(`/v1/sandboxes/${encodeURIComponent(id)}/lease-ticket`, {
       method: 'POST',
@@ -448,53 +443,147 @@ export const api = {
     if (!resp.body) {
       throw new ApiError(500, 'STREAM_UNSUPPORTED', 'Browser returned empty stream body');
     }
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let newlineIdx = buffer.indexOf('\n');
-      while (newlineIdx !== -1) {
-        const line = buffer.slice(0, newlineIdx).trim();
-        buffer = buffer.slice(newlineIdx + 1);
-        if (line.length > 0) {
-          try {
-            onEvent(JSON.parse(line) as ExecStreamEvent);
-          } catch {
-            // ignore malformed trailing chunk
-          }
-        }
-        newlineIdx = buffer.indexOf('\n');
-      }
-    }
-    const rest = (buffer + decoder.decode()).trim();
-    if (rest.length > 0) {
-      try {
-        onEvent(JSON.parse(rest) as ExecStreamEvent);
-      } catch {
-        // ignore
-      }
-    }
+    await readNdjsonStream<ExecStreamEvent>(resp.body, onEvent, signal);
   },
 
   // Workspace FS
-  fsList: (id: string, path = '/workspace', auto_wake = true) =>
+  fsList: (id: string, path = '/workspace', auto_wake = true, signal?: AbortSignal) =>
     requestJson<FsEntryInfo[]>(`/v1/sandboxes/${encodeURIComponent(id)}/fs/list`, {
       method: 'POST',
       body: { path, auto_wake },
+      signal,
     }),
-  fsRead: (id: string, path: string, max_bytes = 2 * 1024 * 1024, auto_wake = true) =>
+  fsRead: (
+    id: string,
+    path: string,
+    max_bytes = 2 * 1024 * 1024,
+    auto_wake = true,
+    signal?: AbortSignal,
+  ) =>
     requestJson<FsReadOutput>(`/v1/sandboxes/${encodeURIComponent(id)}/fs/read`, {
       method: 'POST',
       body: { path, max_bytes, auto_wake },
+      signal,
     }),
-  fsWrite: (id: string, path: string, content: string, append = false, auto_wake = true) =>
+  fsWrite: (
+    id: string,
+    path: string,
+    content: string,
+    append = false,
+    auto_wake = true,
+    encoding: 'utf-8' | 'base64' = 'utf-8',
+  ) =>
     requestJson<FsWriteOutput>(`/v1/sandboxes/${encodeURIComponent(id)}/fs/write`, {
       method: 'POST',
-      body: { path, content, append, auto_wake },
+      body: { path, content, encoding, append, auto_wake },
     }),
+  fsPatch: (id: string, req: FsPatchRequest) =>
+    requestJson<FsPatchOutput>(`/v1/sandboxes/${encodeURIComponent(id)}/fs/patch`, {
+      method: 'POST',
+      body: req,
+    }),
+  fsGlob: (
+    id: string,
+    pattern: string,
+    opts?: { base_path?: string; include_dirs?: boolean; max_results?: number },
+  ) =>
+    requestJson<FsGlobOutput>(`/v1/sandboxes/${encodeURIComponent(id)}/fs/glob`, {
+      method: 'POST',
+      body: { pattern, auto_wake: true, ...opts },
+    }),
+  fsGrep: (
+    id: string,
+    pattern: string,
+    opts?: {
+      fixed_strings?: boolean;
+      case_insensitive?: boolean;
+      base_path?: string;
+      glob?: string;
+      max_matches?: number;
+    },
+    signal?: AbortSignal,
+  ) =>
+    requestJson<FsGrepOutput>(`/v1/sandboxes/${encodeURIComponent(id)}/fs/grep`, {
+      method: 'POST',
+      body: { pattern, auto_wake: true, ...opts },
+      signal,
+    }),
+  // Persistent Sessions
+  listSessions: async (id: string, signal?: AbortSignal): Promise<SessionInfo[]> => {
+    const res = await requestJson<{ sessions?: SessionInfo[] } | SessionInfo[]>(
+      `/v1/sandboxes/${encodeURIComponent(id)}/sessions`,
+      { signal },
+    );
+    return Array.isArray(res) ? res : (res.sessions ?? []);
+  },
+  createSession: (
+    id: string,
+    req: { kind: SessionKind; workdir?: string; idle_timeout_secs?: number },
+  ) =>
+    requestJson<SessionInfo>(`/v1/sandboxes/${encodeURIComponent(id)}/sessions`, {
+      method: 'POST',
+      body: { workdir: '/workspace', auto_wake: true, ...req },
+    }),
+  execSession: (
+    id: string,
+    sessionId: string,
+    req: { code: string; timeout_ms?: number; auto_attach_images?: boolean },
+  ) =>
+    requestJson<SessionExecResponse>(
+      `/v1/sandboxes/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}/exec`,
+      { method: 'POST', body: { auto_wake: true, ...req } },
+    ),
+  interruptSession: (id: string, sessionId: string) =>
+    requestJson<{ ok: boolean; interrupted: boolean }>(
+      `/v1/sandboxes/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}/interrupt`,
+      { method: 'POST' },
+    ),
+  closeSession: (id: string, sessionId: string) =>
+    requestJson<{ ok: boolean; closed: boolean }>(
+      `/v1/sandboxes/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    ),
+  // Managed Background Services
+  listServices: async (id: string, signal?: AbortSignal): Promise<ServiceInfo[]> => {
+    const res = await requestJson<{ services?: ServiceInfo[] } | ServiceInfo[]>(
+      `/v1/sandboxes/${encodeURIComponent(id)}/services`,
+      { signal },
+    );
+    return Array.isArray(res) ? res : (res.services ?? []);
+  },
+  startService: (
+    id: string,
+    req: {
+      name: string;
+      command: string[];
+      workdir?: string;
+      ready_regex?: string;
+      wait_ready_ms?: number;
+    },
+  ) =>
+    requestJson<ServiceInfo>(`/v1/sandboxes/${encodeURIComponent(id)}/services`, {
+      method: 'POST',
+      body: { workdir: '/workspace', auto_wake: true, ...req },
+    }),
+  getServiceLogs: (
+    id: string,
+    name: string,
+    opts?: { tail?: number; since_seq?: number },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams({ auto_wake: 'true' });
+    if (opts?.tail !== undefined) qs.set('tail', String(opts.tail));
+    if (opts?.since_seq !== undefined) qs.set('since_seq', String(opts.since_seq));
+    return requestJson<ServiceLogsResponse>(
+      `/v1/sandboxes/${encodeURIComponent(id)}/services/${encodeURIComponent(name)}/logs?${qs.toString()}`,
+      { signal },
+    );
+  },
+  stopService: (id: string, name: string) =>
+    requestJson<{ ok: boolean; stopped: boolean }>(
+      `/v1/sandboxes/${encodeURIComponent(id)}/services/${encodeURIComponent(name)}`,
+      { method: 'DELETE' },
+    ),
   fsDelete: (id: string, path: string, recursive = false, auto_wake = true) =>
     requestJson<{ removed: boolean }>(`/v1/sandboxes/${encodeURIComponent(id)}/fs/delete`, {
       method: 'POST',
@@ -559,6 +648,8 @@ export const api = {
     method: string,
     params: Record<string, unknown> = {},
     mcpTokenOverride?: string,
+    rpcIdOverride?: string | number,
+    signal?: AbortSignal,
   ): Promise<McpRpcOutcome> {
     const started = performance.now();
     const headers: Record<string, string> = {
@@ -574,7 +665,7 @@ export const api = {
     }
     const rpcBody = {
       jsonrpc: '2.0',
-      id: Date.now(),
+      id: rpcIdOverride ?? Date.now(),
       method,
       params,
     };
@@ -582,6 +673,7 @@ export const api = {
       method: 'POST',
       headers,
       body: JSON.stringify(rpcBody),
+      signal,
     });
     const latencyMs = Math.round(performance.now() - started);
     const requestId = resp.headers.get('x-request-id') ?? undefined;
@@ -598,6 +690,31 @@ export const api = {
       result: (raw.result as Record<string, unknown> | undefined) ?? undefined,
       rpcError: raw.error as McpRpcOutcome['rpcError'],
     };
+  },
+  async mcpNotify(
+    endpoint: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    mcpTokenOverride?: string,
+  ): Promise<void> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    const tok =
+      mcpTokenOverride && mcpTokenOverride.trim().length > 0
+        ? mcpTokenOverride.trim()
+        : activeToken;
+    if (tok) {
+      headers['Authorization'] = `Bearer ${tok}`;
+    }
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', method, params }),
+    });
+    if (!resp.ok) {
+      throw await parseErrorResponse(resp);
+    }
   },
 
   // SQLite

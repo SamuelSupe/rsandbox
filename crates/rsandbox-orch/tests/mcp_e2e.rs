@@ -51,6 +51,8 @@ fn prepare_test_image(worker_home: &Path, store_url: &str, image_name: &str, scr
             "/bin/sleep",
             "/usr/bin/sleep",
             "/bin/touch",
+            "/bin/mkdir",
+            "/usr/bin/mkdir",
             "/usr/bin/printf",
             "/bin/printf",
             "/bin/rm",
@@ -387,6 +389,7 @@ async fn test_native_mcp_server_types_isolation_sse_ephemeral_and_stdio_bridge()
                 content_param: "content".to_string(),
                 append: false,
                 append_param: None,
+                encoding_param: None,
                 allow_subpaths: false,
             },
         },
@@ -406,6 +409,7 @@ async fn test_native_mcp_server_types_isolation_sse_ephemeral_and_stdio_bridge()
                 base_dir: "/workspace/reports".to_string(),
                 max_bytes: 16_384,
                 allow_subpaths: false,
+                multimodal: false,
             },
         },
     ];
@@ -580,6 +584,7 @@ async fn test_native_mcp_server_types_isolation_sse_ephemeral_and_stdio_bridge()
                     content_param: "text".to_string(),
                     append: false,
                     append_param: None,
+                    encoding_param: None,
                     allow_subpaths: false,
                 },
             }
@@ -1174,6 +1179,7 @@ async fn test_mcp_strict_protocol_security_concurrency_and_cancellation() {
                 path_template: "/workspace/other/{{f}}".to_string(),
                 max_bytes: 1024,
                 allow_subpaths: false,
+                multimodal: false,
             },
         }],
         updated_at: chrono::Utc::now(),
@@ -1212,6 +1218,7 @@ async fn test_mcp_strict_protocol_security_concurrency_and_cancellation() {
                     content_param: "val".to_string(),
                     append: false,
                     append_param: None,
+                    encoding_param: None,
                     allow_subpaths: false,
                 },
             },
@@ -1229,6 +1236,7 @@ async fn test_mcp_strict_protocol_security_concurrency_and_cancellation() {
                     path_template: "/workspace/notes/{{key}}".to_string(),
                     max_bytes: 8192,
                     allow_subpaths: false,
+                    multimodal: false,
                 },
             },
         ],
@@ -1266,6 +1274,7 @@ async fn test_mcp_strict_protocol_security_concurrency_and_cancellation() {
             content_param: "msg".to_string(),
             append: false,
             append_param: None,
+            encoding_param: None,
             allow_subpaths: false,
         },
     }];
@@ -3194,5 +3203,736 @@ async fn test_pass4_mcp_origin_dns_rebinding_content_type_and_spec_guards() {
     .await;
     assert_eq!(st_ok, 200, "loopback Origin should be allowed: {raw_ok}");
 
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_resources_multimodal_presets_and_patch_grep_glob_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let worker_home = tmp.path().join("worker-home");
+    let state_dir = tmp.path().join("ctrl-state");
+    fs::create_dir_all(&bucket).unwrap();
+    fs::create_dir_all(&worker_home).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    let store_url = format!("file://{}", bucket.display());
+    prepare_test_image(&worker_home, &store_url, "img-p3", tmp.path());
+
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let worker = Arc::new(
+        rsandbox_orch::worker::WorkerEngine::new(rsandbox_orch::worker::WorkerConfig {
+            node_id: "node-p3".to_string(),
+            rsandbox_bin: bin_path("rsandbox"),
+            home_dir: worker_home,
+            store: Some(rsandbox_orch::worker::WorkerStoreConfig {
+                store_url: store_url.clone(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".to_string(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes: 8,
+            cache_budget_bytes: 512 * 1024 * 1024,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            lease_ttl_secs: 0,
+            cgroup_root: None,
+            cgroup_mode: rsandbox::config::CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir,
+            store_url: Some(store_url),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            mcp_token: Some("mcp-p3".to_string()),
+            api_token: Some("api-p3".to_string()),
+            cluster_token: "cluster-p3".to_string(),
+            node_timeout_secs: 30,
+            standalone_direct_url: Some(base_url.clone()),
+            max_running_sandboxes: None,
+            database_url: None,
+            default_idle_ttl_secs: None,
+            db_max_connections: 8,
+            controller_id: None,
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        Some(Arc::clone(&worker)),
+    )
+    .unwrap();
+    let app = build_controller_router(Arc::clone(&ctrl));
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let api_auth = vec![("Authorization".to_string(), "Bearer api-p3".to_string())];
+    let mcp_auth = vec![("Authorization".to_string(), "Bearer mcp-p3".to_string())];
+
+    // 1) Upsert profile & verify GET /v1/types/presets
+    let prof = make_profile("prof-p3", "img-p3", false, 0);
+    let (st, _, b) = http_post_raw(
+        format!("{base_url}/v1/profiles"),
+        serde_json::to_value(&prof).unwrap(),
+        api_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200, "upsert profile failed: {b}");
+
+    let (st, presets_val): (u16, Value) =
+        http_get_json(format!("{base_url}/v1/types/presets?profile=prof-p3"), api_auth.clone())
+            .await;
+    assert_eq!(st, 200, "presets fetch failed: {presets_val}");
+    let presets_arr = presets_val.as_array().unwrap();
+    assert!(presets_arr.iter().any(|p| p["id"] == "coding_agent"));
+    assert!(presets_arr.iter().any(|p| p["id"] == "data_analyst"));
+
+    // 2) Register coding_agent preset and create 2 sandboxes (for cross-sandbox isolation checks)
+    let coding_type = SandboxType::coding_agent("coder", "prof-p3", TypeSessionMode::Stateful);
+    let (st, _, b) = http_post_raw(
+        format!("{base_url}/v1/types"),
+        serde_json::to_value(&coding_type).unwrap(),
+        api_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200, "upsert coding_agent type failed: {b}");
+
+    let (st, _, b1) = http_post_raw(
+        format!("{base_url}/v1/sandboxes"),
+        json!({ "sandbox_type": "coder", "name": "sbx-coder-1", "auto_start": true }),
+        api_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 201, "create sbx1 failed: {b1}");
+    let sbx1_id = serde_json::from_str::<Value>(&b1).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, _, b2) = http_post_raw(
+        format!("{base_url}/v1/sandboxes"),
+        json!({ "sandbox_type": "coder", "name": "sbx-coder-2", "auto_start": true }),
+        api_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 201, "create sbx2 failed: {b2}");
+    let sbx2_id = serde_json::from_str::<Value>(&b2).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed keychain secret in sbx1 to confirm MCP resources NEVER expose keychain
+    let put_url = format!("{base_url}/v1/sandboxes/{sbx1_id}/keychain/prod_secret");
+    let put_status = tokio::task::spawn_blocking(move || {
+        ureq::put(&put_url)
+            .set("Authorization", "Bearer api-p3")
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"value":"SUPER_SECRET_NEVER_EXPOSE"}"#)
+            .unwrap()
+            .status()
+    })
+    .await
+    .unwrap();
+    assert_eq!(put_status, 200);
+
+    let pinned_mcp = format!("{base_url}/mcp/sandboxes/{sbx1_id}");
+
+    // 3) initialize advertises resources capability
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let init_v: Value = serde_json::from_str(&body).unwrap();
+    assert!(init_v["result"]["capabilities"]["resources"].is_object());
+
+    // 4) Write 1x1 PNG via base64 fs_write + UTF-8 source file via MCP tools/call
+    let png_1x1_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "fs_write",
+                "arguments": {
+                    "path": "charts/plot.png",
+                    "content": png_1x1_b64,
+                    "encoding": "base64"
+                }
+            }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let wr_png: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(wr_png["result"]["isError"], false, "png write failed: {body}");
+
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "fs_write",
+                "arguments": {
+                    "path": "src/app.rs",
+                    "content": "fn greet() -> &'static str {\n    \"hello old\"\n}\n"
+                }
+            }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["result"]["isError"], false);
+
+    // 5) Multimodal fs_read on PNG returns standard MCP ImageContent block!
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "fs_read", "arguments": { "path": "charts/plot.png" } }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rd_png: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rd_png["result"]["isError"], false);
+    let content_blocks = rd_png["result"]["content"].as_array().unwrap();
+    let img_block = content_blocks
+        .iter()
+        .find(|b| b["type"] == "image")
+        .unwrap_or_else(|| panic!("expected MCP image content block: {body}"));
+    assert_eq!(img_block["mimeType"], "image/png");
+    assert_eq!(img_block["data"], png_1x1_b64);
+
+    // 6) MCP fs_glob, fs_grep, fs_patch
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "fs_glob", "arguments": { "pattern": "**/*.rs" } }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let glob_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(glob_v["result"]["structuredContent"]["entries"][0]["path"], "/workspace/src/app.rs");
+
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "fs_patch",
+                "arguments": {
+                    "path": "src/app.rs",
+                    "mode": "search_replace",
+                    "edits": [{ "old_string": "hello old", "new_string": "hello rsandbox" }]
+                }
+            }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let patch_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patch_v["result"]["isError"], false, "patch failed: {body}");
+    assert_eq!(patch_v["result"]["structuredContent"]["applied"], true);
+
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "fs_grep", "arguments": { "pattern": "hello rsandbox" } }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let grep_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(grep_v["result"]["structuredContent"]["matches"].as_array().unwrap().len(), 1);
+
+    // 7) MCP resources/list, resources/templates/list, resources/read
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({ "jsonrpc": "2.0", "id": 8, "method": "resources/list", "params": {} }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rlist: Value = serde_json::from_str(&body).unwrap();
+    let res_arr = rlist["result"]["resources"].as_array().unwrap();
+    assert!(res_arr.iter().any(|r| r["uri"] == format!("rsandbox://{sbx1_id}/sqlite/schema")));
+    assert!(res_arr.iter().any(|r| r["uri"] == format!("rsandbox://{sbx1_id}/workspace/src/app.rs")));
+    assert!(res_arr.iter().any(|r| r["uri"] == format!("rsandbox://{sbx1_id}/workspace/charts/plot.png")));
+
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "resources/read",
+            "params": { "uri": format!("rsandbox://{sbx1_id}/workspace/src/app.rs") }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rread: Value = serde_json::from_str(&body).unwrap();
+    assert!(rread["result"]["contents"][0]["text"].as_str().unwrap().contains("hello rsandbox"));
+
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "resources/read",
+            "params": { "uri": format!("rsandbox://{sbx1_id}/workspace/charts/plot.png") }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rread_img: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rread_img["result"]["contents"][0]["mimeType"], "image/png");
+    assert_eq!(rread_img["result"]["contents"][0]["blob"], png_1x1_b64);
+
+    let (st, _, body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "resources/read",
+            "params": { "uri": format!("rsandbox://{sbx1_id}/sqlite/schema") }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rread_sql: Value = serde_json::from_str(&body).unwrap();
+    let sql_text = rread_sql["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(!sql_text.contains("SUPER_SECRET_NEVER_EXPOSE"));
+    assert!(!sql_text.contains("__rsandbox_keychain"));
+
+    // 8) Security isolation on resources/read: forbid keychain, net_events, traversal, host file, cross-sandbox
+    for forbidden_uri in [
+        format!("rsandbox://{sbx1_id}/keychain"),
+        format!("rsandbox://{sbx1_id}/net_events.jsonl"),
+        format!("rsandbox://{sbx1_id}/workspace/../etc/passwd"),
+        "file:///etc/passwd".to_string(),
+        format!("rsandbox://{sbx2_id}/sqlite/schema"),
+    ] {
+        let (st, _, body) = http_post_raw(
+            pinned_mcp.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "resources/read",
+                "params": { "uri": forbidden_uri }
+            }),
+            mcp_auth.clone(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let err_v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            err_v["error"]["code"], -32602,
+            "forbidden URI '{forbidden_uri}' must be rejected with -32602: {body}"
+        );
+    }
+
+    // 8b) Untyped admin sandbox MUST NEVER be readable via MCP resources/list or resources/read!
+    let (st, _, b_admin) = http_post_raw(
+        format!("{base_url}/v1/sandboxes"),
+        json!({ "profile": "prof-p3", "name": "sbx-admin-untyped", "auto_start": true }),
+        api_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 201, "create untyped admin sandbox failed: {b_admin}");
+    let admin_sbx_id = serde_json::from_str::<Value>(&b_admin).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = http_post_raw(
+        format!("{base_url}/v1/sandboxes/{admin_sbx_id}/fs/write"),
+        json!({ "path": "/workspace/admin_only.txt", "content": "TOP_SECRET_ADMIN" }),
+        api_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _, body) = http_post_raw(
+        format!("{base_url}/mcp"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "resources/read",
+            "params": { "uri": format!("rsandbox://{admin_sbx_id}/workspace/admin_only.txt") }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let admin_err: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        admin_err["error"]["code"], -32602,
+        "untyped admin sandbox must be denied via global MCP resources/read: {body}"
+    );
+    let (st, _, body) = http_post_raw(
+        format!("{base_url}/mcp/sandboxes/{admin_sbx_id}"),
+        json!({ "jsonrpc": "2.0", "id": 15, "method": "resources/list", "params": {} }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let admin_list_err: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        admin_list_err["error"]["code"], -32602,
+        "untyped admin sandbox must be denied via pinned MCP resources/list: {body}"
+    );
+
+    // Global /mcp exposes templates and supports resources/read across sandboxes
+    let (st, _, body) = http_post_raw(
+        format!("{base_url}/mcp"),
+        json!({ "jsonrpc": "2.0", "id": 13, "method": "resources/templates/list", "params": {} }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let tlist: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(tlist["result"]["resourceTemplates"].as_array().unwrap().len(), 2);
+
+    server_handle.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_progress_cancel_and_coding_agent_session_linux_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let worker_home = tmp.path().join("worker-home");
+    let state_dir = tmp.path().join("ctrl-state");
+    fs::create_dir_all(&bucket).unwrap();
+    fs::create_dir_all(&worker_home).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    let store_url = format!("file://{}", bucket.display());
+    prepare_test_image(&worker_home, &store_url, "img-p3-linux", tmp.path());
+
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let worker = Arc::new(
+        rsandbox_orch::worker::WorkerEngine::new(rsandbox_orch::worker::WorkerConfig {
+            node_id: "node-p3-linux".to_string(),
+            rsandbox_bin: bin_path("rsandbox"),
+            home_dir: worker_home,
+            store: Some(rsandbox_orch::worker::WorkerStoreConfig {
+                store_url: store_url.clone(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".to_string(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes: 8,
+            cache_budget_bytes: 512 * 1024 * 1024,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            lease_ttl_secs: 0,
+            cgroup_root: None,
+            cgroup_mode: rsandbox::config::CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir,
+            store_url: Some(store_url),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            mcp_token: Some("mcp-lin".to_string()),
+            api_token: Some("api-lin".to_string()),
+            cluster_token: "cluster-lin".to_string(),
+            node_timeout_secs: 30,
+            standalone_direct_url: Some(base_url.clone()),
+            max_running_sandboxes: None,
+            database_url: None,
+            default_idle_ttl_secs: None,
+            db_max_connections: 8,
+            controller_id: None,
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        Some(Arc::clone(&worker)),
+    )
+    .unwrap();
+    let app = build_controller_router(Arc::clone(&ctrl));
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let api_auth = vec![("Authorization".to_string(), "Bearer api-lin".to_string())];
+    let mcp_auth = vec![("Authorization".to_string(), "Bearer mcp-lin".to_string())];
+
+    let prof = make_profile("prof-lin", "img-p3-linux", false, 0);
+    let (st, _, b) = http_post_raw(
+        format!("{base_url}/v1/profiles"),
+        serde_json::to_value(&prof).unwrap(),
+        api_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200, "upsert prof failed: {b}");
+
+    // Register coding_agent + an extra slow_run ExecArgv tool for progress/cancel testing
+    let mut coding_type =
+        SandboxType::coding_agent("coder_lin", "prof-lin", TypeSessionMode::Stateful);
+    coding_type.tools.push(SandboxToolSpec {
+        name: "slow_run".to_string(),
+        description: "Run a slow shell script emitting progress".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": { "script": { "type": "string", "minLength": 1 } },
+            "required": ["script"],
+            "additionalProperties": false
+        }),
+        binding: ToolBinding::ExecArgv {
+            executable: "/bin/sh".to_string(),
+            args: vec![
+                ArgSpec::Literal {
+                    value: "-c".to_string(),
+                },
+                ArgSpec::Param {
+                    name: "script".to_string(),
+                    prefix: None,
+                    omit_if_empty: false,
+                },
+            ],
+            stdin_param: None,
+            env_params: BTreeMap::new(),
+            keychain_env: BTreeMap::new(),
+            workdir: "/workspace".to_string(),
+            timeout_ms: Some(30_000),
+            output_format: ToolOutputFormat::Text,
+        },
+    });
+    let (st, _, b) = http_post_raw(
+        format!("{base_url}/v1/types"),
+        serde_json::to_value(&coding_type).unwrap(),
+        api_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200, "upsert coding_agent type failed: {b}");
+
+    let (st, _, b) = http_post_raw(
+        format!("{base_url}/v1/sandboxes"),
+        json!({ "sandbox_type": "coder_lin", "name": "sbx-lin-1", "auto_start": true, "require_linux_exec": true }),
+        api_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 201, "create sbx failed: {b}");
+    let sbx_id = serde_json::from_str::<Value>(&b).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pinned_mcp = format!("{base_url}/mcp/sandboxes/{sbx_id}");
+
+    // 1) Open SSE stream to capture `notifications/progress`
+    let sse_url = pinned_mcp.clone();
+    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel::<Value>(16);
+    let sse_task = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader};
+        let resp = ureq::get(&sse_url)
+            .set("Authorization", "Bearer mcp-lin")
+            .call()
+            .unwrap();
+        let reader = BufReader::new(resp.into_reader());
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            if let Some(data) = line.strip_prefix("data: ")
+                && let Ok(v) = serde_json::from_str::<Value>(data)
+                && v["method"] == "notifications/progress"
+            {
+                let _ = prog_tx.blocking_send(v);
+                break;
+            }
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    // 2) Start a 25-second ExecArgv call with progressToken and cancel it mid-flight via notifications/cancelled!
+    let call_url = pinned_mcp.clone();
+    let call_auth = mcp_auth.clone();
+    let started = std::time::Instant::now();
+    let call_handle = tokio::spawn(async move {
+        http_post_raw(
+            call_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "cancel-req-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "slow_run",
+                    "arguments": { "script": "echo progress_tick_1; sleep 25" },
+                    "_meta": { "progressToken": "tok-1" }
+                }
+            }),
+            call_auth,
+        )
+        .await
+    });
+
+    // Wait for progress notification over SSE
+    let prog_ev = tokio::time::timeout(std::time::Duration::from_secs(10), prog_rx.recv())
+        .await
+        .expect("timed out waiting for notifications/progress")
+        .expect("SSE progress channel closed");
+    assert_eq!(prog_ev["params"]["progressToken"], "tok-1");
+
+    // Immediately send notifications/cancelled!
+    let (cst, _, _) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "cancel-req-1", "reason": "test cancel" }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(cst, 202);
+
+    let (rst, _, rbody) = call_handle.await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(rst, 200);
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "cancelled call took too long ({elapsed:?}): {rbody}"
+    );
+    let rval: Value = serde_json::from_str(&rbody).unwrap();
+    assert_eq!(rval["result"]["isError"], true);
+    assert!(
+        rval["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"),
+        "expected cancelled error text: {rbody}"
+    );
+
+    // Wait briefly and confirm zero active execs remain
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (est, execs_val): (u16, Value) =
+        http_get_json(format!("{base_url}/v1/sandboxes/{sbx_id}/execs"), api_auth.clone()).await;
+    assert_eq!(est, 200);
+    assert_eq!(execs_val.as_array().unwrap().len(), 0);
+
+    // 3) Coding Agent persistent `shell_exec` tool retains state across MCP calls!
+    let (st, _, b1) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "shell_exec",
+                "arguments": { "code": "mkdir -p /workspace/sub && cd /workspace/sub && export AGENT_VAR=sticky_42 && pwd" }
+            }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let v1: Value = serde_json::from_str(&b1).unwrap();
+    assert_eq!(v1["result"]["isError"], false, "shell_exec 1 failed: {b1}");
+    assert!(v1["result"]["content"][0]["text"].as_str().unwrap().contains("/workspace/sub"));
+
+    let (st, _, b2) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "shell_exec",
+                "arguments": { "code": "echo \"$PWD:$AGENT_VAR\"" }
+            }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let v2: Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(v2["result"]["isError"], false, "shell_exec 2 failed: {b2}");
+    assert!(
+        v2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("/workspace/sub:sticky_42"),
+        "expected retained cwd & env: {b2}"
+    );
+
+    // 4) Seed a Keychain secret and verify MCP `shell_exec` NEVER sees it in env or keychain!
+    let put_url = format!("{base_url}/v1/sandboxes/{sbx_id}/keychain/mcp_hidden_secret");
+    let put_status = tokio::task::spawn_blocking(move || {
+        ureq::put(&put_url)
+            .set("Authorization", "Bearer api-lin")
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"value":"DO_NOT_LEAK_INTO_MCP_SESSION"}"#)
+            .unwrap()
+            .status()
+    })
+    .await
+    .unwrap();
+    assert_eq!(put_status, 200);
+
+    let (st, _, b3) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "shell_exec",
+                "arguments": { "code": "env; ls -la /run/rsandbox-keychain 2>/dev/null || true", "reset": true }
+            }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(
+        !b3.contains("DO_NOT_LEAK_INTO_MCP_SESSION"),
+        "MCP session leaked keychain secret! body={b3}"
+    );
+
+    sse_task.abort();
     server_handle.abort();
 }

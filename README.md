@@ -149,6 +149,14 @@ cargo test --locked --workspace --all-targets -- --nocapture
 
 需要实际验证 PostgreSQL HA 时，设置 `RSANDBOXD_TEST_POSTGRES_URL` 指向允许创建临时数据库的测试实例。未配置该变量时，测试会尝试使用 Docker 启动 PostgreSQL。验证 cgroup 硬限制时，在拥有 `cpu`、`memory` 和 `pids` 控制器的委派子树中运行测试，并将 `RSANDBOX_CGROUP_ROOT` 指向该子树。环境不足时，相关测试会输出跳过原因。
 
+## Agent 工作台和 SDK
+
+在沙箱工作台的 **Files** 页可预览或应用文件补丁，并用 Glob 和 Grep 查找工作区内容。统一差异补丁要求上下文准确匹配，应用失败时保留原文件。**Sessions & Services** 页可创建持久会话、执行命令和管理后台服务。会话在多次执行之间保留当前目录和环境，关闭沙箱会结束会话和服务。
+
+可从沙箱当前工作区或指定快照创建分叉。子沙箱的文件改动独立于父沙箱，默认不复制 Keychain。通过 Controller REST API 调用 `POST /v1/sandboxes/{id}/fork`，或使用 [TypeScript SDK](sdks/typescript/README.md) 和 [Python SDK](sdks/python/README.md) 的 `fork` 方法。
+
+两套 SDK 各自提供测试。运行真实服务测试时，将 `RSANDBOX_E2E_URL` 和 `RSANDBOX_E2E_TOKEN` 指向测试用 `rsandboxd`，并通过 `RSANDBOX_E2E_PROFILE` 选择包含 `/bin/sh` 的镜像配置（默认 `default`）。
+
 
 ## 6. On-Demand Data Volume Mounting & Storage Fencing (`rsandbox`)
 

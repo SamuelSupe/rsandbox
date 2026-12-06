@@ -381,6 +381,7 @@ async fn test_observability_prometheus_metrics_toggle_request_id_and_otlp_propag
             serde_json::to_value(FsWriteRequest {
                 path: "/workspace/hello.txt".to_string(),
                 content: "observability-ok".to_string(),
+                encoding: Default::default(),
                 append: false,
                 auto_wake: true,
             })

@@ -72,6 +72,17 @@ impl VolumeManager {
             }
         }
 
+        // Sweep stale lockfiles left by earlier worker runs so `volumes/.locks/` never grows unbounded.
+        let locks_dir = volumes_dir.join(".locks");
+        if let Ok(rd) = fs::read_dir(&locks_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().is_some_and(|e| e == "lock") {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+
         // Startup hygiene: prune partial crash `.dl_*` / `.evict_*` dirs, reload valid warm RO datasets,
         // and sweep any unreferenced orphan dataset directories lacking a valid `.meta.json`.
         let mut initial_ro = BTreeMap::new();
@@ -581,15 +592,56 @@ impl VolumeManager {
             })
         };
         let (dir, inserted, seen_gen) = hit?;
+
+        // Cancellation guard: if this task is cancelled during `dir_check.is_dir()`, remove our
+        // newly inserted RO holder pin so the cache entry is never permanently pinned.
+        struct RoPinGuard {
+            ro_entries: Arc<Mutex<BTreeMap<String, RoDatasetEntry>>>,
+            source: String,
+            holder_key: String,
+            seen_gen: u64,
+            armed: bool,
+        }
+        impl Drop for RoPinGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let ro_entries = Arc::clone(&self.ro_entries);
+                let source = std::mem::take(&mut self.source);
+                let holder_key = std::mem::take(&mut self.holder_key);
+                let seen_gen = self.seen_gen;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let mut ro = ro_entries.lock().await;
+                        if let Some(entry) = ro.get_mut(&source)
+                            && entry.generation == seen_gen
+                        {
+                            entry.holders.remove(&holder_key);
+                        }
+                    });
+                }
+            }
+        }
+        let mut pin_guard = RoPinGuard {
+            ro_entries: Arc::clone(&self.ro_entries),
+            source: source.to_string(),
+            holder_key: holder_key.to_string(),
+            seen_gen,
+            armed: inserted,
+        };
+
         let dir_check = dir.clone();
         let exists = tokio::task::spawn_blocking(move || dir_check.is_dir())
             .await
             .unwrap_or(false);
         if exists {
+            pin_guard.armed = false;
             return Some((dir, inserted));
         }
         // Directory vanished externally: drop stale cache entry ONLY if its generation still
         // matches `seen_gen` so a concurrent re-download is never clobbered.
+        pin_guard.armed = false;
         let mut ro = self.ro_entries.lock().await;
         if let Some(entry) = ro.get_mut(source)
             && entry.generation == seen_gen
@@ -1034,6 +1086,7 @@ fn compute_dir_digests_cached(root: &Path, prev: &VolDigestMap) -> Result<VolDig
     for ent in entries {
         if let Some(cached) = prev.get(&ent.rel)
             && ent.mtime_secs <= safe_cache_cutoff_secs
+            && ent.ctime_secs <= safe_cache_cutoff_secs
             && cached.size == ent.size
             && cached.mtime_secs == ent.mtime_secs
             && cached.mtime_nanos == ent.mtime_nanos

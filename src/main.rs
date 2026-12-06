@@ -1,3 +1,4 @@
+use base64::Engine;
 use clap::Parser;
 use rsandbox::cli::{
     Cli, CliPolicySubcommand, Commands, DbSubcommand, FsSubcommand, ImageSubcommand,
@@ -13,7 +14,11 @@ use rsandbox::image::oci::{OciPullOptions, pull_oci_image};
 use rsandbox::output::{emit_error, emit_success};
 use rsandbox::runtime::SandboxManager;
 use rsandbox::schema::generate_tool_schema;
+use rsandbox::storage::fork::ForkOptions;
 use rsandbox::storage::object_store::parse_object_store_config;
+use rsandbox::storage::patch::{
+    FsGlobOptions, FsGrepOptions, FsPatchSpec, SearchReplaceEdit,
+};
 use rsandbox::telemetry::{
     DEFAULT_LOG_LEVEL, ObservabilityConfig, env_or_generate_request_id, init_tracing,
     parse_otlp_headers, parse_owner_epoch_env, set_span_parent_from_env,
@@ -32,7 +37,7 @@ fn main() {
     let cmd_label = command_label(&cli.command);
 
     let is_stream_stdio =
-        matches!(&cli.command, Commands::Exec(args) if args.stream_stdio || args.tty);
+        matches!(&cli.command, Commands::Exec(args) if args.stream_stdio || args.tty || args.interactive);
     // Avoid mixing host log lines into live guest `--stream-stdio` stderr (ambient `RUST_LOG`
     // must NOT re-enable host logging on `--stream-stdio`; only explicit `--log-enabled=true`
     // or `--log-level` opts in).
@@ -502,9 +507,9 @@ fn dispatch(cli: &Cli, json_mode: bool, cmd_label: &str, owner_epoch: Option<u64
         },
 
         Commands::Exec(args) => {
-            if json_mode && (args.stream_stdio || args.tty) {
+            if json_mode && (args.stream_stdio || args.tty || args.interactive) {
                 return Err(SandboxError::invalid_arg(
-                    "--stream-stdio/--tty cannot be combined with --json (raw child stdio would corrupt JSON output)",
+                    "--stream-stdio/--tty/--interactive cannot be combined with --json (raw child stdio would corrupt JSON output)",
                 ));
             }
             let (id, data, rev) = mgr.exec(args)?;
@@ -513,7 +518,7 @@ fn dispatch(cli: &Cli, json_mode: bool, cmd_label: &str, owner_epoch: Option<u64
 
             if json_mode {
                 emit_success(true, cmd_label, Some(id), rev, data, |_| String::new());
-            } else if !args.stream_stdio && !args.tty {
+            } else if !args.stream_stdio && !args.tty && !args.interactive {
                 print!("{}", data.stdout);
                 eprint!("{}", data.stderr);
             }
@@ -566,6 +571,7 @@ fn dispatch(cli: &Cli, json_mode: bool, cmd_label: &str, owner_epoch: Option<u64
                 path,
                 content,
                 stdin,
+                base64,
                 append,
                 mkdirs,
                 mode,
@@ -575,15 +581,142 @@ fn dispatch(cli: &Cli, json_mode: bool, cmd_label: &str, owner_epoch: Option<u64
                         "fs write accepts either --content or --stdin, not both",
                     ));
                 }
-                let bytes = if *stdin {
+                let raw_bytes = if *stdin {
                     read_stdin_bounded(MAX_FS_WRITE_STDIN_BYTES, "fs write")?
                 } else {
                     content.as_deref().unwrap_or("").as_bytes().to_vec()
+                };
+                let bytes = if *base64 {
+                    let b64_raw = std::str::from_utf8(&raw_bytes)
+                        .map_err(|e| SandboxError::invalid_arg(format!("base64 input must be UTF-8: {e}")))?;
+                    let compact: String = b64_raw
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    base64::engine::general_purpose::STANDARD
+                        .decode(compact)
+                        .map_err(|e| SandboxError::invalid_arg(format!("invalid base64 payload: {e}")))?
+                } else {
+                    raw_bytes
                 };
                 let (id, out, rev) =
                     mgr.fs_write(sandbox, path, &bytes, *append, *mkdirs, mode.as_deref())?;
                 emit_success(json_mode, cmd_label, Some(id), rev, out, |o| {
                     format!("wrote {} bytes to {}", o.bytes_written, o.path)
+                });
+            }
+            FsSubcommand::Patch {
+                sandbox,
+                path,
+                payload_stdin,
+                old,
+                new,
+                replace_all,
+                diff,
+                dry_run,
+            } => {
+                let mode_count = usize::from(*payload_stdin)
+                    + usize::from(diff.is_some())
+                    + usize::from(old.is_some() || new.is_some());
+                if mode_count > 1 {
+                    return Err(SandboxError::invalid_arg(
+                        "fs patch accepts only one of --payload-stdin, --diff, or --old/--new",
+                    ));
+                }
+                if new.is_some() && old.is_none() {
+                    return Err(SandboxError::invalid_arg(
+                        "fs patch --new requires --old",
+                    ));
+                }
+                let spec: FsPatchSpec = if *payload_stdin {
+                    let bytes = read_stdin_bounded(
+                        rsandbox::storage::patch::MAX_FS_PATCH_BYTES * 2,
+                        "fs patch",
+                    )?;
+                    serde_json::from_slice(&bytes).map_err(|e| {
+                        SandboxError::invalid_arg(format!("invalid fs patch JSON payload: {e}"))
+                    })?
+                } else if let Some(d) = diff {
+                    FsPatchSpec::UnifiedDiff { diff: d.clone() }
+                } else if let Some(old_s) = old {
+                    FsPatchSpec::SearchReplace {
+                        edits: vec![SearchReplaceEdit {
+                            old_string: old_s.clone(),
+                            new_string: new.clone().unwrap_or_default(),
+                            replace_all: *replace_all,
+                            expected_occurrences: None,
+                        }],
+                    }
+                } else {
+                    return Err(SandboxError::invalid_arg(
+                        "fs patch requires --payload-stdin, --diff, or --old/--new",
+                    ));
+                };
+                let (id, out, rev) = mgr.fs_patch(sandbox, path, &spec, *dry_run)?;
+                emit_success(json_mode, cmd_label, Some(id), rev, out, |o| {
+                    let verb = if o.dry_run { "dry-run" } else { "patched" };
+                    if o.diff_preview.is_empty() {
+                        format!("{verb} {} (no changes)", o.path)
+                    } else {
+                        format!(
+                            "{verb} {} (+{} -{} lines)\n{}",
+                            o.path, o.lines_added, o.lines_removed, o.diff_preview
+                        )
+                    }
+                });
+            }
+            FsSubcommand::Glob {
+                sandbox,
+                pattern,
+                base_path,
+                include_dirs,
+                max_results,
+            } => {
+                let opts = FsGlobOptions {
+                    pattern: pattern.clone(),
+                    base_path: base_path.clone(),
+                    include_dirs: *include_dirs,
+                    max_results: *max_results,
+                };
+                let (id, out, rev) = mgr.fs_glob(sandbox, &opts)?;
+                emit_success(json_mode, cmd_label, Some(id), rev, out, |o| {
+                    o.entries
+                        .iter()
+                        .map(|e| format!("{}\t{}\t{}", e.kind, e.size, e.path))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            }
+            FsSubcommand::Grep {
+                sandbox,
+                pattern,
+                fixed_strings,
+                case_insensitive,
+                base_path,
+                glob,
+                context_before,
+                context_after,
+                max_matches,
+                max_file_bytes,
+            } => {
+                let opts = FsGrepOptions {
+                    pattern: pattern.clone(),
+                    fixed_strings: *fixed_strings,
+                    case_insensitive: *case_insensitive,
+                    base_path: base_path.clone(),
+                    glob: glob.clone(),
+                    context_before: *context_before,
+                    context_after: *context_after,
+                    max_matches: *max_matches,
+                    max_file_bytes: *max_file_bytes,
+                };
+                let (id, out, rev) = mgr.fs_grep(sandbox, &opts)?;
+                emit_success(json_mode, cmd_label, Some(id), rev, out, |o| {
+                    o.matches
+                        .iter()
+                        .map(|m| format!("{}:{}:{}: {}", m.path, m.line, m.column, m.text))
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 });
             }
             FsSubcommand::Rm {
@@ -913,6 +1046,38 @@ fn dispatch(cli: &Cli, json_mode: bool, cmd_label: &str, owner_epoch: Option<u64
             });
         }
 
+        Commands::Fork {
+            sandbox,
+            name,
+            from_snapshot,
+            copy_keychain,
+            quota_mb,
+        } => {
+            let quota_bytes_override = match quota_mb {
+                Some(m) => Some(m.checked_mul(1024 * 1024).ok_or_else(|| {
+                    SandboxError::invalid_arg("--quota-mb overflows 64-bit byte size")
+                })?),
+                None => None,
+            };
+            let opts = ForkOptions {
+                name: name.clone(),
+                from_snapshot: from_snapshot.clone(),
+                copy_keychain: *copy_keychain,
+                quota_bytes_override,
+            };
+            let (cfg, rev) = mgr.fork(sandbox, &opts)?;
+            let id = cfg.id.clone();
+            emit_success(json_mode, cmd_label, Some(id), rev, cfg, |c| {
+                format!(
+                    "forked sandbox '{}' (id={}, image={}, encrypted={})",
+                    c.name.as_deref().unwrap_or(&c.id),
+                    c.id,
+                    c.image,
+                    c.encryption.is_some()
+                )
+            });
+        }
+
         Commands::ToolSchema { .. } => unreachable!(),
     }
 
@@ -947,6 +1112,7 @@ fn command_label(cmd: &Commands) -> &'static str {
             ImageSubcommand::Rm { .. } => "image.rm",
         },
         Commands::Create(_) => "create",
+        Commands::Fork { .. } => "fork",
         Commands::List { .. } => "list",
         Commands::Inspect { .. } => "inspect",
         Commands::Destroy { .. } => "destroy",
@@ -964,6 +1130,9 @@ fn command_label(cmd: &Commands) -> &'static str {
             FsSubcommand::Mkdir { .. } => "fs.mkdir",
             FsSubcommand::Read { .. } => "fs.read",
             FsSubcommand::Write { .. } => "fs.write",
+            FsSubcommand::Patch { .. } => "fs.patch",
+            FsSubcommand::Glob { .. } => "fs.glob",
+            FsSubcommand::Grep { .. } => "fs.grep",
             FsSubcommand::Rm { .. } => "fs.rm",
             FsSubcommand::CpIn { .. } => "fs.cp_in",
             FsSubcommand::CpOut { .. } => "fs.cp_out",

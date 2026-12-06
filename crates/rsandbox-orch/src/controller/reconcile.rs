@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const IMAGE_DIGEST_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_IMAGE_DIGEST_CACHE_ENTRIES: usize = 4096;
 const HA_HEARTBEAT_DEBOUNCE: Duration = Duration::from_millis(400);
 const MAX_WARM_PROVISIONS_PER_TICK: usize = 16;
 
@@ -415,8 +416,11 @@ impl ControllerEngine {
     }
 
     pub async fn run_reconcile_tick(self: &Arc<Self>) {
+        if *self.shutdown_tx.borrow() {
+            return;
+        }
         let is_leader = self.run_ha_heartbeat_tick().await;
-        if !is_leader {
+        if !is_leader || *self.shutdown_tx.borrow() {
             return;
         }
 
@@ -425,20 +429,37 @@ impl ControllerEngine {
         }
 
         let _ = self.backend_reconcile_housekeeping().await;
+        if *self.shutdown_tx.borrow() {
+            return;
+        }
 
-        // 1) Retry interrupted/failed pending shutdowns with bounded concurrency
+        // 1) Retry interrupted/failed pending shutdowns with bounded concurrency (suppressing
+        //    duplicate error metrics/audit spam on background retries).
         if let Ok(interrupted) = self.backend_list_pending_shutdowns().await {
             let ctrl_ref = Arc::clone(self);
             stream::iter(interrupted)
                 .for_each_concurrent(4, move |(id, intent)| {
                     let ctrl = Arc::clone(&ctrl_ref);
                     async move {
-                        if let Err(e) = ctrl.shutdown_sandbox(&id, intent).await {
-                            ctrl.audit("sandbox.shutdown_pending", Some(&id), None, e.message);
+                        if *ctrl.shutdown_tx.borrow() {
+                            return;
+                        }
+                        if let Err(e) = ctrl
+                            .shutdown_if_state(&id, intent, None, false, false, false)
+                            .await
+                        {
+                            tracing::debug!(
+                                sandbox_id = %id,
+                                error = %e,
+                                "background pending-shutdown retry deferred"
+                            );
                         }
                     }
                 })
                 .await;
+        }
+        if *self.shutdown_tx.borrow() {
+            return;
         }
 
         // 2) Idle TTL auto-hibernation (or stop if no object store) with atomic in-lock re-check
@@ -553,10 +574,19 @@ impl ControllerEngine {
         })
         .await
         .map_err(|e| OrchError::internal(format!("image lookup: {e}")))??;
-        self.image_digest_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), (digest.clone(), Instant::now()));
+        {
+            let mut cache = self
+                .image_digest_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= MAX_IMAGE_DIGEST_CACHE_ENTRIES {
+                cache.retain(|_, (_, ts)| ts.elapsed() < IMAGE_DIGEST_CACHE_TTL);
+                if cache.len() >= MAX_IMAGE_DIGEST_CACHE_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(name.to_string(), (digest.clone(), Instant::now()));
+        }
         Ok(digest)
     }
 
@@ -607,6 +637,8 @@ impl ControllerEngine {
             updated_at: now,
             last_active_at: now,
             last_error: None,
+            forked_from: None,
+            forked_from_snapshot: None,
         };
 
         if let Some(ref pg) = self.pg {

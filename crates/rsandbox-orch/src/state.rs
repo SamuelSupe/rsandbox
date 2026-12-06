@@ -376,6 +376,8 @@ mod tests {
                 updated_at: now,
                 last_active_at: now,
                 last_error: None,
+                forked_from: None,
+                forked_from_snapshot: None,
             },
         );
         store.save(&st).unwrap();

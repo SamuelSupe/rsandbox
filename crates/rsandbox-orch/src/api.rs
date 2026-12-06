@@ -2,15 +2,20 @@ use crate::controller::ControllerEngine;
 use crate::error::{OrchError, Result};
 use crate::mcp;
 use crate::model::{
-    AuditListQuery, CreateSandboxRequest, DbExecRequest, DbQueryRequest, DbSchemaRequest,
-    ExecRequest, FsMkdirRequest, FsPathRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
+    AuditListQuery, CreateSandboxRequest, CreateSessionRequest, DbExecRequest, DbQueryRequest,
+    DbSchemaRequest, ExecRequest, ForkSandboxRequest, FsGlobRequest, FsGrepRequest, FsMkdirRequest,
+    FsPatchRequest, FsPathRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
     LeaseTicketRequest, MigrateSandboxRequest, NetEventsQuery, PtyTicketRequest, PtyWsQuery,
-    PullImageRequest, SandboxProfile, SandboxType, ShutdownSandboxRequest, SnapshotCreateRequest,
-    SnapshotOpQuery, StartSandboxRequest, UiBootstrapResponse, UpdateSandboxRequest,
-    WorkerCheckpointRpcRequest, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerFsRpcRequest,
+    PullImageRequest, SandboxProfile, SandboxType, ServiceLogsQuery, SessionExecRequest,
+    ShutdownSandboxRequest, SnapshotCreateRequest, SnapshotOpQuery, StartSandboxRequest,
+    StartServiceRequest, UiBootstrapResponse, UpdateSandboxRequest, WorkerCheckpointRpcRequest,
+    WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerForkRpcRequest, WorkerFsRpcRequest,
     WorkerHeartbeatRequest, WorkerKeychainRpcRequest, WorkerKillExecRpcRequest,
-    WorkerNetEventsRpcRequest, WorkerRegisterRequest, WorkerShutdownRpcRequest,
-    WorkerSnapshotRpcRequest, WorkerWakeRequest,
+    WorkerNetEventsRpcRequest, WorkerRegisterRequest, WorkerServiceListRpcRequest,
+    WorkerServiceLogsRpcRequest, WorkerServiceStartRpcRequest, WorkerServiceStopRpcRequest,
+    WorkerSessionControlRpcRequest, WorkerSessionCreateRpcRequest, WorkerSessionExecRpcRequest,
+    WorkerSessionListRpcRequest, WorkerShutdownRpcRequest, WorkerSnapshotRpcRequest,
+    WorkerWakeRequest,
 };
 use crate::pty;
 use crate::ticket::{LeaseTicketClaims, TicketSigner};
@@ -47,8 +52,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::Instrument;
 
 const CTRL_BODY_LIMIT: usize = 2 * 1024 * 1024;
-const FS_WRITE_BODY_LIMIT: usize = 20 * 1024 * 1024;
-const KEYCHAIN_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const FS_WRITE_BODY_LIMIT: usize = 24 * 1024 * 1024;
+const KEYCHAIN_BODY_LIMIT: usize = 512 * 1024;
 const CTRL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const LARGE_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
@@ -133,6 +138,7 @@ pub fn build_controller_router_with_options(
         )
         // Sandbox Types & MCP Tool Registry
         .route("/v1/types", post(ctrl_upsert_type).get(ctrl_list_types))
+        .route("/v1/types/presets", get(ctrl_list_type_presets))
         .route(
             "/v1/types/{name}",
             get(ctrl_get_type).delete(ctrl_delete_type),
@@ -165,6 +171,47 @@ pub fn build_controller_router_with_options(
         .route("/v1/sandboxes/{id}/fs/list", post(ctrl_fs_list))
         .route("/v1/sandboxes/{id}/fs/delete", post(ctrl_fs_delete))
         .route("/v1/sandboxes/{id}/fs/mkdir", post(ctrl_fs_mkdir))
+        .route(
+            "/v1/sandboxes/{id}/fs/patch",
+            post(ctrl_fs_patch).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)),
+        )
+        .route("/v1/sandboxes/{id}/fs/glob", post(ctrl_fs_glob))
+        .route("/v1/sandboxes/{id}/fs/grep", post(ctrl_fs_grep))
+        .route("/v1/sandboxes/{id}/fork", post(ctrl_fork_sandbox))
+        // Stateful Persistent Execution Sessions (shell / python / node)
+        .route(
+            "/v1/sandboxes/{id}/sessions",
+            post(ctrl_session_create).get(ctrl_session_list),
+        )
+        .route(
+            "/v1/sandboxes/{id}/sessions/{session_id}/exec",
+            post(ctrl_session_exec),
+        )
+        .route(
+            "/v1/sandboxes/{id}/sessions/{session_id}/exec/stream",
+            post(ctrl_session_exec_stream),
+        )
+        .route(
+            "/v1/sandboxes/{id}/sessions/{session_id}/interrupt",
+            post(ctrl_session_interrupt),
+        )
+        .route(
+            "/v1/sandboxes/{id}/sessions/{session_id}",
+            delete(ctrl_session_close),
+        )
+        // Managed Background Services
+        .route(
+            "/v1/sandboxes/{id}/services",
+            post(ctrl_service_start).get(ctrl_service_list),
+        )
+        .route(
+            "/v1/sandboxes/{id}/services/{name}/logs",
+            get(ctrl_service_logs),
+        )
+        .route(
+            "/v1/sandboxes/{id}/services/{name}",
+            delete(ctrl_service_stop),
+        )
         // Snapshots (Admin-only)
         .route(
             "/v1/sandboxes/{id}/snapshots",
@@ -247,7 +294,7 @@ pub fn build_controller_router_with_options(
                     .get(ctrl_mcp_sandbox_sse)
                     .delete(ctrl_mcp_sandbox_delete),
             )
-            .layer(DefaultBodyLimit::max(CTRL_BODY_LIMIT))
+            .layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT))
             .route_layer(middleware::from_fn_with_state(
                 Arc::clone(&ctrl),
                 require_mcp_auth,
@@ -311,6 +358,7 @@ pub fn build_worker_router_with_shutdown(
     let internal = Router::new()
         .route("/metrics", get(wk_prometheus_metrics))
         .route("/internal/v2/wake", post(wk_internal_wake))
+        .route("/internal/v1/fork", post(wk_internal_fork))
         .route("/internal/v1/exec", post(wk_internal_exec))
         .route("/internal/v1/exec/stream", post(wk_internal_exec_stream))
         .route("/internal/v1/execs/{sandbox_id}", get(wk_internal_list_execs))
@@ -326,6 +374,31 @@ pub fn build_worker_router_with_shutdown(
         )
         .route("/internal/v1/snapshot", post(wk_internal_snapshot))
         .route("/internal/v1/net-events", post(wk_internal_net_events))
+        .route(
+            "/internal/v1/sessions/create",
+            post(wk_internal_session_create),
+        )
+        .route("/internal/v1/sessions/list", post(wk_internal_session_list))
+        .route("/internal/v1/sessions/exec", post(wk_internal_session_exec))
+        .route(
+            "/internal/v1/sessions/exec/stream",
+            post(wk_internal_session_exec_stream),
+        )
+        .route(
+            "/internal/v1/sessions/interrupt",
+            post(wk_internal_session_interrupt),
+        )
+        .route(
+            "/internal/v1/sessions/close",
+            post(wk_internal_session_close),
+        )
+        .route(
+            "/internal/v1/services/start",
+            post(wk_internal_service_start),
+        )
+        .route("/internal/v1/services/list", post(wk_internal_service_list))
+        .route("/internal/v1/services/logs", post(wk_internal_service_logs))
+        .route("/internal/v1/services/stop", post(wk_internal_service_stop))
         .route("/internal/v1/checkpoint", post(wk_internal_checkpoint))
         .route("/internal/v1/shutdown", post(wk_internal_shutdown))
         .layer(DefaultBodyLimit::max(CTRL_BODY_LIMIT))
@@ -368,6 +441,50 @@ fn build_direct_worker_data_routes(st: WorkerAppState) -> Router {
         .route(
             "/worker/v1/sandboxes/{id}/fs/mkdir",
             post(wk_direct_fs_mkdir),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/fs/patch",
+            post(wk_direct_fs_patch).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/fs/glob",
+            post(wk_direct_fs_glob),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/fs/grep",
+            post(wk_direct_fs_grep),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/sessions",
+            post(wk_direct_session_create).get(wk_direct_session_list),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/sessions/{session_id}/exec",
+            post(wk_direct_session_exec),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/sessions/{session_id}/exec/stream",
+            post(wk_direct_session_exec_stream),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/sessions/{session_id}/interrupt",
+            post(wk_direct_session_interrupt),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/sessions/{session_id}",
+            delete(wk_direct_session_close),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/services",
+            post(wk_direct_service_start).get(wk_direct_service_list),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/services/{name}/logs",
+            get(wk_direct_service_logs),
+        )
+        .route(
+            "/worker/v1/sandboxes/{id}/services/{name}",
+            delete(wk_direct_service_stop),
         )
         .route("/worker/v1/sandboxes/{id}/pty", get(wk_direct_pty_ws))
         .route(
@@ -591,7 +708,10 @@ async fn apply_request_body_timeout(req: Request, next: Next) -> Response {
     }
     let path = req.uri().path();
     let timeout = if path.ends_with("/fs/write")
+        || path.ends_with("/fs/patch")
         || path == "/internal/v1/fs"
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
         || path.contains("/keychain/")
         || path == "/internal/v1/keychain"
     {
@@ -635,8 +755,8 @@ fn is_loopback_host(host_port: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
-    let rest = origin
+fn extract_origin_authority(origin: &str) -> Option<&str> {
+    let authority = origin
         .get(..7)
         .filter(|p| p.eq_ignore_ascii_case("http://"))
         .map(|_| &origin[7..])
@@ -645,14 +765,46 @@ fn is_loopback_origin(origin: &str) -> bool {
                 .get(..8)
                 .filter(|p| p.eq_ignore_ascii_case("https://"))
                 .map(|_| &origin[8..])
-        });
-    let Some(authority) = rest else {
-        return false;
-    };
-    if authority.contains('/') || authority.contains('?') || authority.contains('#') || authority.contains('@') {
-        return false;
+        })?;
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return None;
     }
-    is_loopback_host(authority)
+    Some(authority)
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    extract_origin_authority(origin).is_some_and(is_loopback_host)
+}
+
+/// Validates browser WebSocket `Origin` headers to prevent Cross-Site WebSocket Hijacking (CSWSH).
+/// Permits loopback origins (local UI/dev servers) or exact same-authority matches with `Host`.
+fn check_ws_origin(headers: &HeaderMap) -> Result<()> {
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    for origin_val in headers.get_all(header::ORIGIN) {
+        let origin_str = origin_val
+            .to_str()
+            .map_err(|_| OrchError::forbidden("invalid Origin header"))?;
+        let Some(authority) = extract_origin_authority(origin_str) else {
+            return Err(OrchError::forbidden(format!(
+                "cross-origin WebSocket request from '{origin_str}' is forbidden"
+            )));
+        };
+        let same_host = host_header.is_some_and(|h| authority.eq_ignore_ascii_case(h));
+        if !is_loopback_host(authority) && !same_host {
+            return Err(OrchError::forbidden(format!(
+                "cross-origin WebSocket request from '{origin_str}' is forbidden"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check_origin_and_dns_rebinding(
@@ -1083,6 +1235,28 @@ async fn ctrl_list_types(State(ctrl): State<Arc<ControllerEngine>>) -> Result<im
     Ok(Json(ctrl.try_list_types().await?))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TypePresetsQuery {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+async fn ctrl_list_type_presets(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Query(q): Query<TypePresetsQuery>,
+) -> Result<impl IntoResponse> {
+    let profile = match q.profile.filter(|s| !s.trim().is_empty()) {
+        Some(p) => p,
+        None => ctrl
+            .try_list_profiles()
+            .await
+            .ok()
+            .and_then(|list| list.into_iter().next().map(|p| p.name))
+            .unwrap_or_else(|| "default".to_string()),
+    };
+    Ok(Json(SandboxType::builtin_presets(profile)))
+}
+
 async fn ctrl_get_type(
     State(ctrl): State<Arc<ControllerEngine>>,
     AxumPath(name): AxumPath<String>,
@@ -1101,12 +1275,28 @@ async fn ctrl_delete_type(
 
 // ---------------- Native MCP Streamable HTTP Handlers ----------------
 
-async fn ctrl_mcp_post(State(ctrl): State<Arc<ControllerEngine>>, body: Bytes) -> Response {
-    mcp::handle_mcp_post(ctrl, None, body).await
+fn extract_mcp_session_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_string)
 }
 
-async fn ctrl_mcp_sse(State(ctrl): State<Arc<ControllerEngine>>) -> Result<Response> {
-    mcp::handle_mcp_sse(ctrl, None).await
+async fn ctrl_mcp_post(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    mcp::handle_mcp_post(ctrl, None, extract_mcp_session_id(&headers), body).await
+}
+
+async fn ctrl_mcp_sse(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    mcp::handle_mcp_sse(ctrl, None, extract_mcp_session_id(&headers)).await
 }
 
 async fn ctrl_mcp_delete() -> Response {
@@ -1116,16 +1306,18 @@ async fn ctrl_mcp_delete() -> Response {
 async fn ctrl_mcp_sandbox_post(
     State(ctrl): State<Arc<ControllerEngine>>,
     AxumPath(sandbox_id): AxumPath<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    mcp::handle_mcp_post(ctrl, Some(sandbox_id), body).await
+    mcp::handle_mcp_post(ctrl, Some(sandbox_id), extract_mcp_session_id(&headers), body).await
 }
 
 async fn ctrl_mcp_sandbox_sse(
     State(ctrl): State<Arc<ControllerEngine>>,
     AxumPath(sandbox_id): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Result<Response> {
-    mcp::handle_mcp_sse(ctrl, Some(sandbox_id)).await
+    mcp::handle_mcp_sse(ctrl, Some(sandbox_id), extract_mcp_session_id(&headers)).await
 }
 
 async fn ctrl_mcp_sandbox_delete(AxumPath(_sandbox_id): AxumPath<String>) -> Response {
@@ -1139,8 +1331,38 @@ async fn ctrl_create_sandbox(
     headers: HeaderMap,
     Json(req): Json<CreateSandboxRequest>,
 ) -> Result<impl IntoResponse> {
-    let idem_owned = match headers.get("Idempotency-Key") {
-        None => None,
+    let idem_owned = parse_idempotency_key(&headers)?;
+    let sbx = ctrl.create_sandbox(req, idem_owned.as_deref()).await?;
+    Ok((StatusCode::CREATED, Json(sbx)))
+}
+
+async fn ctrl_fork_sandbox(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<ForkSandboxRequest>>,
+) -> Result<impl IntoResponse> {
+    let idem_owned = parse_idempotency_key(&headers)?;
+    let req = body.map(|b| b.0).unwrap_or(ForkSandboxRequest {
+        name: None,
+        from_snapshot: None,
+        profile: None,
+        sandbox_type: None,
+        start: true,
+        copy_keychain: false,
+        mounts: None,
+        env: Default::default(),
+        idle_ttl_secs: None,
+        node_selector: Default::default(),
+        require_linux_exec: false,
+    });
+    let sbx = ctrl.fork_sandbox(&id, req, idem_owned.as_deref()).await?;
+    Ok((StatusCode::CREATED, Json(sbx)))
+}
+
+fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>> {
+    match headers.get("Idempotency-Key") {
+        None => Ok(None),
         Some(v) => {
             let s = v
                 .to_str()
@@ -1154,11 +1376,9 @@ async fn ctrl_create_sandbox(
                     "Idempotency-Key must be 1..={MAX_IDEMPOTENCY_KEY_BYTES} printable characters"
                 )));
             }
-            Some(trimmed.to_string())
+            Ok(Some(trimmed.to_string()))
         }
-    };
-    let sbx = ctrl.create_sandbox(req, idem_owned.as_deref()).await?;
-    Ok((StatusCode::CREATED, Json(sbx)))
+    }
 }
 
 async fn ctrl_list_sandboxes(
@@ -1287,6 +1507,120 @@ async fn ctrl_fs_mkdir(
     Ok(Json(ctrl.fs_mkdir(&id, req).await?))
 }
 
+async fn ctrl_fs_patch(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<FsPatchRequest>,
+) -> Result<impl IntoResponse> {
+    req.path = validate_fs_path(&req.path)?;
+    Ok(Json(ctrl.fs_patch(&id, req).await?))
+}
+
+async fn ctrl_fs_glob(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<FsGlobRequest>,
+) -> Result<impl IntoResponse> {
+    if let Some(ref bp) = req.base_path {
+        req.base_path = Some(validate_fs_path(bp)?);
+    }
+    Ok(Json(ctrl.fs_glob(&id, req).await?))
+}
+
+async fn ctrl_fs_grep(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<FsGrepRequest>,
+) -> Result<impl IntoResponse> {
+    if let Some(ref bp) = req.base_path {
+        req.base_path = Some(validate_fs_path(bp)?);
+    }
+    Ok(Json(ctrl.fs_grep(&id, req).await?))
+}
+
+async fn ctrl_session_create(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<impl IntoResponse> {
+    Ok((StatusCode::CREATED, Json(ctrl.session_create(&id, req).await?)))
+}
+
+async fn ctrl_session_list(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(json!({ "sessions": ctrl.session_list(&id).await? })))
+}
+
+async fn ctrl_session_exec(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+    Json(req): Json<SessionExecRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.session_exec(&id, &session_id, req).await?))
+}
+
+async fn ctrl_session_exec_stream(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+    Json(req): Json<SessionExecRequest>,
+) -> Result<Response> {
+    let rx = ctrl.session_exec_stream(&id, &session_id, req).await?;
+    Ok(ndjson_stream_response(
+        rx,
+        ctrl.subscribe_shutdown(),
+        "session_ndjson",
+    ))
+}
+
+async fn ctrl_session_interrupt(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse> {
+    let interrupted = ctrl.session_interrupt(&id, &session_id).await?;
+    Ok(Json(json!({ "ok": true, "session_id": session_id, "interrupted": interrupted })))
+}
+
+async fn ctrl_session_close(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, session_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse> {
+    let closed = ctrl.session_close(&id, &session_id).await?;
+    Ok(Json(json!({ "ok": true, "session_id": session_id, "closed": closed })))
+}
+
+async fn ctrl_service_start(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<StartServiceRequest>,
+) -> Result<impl IntoResponse> {
+    Ok((StatusCode::CREATED, Json(ctrl.service_start(&id, req).await?)))
+}
+
+async fn ctrl_service_list(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(json!({ "services": ctrl.service_list(&id).await? })))
+}
+
+async fn ctrl_service_logs(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, name)): AxumPath<(String, String)>,
+    Query(q): Query<ServiceLogsQuery>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.service_logs(&id, &name, q).await?))
+}
+
+async fn ctrl_service_stop(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, name)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse> {
+    let stopped = ctrl.service_stop(&id, &name).await?;
+    Ok(Json(json!({ "ok": true, "name": name, "stopped": stopped })))
+}
+
 async fn ctrl_snapshot_list(
     State(ctrl): State<Arc<ControllerEngine>>,
     AxumPath(id): AxumPath<String>,
@@ -1340,38 +1674,42 @@ async fn ctrl_pty_ticket(
     Ok(Json(ctrl.issue_pty_ticket(&id, req).await?))
 }
 
-async fn ctrl_pty_ws(
-    State(ctrl): State<Arc<ControllerEngine>>,
-    AxumPath(id): AxumPath<String>,
-    Query(q): Query<PtyWsQuery>,
-    headers: HeaderMap,
+#[allow(clippy::too_many_arguments)]
+fn upgrade_pty_ws(
+    headers: &HeaderMap,
+    enforce_dns_rebinding: bool,
+    ticket_signer: &TicketSigner,
+    worker: Arc<WorkerEngine>,
+    shutdown_rx: watch::Receiver<bool>,
+    path_sandbox_id: &str,
+    q: PtyWsQuery,
     ws: WebSocketUpgrade,
 ) -> Result<Response> {
-    let unauthenticated = ctrl.cfg.api_token.is_none();
-    check_origin_and_dns_rebinding(&headers, false, unauthenticated)?;
-    let claims = ctrl.ticket_signer.verify_pty(&q.ticket)?;
-    if claims.sandbox_id != id {
+    check_ws_origin(headers)?;
+    if enforce_dns_rebinding {
+        check_origin_and_dns_rebinding(headers, false, true)?;
+    }
+    let claims = ticket_signer.verify_pty(&q.ticket)?;
+    if claims.node_id != worker.cfg.node_id {
         return Err(OrchError::forbidden(format!(
-            "PTY ticket is scoped to sandbox '{}', not '{id}'",
+            "PTY ticket is scoped to node '{}', not '{}'",
+            claims.node_id, worker.cfg.node_id
+        )));
+    }
+    if claims.sandbox_id != path_sandbox_id {
+        return Err(OrchError::forbidden(format!(
+            "PTY ticket is scoped to sandbox '{}', not '{path_sandbox_id}'",
             claims.sandbox_id
         )));
     }
-    let Some(lw) = ctrl.local_worker() else {
-        return Err(OrchError::bad_request(
-            "controller-hosted PTY requires standalone mode; connect via direct_ws_url on multi-node clusters",
-        ));
-    };
-    if claims.node_id != lw.cfg.node_id {
-        return Err(OrchError::forbidden(format!(
-            "PTY ticket is scoped to node '{}', not '{}'",
-            claims.node_id, lw.cfg.node_id
-        )));
-    }
+    crate::telemetry::record_span_context(
+        Some(&claims.sandbox_id),
+        Some(&claims.node_id),
+        Some(claims.lease_epoch),
+    );
     let (cols, rows) = pty::clamp_pty_size(q.cols, q.rows);
     let shell = pty::validate_pty_shell(q.shell.as_deref())?;
     let workdir = pty::validate_pty_workdir(q.workdir.as_deref())?;
-    let worker = Arc::clone(lw);
-    let shutdown_rx = ctrl.subscribe_shutdown();
     Ok(ws.on_upgrade(move |socket| {
         pty::handle_pty_socket(
             socket,
@@ -1386,6 +1724,30 @@ async fn ctrl_pty_ws(
             shutdown_rx,
         )
     }))
+}
+
+async fn ctrl_pty_ws(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<PtyWsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response> {
+    let Some(lw) = ctrl.local_worker() else {
+        return Err(OrchError::bad_request(
+            "controller-hosted PTY requires standalone mode; connect via direct_ws_url on multi-node clusters",
+        ));
+    };
+    upgrade_pty_ws(
+        &headers,
+        ctrl.cfg.api_token.is_none(),
+        &ctrl.ticket_signer,
+        Arc::clone(lw),
+        ctrl.subscribe_shutdown(),
+        &id,
+        q,
+        ws,
+    )
 }
 
 async fn ctrl_db_query(
@@ -1553,6 +1915,18 @@ async fn wk_internal_wake(
     Ok(Json(st.worker.wake(req).await?))
 }
 
+async fn wk_internal_fork(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerForkRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.fork_sandbox(req).await?))
+}
+
 async fn wk_internal_exec(
     State(st): State<WorkerAppState>,
     Json(req): Json<WorkerExecRpcRequest>,
@@ -1582,12 +1956,30 @@ async fn wk_internal_exec_stream(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ListExecsQuery {
+    #[serde(default)]
+    lease_epoch: Option<u64>,
+}
+
 async fn wk_internal_list_execs(
     State(st): State<WorkerAppState>,
     AxumPath(sandbox_id): AxumPath<String>,
+    Query(q): Query<ListExecsQuery>,
 ) -> Result<impl IntoResponse> {
-    crate::telemetry::record_span_context(Some(&sandbox_id), Some(&st.worker.cfg.node_id), None);
-    Ok(Json(st.worker.list_active_execs(&sandbox_id).await?))
+    crate::telemetry::record_span_context(
+        Some(&sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        q.lease_epoch,
+    );
+    let list = if let Some(epoch) = q.lease_epoch {
+        st.worker
+            .list_active_execs_fenced(&sandbox_id, epoch)
+            .await?
+    } else {
+        st.worker.list_active_execs(&sandbox_id).await?
+    };
+    Ok(Json(list))
 }
 
 async fn wk_internal_kill_exec(
@@ -1695,6 +2087,134 @@ async fn wk_internal_shutdown(
     Ok(Json(st.worker.shutdown(req).await?))
 }
 
+async fn wk_internal_session_create(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerSessionCreateRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.session_create(req).await?))
+}
+
+async fn wk_internal_session_list(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerSessionListRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.session_list(req).await?))
+}
+
+async fn wk_internal_session_exec(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerSessionExecRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.session_exec(req).await?))
+}
+
+async fn wk_internal_session_exec_stream(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerSessionExecRpcRequest>,
+) -> Result<Response> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    let rx = st.worker.session_exec_stream(req).await?;
+    Ok(ndjson_stream_response(
+        rx,
+        st.shutdown_rx.clone(),
+        "session_ndjson",
+    ))
+}
+
+async fn wk_internal_session_interrupt(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerSessionControlRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    let interrupted = st.worker.session_interrupt(req).await?;
+    Ok(Json(json!({ "ok": true, "interrupted": interrupted })))
+}
+
+async fn wk_internal_session_close(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerSessionControlRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    let closed = st.worker.session_close(req).await?;
+    Ok(Json(json!({ "ok": true, "closed": closed })))
+}
+
+async fn wk_internal_service_start(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerServiceStartRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.service_start(req).await?))
+}
+
+async fn wk_internal_service_list(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerServiceListRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.service_list(req).await?))
+}
+
+async fn wk_internal_service_logs(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerServiceLogsRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.service_logs(req).await?))
+}
+
+async fn wk_internal_service_stop(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerServiceStopRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    let stopped = st.worker.service_stop(req).await?;
+    Ok(Json(json!({ "ok": true, "stopped": stopped })))
+}
+
 // ---------------- Worker Direct Lease-Ticket Data-Plane Handlers ----------------
 
 #[allow(clippy::too_many_arguments)]
@@ -1704,9 +2224,14 @@ async fn direct_fs_op(
     op: &str,
     path: String,
     content: Option<String>,
+    encoding: rsandbox::storage::patch::FsContentEncoding,
     append: bool,
     recursive: bool,
     max_bytes: usize,
+    patch_spec: Option<rsandbox::storage::patch::FsPatchSpec>,
+    dry_run: bool,
+    glob_opts: Option<rsandbox::storage::patch::FsGlobOptions>,
+    grep_opts: Option<rsandbox::storage::patch::FsGrepOptions>,
 ) -> Result<Json<Value>> {
     let canonical = validate_fs_path(&path)?;
     Ok(Json(
@@ -1718,9 +2243,14 @@ async fn direct_fs_op(
                 op: op.to_string(),
                 path: canonical,
                 content,
+                encoding,
                 append,
                 recursive,
                 max_bytes,
+                patch_spec,
+                dry_run,
+                glob_opts,
+                grep_opts,
                 kek_b64: None,
             })
             .await?,
@@ -1777,6 +2307,7 @@ async fn wk_direct_exec(
     DirectTicket(claims): DirectTicket,
     Json(exec): Json<ExecRequest>,
 ) -> Result<impl IntoResponse> {
+    crate::controller::validate_env_map(&exec.env)?;
     let resp = st
         .worker
         .exec(WorkerExecRpcRequest {
@@ -1795,6 +2326,7 @@ async fn wk_direct_exec_stream(
     DirectTicket(claims): DirectTicket,
     Json(exec): Json<ExecRequest>,
 ) -> Result<Response> {
+    crate::controller::validate_env_map(&exec.env)?;
     let rx = st
         .worker
         .exec_stream(WorkerExecRpcRequest {
@@ -1845,7 +2377,22 @@ async fn wk_direct_fs_read(
     Json(req): Json<FsReadRequest>,
 ) -> Result<impl IntoResponse> {
     let max_bytes = validate_fs_read_max_bytes(req.max_bytes)?;
-    direct_fs_op(&st, claims, "read", req.path, None, false, false, max_bytes).await
+    direct_fs_op(
+        &st,
+        claims,
+        "read",
+        req.path,
+        None,
+        rsandbox::storage::patch::FsContentEncoding::Utf8,
+        false,
+        false,
+        max_bytes,
+        None,
+        false,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn wk_direct_fs_write(
@@ -1859,9 +2406,14 @@ async fn wk_direct_fs_write(
         "write",
         req.path,
         Some(req.content),
+        req.encoding,
         req.append,
         false,
         0,
+        None,
+        false,
+        None,
+        None,
     )
     .await
 }
@@ -1871,7 +2423,22 @@ async fn wk_direct_fs_list(
     DirectTicket(claims): DirectTicket,
     Json(req): Json<FsPathRequest>,
 ) -> Result<impl IntoResponse> {
-    direct_fs_op(&st, claims, "list", req.path, None, false, false, 0).await
+    direct_fs_op(
+        &st,
+        claims,
+        "list",
+        req.path,
+        None,
+        rsandbox::storage::patch::FsContentEncoding::Utf8,
+        false,
+        false,
+        0,
+        None,
+        false,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn wk_direct_fs_delete(
@@ -1885,9 +2452,14 @@ async fn wk_direct_fs_delete(
         "delete",
         req.path,
         None,
+        rsandbox::storage::patch::FsContentEncoding::Utf8,
         false,
         req.recursive,
         0,
+        None,
+        false,
+        None,
+        None,
     )
     .await
 }
@@ -1897,47 +2469,318 @@ async fn wk_direct_fs_mkdir(
     DirectTicket(claims): DirectTicket,
     Json(req): Json<FsMkdirRequest>,
 ) -> Result<impl IntoResponse> {
-    direct_fs_op(&st, claims, "mkdir", req.path, None, false, false, 0).await
+    direct_fs_op(
+        &st,
+        claims,
+        "mkdir",
+        req.path,
+        None,
+        rsandbox::storage::patch::FsContentEncoding::Utf8,
+        false,
+        false,
+        0,
+        None,
+        false,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn wk_direct_fs_patch(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<FsPatchRequest>,
+) -> Result<impl IntoResponse> {
+    direct_fs_op(
+        &st,
+        claims,
+        "patch",
+        req.path,
+        None,
+        rsandbox::storage::patch::FsContentEncoding::Utf8,
+        false,
+        false,
+        0,
+        Some(req.spec),
+        req.dry_run,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn wk_direct_fs_glob(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<FsGlobRequest>,
+) -> Result<impl IntoResponse> {
+    let base_path = match req.base_path {
+        Some(bp) => Some(validate_fs_path(&bp)?),
+        None => None,
+    };
+    let path = base_path
+        .clone()
+        .unwrap_or_else(|| "/workspace".to_string());
+    let opts = rsandbox::storage::patch::FsGlobOptions {
+        pattern: req.pattern,
+        base_path,
+        include_dirs: req.include_dirs,
+        max_results: req.max_results,
+    };
+    direct_fs_op(
+        &st,
+        claims,
+        "glob",
+        path,
+        None,
+        rsandbox::storage::patch::FsContentEncoding::Utf8,
+        false,
+        false,
+        0,
+        None,
+        false,
+        Some(opts),
+        None,
+    )
+    .await
+}
+
+async fn wk_direct_fs_grep(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<FsGrepRequest>,
+) -> Result<impl IntoResponse> {
+    let base_path = match req.base_path {
+        Some(bp) => Some(validate_fs_path(&bp)?),
+        None => None,
+    };
+    let path = base_path
+        .clone()
+        .unwrap_or_else(|| "/workspace".to_string());
+    let opts = rsandbox::storage::patch::FsGrepOptions {
+        pattern: req.pattern,
+        fixed_strings: req.fixed_strings,
+        case_insensitive: req.case_insensitive,
+        base_path,
+        glob: req.glob,
+        context_before: req.context_before,
+        context_after: req.context_after,
+        max_matches: req.max_matches,
+        max_file_bytes: req.max_file_bytes,
+    };
+    direct_fs_op(
+        &st,
+        claims,
+        "grep",
+        path,
+        None,
+        rsandbox::storage::patch::FsContentEncoding::Utf8,
+        false,
+        false,
+        0,
+        None,
+        false,
+        None,
+        Some(opts),
+    )
+    .await
+}
+
+async fn wk_direct_session_create(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<impl IntoResponse> {
+    crate::controller::validate_env_map(&req.env)?;
+    let info = st
+        .worker
+        .session_create(WorkerSessionCreateRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            rsandbox_id: claims.rsandbox_id,
+            lease_epoch: claims.lease_epoch,
+            req,
+            kek_b64: None,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn wk_direct_session_list(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+) -> Result<impl IntoResponse> {
+    let sessions = st
+        .worker
+        .session_list(WorkerSessionListRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            lease_epoch: claims.lease_epoch,
+        })
+        .await?;
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+async fn wk_direct_session_exec(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, session_id)): AxumPath<(String, String)>,
+    Json(req): Json<SessionExecRequest>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(
+        st.worker
+            .session_exec(WorkerSessionExecRpcRequest {
+                sandbox_id: claims.sandbox_id,
+                rsandbox_id: claims.rsandbox_id,
+                lease_epoch: claims.lease_epoch,
+                session_id,
+                req,
+                kek_b64: None,
+            })
+            .await?,
+    ))
+}
+
+async fn wk_direct_session_exec_stream(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, session_id)): AxumPath<(String, String)>,
+    Json(req): Json<SessionExecRequest>,
+) -> Result<Response> {
+    let rx = st
+        .worker
+        .session_exec_stream(WorkerSessionExecRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            rsandbox_id: claims.rsandbox_id,
+            lease_epoch: claims.lease_epoch,
+            session_id,
+            req,
+            kek_b64: None,
+        })
+        .await?;
+    Ok(ndjson_stream_response(
+        rx,
+        st.shutdown_rx.clone(),
+        "session_ndjson",
+    ))
+}
+
+async fn wk_direct_session_interrupt(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, session_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse> {
+    let interrupted = st
+        .worker
+        .session_interrupt(WorkerSessionControlRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            lease_epoch: claims.lease_epoch,
+            session_id: session_id.clone(),
+        })
+        .await?;
+    Ok(Json(json!({ "ok": true, "session_id": session_id, "interrupted": interrupted })))
+}
+
+async fn wk_direct_session_close(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, session_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse> {
+    let closed = st
+        .worker
+        .session_close(WorkerSessionControlRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            lease_epoch: claims.lease_epoch,
+            session_id: session_id.clone(),
+        })
+        .await?;
+    Ok(Json(json!({ "ok": true, "session_id": session_id, "closed": closed })))
+}
+
+async fn wk_direct_service_start(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<StartServiceRequest>,
+) -> Result<impl IntoResponse> {
+    crate::controller::validate_env_map(&req.env)?;
+    let info = st
+        .worker
+        .service_start(WorkerServiceStartRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            rsandbox_id: claims.rsandbox_id,
+            lease_epoch: claims.lease_epoch,
+            req,
+            kek_b64: None,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn wk_direct_service_list(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+) -> Result<impl IntoResponse> {
+    let services = st
+        .worker
+        .service_list(WorkerServiceListRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            lease_epoch: claims.lease_epoch,
+        })
+        .await?;
+    Ok(Json(json!({ "services": services })))
+}
+
+async fn wk_direct_service_logs(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, name)): AxumPath<(String, String)>,
+    Query(q): Query<ServiceLogsQuery>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(
+        st.worker
+            .service_logs(WorkerServiceLogsRpcRequest {
+                sandbox_id: claims.sandbox_id,
+                lease_epoch: claims.lease_epoch,
+                name,
+                tail: q.tail,
+                since_seq: q.since_seq,
+            })
+            .await?,
+    ))
+}
+
+async fn wk_direct_service_stop(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    AxumPath((_id, name)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse> {
+    let stopped = st
+        .worker
+        .service_stop(WorkerServiceStopRpcRequest {
+            sandbox_id: claims.sandbox_id,
+            lease_epoch: claims.lease_epoch,
+            name: name.clone(),
+        })
+        .await?;
+    Ok(Json(json!({ "ok": true, "name": name, "stopped": stopped })))
 }
 
 async fn wk_direct_pty_ws(
     State(st): State<WorkerAppState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<PtyWsQuery>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response> {
-    let claims = st.ticket_signer.verify_pty(&q.ticket)?;
-    if claims.node_id != st.worker.cfg.node_id {
-        return Err(OrchError::forbidden(format!(
-            "PTY ticket is scoped to node '{}', not '{}'",
-            claims.node_id, st.worker.cfg.node_id
-        )));
-    }
-    if claims.sandbox_id != id {
-        return Err(OrchError::forbidden(format!(
-            "PTY ticket is scoped to sandbox '{}', not '{id}'",
-            claims.sandbox_id
-        )));
-    }
-    let (cols, rows) = pty::clamp_pty_size(q.cols, q.rows);
-    let shell = pty::validate_pty_shell(q.shell.as_deref())?;
-    let workdir = pty::validate_pty_workdir(q.workdir.as_deref())?;
-    let worker = Arc::clone(&st.worker);
-    let shutdown_rx = st.shutdown_rx.clone();
-    Ok(ws.on_upgrade(move |socket| {
-        pty::handle_pty_socket(
-            socket,
-            worker,
-            claims.sandbox_id,
-            claims.rsandbox_id,
-            claims.lease_epoch,
-            cols,
-            rows,
-            shell,
-            workdir,
-            shutdown_rx,
-        )
-    }))
+    upgrade_pty_ws(
+        &headers,
+        false,
+        &st.ticket_signer,
+        Arc::clone(&st.worker),
+        st.shutdown_rx.clone(),
+        &id,
+        q,
+        ws,
+    )
 }
 
 async fn wk_direct_db_query(

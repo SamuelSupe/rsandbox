@@ -1,11 +1,18 @@
 use crate::error::{OrchError, Result};
 use crate::model::{
-    ArgSpec, DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest, FsPathRequest,
-    FsReadRequest, FsWriteRequest, SandboxToolSpec, SandboxType, ToolBinding, ToolOutputFormat,
+    ArgSpec, DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest, ForkSandboxRequest,
+    FsGlobRequest, FsGrepRequest, FsPatchRequest, FsPathRequest, FsReadRequest, FsWriteRequest,
+    SandboxToolSpec, SandboxType, ServiceLogsQuery, SessionKind, StartServiceRequest, ToolBinding,
+    ToolOutputFormat,
 };
 use rsandbox::config::{normalize_sandbox_abs_path, validate_keychain_key};
 use rsandbox::storage::fs_ops::MAX_FS_READ_BYTES;
+use rsandbox::storage::patch::{
+    FsContentEncoding, FsPatchSpec, MAX_GLOB_RESULTS, MAX_GREP_CONTEXT_LINES, MAX_GREP_FILE_BYTES,
+    MAX_GREP_MATCHES, SearchReplaceEdit,
+};
 use rsandbox::storage::sqlite::{SqliteStatementInput, validate_sqlite_db_path};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,20 +23,31 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "ENV",
     "SHELLOPTS",
     "PS4",
+    "GCONV_PATH",
+    "LOCPATH",
     "PYTHONSTARTUP",
     "PYTHONPATH",
     "PYTHONHOME",
+    "PYTHONUSERBASE",
     "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
     "RUBYOPT",
     "RUBYLIB",
     "PERL5OPT",
     "PERL5LIB",
     "JAVA_TOOL_OPTIONS",
     "OPENSSL_CONF",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "RUSTC_WRAPPER",
     "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_TEMPLATE_DIR",
     "GIT_PROXY_COMMAND",
     "GIT_EXTERNAL_DIFF",
     "HTTP_PROXY",
@@ -77,6 +95,19 @@ pub struct KeychainArgSlot {
 }
 
 #[derive(Debug, Clone)]
+pub enum ServiceControlAction {
+    Start(StartServiceRequest),
+    List,
+    Logs {
+        name: String,
+        query: ServiceLogsQuery,
+    },
+    Stop {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum MaterializedAction {
     Exec {
         req: ExecRequest,
@@ -84,10 +115,27 @@ pub enum MaterializedAction {
         keychain_argv_slots: Vec<KeychainArgSlot>,
         keychain_env_map: BTreeMap<String, String>,
     },
-    FsRead(FsReadRequest),
+    FsRead {
+        req: FsReadRequest,
+        multimodal: bool,
+    },
     FsWrite(FsWriteRequest),
     FsList(FsPathRequest),
     FsDelete(FsPathRequest),
+    FsPatch(FsPatchRequest),
+    FsGrep(FsGrepRequest),
+    FsGlob(FsGlobRequest),
+    SessionExec {
+        kind: SessionKind,
+        workdir: String,
+        code: String,
+        session_id: Option<String>,
+        reset: bool,
+        timeout_ms: Option<u64>,
+        auto_attach_images: bool,
+    },
+    ServiceControl(ServiceControlAction),
+    SandboxFork(ForkSandboxRequest),
     DbQuery(DbQueryRequest),
     DbExec(DbExecRequest),
     DbSchema(DbSchemaRequest),
@@ -266,12 +314,16 @@ pub fn validate_tool_spec(spec: &SandboxToolSpec) -> Result<()> {
             path_template,
             content_param,
             append_param,
+            encoding_param,
             ..
         } => {
             validate_confined_workspace_template(&spec.name, base_dir, path_template, props)?;
             require_declared_param(&spec.name, props, content_param, "content_param")?;
             if let Some(ap) = append_param {
                 require_declared_param(&spec.name, props, ap, "append_param")?;
+            }
+            if let Some(ep) = encoding_param {
+                require_declared_param(&spec.name, props, ep, "encoding_param")?;
             }
         }
         ToolBinding::FsDelete {
@@ -285,6 +337,72 @@ pub fn validate_tool_spec(spec: &SandboxToolSpec) -> Result<()> {
                 require_declared_param(&spec.name, props, rp, "recursive_param")?;
             }
         }
+        ToolBinding::FsPatch {
+            base_dir,
+            path_template,
+            ..
+        } => {
+            validate_confined_workspace_template(&spec.name, base_dir, path_template, props)?;
+        }
+        ToolBinding::FsGrep {
+            base_dir,
+            max_matches,
+            max_file_bytes,
+        } => {
+            validate_workspace_base_dir(&spec.name, base_dir)?;
+            if *max_matches == 0 || *max_matches > MAX_GREP_MATCHES {
+                return Err(OrchError::bad_request(format!(
+                    "tool '{}' max_matches ({max_matches}) must be between 1 and {MAX_GREP_MATCHES}",
+                    spec.name
+                )));
+            }
+            if *max_file_bytes == 0 || *max_file_bytes > MAX_GREP_FILE_BYTES {
+                return Err(OrchError::bad_request(format!(
+                    "tool '{}' max_file_bytes ({max_file_bytes}) must be between 1 and {MAX_GREP_FILE_BYTES}",
+                    spec.name
+                )));
+            }
+            require_declared_param(&spec.name, props, "pattern", "fs_grep")?;
+        }
+        ToolBinding::FsGlob {
+            base_dir,
+            max_results,
+        } => {
+            validate_workspace_base_dir(&spec.name, base_dir)?;
+            if *max_results == 0 || *max_results > MAX_GLOB_RESULTS {
+                return Err(OrchError::bad_request(format!(
+                    "tool '{}' max_results ({max_results}) must be between 1 and {MAX_GLOB_RESULTS}",
+                    spec.name
+                )));
+            }
+            require_declared_param(&spec.name, props, "pattern", "fs_glob")?;
+        }
+        ToolBinding::SessionExec { workdir, .. } => {
+            let _ = normalize_sandbox_abs_path(workdir)?;
+            if !props.contains_key("code") && !props.contains_key("command") {
+                return Err(OrchError::bad_request(format!(
+                    "tool '{}' session_exec must declare 'code' or 'command' parameter",
+                    spec.name
+                )));
+            }
+        }
+        ToolBinding::ServiceControl {
+            workdir,
+            allowed_executables,
+        } => {
+            let _ = normalize_sandbox_abs_path(workdir)?;
+            for exe in allowed_executables {
+                let norm = normalize_sandbox_abs_path(exe)?;
+                if norm == "/" {
+                    return Err(OrchError::bad_request(format!(
+                        "tool '{}' allowed_executables cannot contain '/'",
+                        spec.name
+                    )));
+                }
+            }
+            require_declared_param(&spec.name, props, "action", "service_control")?;
+        }
+        ToolBinding::SandboxFork { .. } => {}
         ToolBinding::SqliteQuery {
             db_path,
             sql,
@@ -650,6 +768,7 @@ pub fn validate_and_materialize(
             path_template,
             max_bytes,
             allow_subpaths,
+            multimodal,
         } => {
             let path = render_confined_path_opts(
                 base_dir,
@@ -659,11 +778,14 @@ pub fn validate_and_materialize(
                 false,
                 true,
             )?;
-            Ok(MaterializedAction::FsRead(FsReadRequest {
-                path,
-                max_bytes: *max_bytes,
-                auto_wake: true,
-            }))
+            Ok(MaterializedAction::FsRead {
+                req: FsReadRequest {
+                    path,
+                    max_bytes: *max_bytes,
+                    auto_wake: true,
+                },
+                multimodal: *multimodal,
+            })
         }
         ToolBinding::FsWrite {
             base_dir,
@@ -671,6 +793,7 @@ pub fn validate_and_materialize(
             content_param,
             append,
             append_param,
+            encoding_param,
             allow_subpaths,
         } => {
             let path = render_confined_path_opts(
@@ -695,9 +818,31 @@ pub fn validate_and_materialize(
             } else {
                 *append
             };
+            let encoding = if let Some(ep) = encoding_param {
+                match args_obj.get(ep) {
+                    None | Some(Value::Null) => FsContentEncoding::Utf8,
+                    Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+                        "utf-8" | "utf8" => FsContentEncoding::Utf8,
+                        "base64" => FsContentEncoding::Base64,
+                        other => {
+                            return Err(OrchError::bad_request(format!(
+                                "invalid encoding '{other}' (expected 'utf-8' or 'base64')"
+                            )));
+                        }
+                    },
+                    Some(_) => {
+                        return Err(OrchError::bad_request(format!(
+                            "encoding parameter '{ep}' must be a string"
+                        )));
+                    }
+                }
+            } else {
+                FsContentEncoding::Utf8
+            };
             Ok(MaterializedAction::FsWrite(FsWriteRequest {
                 path,
                 content,
+                encoding,
                 append: eff_append,
                 auto_wake: true,
             }))
@@ -748,6 +893,388 @@ pub fn validate_and_materialize(
                 path,
                 recursive: eff_recursive,
                 auto_wake: true,
+            }))
+        }
+        ToolBinding::FsPatch {
+            base_dir,
+            path_template,
+            allow_subpaths,
+        } => {
+            let path = render_confined_path_opts(
+                base_dir,
+                path_template,
+                args_obj,
+                *allow_subpaths,
+                false,
+                true,
+            )?;
+            let mode = args_obj
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if args_obj.contains_key("diff") {
+                        "unified_diff".to_string()
+                    } else {
+                        "search_replace".to_string()
+                    }
+                });
+            let patch_spec = match mode.as_str() {
+                "search_replace" => {
+                    let raw_edits = args_obj.get("edits").ok_or_else(|| {
+                        OrchError::bad_request(
+                            "fs_patch with mode='search_replace' requires non-empty 'edits'",
+                        )
+                    })?;
+                    let edits: Vec<SearchReplaceEdit> = Vec::<SearchReplaceEdit>::deserialize(raw_edits)
+                        .map_err(|e| OrchError::bad_request(format!("invalid 'edits': {e}")))?;
+                    if edits.is_empty() {
+                        return Err(OrchError::bad_request(
+                            "fs_patch 'edits' array cannot be empty",
+                        ));
+                    }
+                    FsPatchSpec::SearchReplace { edits }
+                }
+                "unified_diff" => {
+                    let diff = args_obj
+                        .get("diff")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            OrchError::bad_request(
+                                "fs_patch with mode='unified_diff' requires non-empty 'diff'",
+                            )
+                        })?
+                        .to_string();
+                    FsPatchSpec::UnifiedDiff { diff }
+                }
+                other => {
+                    return Err(OrchError::bad_request(format!(
+                        "invalid fs_patch mode '{other}' (expected 'search_replace' or 'unified_diff')"
+                    )));
+                }
+            };
+            let dry_run = args_obj
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(MaterializedAction::FsPatch(FsPatchRequest {
+                path,
+                spec: patch_spec,
+                dry_run,
+                auto_wake: true,
+            }))
+        }
+        ToolBinding::FsGrep {
+            base_dir,
+            max_matches,
+            max_file_bytes,
+        } => {
+            let pattern = args_obj
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    OrchError::bad_request("fs_grep requires non-empty string 'pattern'")
+                })?
+                .to_string();
+            let base_path = resolve_confined_subpath(
+                base_dir,
+                args_obj.get("base_path").and_then(|v| v.as_str()),
+            )?;
+            let fixed_strings = args_obj
+                .get("fixed_strings")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let case_insensitive = args_obj
+                .get("case_insensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let glob = args_obj
+                .get("glob")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let context_before = args_obj
+                .get("context_before")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(MAX_GREP_CONTEXT_LINES as u64) as usize;
+            let context_after = args_obj
+                .get("context_after")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(MAX_GREP_CONTEXT_LINES as u64) as usize;
+            let req_max_matches = args_obj
+                .get("max_matches")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, *max_matches as u64) as usize)
+                .unwrap_or(*max_matches);
+            Ok(MaterializedAction::FsGrep(FsGrepRequest {
+                pattern,
+                fixed_strings,
+                case_insensitive,
+                base_path: Some(base_path),
+                glob,
+                context_before,
+                context_after,
+                max_matches: req_max_matches,
+                max_file_bytes: *max_file_bytes,
+                auto_wake: true,
+            }))
+        }
+        ToolBinding::FsGlob {
+            base_dir,
+            max_results,
+        } => {
+            let pattern = args_obj
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    OrchError::bad_request("fs_glob requires non-empty string 'pattern'")
+                })?
+                .to_string();
+            let base_path = resolve_confined_subpath(
+                base_dir,
+                args_obj.get("base_path").and_then(|v| v.as_str()),
+            )?;
+            let include_dirs = args_obj
+                .get("include_dirs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let req_max_results = args_obj
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, *max_results as u64) as usize)
+                .unwrap_or(*max_results);
+            Ok(MaterializedAction::FsGlob(FsGlobRequest {
+                pattern,
+                base_path: Some(base_path),
+                include_dirs,
+                max_results: req_max_results,
+                auto_wake: true,
+            }))
+        }
+        ToolBinding::SessionExec {
+            session_kind,
+            workdir,
+            timeout_ms,
+            auto_attach_images,
+        } => {
+            let code = args_obj
+                .get("code")
+                .or_else(|| args_obj.get("command"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    OrchError::bad_request(
+                        "session_exec requires non-empty string 'code' or 'command'",
+                    )
+                })?
+                .to_string();
+            let session_id = args_obj
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let reset = args_obj
+                .get("reset")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let eff_timeout = match args_obj.get("timeout_ms").and_then(|v| v.as_u64()) {
+                Some(req_t) => {
+                    let cap = timeout_ms.unwrap_or(300_000).max(1_000);
+                    Some(req_t.clamp(100, cap))
+                }
+                None => *timeout_ms,
+            };
+            let eff_attach = args_obj
+                .get("auto_attach_images")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(*auto_attach_images);
+            Ok(MaterializedAction::SessionExec {
+                kind: *session_kind,
+                workdir: normalize_sandbox_abs_path(workdir)?,
+                code,
+                session_id,
+                reset,
+                timeout_ms: eff_timeout,
+                auto_attach_images: eff_attach,
+            })
+        }
+        ToolBinding::ServiceControl {
+            workdir,
+            allowed_executables,
+        } => {
+            let action = args_obj
+                .get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    OrchError::bad_request("service_control requires string 'action'")
+                })?;
+            match action {
+                "list" => Ok(MaterializedAction::ServiceControl(ServiceControlAction::List)),
+                "start" => {
+                    let name = args_obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            OrchError::bad_request(
+                                "service_control action='start' requires non-empty 'name'",
+                            )
+                        })?
+                        .to_string();
+                    let raw_cmd = args_obj
+                        .get("command")
+                        .and_then(|v| v.as_array())
+                        .filter(|a| !a.is_empty())
+                        .ok_or_else(|| {
+                            OrchError::bad_request(
+                                "service_control action='start' requires non-empty 'command' array",
+                            )
+                        })?;
+                    let mut command = Vec::with_capacity(raw_cmd.len());
+                    for item in raw_cmd {
+                        let s = scalar_to_arg_string(item)?;
+                        command.push(s);
+                    }
+                    if !allowed_executables.is_empty() {
+                        let norm_exe = normalize_sandbox_abs_path(&command[0])?;
+                        let allowed_norm: Vec<String> = allowed_executables
+                            .iter()
+                            .filter_map(|e| normalize_sandbox_abs_path(e).ok())
+                            .collect();
+                        if !allowed_norm.iter().any(|a| a == &norm_exe) {
+                            return Err(OrchError::forbidden(format!(
+                                "executable '{}' is not in allowed_executables for this tool",
+                                command[0]
+                            )));
+                        }
+                    }
+                    let svc_workdir = match args_obj.get("workdir").and_then(|v| v.as_str()) {
+                        Some(w) if !w.trim().is_empty() => normalize_sandbox_abs_path(w)?,
+                        _ => normalize_sandbox_abs_path(workdir)?,
+                    };
+                    let mut env = BTreeMap::new();
+                    if let Some(env_obj) = args_obj.get("env").and_then(|v| v.as_object()) {
+                        for (k, v) in env_obj {
+                            if !is_valid_env_key(k) || is_forbidden_env_key(k) {
+                                return Err(OrchError::bad_request(format!(
+                                    "forbidden or invalid service env key '{k}'"
+                                )));
+                            }
+                            env.insert(k.clone(), scalar_to_arg_string(v)?);
+                        }
+                    }
+                    let ready_regex = args_obj
+                        .get("ready_regex")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let wait_ready_ms = args_obj
+                        .get("wait_ready_ms")
+                        .and_then(|v| v.as_u64())
+                        .map(|ms| ms.clamp(100, 30_000));
+                    Ok(MaterializedAction::ServiceControl(
+                        ServiceControlAction::Start(StartServiceRequest {
+                            name,
+                            command,
+                            workdir: svc_workdir,
+                            env,
+                            keychain_keys: Some(Vec::new()),
+                            ready_regex,
+                            wait_ready_ms,
+                            auto_wake: true,
+                        }),
+                    ))
+                }
+                "logs" => {
+                    let name = args_obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            OrchError::bad_request(
+                                "service_control action='logs' requires non-empty 'name'",
+                            )
+                        })?
+                        .to_string();
+                    let tail = args_obj
+                        .get("tail")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n.clamp(1, 2000) as usize);
+                    let since_seq = args_obj.get("since_seq").and_then(|v| v.as_u64());
+                    Ok(MaterializedAction::ServiceControl(
+                        ServiceControlAction::Logs {
+                            name,
+                            query: ServiceLogsQuery {
+                                tail,
+                                since_seq,
+                                auto_wake: true,
+                            },
+                        },
+                    ))
+                }
+                "stop" => {
+                    let name = args_obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            OrchError::bad_request(
+                                "service_control action='stop' requires non-empty 'name'",
+                            )
+                        })?
+                        .to_string();
+                    Ok(MaterializedAction::ServiceControl(
+                        ServiceControlAction::Stop { name },
+                    ))
+                }
+                other => Err(OrchError::bad_request(format!(
+                    "invalid service_control action '{other}' (expected start|list|logs|stop)"
+                ))),
+            }
+        }
+        ToolBinding::SandboxFork {
+            allow_copy_keychain,
+        } => {
+            let copy_keychain = args_obj
+                .get("copy_keychain")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if copy_keychain && !*allow_copy_keychain {
+                return Err(OrchError::forbidden(
+                    "copy_keychain is disabled by this SandboxFork tool binding",
+                ));
+            }
+            let name = args_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let from_snapshot = args_obj
+                .get("from_snapshot")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let start = args_obj
+                .get("start")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Ok(MaterializedAction::SandboxFork(ForkSandboxRequest {
+                name,
+                from_snapshot,
+                profile: None,
+                sandbox_type: None,
+                start,
+                copy_keychain,
+                mounts: None,
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
             }))
         }
         ToolBinding::SqliteQuery {
@@ -807,7 +1334,7 @@ pub fn validate_and_materialize(
                 && let Some(raw_stmts) = args_obj.get(stp)
                 && !raw_stmts.is_null()
             {
-                serde_json::from_value(raw_stmts.clone()).map_err(|e| {
+                Vec::<SqliteStatementInput>::deserialize(raw_stmts).map_err(|e| {
                     OrchError::bad_request(format!("invalid '{stp}' statements array: {e}"))
                 })?
             } else {
@@ -901,7 +1428,10 @@ pub fn exported_input_schema(base_schema: &Value, inject_sandbox_id: bool) -> Va
 /// `openWorldHint`) from the declarative `ToolBinding`.
 pub fn tool_annotations(binding: &ToolBinding) -> Value {
     match binding {
-        ToolBinding::FsRead { .. } | ToolBinding::FsList { .. } => serde_json::json!({
+        ToolBinding::FsRead { .. }
+        | ToolBinding::FsList { .. }
+        | ToolBinding::FsGrep { .. }
+        | ToolBinding::FsGlob { .. } => serde_json::json!({
             "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -917,14 +1447,28 @@ pub fn tool_annotations(binding: &ToolBinding) -> Value {
             "idempotentHint": !append && append_param.is_none(),
             "openWorldHint": false
         }),
+        ToolBinding::FsPatch { .. } => serde_json::json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false
+        }),
         ToolBinding::FsDelete { .. } => serde_json::json!({
             "readOnlyHint": false,
             "destructiveHint": true,
             "idempotentHint": false,
             "openWorldHint": false
         }),
-        ToolBinding::ExecArgv { .. } => serde_json::json!({
+        ToolBinding::ExecArgv { .. }
+        | ToolBinding::SessionExec { .. }
+        | ToolBinding::ServiceControl { .. } => serde_json::json!({
             "readOnlyHint": false,
+            "openWorldHint": false
+        }),
+        ToolBinding::SandboxFork { .. } => serde_json::json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
             "openWorldHint": false
         }),
         ToolBinding::SqliteQuery { .. } | ToolBinding::SqliteSchema { .. } => serde_json::json!({
@@ -940,6 +1484,39 @@ pub fn tool_annotations(binding: &ToolBinding) -> Value {
             "openWorldHint": false
         }),
     }
+}
+
+fn validate_workspace_base_dir(tool_name: &str, base_dir: &str) -> Result<String> {
+    let norm_base = normalize_sandbox_abs_path(base_dir)?;
+    if norm_base != "/workspace" && !norm_base.starts_with("/workspace/") {
+        return Err(OrchError::bad_request(format!(
+            "tool '{tool_name}' base_dir '{base_dir}' must be '/workspace' or beneath '/workspace/'"
+        )));
+    }
+    Ok(norm_base)
+}
+
+fn resolve_confined_subpath(base_dir: &str, user_subpath: Option<&str>) -> Result<String> {
+    let norm_base = normalize_sandbox_abs_path(base_dir)?;
+    let Some(raw) = user_subpath.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(norm_base);
+    };
+    if raw.contains('\0') || raw.contains('\\') || raw.split('/').any(|seg| seg == "..") {
+        return Err(OrchError::bad_request(format!(
+            "base_path '{raw}' contains forbidden traversal or control characters"
+        )));
+    }
+    let candidate = if raw.starts_with('/') {
+        normalize_sandbox_abs_path(raw)?
+    } else {
+        normalize_sandbox_abs_path(&format!("{norm_base}/{raw}"))?
+    };
+    if candidate != norm_base && !candidate.starts_with(&format!("{norm_base}/")) {
+        return Err(OrchError::bad_request(format!(
+            "base_path '{raw}' escapes confined base_dir '{norm_base}'"
+        )));
+    }
+    Ok(candidate)
 }
 
 fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
@@ -1308,7 +1885,7 @@ fn validate_object_against_schema(
 fn value_matches_json_type(val: &Value, expected: &str) -> bool {
     match expected {
         "string" => val.is_string(),
-        "integer" => val.as_i64().is_some(),
+        "integer" => val.is_i64() || val.is_u64(),
         "number" => val.as_f64().is_some(),
         "boolean" => val.is_boolean(),
         "array" => val.is_array(),
@@ -1316,6 +1893,12 @@ fn value_matches_json_type(val: &Value, expected: &str) -> bool {
         "null" => val.is_null(),
         _ => false,
     }
+}
+
+fn json_number_as_i128(n: &serde_json::Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
 }
 
 fn check_numeric_bounds(
@@ -1333,7 +1916,8 @@ fn check_numeric_bounds(
         let Some(bound) = s_obj.get(kw) else {
             continue;
         };
-        let failed = if let (Some(n), Some(bi)) = (num.as_i64(), bound.as_i64()) {
+        let bound_i128 = bound.as_number().and_then(json_number_as_i128);
+        let failed = if let (Some(n), Some(bi)) = (json_number_as_i128(num), bound_i128) {
             match (is_min, exclusive) {
                 (true, false) => n < bi,
                 (true, true) => n <= bi,
@@ -1580,6 +2164,7 @@ mod tests {
                 path_template: "/workspace/reports/{{file}}".to_string(),
                 max_bytes: 1024,
                 allow_subpaths: false,
+                multimodal: false,
             },
         };
         validate_tool_spec(&fs_tool).unwrap();
@@ -1587,7 +2172,9 @@ mod tests {
         assert!(validate_and_materialize(&fs_tool, &json!({ "file": "sub/a.txt" })).is_err());
         let ok_fs = validate_and_materialize(&fs_tool, &json!({ "file": "q1.md" })).unwrap();
         match ok_fs {
-            MaterializedAction::FsRead(r) => assert_eq!(r.path, "/workspace/reports/q1.md"),
+            MaterializedAction::FsRead { req: r, .. } => {
+                assert_eq!(r.path, "/workspace/reports/q1.md")
+            }
             _ => panic!("expected FsRead"),
         }
 
@@ -1606,13 +2193,13 @@ mod tests {
         let fs_del_spec = std_type.tools.iter().find(|t| t.name == "fs_delete").unwrap();
 
         match validate_and_materialize(fs_read_spec, &json!({ "path": "a/b/c.txt" })).unwrap() {
-            MaterializedAction::FsRead(r) => assert_eq!(r.path, "/workspace/a/b/c.txt"),
+            MaterializedAction::FsRead { req: r, .. } => assert_eq!(r.path, "/workspace/a/b/c.txt"),
             _ => panic!("expected FsRead"),
         }
         match validate_and_materialize(fs_read_spec, &json!({ "path": "/workspace/x/y.md" }))
             .unwrap()
         {
-            MaterializedAction::FsRead(r) => assert_eq!(r.path, "/workspace/x/y.md"),
+            MaterializedAction::FsRead { req: r, .. } => assert_eq!(r.path, "/workspace/x/y.md"),
             _ => panic!("expected FsRead"),
         }
         match validate_and_materialize(fs_list_spec, &json!({})).unwrap() {
@@ -1676,6 +2263,7 @@ mod tests {
                 path_template: "/workspace/secrets/{{f}}".to_string(),
                 max_bytes: 1024,
                 allow_subpaths: false,
+                multimodal: false,
             },
         };
         assert!(validate_tool_spec(&bad_escape).is_err());
@@ -1779,6 +2367,7 @@ mod tests {
                 path_template: "/workspace/a".to_string(),
                 max_bytes: 64,
                 allow_subpaths: false,
+                multimodal: false,
             })["readOnlyHint"],
             true
         );
@@ -1789,6 +2378,7 @@ mod tests {
                 content_param: "c".to_string(),
                 append: false,
                 append_param: None,
+                encoding_param: None,
                 allow_subpaths: false,
             })["idempotentHint"],
             true
@@ -1800,10 +2390,17 @@ mod tests {
                 content_param: "c".to_string(),
                 append: false,
                 append_param: Some("append".to_string()),
+                encoding_param: None,
                 allow_subpaths: false,
             })["idempotentHint"],
             false
         );
+
+        // 8) Flagship coding_agent and data_analyst presets pass full registration validation
+        for preset in SandboxType::builtin_presets("default") {
+            validate_sandbox_type(&preset.template)
+                .unwrap_or_else(|e| panic!("preset '{}' failed validation: {e}", preset.id));
+        }
     }
 
     #[test]

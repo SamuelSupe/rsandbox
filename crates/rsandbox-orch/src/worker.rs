@@ -1,11 +1,29 @@
 use crate::error::{OrchError, Result};
 use crate::model::{
     ActiveExecInfo, ExecRequest, ExecResponse, ExecStreamEvent, NodeCapabilities, SandboxProfile,
-    ShutdownMode, SyncStrategy, VolumeKind, VolumeMountRequest, WorkerCheckpointRpcRequest,
-    WorkerCheckpointRpcResponse, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerFsRpcRequest,
-    WorkerHeartbeatRequest, WorkerKeychainRpcRequest, WorkerKillExecRpcRequest,
-    WorkerNetEventsRpcRequest, WorkerShutdownRpcRequest, WorkerShutdownRpcResponse,
-    WorkerSnapshotRpcRequest, WorkerWakeRequest, WorkerWakeResponse,
+    ServiceInfo, ServiceLogsResponse, ServiceStatus, SessionExecResponse, SessionInfo,
+    SessionStatus, SessionStreamEvent, ShutdownMode, SyncStrategy, VolumeKind, VolumeMountRequest,
+    WorkerCheckpointRpcRequest, WorkerCheckpointRpcResponse, WorkerDbRpcRequest,
+    WorkerExecRpcRequest, WorkerForkRpcRequest, WorkerFsRpcRequest, WorkerHeartbeatRequest,
+    WorkerKeychainRpcRequest, WorkerKillExecRpcRequest, WorkerNetEventsRpcRequest,
+    WorkerServiceListRpcRequest, WorkerServiceLogsRpcRequest, WorkerServiceStartRpcRequest,
+    WorkerServiceStopRpcRequest, WorkerSessionControlRpcRequest, WorkerSessionCreateRpcRequest,
+    WorkerSessionExecRpcRequest, WorkerSessionListRpcRequest, WorkerShutdownRpcRequest,
+    WorkerShutdownRpcResponse, WorkerSnapshotRpcRequest, WorkerWakeRequest, WorkerWakeResponse,
+};
+#[cfg(target_os = "linux")]
+use crate::model::SessionKind;
+use crate::session_mgr::{
+    DEFAULT_SESSION_EVAL_TIMEOUT_MS, DEFAULT_SESSION_MAX_OUTPUT_BYTES,
+    MAX_SESSION_EVAL_TIMEOUT_MS, MAX_SESSION_MAX_OUTPUT_BYTES, ManagedServiceHandle,
+    PersistentSessionHandle, collect_attached_images,
+};
+#[cfg(target_os = "linux")]
+use crate::session_mgr::{
+    DEFAULT_SESSION_IDLE_TIMEOUT_SECS, MAX_SERVICES_PER_SANDBOX, MAX_SESSION_IDLE_TIMEOUT_SECS,
+    MAX_SESSIONS_PER_SANDBOX, NODE_REPL_DRIVER, PYTHON_REPL_DRIVER, RingLogBuffer, ServiceState,
+    SessionIo, SessionMeta, await_session_ready, compile_service_ready_regex, spawn_line_reader,
+    spawn_managed_service_supervisor,
 };
 use crate::volume::{VolumeManager, is_nested_mount_target};
 use base64::Engine;
@@ -101,6 +119,8 @@ struct LocalSandboxSlot {
     /// Per-sandbox concurrency gate: shared read for parallel unencrypted exec, exclusive write for encrypted exec / checkpoint / shutdown.
     op_lock: Arc<RwLock<()>>,
     active_execs: Arc<Mutex<HashMap<String, RunningExec>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<PersistentSessionHandle>>>>,
+    services: Arc<Mutex<HashMap<String, Arc<ManagedServiceHandle>>>>,
 }
 
 impl LocalSandboxSlot {
@@ -163,6 +183,11 @@ impl ExecLeafGuard {
 
     fn leaf_path(&self) -> Option<&Path> {
         self.leaf.as_deref()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn into_parts(mut self) -> (Option<WorkerCgroupManager>, Option<PathBuf>) {
+        (self.mgr.take(), self.leaf.take())
     }
 
     async fn finish_and_remove(mut self) -> Option<ExecResourceUsage> {
@@ -590,7 +615,7 @@ impl WorkerEngine {
         self.ensure_not_fenced()?;
 
         // Re-snapshot authoritative mounts, epoch, and KEK *after* acquiring exclusive op_lock!
-        let (sbx_id, rsbx_id, epoch, mounts, slot_kek) = {
+        let (sbx_id, rsbx_id, epoch, mounts, slot_kek, is_enc, slot_sessions, slot_services) = {
             let slot = slot_mtx.lock().await;
             if slot.closing.load(Ordering::Acquire) {
                 return Err(OrchError::conflict(format!(
@@ -615,8 +640,15 @@ impl WorkerEngine {
                 slot.lease_epoch,
                 slot.checkpoint_mounts(),
                 slot.kek_b64.clone(),
+                slot.profile.encrypted,
+                Arc::clone(&slot.sessions),
+                Arc::clone(&slot.services),
             )
         };
+        if is_enc {
+            flush_slot_encrypted_sessions_and_services(&slot_sessions, &slot_services, None)
+                .await?;
+        }
         self.verify_same_slot(&sbx_id, slot_mtx, Some(&rsbx_id), epoch)
             .await?;
 
@@ -714,15 +746,28 @@ impl WorkerEngine {
             .await;
     }
 
-    /// Gracefully flushes all dirty Write-Back sandboxes (and their RW volumes) on daemon SIGTERM/SIGINT.
+    /// Gracefully terminates active sessions/services and flushes all dirty Write-Back sandboxes
+    /// (and their RW volumes) on daemon SIGTERM/SIGINT.
     pub async fn graceful_drain_all(&self) -> Result<()> {
-        if self.is_fenced() || self.store.is_none() {
-            return Ok(());
-        }
         let snapshot: Vec<Arc<Mutex<LocalSandboxSlot>>> = {
             let slots = self.slots.read().await;
             slots.values().cloned().collect()
         };
+        // Always close live sessions/services cleanly first so Stage 1 flushes encrypted tmpfs
+        // and removes exec cgroup leaves even when no remote object store is configured.
+        stream::iter(snapshot.iter().cloned())
+            .for_each_concurrent(8, |slot_mtx| async move {
+                let (sessions, services) = {
+                    let slot = slot_mtx.lock().await;
+                    (Arc::clone(&slot.sessions), Arc::clone(&slot.services))
+                };
+                close_all_slot_sessions_and_services(&sessions, &services).await;
+            })
+            .await;
+
+        if self.is_fenced() || self.store.is_none() {
+            return Ok(());
+        }
         let failures: Vec<String> = stream::iter(snapshot)
             .map(|slot_mtx| async move {
                 let (sbx_id, is_dirty) = {
@@ -769,16 +814,73 @@ impl WorkerEngine {
                 .collect()
         };
         for (id, mtx) in slot_entries {
-            let slot = mtx.lock().await;
-            held.insert(id.clone(), slot.lease_epoch);
-            lease_activity.insert(id.clone(), slot.last_active_at);
-            if cached_set.insert(slot.rsandbox_id.clone()) {
-                cached_sandboxes.push(slot.rsandbox_id.clone());
+            let (
+                epoch,
+                last_active,
+                rsbx_id,
+                active_execs,
+                sessions_map,
+                services_map,
+            ) = {
+                let slot = mtx.lock().await;
+                (
+                    slot.lease_epoch,
+                    slot.last_active_at,
+                    slot.rsandbox_id.clone(),
+                    Arc::clone(&slot.active_execs),
+                    Arc::clone(&slot.sessions),
+                    Arc::clone(&slot.services),
+                )
+            };
+            held.insert(id.clone(), epoch);
+            lease_activity.insert(id.clone(), last_active);
+            if cached_set.insert(rsbx_id.clone()) {
+                cached_sandboxes.push(rsbx_id);
             }
-            if slot
-                .active_execs
+            // Opportunistically reap idle expired or terminal sessions atomically under one meta lock.
+            let mut expired_sessions: Vec<Arc<PersistentSessionHandle>> = Vec::new();
+            let mut has_busy_session = false;
+            {
+                let mut smap = sessions_map.lock().await;
+                let mut to_remove = Vec::new();
+                for (sid, h) in smap.iter() {
+                    if h.try_claim_for_reap().await {
+                        to_remove.push(sid.clone());
+                    } else if h.meta.lock().await.status == SessionStatus::Busy {
+                        has_busy_session = true;
+                    }
+                }
+                for sid in to_remove {
+                    if let Some(h) = smap.remove(&sid) {
+                        expired_sessions.push(h);
+                    }
+                }
+            }
+            for h in expired_sessions {
+                tokio::spawn(async move {
+                    h.close_gracefully().await;
+                });
+            }
+            let has_running_service = {
+                let svcs = services_map.lock().await;
+                let mut active_svc = false;
+                for h in svcs.values() {
+                    let st = h.state.lock().await.status;
+                    if matches!(
+                        st,
+                        ServiceStatus::Starting | ServiceStatus::Ready | ServiceStatus::Running
+                    ) {
+                        active_svc = true;
+                        break;
+                    }
+                }
+                active_svc
+            };
+            if active_execs
                 .try_lock()
                 .map_or(true, |active| !active.is_empty())
+                || has_busy_session
+                || has_running_service
             {
                 busy_sandboxes.push(id);
             }
@@ -980,16 +1082,19 @@ impl WorkerEngine {
         // active execs, detach the superseded slot immediately from `self.slots`, and release its
         // RO dataset pins so a later hydration failure never strands a `closing = true` zombie.
         if let Some(old_mtx) = supersede_slot {
-            let (op_lock, active_execs, prev_holder, prev_mounts) = {
+            let (op_lock, active_execs, old_sessions, old_services, prev_holder, prev_mounts) = {
                 let slot = old_mtx.lock().await;
                 slot.closing.store(true, Ordering::SeqCst);
                 (
                     Arc::clone(&slot.op_lock),
                     Arc::clone(&slot.active_execs),
+                    Arc::clone(&slot.sessions),
+                    Arc::clone(&slot.services),
                     slot.mount_holder_key.clone(),
                     slot.mount_requests.clone(),
                 )
             };
+            close_all_slot_sessions_and_services(&old_sessions, &old_services).await;
             let _exclusive = drain_op_lock_write(op_lock, active_execs, 150).await;
             {
                 let mut slots = self.slots.write().await;
@@ -1064,21 +1169,7 @@ impl WorkerEngine {
                 req.rsandbox_id.is_none(),
             );
 
-            struct FreshSandboxGuard(Option<PathBuf>);
-            impl Drop for FreshSandboxGuard {
-                fn drop(&mut self) {
-                    if let Some(dir) = self.0.take() {
-                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            handle.spawn_blocking(move || {
-                                let _ = rsandbox::image::force_remove_dir_all(&dir);
-                            });
-                        } else {
-                            let _ = rsandbox::image::force_remove_dir_all(&dir);
-                        }
-                    }
-                }
-            }
-            let mut fresh_sbx_guard = FreshSandboxGuard(None);
+            let mut fresh_sbx_guard = DirCleanupGuard(None);
 
             let (rsandbox_id, mut sync_rev, hydrated) = if let Some(ref existing_rsbx) = req.rsandbox_id
             {
@@ -1209,6 +1300,8 @@ impl WorkerEngine {
                 kek_b64: req.kek_b64.map(Zeroizing::new),
                 op_lock: Arc::new(RwLock::new(())),
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+                services: Arc::new(Mutex::new(HashMap::new())),
             };
 
             {
@@ -1244,6 +1337,280 @@ impl WorkerEngine {
             let _ = tokio::task::spawn_blocking(move || mgr.remove_sandbox(&sid)).await;
         }
         wake_res
+    }
+
+    /// Forks a source sandbox (or named snapshot) into a new independent sandbox slot on this worker.
+    /// Uses CoW reflink for plaintext sandboxes and generates a fresh independent DEK + stream
+    /// re-encryption for encrypted sandboxes.
+    pub async fn fork_sandbox(&self, req: WorkerForkRpcRequest) -> Result<WorkerWakeResponse> {
+        self.ensure_not_fenced()?;
+        req.profile
+            .limits
+            .validate()
+            .map_err(|e| OrchError::bad_request(e.message))?;
+        rsandbox::image::validate_identifier(&req.source_rsandbox_id, "source rsandbox id")?;
+
+        let _trans_guard = self.transition(&req.sandbox_id).await;
+        self.ensure_not_fenced()?;
+
+        if req.profile.encrypted && req.kek_b64.is_none() {
+            return Err(OrchError::forbidden(
+                "forking an encrypted sandbox requires controller KEK material",
+            ));
+        }
+
+        let eff_cg_mode =
+            effective_cgroup_mode(self.cfg.cgroup_mode, req.profile.limits.cgroup_mode);
+        if eff_cg_mode == CgroupMode::Required && self.cgroup_mgr.is_none() {
+            return Err(OrchError::bad_request(
+                "cgroup_mode=required is set, but worker cgroups v2 manager is unavailable",
+            ));
+        }
+        let mut sbx_cg_guard: Option<(WorkerCgroupManager, String)> = None;
+        if let Some(ref mgr) = self.cgroup_mgr
+            && eff_cg_mode != CgroupMode::Off
+        {
+            let m = mgr.clone();
+            let sid = req.sandbox_id.clone();
+            let limits = req.profile.limits.clone();
+            tokio::task::spawn_blocking(move || m.prepare_sandbox(&sid, &limits, eff_cg_mode))
+                .await
+                .map_err(|e| OrchError::internal(format!("cgroup prepare join error: {e}")))??;
+            sbx_cg_guard = Some((mgr.clone(), req.sandbox_id.clone()));
+        }
+
+        let fork_res: Result<WorkerWakeResponse> = async {
+            let wake_seq = self.wake_seq.fetch_add(1, Ordering::Relaxed);
+            let mount_holder_key = format!("{}:ep:{}:{wake_seq}", req.sandbox_id, req.lease_epoch);
+            let resolved_mounts = self
+                .volumes
+                .prepare_mounts_for_lease(
+                    &req.sandbox_id,
+                    &mount_holder_key,
+                    req.profile.encrypted,
+                    &req.mounts,
+                    self.store.clone(),
+                    false,
+                )
+                .await?;
+            let mut wake_mounts_guard = MountsRollbackGuard::new(
+                Arc::clone(&self.volumes),
+                req.sandbox_id.clone(),
+                mount_holder_key.clone(),
+                req.mounts.clone(),
+                true,
+            );
+
+            // If the source sandbox is loaded locally on this worker, verify its epoch & closing
+            // state and hold `op_lock` (write for live fork to prevent torn plaintext reads and
+            // concurrent writes, read for immutable snapshot fork).
+            let parent_slot = {
+                let slots = self.slots.read().await;
+                slots.get(&req.source_sandbox_id).cloned()
+            };
+            let _parent_write;
+            let _parent_read;
+            if let Some(ref p_mtx) = parent_slot {
+                let (p_lock, p_enc, p_sessions, p_services, p_epoch, p_closing) = {
+                    let s = p_mtx.lock().await;
+                    (
+                        Arc::clone(&s.op_lock),
+                        s.profile.encrypted,
+                        Arc::clone(&s.sessions),
+                        Arc::clone(&s.services),
+                        s.lease_epoch,
+                        s.closing.load(Ordering::Acquire),
+                    )
+                };
+                if p_closing {
+                    return Err(OrchError::conflict(format!(
+                        "source sandbox '{}' is shutting down on worker '{}'",
+                        req.source_sandbox_id, self.cfg.node_id
+                    )));
+                }
+                if let Some(expected_ep) = req.source_lease_epoch
+                    && p_epoch != expected_ep
+                {
+                    return Err(OrchError::lease_fenced(format!(
+                        "source sandbox '{}' lease epoch mismatch (expected {expected_ep}, slot {p_epoch})",
+                        req.source_sandbox_id
+                    )));
+                }
+                if req.from_snapshot.is_none() || p_enc {
+                    _parent_write = Some(p_lock.write_owned().await);
+                    _parent_read = None;
+                    if p_enc && req.from_snapshot.is_none() {
+                        flush_slot_encrypted_sessions_and_services(&p_sessions, &p_services, None)
+                            .await?;
+                    }
+                } else {
+                    _parent_write = None;
+                    _parent_read = Some(p_lock.read_owned().await);
+                }
+            } else {
+                _parent_write = None;
+                _parent_read = None;
+            }
+
+            // When parent is NOT loaded locally, ALWAYS pull from Object Storage if configured
+            // (so stale local caches left over from an earlier Stop/quarantine are refreshed!).
+            let mut hydrated_from_remote = false;
+            if parent_slot.is_none() {
+                let _src_trans = if req.source_sandbox_id != req.sandbox_id {
+                    Some(self.transition(&req.source_sandbox_id).await)
+                } else {
+                    None
+                };
+                if self.store.is_some() {
+                    let _ = self
+                        .run_rsandbox_sync_pull(
+                            &req.source_rsandbox_id,
+                            false,
+                            req.kek_b64.as_deref(),
+                        )
+                        .await?;
+                    hydrated_from_remote = true;
+                } else {
+                    let src_cfg_path = self
+                        .cfg
+                        .home_dir
+                        .join("sandboxes")
+                        .join(&req.source_rsandbox_id)
+                        .join("config.json");
+                    let has_local_src = tokio::task::spawn_blocking(move || src_cfg_path.is_file())
+                        .await
+                        .unwrap_or(false);
+                    if !has_local_src {
+                        return Err(OrchError::not_found(format!(
+                            "source rsandbox '{}' not found locally and no object store configured",
+                            req.source_rsandbox_id
+                        )));
+                    }
+                }
+            }
+
+            let source_rsbx_id = req.source_rsandbox_id.clone();
+            let from_snapshot = req.from_snapshot.clone();
+            let copy_keychain = req.copy_keychain;
+            let target_profile = req.profile.clone();
+            let extra_env = req.env.clone();
+
+            let (child_cfg, _) = self
+                .run_in_process(
+                    SyncMode::Manual,
+                    req.kek_b64.as_deref(),
+                    Some(req.lease_epoch),
+                    move |mgr| {
+                        let opts = rsandbox::storage::fork::ForkOptions {
+                            name: None,
+                            from_snapshot,
+                            copy_keychain,
+                            quota_bytes_override: Some(target_profile.limits.storage_quota_bytes),
+                        };
+                        let (mut cfg, rev) = mgr.fork(&source_rsbx_id, &opts)?;
+                        // Enforce full target profile security/network/resource policy on child!
+                        cfg.limits = target_profile.limits.clone();
+                        cfg.network_policy = target_profile.network_policy;
+                        cfg.writable_rootfs = target_profile.writable_rootfs;
+                        cfg.storage_driver = target_profile.storage_driver;
+                        cfg.allow_cmds = target_profile.allow_cmds.clone();
+                        cfg.env.extend(target_profile.env.clone());
+                        cfg.env.extend(extra_env);
+                        let layout = rsandbox::storage::SandboxLayout::new(&mgr.ctx, &cfg.id);
+                        layout.save_config(&cfg)?;
+                        Ok((cfg, rev))
+                    },
+                )
+                .await?;
+
+            drop(_parent_write);
+            drop(_parent_read);
+
+            let child_rsbx_id = child_cfg.id.clone();
+            let mut fresh_guard =
+                DirCleanupGuard(Some(self.cfg.home_dir.join("sandboxes").join(&child_rsbx_id)));
+
+            let sync_rev = if let Some(store) = &self.store {
+                let store = Arc::clone(store);
+                let rid = child_rsbx_id.clone();
+                let nid = self.cfg.node_id.clone();
+                let epoch = req.lease_epoch;
+                tokio::task::spawn_blocking(move || {
+                    rsandbox::storage::object_store::sync::SyncEngine::write_fence(
+                        &rid,
+                        &nid,
+                        epoch,
+                        store.as_ref(),
+                    )
+                })
+                .await
+                .map_err(|e| OrchError::internal(format!("fork fence join: {e}")))??;
+                Some(
+                    self.run_rsandbox_sync_push(
+                        &child_rsbx_id,
+                        req.lease_epoch,
+                        req.kek_b64.as_deref(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+
+            self.ensure_not_fenced()?;
+
+            let sbx_id = req.sandbox_id.clone();
+            let slot = LocalSandboxSlot {
+                sandbox_id: sbx_id.clone(),
+                rsandbox_id: child_rsbx_id.clone(),
+                lease_epoch: req.lease_epoch,
+                mount_holder_key,
+                profile: req.profile,
+                mount_requests: req.mounts,
+                pending_volumes: Vec::new(),
+                resolved_mounts,
+                dirty: false,
+                closing: Arc::new(AtomicBool::new(false)),
+                last_active_at: Utc::now(),
+                last_checkpoint_at: Instant::now(),
+                kek_b64: req.kek_b64.map(Zeroizing::new),
+                op_lock: Arc::new(RwLock::new(())),
+                active_execs: Arc::new(Mutex::new(HashMap::new())),
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+                services: Arc::new(Mutex::new(HashMap::new())),
+            };
+
+            {
+                let mut slots = self.slots.write().await;
+                slots.insert(sbx_id.clone(), Arc::new(Mutex::new(slot)));
+            }
+            fresh_guard.0 = None;
+            wake_mounts_guard.disarm();
+            sbx_cg_guard = None;
+
+            tracing::info!(
+                sandbox_id = %sbx_id,
+                source_sandbox_id = %req.source_sandbox_id,
+                rsandbox_id = %child_rsbx_id,
+                node_id = %self.cfg.node_id,
+                lease_epoch = req.lease_epoch,
+                "worker forked sandbox slot"
+            );
+            Ok(WorkerWakeResponse {
+                image_digest: child_cfg.image_digest,
+                rsandbox_id: child_rsbx_id,
+                sync_revision: sync_rev,
+                hydrated_from_remote,
+            })
+        }
+        .await;
+
+        if fork_res.is_err()
+            && let Some((mgr, sid)) = sbx_cg_guard.take()
+        {
+            let _ = tokio::task::spawn_blocking(move || mgr.remove_sandbox(&sid)).await;
+        }
+        fork_res
     }
 
     async fn finish_exec_mounts(
@@ -1337,6 +1704,7 @@ impl WorkerEngine {
         };
 
         let exclusive = profile.encrypted
+            || profile.writable_rootfs
             || profile.sync_strategy == SyncStrategy::WriteThrough
             || !req.exec.extra_mounts.is_empty()
             || base_mounts
@@ -1355,6 +1723,15 @@ impl WorkerEngine {
             req.lease_epoch,
         )
         .await?;
+
+        if profile.encrypted {
+            let (slot_sessions, slot_services) = {
+                let s = slot_mtx.lock().await;
+                (Arc::clone(&s.sessions), Arc::clone(&s.services))
+            };
+            flush_slot_encrypted_sessions_and_services(&slot_sessions, &slot_services, None)
+                .await?;
+        }
 
         // Re-validate HostPath mounts before every exec to defend against symlink replacement
         // or deletion inside allowed host roots after the sandbox was woken.
@@ -2032,12 +2409,14 @@ impl WorkerEngine {
         let slot_mtx = self
             .get_fenced_slot_checked(sandbox_id, Some(rsandbox_id), lease_epoch)
             .await?;
-        let (op_lock, profile, slot_kek) = {
+        let (op_lock, profile, slot_kek, slot_sessions, slot_services) = {
             let slot = slot_mtx.lock().await;
             (
                 Arc::clone(&slot.op_lock),
                 slot.profile.clone(),
                 slot.kek_b64.clone(),
+                Arc::clone(&slot.sessions),
+                Arc::clone(&slot.services),
             )
         };
         let _write_guard;
@@ -2056,6 +2435,10 @@ impl WorkerEngine {
 
         self.verify_same_slot(sandbox_id, &slot_mtx, Some(rsandbox_id), lease_epoch)
             .await?;
+        if profile.encrypted {
+            flush_slot_encrypted_sessions_and_services(&slot_sessions, &slot_services, None)
+                .await?;
+        }
         let was_dirty = {
             let mut slot = slot_mtx.lock().await;
             let old = slot.dirty;
@@ -2067,6 +2450,10 @@ impl WorkerEngine {
         let data = self
             .run_in_process(sync_mode, kek, Some(lease_epoch), op)
             .await?;
+
+        if is_write && profile.encrypted {
+            sync_in_slot_encrypted_sessions(&slot_sessions, &slot_services, None).await;
+        }
 
         {
             let mut slot = slot_mtx.lock().await;
@@ -2084,7 +2471,8 @@ impl WorkerEngine {
     /// Host-confined filesystem operation executed directly in-process via `SandboxManager`.
     pub async fn fs_op(&self, req: WorkerFsRpcRequest) -> Result<Value> {
         let is_write = match req.op.as_str() {
-            "read" | "list" => false,
+            "read" | "list" | "glob" | "grep" => false,
+            "patch" => !req.dry_run,
             "write" | "delete" | "mkdir" => true,
             other => {
                 return Err(OrchError::bad_request(format!(
@@ -2099,9 +2487,14 @@ impl WorkerEngine {
             op,
             path,
             content,
+            encoding,
             append,
             recursive,
             max_bytes,
+            patch_spec,
+            dry_run,
+            glob_opts,
+            grep_opts,
             kek_b64,
         } = req;
         let rid_check = rsandbox_id.clone();
@@ -2118,9 +2511,21 @@ impl WorkerEngine {
                     Ok(serde_json::to_value(out)?)
                 }
                 "write" => {
-                    let bytes = content.unwrap_or_default();
+                    let raw = content.unwrap_or_default();
+                    let decoded: Vec<u8> = match encoding {
+                        rsandbox::storage::patch::FsContentEncoding::Utf8 => raw.into_bytes(),
+                        rsandbox::storage::patch::FsContentEncoding::Base64 => {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(raw.trim())
+                                .map_err(|e| {
+                                    SandboxError::invalid_arg(format!(
+                                        "invalid base64 content: {e}"
+                                    ))
+                                })?
+                        }
+                    };
                     let (_, out, _) =
-                        mgr.fs_write(&rsandbox_id, &path, bytes.as_bytes(), append, true, None)?;
+                        mgr.fs_write(&rsandbox_id, &path, &decoded, append, true, None)?;
                     Ok(serde_json::to_value(out)?)
                 }
                 "list" => {
@@ -2134,6 +2539,27 @@ impl WorkerEngine {
                 "mkdir" => {
                     let (_, created_dir, _) = mgr.fs_mkdir(&rsandbox_id, &path)?;
                     Ok(serde_json::json!({ "created_dir": created_dir }))
+                }
+                "patch" => {
+                    let spec = patch_spec.ok_or_else(|| {
+                        SandboxError::invalid_arg("fs patch requires patch_spec")
+                    })?;
+                    let (_, out, _) = mgr.fs_patch(&rsandbox_id, &path, &spec, dry_run)?;
+                    Ok(serde_json::to_value(out)?)
+                }
+                "glob" => {
+                    let opts = glob_opts.ok_or_else(|| {
+                        SandboxError::invalid_arg("fs glob requires glob_opts")
+                    })?;
+                    let (_, out, _) = mgr.fs_glob(&rsandbox_id, &opts)?;
+                    Ok(serde_json::to_value(out)?)
+                }
+                "grep" => {
+                    let opts = grep_opts.ok_or_else(|| {
+                        SandboxError::invalid_arg("fs grep requires grep_opts")
+                    })?;
+                    let (_, out, _) = mgr.fs_grep(&rsandbox_id, &opts)?;
+                    Ok(serde_json::to_value(out)?)
                 }
                 _ => unreachable!(),
             },
@@ -2434,7 +2860,13 @@ impl WorkerEngine {
 
         let mut _op_read: Option<OwnedRwLockReadGuard<()>> = None;
         let mut _op_write: Option<OwnedRwLockWriteGuard<()>> = None;
-        if profile.encrypted || profile.writable_rootfs {
+        if profile.encrypted
+            || profile.writable_rootfs
+            || profile.sync_strategy == SyncStrategy::WriteThrough
+            || resolved_mounts
+                .iter()
+                .any(|m| m.mode == rsandbox::config::MountAccessMode::Rw)
+        {
             _op_write = Some(op_lock.write_owned().await);
         } else {
             _op_read = Some(op_lock.read_owned().await);
@@ -2557,6 +2989,951 @@ impl WorkerEngine {
         })
     }
 
+    // ---------------- Stateful Persistent Sessions & Managed Background Services ----------------
+
+    /// Creates a new stateful persistent execution session (`shell`, `python`, or `node`)
+    /// inside the sandbox's full Linux isolation stack (Namespaces, Seccomp, Landlock, NetGW, cgroups v2).
+    pub async fn session_create(&self, req: WorkerSessionCreateRpcRequest) -> Result<SessionInfo> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = req;
+            Err(OrchError::bad_request(
+                "persistent execution sessions require a Linux execution worker node",
+            ))
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.ensure_not_fenced()?;
+            let slot_mtx = self
+                .get_fenced_slot_checked(&req.sandbox_id, Some(&req.rsandbox_id), req.lease_epoch)
+                .await?;
+
+            let (
+                op_lock,
+                profile,
+                mut resolved_mounts,
+                mount_requests,
+                slot_kek,
+                sessions_map,
+                services_map,
+                slot_closing,
+            ) = {
+                let slot = slot_mtx.lock().await;
+                (
+                    Arc::clone(&slot.op_lock),
+                    slot.profile.clone(),
+                    slot.resolved_mounts.clone(),
+                    slot.mount_requests.clone(),
+                    slot.kek_b64.clone(),
+                    Arc::clone(&slot.sessions),
+                    Arc::clone(&slot.services),
+                    Arc::clone(&slot.closing),
+                )
+            };
+
+            // Validate env map defensively (covers direct 1-Hop worker calls too).
+            crate::controller::validate_env_map(&req.req.env)?;
+
+            // Re-validate HostPath mounts against post-wake symlink swaps.
+            for (req_m, resolved_m) in mount_requests.iter().zip(resolved_mounts.iter_mut()) {
+                if req_m.kind == VolumeKind::HostPath {
+                    let canon = self.volumes.validate_host_path(&req_m.source).await?;
+                    resolved_m.host_source = canon;
+                }
+            }
+
+            // Serialize encrypted session creation under op_lock and flush existing encrypted
+            // sessions/services first so the new Stage 1 hydrates up-to-date ciphertext.
+            let _op_write = if profile.encrypted {
+                let g = op_lock.write_owned().await;
+                self.verify_same_slot(
+                    &req.sandbox_id,
+                    &slot_mtx,
+                    Some(&req.rsandbox_id),
+                    req.lease_epoch,
+                )
+                .await?;
+                flush_slot_encrypted_sessions_and_services(&sessions_map, &services_map, None)
+                    .await?;
+                Some(g)
+            } else {
+                None
+            };
+
+            // Enforce per-sandbox session cap (pruning already-exited/failed/expired entries first).
+            {
+                let mut smap = sessions_map.lock().await;
+                let mut dead = Vec::new();
+                for (id, h) in smap.iter() {
+                    if h.try_claim_for_reap().await {
+                        dead.push(id.clone());
+                    }
+                }
+                for id in dead {
+                    if let Some(h) = smap.remove(&id) {
+                        tokio::spawn(async move { h.close_gracefully().await });
+                    }
+                }
+                if smap.len() >= MAX_SESSIONS_PER_SANDBOX {
+                    return Err(OrchError::too_many_requests(format!(
+                        "sandbox '{}' reached maximum active persistent sessions ({MAX_SESSIONS_PER_SANDBOX})",
+                        req.sandbox_id
+                    )));
+                }
+            }
+
+            let session_id = format!(
+                "sess_{}_{}",
+                req.req.kind.as_str(),
+                rsandbox::crypto::random_token_hex(6)
+                    .map_err(|e| OrchError::internal(format!("session id gen: {e}")))?
+            );
+            let idle_timeout_secs = req
+                .req
+                .idle_timeout_secs
+                .unwrap_or(DEFAULT_SESSION_IDLE_TIMEOUT_SECS)
+                .clamp(30, MAX_SESSION_IDLE_TIMEOUT_SECS);
+            let workdir = rsandbox::config::normalize_sandbox_abs_path(&req.req.workdir)
+                .map_err(|e| OrchError::bad_request(e.message))?;
+
+            let eff_cg_mode =
+                effective_cgroup_mode(self.cfg.cgroup_mode, profile.limits.cgroup_mode);
+            let leaf_guard = self
+                .prepare_exec_cgroup_leaf(&req.sandbox_id, &session_id, &profile.limits, eff_cg_mode)
+                .await?;
+            let leaf_path = leaf_guard.leaf_path().map(Path::to_path_buf);
+
+            let (sync_ctrl, ctrl_child_fd) = crate::session_mgr::create_sync_ctrl_socketpair()?;
+            let mut cmd = self.base_rsandbox_cmd(SyncMode::Manual);
+            cmd.env("RSANDBOX_OWNER_EPOCH", req.lease_epoch.to_string());
+            if let Some(req_id) = crate::telemetry::current_request_id() {
+                cmd.env("RSANDBOX_REQUEST_ID", req_id);
+            }
+            cmd.arg("--log-enabled=false");
+
+            let eff_kek = req
+                .kek_b64
+                .as_deref()
+                .or_else(|| slot_kek.as_deref().map(String::as_str));
+            let mut key_pipe_r: Option<std::os::fd::OwnedFd> = None;
+            if let Some(kb64) = eff_kek {
+                key_pipe_r = Some(prepare_key_pipe(kb64)?);
+                cmd.arg("--key-fd").arg("3");
+            }
+
+            cmd.arg("exec")
+                .arg(&req.rsandbox_id)
+                .arg("--interactive")
+                .arg("--sync-ctrl-fd")
+                .arg("4")
+                .arg("--cgroup-mode")
+                .arg(cgroup_mode_cli_arg(eff_cg_mode))
+                .arg("--workdir")
+                .arg(&workdir)
+                .arg("--timeout-ms")
+                .arg("0");
+            if let Some(ref kc_keys) = req.req.keychain_keys {
+                let kc_json = serde_json::to_string(kc_keys)?;
+                cmd.arg("--keychain-keys-json").arg(kc_json);
+            }
+            if let Some(ref leaf) = leaf_path {
+                cmd.arg("--cgroup-leaf").arg(leaf);
+            } else if let Some(ref root) = self.cfg.cgroup_root {
+                cmd.arg("--cgroup-root").arg(root);
+            }
+            for (k, v) in &req.req.env {
+                cmd.arg("--env").arg(format!("{k}={v}"));
+            }
+            for m in &resolved_mounts {
+                cmd.arg("--mount").arg(m.to_cli_arg());
+            }
+            cmd.arg("--");
+            match req.req.kind {
+                SessionKind::Shell => {
+                    cmd.arg("/bin/sh");
+                }
+                SessionKind::Python => {
+                    cmd.arg("python3")
+                        .arg("-u")
+                        .arg("-c")
+                        .arg(PYTHON_REPL_DRIVER);
+                }
+                SessionKind::Node => {
+                    cmd.arg("node").arg("-e").arg(NODE_REPL_DRIVER);
+                }
+            }
+
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_unix_pre_exec_with_ctrl(&mut cmd, key_pipe_r.as_ref(), Some(&ctrl_child_fd));
+
+            if slot_closing.load(Ordering::Acquire) || self.is_fenced() {
+                return Err(OrchError::conflict(format!(
+                    "sandbox '{}' is shutting down or worker fenced",
+                    req.sandbox_id
+                )));
+            }
+
+            let mut child = cmd.spawn().map_err(|e| {
+                OrchError::internal(format!("failed to spawn persistent session: {e}"))
+            })?;
+            drop(key_pipe_r);
+            drop(ctrl_child_fd);
+
+            let pid = child.id();
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| OrchError::internal("session child missing stdin"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| OrchError::internal("session child missing stdout"))?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| OrchError::internal("session child missing stderr"))?;
+            let mut io = SessionIo {
+                kind: req.req.kind,
+                stdin,
+                stdout_rx: spawn_line_reader(stdout),
+                stderr_rx: spawn_line_reader(stderr),
+                child,
+            };
+
+            let ready_cwd = match await_session_ready(&mut io, Duration::from_secs(10)).await {
+                Ok(cwd) => cwd,
+                Err(e) => {
+                    let _ = sync_ctrl.send_cmd(b'K', Duration::from_secs(1)).await;
+                    let _ = io.child.kill().await;
+                    let _ = io.child.wait().await;
+                    let _ = leaf_guard.finish_and_remove().await;
+                    return Err(e);
+                }
+            };
+
+            // Disarm ExecLeafGuard and hand cgroup cleanup ownership to PersistentSessionHandle.
+            let (cg_mgr, cg_leaf) = leaf_guard.into_parts();
+            let now = Utc::now();
+            let meta = Arc::new(Mutex::new(SessionMeta {
+                session_id: session_id.clone(),
+                sandbox_id: req.sandbox_id.clone(),
+                kind: req.req.kind,
+                status: SessionStatus::Running,
+                cwd: ready_cwd,
+                exec_count: 0,
+                idle_timeout_secs,
+                created_at: now,
+                last_active_at: now,
+                exit_code: None,
+                error: None,
+            }));
+            let info = meta.lock().await.to_info();
+            let handle = Arc::new(PersistentSessionHandle {
+                meta,
+                io: Arc::new(Mutex::new(Some(io))),
+                sync_ctrl,
+                pid,
+                cgroup_mgr: cg_mgr,
+                cgroup_leaf: cg_leaf,
+                encrypted: profile.encrypted,
+            });
+
+            // Re-check cap, closing, slot identity, and self-fence Dekker barrier before publishing!
+            let reject_reason: Option<OrchError> = {
+                let mut smap = sessions_map.lock().await;
+                if slot_closing.load(Ordering::Acquire) || self.is_fenced() {
+                    Some(OrchError::conflict(format!(
+                        "sandbox '{}' closed or worker fenced while starting session",
+                        req.sandbox_id
+                    )))
+                } else if smap.len() >= MAX_SESSIONS_PER_SANDBOX {
+                    Some(OrchError::too_many_requests(format!(
+                        "sandbox '{}' reached maximum active persistent sessions ({MAX_SESSIONS_PER_SANDBOX})",
+                        req.sandbox_id
+                    )))
+                } else {
+                    smap.insert(session_id.clone(), Arc::clone(&handle));
+                    None
+                }
+            };
+            if let Some(err) = reject_reason {
+                handle.close_gracefully().await;
+                return Err(err);
+            }
+            if let Err(err) = self
+                .verify_same_slot(
+                    &req.sandbox_id,
+                    &slot_mtx,
+                    Some(&req.rsandbox_id),
+                    req.lease_epoch,
+                )
+                .await
+            {
+                sessions_map.lock().await.remove(&session_id);
+                handle.close_gracefully().await;
+                return Err(err);
+            }
+            {
+                let mut slot = slot_mtx.lock().await;
+                if slot.lease_epoch == req.lease_epoch {
+                    slot.last_active_at = Utc::now();
+                }
+            }
+            drop(_op_write);
+            Ok(info)
+        }
+    }
+
+    pub async fn session_list(&self, req: WorkerSessionListRpcRequest) -> Result<Vec<SessionInfo>> {
+        self.ensure_not_fenced()?;
+        let slot_mtx = self
+            .get_fenced_slot_checked(&req.sandbox_id, None, req.lease_epoch)
+            .await?;
+        let sessions_map = Arc::clone(&slot_mtx.lock().await.sessions);
+        let handles: Vec<Arc<PersistentSessionHandle>> =
+            sessions_map.lock().await.values().cloned().collect();
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            out.push(h.info().await);
+        }
+        out.sort_by_key(|s| s.created_at);
+        Ok(out)
+    }
+
+    pub async fn session_exec(
+        &self,
+        req: WorkerSessionExecRpcRequest,
+    ) -> Result<SessionExecResponse> {
+        self.session_exec_inner(req, None).await
+    }
+
+    pub async fn session_exec_stream(
+        self: &Arc<Self>,
+        req: WorkerSessionExecRpcRequest,
+    ) -> Result<mpsc::Receiver<SessionStreamEvent>> {
+        self.ensure_not_fenced()?;
+        // Pre-validate slot & session existence synchronously before opening stream.
+        let slot_mtx = self
+            .get_fenced_slot_checked(&req.sandbox_id, Some(&req.rsandbox_id), req.lease_epoch)
+            .await?;
+        let sessions_map = Arc::clone(&slot_mtx.lock().await.sessions);
+        if !sessions_map.lock().await.contains_key(&req.session_id) {
+            return Err(OrchError::not_found(format!(
+                "session '{}' not found in sandbox '{}'",
+                req.session_id, req.sandbox_id
+            )));
+        }
+
+        let (tx, rx) = mpsc::channel::<SessionStreamEvent>(64);
+        let worker = Arc::clone(self);
+        crate::telemetry::spawn_traced(async move {
+            match worker.session_exec_inner(req, Some(tx.clone())).await {
+                Ok(resp) => {
+                    let _ = tx
+                        .send(SessionStreamEvent::Exit {
+                            session_id: resp.session_id,
+                            exit_code: resp.exit_code,
+                            timed_out: resp.timed_out,
+                            cwd: resp.cwd,
+                            duration_ms: resp.duration_ms,
+                            attached_images: resp.attached_images,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(SessionStreamEvent::Error {
+                            code: err.code.as_str().to_string(),
+                            message: err.message,
+                        })
+                        .await;
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    async fn session_exec_inner(
+        &self,
+        req: WorkerSessionExecRpcRequest,
+        stream_tx: Option<mpsc::Sender<SessionStreamEvent>>,
+    ) -> Result<SessionExecResponse> {
+        self.ensure_not_fenced()?;
+        let slot_mtx = self
+            .get_fenced_slot_checked(&req.sandbox_id, Some(&req.rsandbox_id), req.lease_epoch)
+            .await?;
+        let (op_lock, profile, slot_kek, sessions_map, services_map, ckpt_mounts) = {
+            let slot = slot_mtx.lock().await;
+            (
+                Arc::clone(&slot.op_lock),
+                slot.profile.clone(),
+                slot.kek_b64.clone(),
+                Arc::clone(&slot.sessions),
+                Arc::clone(&slot.services),
+                slot.checkpoint_mounts(),
+            )
+        };
+
+        // Serialize against exec / fs_op / db_op / checkpoint / fork / shutdown via `op_lock`!
+        let needs_write = profile.encrypted
+            || profile.writable_rootfs
+            || profile.sync_strategy == SyncStrategy::WriteThrough;
+        let (_op_write, _op_read) = if needs_write {
+            (Some(op_lock.write_owned().await), None)
+        } else {
+            (None, Some(op_lock.read_owned().await))
+        };
+        self.verify_same_slot(
+            &req.sandbox_id,
+            &slot_mtx,
+            Some(&req.rsandbox_id),
+            req.lease_epoch,
+        )
+        .await?;
+
+        if profile.encrypted {
+            let (slot_sessions, slot_services) = {
+                let s = slot_mtx.lock().await;
+                (Arc::clone(&s.sessions), Arc::clone(&s.services))
+            };
+            flush_slot_encrypted_sessions_and_services(&slot_sessions, &slot_services, None)
+                .await?;
+        }
+
+        let handle = sessions_map
+            .lock()
+            .await
+            .get(&req.session_id)
+            .cloned()
+            .ok_or_else(|| {
+                OrchError::not_found(format!(
+                    "session '{}' not found in sandbox '{}'",
+                    req.session_id, req.sandbox_id
+                ))
+            })?;
+
+        // For encrypted sandboxes, flush any sibling sessions/services first and sync-in fresh
+        // host ciphertext into the target session before evaluating so all sessions see one view.
+        if profile.encrypted {
+            flush_slot_encrypted_sessions_and_services(
+                &sessions_map,
+                &services_map,
+                Some(&req.session_id),
+            )
+            .await?;
+            handle.sync_in_encrypted().await?;
+        }
+
+        let eff_kek: Option<Zeroizing<String>> = req
+            .kek_b64
+            .as_ref()
+            .map(|s| Zeroizing::new(s.clone()))
+            .or(slot_kek);
+
+        // Capture pre-eval workspace image inventory if auto_attach_images is requested.
+        let before_images: HashMap<String, u64> = if req.req.auto_attach_images {
+            let rid = req.rsandbox_id.clone();
+            self.run_in_process(
+                SyncMode::Manual,
+                eff_kek.as_deref().map(String::as_str),
+                Some(req.lease_epoch),
+                move |mgr| {
+                    let mut map = HashMap::new();
+                    if let Ok((_, g, _)) = mgr.fs_glob(
+                        &rid,
+                        &rsandbox::storage::patch::FsGlobOptions {
+                            pattern: "**/*.{png,jpg,jpeg,webp,gif}".to_string(),
+                            base_path: None,
+                            include_dirs: false,
+                            max_results: 64,
+                        },
+                    ) {
+                        for e in g.entries {
+                            if e.kind == "file" {
+                                map.insert(e.path, e.size);
+                            }
+                        }
+                    }
+                    Ok(map)
+                },
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
+        let timeout_ms = req
+            .req
+            .timeout_ms
+            .unwrap_or(DEFAULT_SESSION_EVAL_TIMEOUT_MS)
+            .clamp(100, MAX_SESSION_EVAL_TIMEOUT_MS);
+        let max_output = req
+            .req
+            .max_output_bytes
+            .unwrap_or(DEFAULT_SESSION_MAX_OUTPUT_BYTES)
+            .clamp(1024, MAX_SESSION_MAX_OUTPUT_BYTES);
+
+        let mut resp = handle
+            .eval(&req.req.code, timeout_ms, max_output, stream_tx)
+            .await?;
+
+        // Propagate freshly flushed ciphertext into sibling encrypted sessions/services.
+        if profile.encrypted {
+            sync_in_slot_encrypted_sessions(
+                &sessions_map,
+                &services_map,
+                Some(&req.session_id),
+            )
+            .await;
+        }
+
+        if req.req.auto_attach_images {
+            let rid = req.rsandbox_id.clone();
+            let attached = self
+                .run_in_process(
+                    SyncMode::Manual,
+                    eff_kek.as_deref().map(String::as_str),
+                    Some(req.lease_epoch),
+                    move |mgr| Ok(collect_attached_images(mgr, &rid, &before_images)),
+                )
+                .await
+                .unwrap_or_default();
+            resp.attached_images = attached;
+        }
+
+        // Write-through sync (propagating errors and marking dirty on failure!), otherwise mark
+        // slot dirty for background WriteBack checkpoint.
+        if profile.sync_strategy == SyncStrategy::WriteThrough && self.store.is_some() {
+            let rw_res = self
+                .volumes
+                .sync_rw_volumes_inner(
+                    &req.sandbox_id,
+                    &ckpt_mounts,
+                    self.store.clone(),
+                    Some((&req.rsandbox_id, req.lease_epoch)),
+                )
+                .await;
+            let ws_res = self
+                .run_rsandbox_sync_push(
+                    &req.rsandbox_id,
+                    req.lease_epoch,
+                    eff_kek.as_deref().map(String::as_str),
+                )
+                .await;
+            if let Err(err) = rw_res.and(ws_res.map(|_| ())) {
+                let mut slot = slot_mtx.lock().await;
+                if slot.lease_epoch == req.lease_epoch {
+                    slot.dirty = true;
+                    slot.last_active_at = Utc::now();
+                }
+                return Err(err);
+            }
+        }
+        {
+            let mut slot = slot_mtx.lock().await;
+            if slot.lease_epoch == req.lease_epoch {
+                slot.last_active_at = Utc::now();
+                if profile.sync_strategy == SyncStrategy::WriteBack {
+                    slot.dirty = true;
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    pub async fn session_interrupt(&self, req: WorkerSessionControlRpcRequest) -> Result<bool> {
+        self.ensure_not_fenced()?;
+        let slot_mtx = self
+            .get_fenced_slot_checked(&req.sandbox_id, None, req.lease_epoch)
+            .await?;
+        let sessions_map = Arc::clone(&slot_mtx.lock().await.sessions);
+        let handle = sessions_map
+            .lock()
+            .await
+            .get(&req.session_id)
+            .cloned()
+            .ok_or_else(|| {
+                OrchError::not_found(format!(
+                    "session '{}' not found in sandbox '{}'",
+                    req.session_id, req.sandbox_id
+                ))
+            })?;
+        handle.interrupt().await
+    }
+
+    pub async fn session_close(&self, req: WorkerSessionControlRpcRequest) -> Result<bool> {
+        self.ensure_not_fenced()?;
+        let slot_mtx = self
+            .get_fenced_slot_checked(&req.sandbox_id, None, req.lease_epoch)
+            .await?;
+        let sessions_map = Arc::clone(&slot_mtx.lock().await.sessions);
+        let removed = sessions_map.lock().await.remove(&req.session_id);
+        if let Some(handle) = removed {
+            handle.close_gracefully().await;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Starts a named managed background service inside the sandbox's Linux isolation stack
+    /// with bounded ring-buffer log capture and optional readiness regex matching.
+    pub async fn service_start(&self, req: WorkerServiceStartRpcRequest) -> Result<ServiceInfo> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = req;
+            Err(OrchError::bad_request(
+                "managed background services require a Linux execution worker node",
+            ))
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.ensure_not_fenced()?;
+            rsandbox::image::validate_identifier(&req.req.name, "service name")?;
+            if req.req.command.is_empty() {
+                return Err(OrchError::bad_request(
+                    "service start requires a non-empty command array",
+                ));
+            }
+            // Validate env & compile ready_regex BEFORE allocating cgroup leaf or spawning child!
+            crate::controller::validate_env_map(&req.req.env)?;
+            let compiled_re = compile_service_ready_regex(req.req.ready_regex.as_deref())?;
+
+            let slot_mtx = self
+                .get_fenced_slot_checked(&req.sandbox_id, Some(&req.rsandbox_id), req.lease_epoch)
+                .await?;
+            let (
+                op_lock,
+                profile,
+                mut resolved_mounts,
+                mount_requests,
+                slot_kek,
+                sessions_map,
+                services_map,
+                slot_closing,
+            ) = {
+                let slot = slot_mtx.lock().await;
+                (
+                    Arc::clone(&slot.op_lock),
+                    slot.profile.clone(),
+                    slot.resolved_mounts.clone(),
+                    slot.mount_requests.clone(),
+                    slot.kek_b64.clone(),
+                    Arc::clone(&slot.sessions),
+                    Arc::clone(&slot.services),
+                    Arc::clone(&slot.closing),
+                )
+            };
+
+            for (req_m, resolved_m) in mount_requests.iter().zip(resolved_mounts.iter_mut()) {
+                if req_m.kind == VolumeKind::HostPath {
+                    let canon = self.volumes.validate_host_path(&req_m.source).await?;
+                    resolved_m.host_source = canon;
+                }
+            }
+
+            let _op_write = if profile.encrypted {
+                let g = op_lock.write_owned().await;
+                self.verify_same_slot(
+                    &req.sandbox_id,
+                    &slot_mtx,
+                    Some(&req.rsandbox_id),
+                    req.lease_epoch,
+                )
+                .await?;
+                flush_slot_encrypted_sessions_and_services(&sessions_map, &services_map, None)
+                    .await?;
+                Some(g)
+            } else {
+                None
+            };
+
+            // Reject duplicate running service with the same name; allow replacing an exited/failed one.
+            {
+                let mut svcs = services_map.lock().await;
+                if let Some(existing) = svcs.get(&req.req.name) {
+                    let st = existing.state.lock().await.status;
+                    if matches!(
+                        st,
+                        ServiceStatus::Starting | ServiceStatus::Ready | ServiceStatus::Running
+                    ) {
+                        return Err(OrchError::conflict(format!(
+                            "service '{}' is already running in sandbox '{}'",
+                            req.req.name, req.sandbox_id
+                        )));
+                    }
+                    if let Some(old) = svcs.remove(&req.req.name) {
+                        tokio::spawn(async move { old.stop_gracefully().await });
+                    }
+                }
+                let mut running_count = 0usize;
+                for h in svcs.values() {
+                    let st = h.state.lock().await.status;
+                    if matches!(
+                        st,
+                        ServiceStatus::Starting | ServiceStatus::Ready | ServiceStatus::Running
+                    ) {
+                        running_count += 1;
+                    }
+                }
+                if running_count >= MAX_SERVICES_PER_SANDBOX {
+                    return Err(OrchError::too_many_requests(format!(
+                        "sandbox '{}' reached maximum running background services ({MAX_SERVICES_PER_SANDBOX})",
+                        req.sandbox_id
+                    )));
+                }
+            }
+
+            let workdir = rsandbox::config::normalize_sandbox_abs_path(&req.req.workdir)
+                .map_err(|e| OrchError::bad_request(e.message))?;
+            let eff_cg_mode =
+                effective_cgroup_mode(self.cfg.cgroup_mode, profile.limits.cgroup_mode);
+            let leaf_id = format!(
+                "svc_{}_{}",
+                req.req.name,
+                rsandbox::crypto::random_token_hex(4)
+                    .map_err(|e| OrchError::internal(format!("svc id gen: {e}")))?
+            );
+            let leaf_guard = self
+                .prepare_exec_cgroup_leaf(&req.sandbox_id, &leaf_id, &profile.limits, eff_cg_mode)
+                .await?;
+            let leaf_path = leaf_guard.leaf_path().map(Path::to_path_buf);
+
+            let (sync_ctrl, ctrl_child_fd) = crate::session_mgr::create_sync_ctrl_socketpair()?;
+            let mut cmd = self.base_rsandbox_cmd(SyncMode::Manual);
+            cmd.env("RSANDBOX_OWNER_EPOCH", req.lease_epoch.to_string());
+            if let Some(req_id) = crate::telemetry::current_request_id() {
+                cmd.env("RSANDBOX_REQUEST_ID", req_id);
+            }
+            cmd.arg("--log-enabled=false");
+
+            let eff_kek = req
+                .kek_b64
+                .as_deref()
+                .or_else(|| slot_kek.as_deref().map(String::as_str));
+            let mut key_pipe_r: Option<std::os::fd::OwnedFd> = None;
+            if let Some(kb64) = eff_kek {
+                key_pipe_r = Some(prepare_key_pipe(kb64)?);
+                cmd.arg("--key-fd").arg("3");
+            }
+
+            cmd.arg("exec")
+                .arg(&req.rsandbox_id)
+                .arg("--interactive")
+                .arg("--sync-ctrl-fd")
+                .arg("4")
+                .arg("--cgroup-mode")
+                .arg(cgroup_mode_cli_arg(eff_cg_mode))
+                .arg("--workdir")
+                .arg(&workdir)
+                .arg("--timeout-ms")
+                .arg("0");
+            if let Some(ref kc_keys) = req.req.keychain_keys {
+                let kc_json = serde_json::to_string(kc_keys)?;
+                cmd.arg("--keychain-keys-json").arg(kc_json);
+            }
+            if let Some(ref leaf) = leaf_path {
+                cmd.arg("--cgroup-leaf").arg(leaf);
+            } else if let Some(ref root) = self.cfg.cgroup_root {
+                cmd.arg("--cgroup-root").arg(root);
+            }
+            for (k, v) in &req.req.env {
+                cmd.arg("--env").arg(format!("{k}={v}"));
+            }
+            for m in &resolved_mounts {
+                cmd.arg("--mount").arg(m.to_cli_arg());
+            }
+            cmd.arg("--");
+            for arg in &req.req.command {
+                cmd.arg(arg);
+            }
+
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_unix_pre_exec_with_ctrl(&mut cmd, key_pipe_r.as_ref(), Some(&ctrl_child_fd));
+
+            if slot_closing.load(Ordering::Acquire) || self.is_fenced() {
+                return Err(OrchError::conflict(format!(
+                    "sandbox '{}' is shutting down or worker fenced",
+                    req.sandbox_id
+                )));
+            }
+
+            let child = cmd.spawn().map_err(|e| {
+                OrchError::internal(format!("failed to spawn background service: {e}"))
+            })?;
+            drop(key_pipe_r);
+            drop(ctrl_child_fd);
+
+            let has_ready_re = compiled_re.is_some();
+            let initial_status = if has_ready_re {
+                ServiceStatus::Starting
+            } else {
+                ServiceStatus::Running
+            };
+            let now = Utc::now();
+            let state = Arc::new(Mutex::new(ServiceState {
+                name: req.req.name.clone(),
+                sandbox_id: req.sandbox_id.clone(),
+                command: req.req.command.clone(),
+                workdir,
+                status: initial_status,
+                started_at: now,
+                updated_at: now,
+                exit_code: None,
+                ready_matched: !has_ready_re,
+                error: None,
+                logs: RingLogBuffer::default(),
+            }));
+            let (cg_mgr, cg_leaf) = leaf_guard.into_parts();
+            let handle = Arc::new(spawn_managed_service_supervisor(
+                child,
+                state,
+                initial_status,
+                compiled_re,
+                sync_ctrl,
+                cg_mgr,
+                cg_leaf,
+                profile.encrypted,
+            ));
+
+            // Re-verify closing/fence/duplicate/cap atomically before registering!
+            let reject_reason: Option<OrchError> = {
+                let mut svcs = services_map.lock().await;
+                if slot_closing.load(Ordering::Acquire) || self.is_fenced() {
+                    Some(OrchError::conflict(format!(
+                        "sandbox '{}' closed or worker fenced while starting service",
+                        req.sandbox_id
+                    )))
+                } else if let Some(existing) = svcs.get(&req.req.name)
+                    && matches!(
+                        existing.state.lock().await.status,
+                        ServiceStatus::Starting | ServiceStatus::Ready | ServiceStatus::Running
+                    )
+                {
+                    Some(OrchError::conflict(format!(
+                        "service '{}' is already running in sandbox '{}'",
+                        req.req.name, req.sandbox_id
+                    )))
+                } else {
+                    svcs.insert(req.req.name.clone(), Arc::clone(&handle));
+                    None
+                }
+            };
+            if let Some(err) = reject_reason {
+                handle.stop_gracefully().await;
+                return Err(err);
+            }
+            if let Err(err) = self
+                .verify_same_slot(
+                    &req.sandbox_id,
+                    &slot_mtx,
+                    Some(&req.rsandbox_id),
+                    req.lease_epoch,
+                )
+                .await
+            {
+                services_map.lock().await.remove(&req.req.name);
+                handle.stop_gracefully().await;
+                return Err(err);
+            }
+            drop(_op_write);
+
+            // Wait for readiness using `watch::Receiver<ServiceStatus>` (lossless, zero lost-wakeup!).
+            if let Some(wait_ms) = req.req.wait_ready_ms.filter(|&ms| ms > 0) {
+                let cap = Duration::from_millis(wait_ms.min(30_000));
+                let deadline = tokio::time::Instant::now() + cap;
+                let mut status_rx = handle.status_rx.clone();
+                loop {
+                    let st = *status_rx.borrow_and_update();
+                    if matches!(
+                        st,
+                        ServiceStatus::Ready
+                            | ServiceStatus::Running
+                            | ServiceStatus::Exited
+                            | ServiceStatus::Failed
+                    ) {
+                        break;
+                    }
+                    match tokio::time::timeout_at(deadline, status_rx.changed()).await {
+                        Ok(Ok(())) => continue,
+                        _ => break,
+                    }
+                }
+            }
+
+            {
+                let mut slot = slot_mtx.lock().await;
+                if slot.lease_epoch == req.lease_epoch {
+                    slot.last_active_at = Utc::now();
+                    // Background services may write workspace artifacts while running.
+                    slot.dirty = true;
+                }
+            }
+            Ok(handle.info().await)
+        }
+    }
+
+    pub async fn service_list(&self, req: WorkerServiceListRpcRequest) -> Result<Vec<ServiceInfo>> {
+        self.ensure_not_fenced()?;
+        let slot_mtx = self
+            .get_fenced_slot_checked(&req.sandbox_id, None, req.lease_epoch)
+            .await?;
+        let services_map = Arc::clone(&slot_mtx.lock().await.services);
+        let handles: Vec<Arc<ManagedServiceHandle>> =
+            services_map.lock().await.values().cloned().collect();
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            out.push(h.info().await);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    pub async fn service_logs(
+        &self,
+        req: WorkerServiceLogsRpcRequest,
+    ) -> Result<ServiceLogsResponse> {
+        self.ensure_not_fenced()?;
+        let slot_mtx = self
+            .get_fenced_slot_checked(&req.sandbox_id, None, req.lease_epoch)
+            .await?;
+        let services_map = Arc::clone(&slot_mtx.lock().await.services);
+        let handle = services_map
+            .lock()
+            .await
+            .get(&req.name)
+            .cloned()
+            .ok_or_else(|| {
+                OrchError::not_found(format!(
+                    "service '{}' not found in sandbox '{}'",
+                    req.name, req.sandbox_id
+                ))
+            })?;
+        Ok(handle.logs(req.tail, req.since_seq).await)
+    }
+
+    pub async fn service_stop(&self, req: WorkerServiceStopRpcRequest) -> Result<bool> {
+        self.ensure_not_fenced()?;
+        let slot_mtx = self
+            .get_fenced_slot_checked(&req.sandbox_id, None, req.lease_epoch)
+            .await?;
+        let services_map = Arc::clone(&slot_mtx.lock().await.services);
+        let removed = services_map.lock().await.remove(&req.name);
+        if let Some(handle) = removed {
+            handle.stop_gracefully().await;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Explicit checkpoint: flushes RW data volumes and pushes `/workspace` to Object Storage
     /// verifying storage-layer `lease_epoch`.
     pub async fn checkpoint(
@@ -2671,7 +4048,8 @@ impl WorkerEngine {
         }
         let mut closing_guard = ClosingResetGuard(None);
 
-        let (op_lock, active_execs) = if let Some(ref mtx) = slot_opt {
+        let (op_lock, active_execs, slot_sessions, slot_services) = if let Some(ref mtx) = slot_opt
+        {
             let slot = mtx.lock().await;
             if req.lease_epoch < slot.lease_epoch {
                 return Err(OrchError::lease_fenced(format!(
@@ -2682,13 +4060,24 @@ impl WorkerEngine {
             // Reject new exec/fs/db/keychain/checkpoint requests immediately while draining!
             slot.closing.store(true, Ordering::SeqCst);
             closing_guard.0 = Some(Arc::clone(&slot.closing));
-            (Arc::clone(&slot.op_lock), Arc::clone(&slot.active_execs))
+            (
+                Arc::clone(&slot.op_lock),
+                Arc::clone(&slot.active_execs),
+                Arc::clone(&slot.sessions),
+                Arc::clone(&slot.services),
+            )
         } else {
             (
                 Arc::new(RwLock::new(())),
                 Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(Mutex::new(HashMap::new())),
             )
         };
+
+        // Gracefully stop all persistent sessions & background services BEFORE acquiring the
+        // final checkpoint/shutdown write lock so Stage 1 completes final encrypted flushes cleanly.
+        close_all_slot_sessions_and_services(&slot_sessions, &slot_services).await;
 
         // Race exclusive `op_lock.write_owned()` directly against the grace-period signal loop so
         // shutdown neither breaks prematurely while an op still holds `op_lock` nor misses a child
@@ -2751,6 +4140,9 @@ impl WorkerEngine {
                     // Detach slot and disarm `closing_guard` BEFORE destructive on-disk eviction
                     // so a mid-evict failure can never re-enable a half-evicted slot, while still
                     // guaranteeing RO dataset holders and cgroup containers are cleaned up on error.
+                    if let Some(mtx) = slot_opt.as_ref() {
+                        mtx.lock().await.kek_b64 = None;
+                    }
                     self.slots.write().await.remove(&req.sandbox_id);
                     closing_guard.0 = None;
                     let evict_res = self.run_rsandbox_sync_evict(&req.rsandbox_id, kek).await;
@@ -2768,6 +4160,9 @@ impl WorkerEngine {
                         evicted: true,
                     });
                 } else {
+                    if let Some(mtx) = slot_opt.as_ref() {
+                        mtx.lock().await.kek_b64 = None;
+                    }
                     self.slots.write().await.remove(&req.sandbox_id);
                     closing_guard.0 = None;
                     self.volumes
@@ -2821,6 +4216,9 @@ impl WorkerEngine {
                 // Detach slot and disarm `closing_guard` BEFORE destructive deletion so a partial
                 // failure cannot re-open a half-deleted slot to subsequent RPCs, while always
                 // releasing RO dataset holders and sandbox cgroup dirs even on destroy error.
+                if let Some(mtx) = slot_opt.as_ref() {
+                    mtx.lock().await.kek_b64 = None;
+                }
                 self.slots.write().await.remove(&req.sandbox_id);
                 closing_guard.0 = None;
                 let rid_destroy = req.rsandbox_id.clone();
@@ -2839,16 +4237,32 @@ impl WorkerEngine {
                         {
                             let st_clone = Arc::clone(store);
                             let rid_clone = req.rsandbox_id.clone();
-                            tokio::task::spawn_blocking(move || {
+                            let ep = req.lease_epoch;
+                            tokio::task::spawn_blocking(move || -> rsandbox::error::Result<()> {
+                                if let Some(fence) =
+                                    rsandbox::storage::object_store::sync::SyncEngine::read_fence(
+                                        &rid_clone,
+                                        st_clone.as_ref(),
+                                    )?
+                                    && fence.lease_epoch > ep
+                                {
+                                    return Err(rsandbox::error::SandboxError::new(
+                                        rsandbox::error::ErrorCode::LeaseFenced,
+                                        format!(
+                                            "cannot delete remote sandbox '{rid_clone}' at stale epoch {ep} (active epoch {})",
+                                            fence.lease_epoch
+                                        ),
+                                    ));
+                                }
                                 rsandbox::storage::object_store::sync::SyncEngine::delete_remote_sandbox(
                                     &rid_clone,
                                     None,
                                     st_clone.as_ref(),
-                                )
+                                )?;
+                                Ok(())
                             })
                             .await
                             .map_err(|e| OrchError::internal(format!("delete join error: {e}")))?
-                            .map(|_| ())
                             .map_err(OrchError::from)
                         } else {
                             Ok(())
@@ -2900,7 +4314,7 @@ impl WorkerEngine {
         let Some(mtx) = self.slots.read().await.get(sandbox_id).cloned() else {
             return;
         };
-        let (op_lock, active_execs, mount_requests, holder_key) = {
+        let (op_lock, active_execs, q_sessions, q_services, mount_requests, holder_key) = {
             let mut slot = mtx.lock().await;
             if slot.lease_epoch != epoch {
                 return;
@@ -2910,10 +4324,14 @@ impl WorkerEngine {
             (
                 Arc::clone(&slot.op_lock),
                 Arc::clone(&slot.active_execs),
+                Arc::clone(&slot.sessions),
+                Arc::clone(&slot.services),
                 slot.mount_requests.clone(),
                 slot.mount_holder_key.clone(),
             )
         };
+        // Kill active execs immediately first, then tear down sessions/services concurrently in
+        // a detached task so heartbeat ack processing NEVER stalls behind a stuck session!
         let running: Vec<(u32, Option<PathBuf>)> = active_execs
             .lock()
             .await
@@ -2926,6 +4344,11 @@ impl WorkerEngine {
             }
             kill_process_group(pid, true);
         }
+        let q_sess_bg = Arc::clone(&q_sessions);
+        let q_svc_bg = Arc::clone(&q_services);
+        crate::telemetry::spawn_traced(async move {
+            close_all_slot_sessions_and_services(&q_sess_bg, &q_svc_bg).await;
+        });
 
         // Fast synchronous path when neither a lifecycle transition nor any in-flight exec holds
         // locks: acquire `transition_lock` + `op_lock` BEFORE removing the slot so `wake`/`shutdown`
@@ -2993,8 +4416,17 @@ impl WorkerEngine {
     async fn kill_all_active_execs(&self) {
         let slots: Vec<Arc<Mutex<LocalSandboxSlot>>> =
             self.slots.read().await.values().cloned().collect();
+        // Phase 1: immediately SIGKILL all active execs across EVERY sandbox before awaiting any teardown.
+        let mut session_targets = Vec::with_capacity(slots.len());
         for mtx in slots {
-            let active = Arc::clone(&mtx.lock().await.active_execs);
+            let (active, sessions, services) = {
+                let s = mtx.lock().await;
+                (
+                    Arc::clone(&s.active_execs),
+                    Arc::clone(&s.sessions),
+                    Arc::clone(&s.services),
+                )
+            };
             let running: Vec<(u32, Option<PathBuf>)> = active
                 .lock()
                 .await
@@ -3007,7 +4439,14 @@ impl WorkerEngine {
                 }
                 kill_process_group(pid, true);
             }
+            session_targets.push((sessions, services));
         }
+        // Phase 2: tear down all sessions/services concurrently (bounded per-session teardown).
+        stream::iter(session_targets)
+            .for_each_concurrent(16, |(sessions, services)| async move {
+                close_all_slot_sessions_and_services(&sessions, &services).await;
+            })
+            .await;
     }
 
     async fn prepare_exec_cgroup_leaf(
@@ -3137,12 +4576,19 @@ impl WorkerEngine {
         // over `--key-fd 3`, and daemon tokens/DB URLs must never reach child processes).
         cmd.env_remove("RSANDBOX_MASTER_KEY")
             .env_remove("RSANDBOX_KEY_FILE");
-        for (k, _) in std::env::vars_os() {
-            if let Some(ks) = k.to_str()
-                && ks.starts_with("RSANDBOXD_")
-            {
-                cmd.env_remove(&k);
-            }
+        static SCRUB_ENV_KEYS: std::sync::OnceLock<Vec<std::ffi::OsString>> =
+            std::sync::OnceLock::new();
+        let scrub_keys = SCRUB_ENV_KEYS.get_or_init(|| {
+            std::env::vars_os()
+                .filter_map(|(k, _)| {
+                    k.to_str()
+                        .is_some_and(|ks| ks.starts_with("RSANDBOXD_"))
+                        .then_some(k)
+                })
+                .collect()
+        });
+        for k in scrub_keys {
+            cmd.env_remove(k);
         }
         cmd.arg("--home").arg(&self.cfg.home_dir);
         cmd.arg("--sync-mode").arg(match sync_mode {
@@ -3789,7 +5235,15 @@ async fn pump_utf8_stream<R: AsyncRead + Unpin>(
         }
     };
 
-    while let Ok(n) = reader.read(&mut buf).await {
+    loop {
+        let n = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            res = reader.read(&mut buf) => match res {
+                Ok(n) => n,
+                Err(_) => break,
+            },
+        };
         if n == 0 {
             break;
         }
@@ -3914,16 +5368,48 @@ fn prepare_key_pipe(kek_b64: &str) -> Result<std::os::fd::OwnedFd> {
 
 #[cfg(unix)]
 fn apply_unix_pre_exec(cmd: &mut Command, key_pipe_r: Option<&std::os::fd::OwnedFd>) {
+    apply_unix_pre_exec_with_ctrl(cmd, key_pipe_r, None);
+}
+
+#[cfg(unix)]
+fn apply_unix_pre_exec_with_ctrl(
+    cmd: &mut Command,
+    key_pipe_r: Option<&std::os::fd::OwnedFd>,
+    sync_ctrl_r: Option<&std::os::fd::OwnedFd>,
+) {
     use std::os::fd::AsRawFd;
     let raw_key_fd = key_pipe_r.map(|f| f.as_raw_fd());
+    let raw_ctrl_fd = sync_ctrl_r.map(|f| f.as_raw_fd());
     unsafe {
         cmd.pre_exec(move || {
             // Put every `rsandbox` child into its own process group so `kill_exec` / self-fence
             // can atomically signal the entire process tree.
             let _ = libc::setpgid(0, 0);
-            if let Some(src_fd) = raw_key_fd {
+
+            // Handle any FD overlap between source FDs and target FDs (3 = key_fd, 4 = sync_ctrl_fd).
+            let mut key_src = raw_key_fd;
+            let mut ctrl_src = raw_ctrl_fd;
+            if let Some(kf) = key_src
+                && kf == 4
+            {
+                let moved = libc::fcntl(kf, libc::F_DUPFD_CLOEXEC, 5);
+                if moved < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                key_src = Some(moved);
+            }
+            if let Some(cf) = ctrl_src
+                && cf == 3
+            {
+                let moved = libc::fcntl(cf, libc::F_DUPFD_CLOEXEC, 5);
+                if moved < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                ctrl_src = Some(moved);
+            }
+
+            if let Some(src_fd) = key_src {
                 if src_fd == 3 {
-                    // Clear FD_CLOEXEC on FD 3
                     let flags = libc::fcntl(3, libc::F_GETFD);
                     if flags >= 0 {
                         libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
@@ -3932,9 +5418,103 @@ fn apply_unix_pre_exec(cmd: &mut Command, key_pipe_r: Option<&std::os::fd::Owned
                     return Err(std::io::Error::last_os_error());
                 }
             }
+            if let Some(src_fd) = ctrl_src {
+                if src_fd == 4 {
+                    let flags = libc::fcntl(4, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(4, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                    }
+                } else if libc::dup2(src_fd, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             Ok(())
         });
     }
+}
+
+struct DirCleanupGuard(Option<PathBuf>);
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = rsandbox::image::force_remove_dir_all(&dir);
+                });
+            } else {
+                let _ = rsandbox::image::force_remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+async fn flush_slot_encrypted_sessions_and_services(
+    sessions: &Arc<Mutex<HashMap<String, Arc<PersistentSessionHandle>>>>,
+    services: &Arc<Mutex<HashMap<String, Arc<ManagedServiceHandle>>>>,
+    skip_session_id: Option<&str>,
+) -> Result<()> {
+    let sess_list: Vec<Arc<PersistentSessionHandle>> = {
+        let map = sessions.lock().await;
+        map.iter()
+            .filter(|(id, _)| skip_session_id != Some(id.as_str()))
+            .map(|(_, h)| Arc::clone(h))
+            .collect()
+    };
+    for s in sess_list {
+        if let Err(e) = s.flush_encrypted().await {
+            tracing::warn!(error = %e, "encrypted session flush_encrypted failed");
+            return Err(e);
+        }
+    }
+    let svc_list: Vec<Arc<ManagedServiceHandle>> =
+        services.lock().await.values().cloned().collect();
+    for svc in svc_list {
+        if let Err(e) = svc.flush_encrypted().await {
+            tracing::warn!(error = %e, "encrypted service flush_encrypted failed");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+async fn sync_in_slot_encrypted_sessions(
+    sessions: &Arc<Mutex<HashMap<String, Arc<PersistentSessionHandle>>>>,
+    services: &Arc<Mutex<HashMap<String, Arc<ManagedServiceHandle>>>>,
+    skip_session_id: Option<&str>,
+) {
+    let sess_list: Vec<Arc<PersistentSessionHandle>> = {
+        let map = sessions.lock().await;
+        map.iter()
+            .filter(|(id, _)| skip_session_id != Some(id.as_str()))
+            .map(|(_, h)| Arc::clone(h))
+            .collect()
+    };
+    for s in sess_list {
+        let _ = s.sync_in_encrypted().await;
+    }
+    let svc_list: Vec<Arc<ManagedServiceHandle>> =
+        services.lock().await.values().cloned().collect();
+    for svc in svc_list {
+        let _ = svc.sync_in_encrypted().await;
+    }
+}
+
+async fn close_all_slot_sessions_and_services(
+    sessions: &Arc<Mutex<HashMap<String, Arc<PersistentSessionHandle>>>>,
+    services: &Arc<Mutex<HashMap<String, Arc<ManagedServiceHandle>>>>,
+) {
+    let drained_sessions: Vec<Arc<PersistentSessionHandle>> =
+        sessions.lock().await.drain().map(|(_, v)| v).collect();
+    let drained_services: Vec<Arc<ManagedServiceHandle>> =
+        services.lock().await.drain().map(|(_, v)| v).collect();
+    let s_fut = stream::iter(drained_sessions).for_each_concurrent(8, |s| async move {
+        s.close_gracefully().await;
+    });
+    let svc_fut = stream::iter(drained_services).for_each_concurrent(8, |svc| async move {
+        svc.stop_gracefully().await;
+    });
+    tokio::join!(s_fut, svc_fut);
 }
 
 #[cfg(unix)]
@@ -4020,6 +5600,8 @@ mod lease_tests {
             kek_b64: None,
             op_lock: Arc::new(RwLock::new(())),
             active_execs: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            services: Arc::new(Mutex::new(HashMap::new())),
         }));
         worker
             .slots
@@ -4124,9 +5706,14 @@ mod lease_tests {
                 op: "write".into(),
                 path: "/workspace/dirty.txt".into(),
                 content: Some("UNCHECKPOINTED_DATA".into()),
+                encoding: rsandbox::storage::patch::FsContentEncoding::Utf8,
                 append: false,
                 recursive: false,
                 max_bytes: 0,
+                patch_spec: None,
+                dry_run: false,
+                glob_opts: None,
+                grep_opts: None,
                 kek_b64: None,
             })
             .await
@@ -4155,9 +5742,14 @@ mod lease_tests {
                 op: "read".into(),
                 path: "/workspace/dirty.txt".into(),
                 content: None,
+                encoding: rsandbox::storage::patch::FsContentEncoding::Utf8,
                 append: false,
                 recursive: false,
                 max_bytes: 4096,
+                patch_spec: None,
+                dry_run: false,
+                glob_opts: None,
+                grep_opts: None,
                 kek_b64: None,
             })
             .await
@@ -4277,6 +5869,8 @@ mod lease_tests {
             kek_b64: None,
             op_lock: Arc::new(RwLock::new(())),
             active_execs: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            services: Arc::new(Mutex::new(HashMap::new())),
         }));
         worker
             .slots

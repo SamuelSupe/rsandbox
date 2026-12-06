@@ -1,4 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { api, describeError, isAbortError } from '../api/client';
 import type { ReadinessResponse } from '../api/types';
 import { useAuth } from './auth';
@@ -114,25 +122,35 @@ export function PollingProvider({ children }: { children: React.ReactNode }) {
     return () => ac.abort();
   }, [authenticated, tick, pushSuccess]);
 
-  return (
-    <PollingContext.Provider
-      value={{
-        intervalMs,
-        setIntervalMs,
-        tick,
-        lastUpdated,
-        readiness,
-        connectionState,
-        connectionError,
-        triggerRefresh,
-        markUpdated,
-        reportReachabilityFailure,
-        reportReachabilitySuccess,
-      }}
-    >
-      {children}
-    </PollingContext.Provider>
+  const ctxValue = useMemo(
+    () => ({
+      intervalMs,
+      setIntervalMs,
+      tick,
+      lastUpdated,
+      readiness,
+      connectionState,
+      connectionError,
+      triggerRefresh,
+      markUpdated,
+      reportReachabilityFailure,
+      reportReachabilitySuccess,
+    }),
+    [
+      intervalMs,
+      tick,
+      lastUpdated,
+      readiness,
+      connectionState,
+      connectionError,
+      triggerRefresh,
+      markUpdated,
+      reportReachabilityFailure,
+      reportReachabilitySuccess,
+    ],
   );
+
+  return <PollingContext.Provider value={ctxValue}>{children}</PollingContext.Provider>;
 }
 
 export function usePolling(): PollingContextValue {

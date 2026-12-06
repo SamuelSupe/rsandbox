@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import { ApiError } from '../api/client';
 import { useObservability } from './observability';
 import { CheckCircle2, AlertTriangle, Info, X, Copy, Check, ExternalLink } from 'lucide-react';
@@ -77,8 +77,13 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     [add],
   );
 
+  const ctxValue = useMemo(
+    () => ({ pushSuccess, pushInfo, pushError }),
+    [pushSuccess, pushInfo, pushError],
+  );
+
   return (
-    <ToastContext.Provider value={{ pushSuccess, pushInfo, pushError }}>
+    <ToastContext.Provider value={ctxValue}>
       {children}
       <div
         className="fixed right-4 bottom-4 z-50 flex w-[380px] max-w-[calc(100vw-2rem)] flex-col gap-2 pointer-events-none"

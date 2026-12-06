@@ -1,9 +1,13 @@
 use crate::endpoint_pool::{MAX_HTTP_BODY_BYTES, is_io_timeout, read_ureq_body_bounded};
 use crate::error::{ApiErrorEnvelope, OrchError, OrchErrorCode, Result};
 use crate::model::{
-    ActiveExecInfo, ExecResponse, ExecStreamEvent, WorkerCheckpointRpcRequest,
-    WorkerCheckpointRpcResponse, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerFsRpcRequest,
-    WorkerKeychainRpcRequest, WorkerKillExecRpcRequest, WorkerNetEventsRpcRequest,
+    ActiveExecInfo, ExecResponse, ExecStreamEvent, ServiceInfo, ServiceLogsResponse,
+    SessionExecResponse, SessionInfo, SessionStreamEvent, WorkerCheckpointRpcRequest,
+    WorkerCheckpointRpcResponse, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerForkRpcRequest,
+    WorkerFsRpcRequest, WorkerKeychainRpcRequest, WorkerKillExecRpcRequest,
+    WorkerNetEventsRpcRequest, WorkerServiceListRpcRequest, WorkerServiceLogsRpcRequest,
+    WorkerServiceStartRpcRequest, WorkerServiceStopRpcRequest, WorkerSessionControlRpcRequest,
+    WorkerSessionCreateRpcRequest, WorkerSessionExecRpcRequest, WorkerSessionListRpcRequest,
     WorkerShutdownRpcRequest, WorkerShutdownRpcResponse, WorkerSnapshotRpcRequest,
     WorkerWakeRequest, WorkerWakeResponse,
 };
@@ -270,6 +274,16 @@ impl WorkerTransport {
         }
     }
 
+    pub async fn fork(&self, req: WorkerForkRpcRequest) -> Result<WorkerWakeResponse> {
+        match self {
+            Self::InProcess(w) => w.fork_sandbox(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => http_post_json(rpc_url, "/internal/v1/fork", cluster_token, &req, 180).await,
+        }
+    }
+
     pub async fn exec(&self, req: WorkerExecRpcRequest) -> Result<ExecResponse> {
         match self {
             Self::InProcess(w) => w.exec(req).await,
@@ -334,14 +348,25 @@ impl WorkerTransport {
         }
     }
 
-    pub async fn list_execs(&self, sandbox_id: &str) -> Result<Vec<ActiveExecInfo>> {
+    pub async fn list_execs(
+        &self,
+        sandbox_id: &str,
+        lease_epoch: Option<u64>,
+    ) -> Result<Vec<ActiveExecInfo>> {
         match self {
-            Self::InProcess(w) => w.list_active_execs(sandbox_id).await,
+            Self::InProcess(w) => match lease_epoch {
+                Some(ep) => w.list_active_execs_fenced(sandbox_id, ep).await,
+                None => w.list_active_execs(sandbox_id).await,
+            },
             Self::Http {
                 rpc_url,
                 cluster_token,
             } => {
-                let path = format!("/internal/v1/execs/{sandbox_id}");
+                let enc_id = crate::endpoint_pool::encode_path_segment(sandbox_id);
+                let path = match lease_epoch {
+                    Some(ep) => format!("/internal/v1/execs/{enc_id}?lease_epoch={ep}"),
+                    None => format!("/internal/v1/execs/{enc_id}"),
+                };
                 http_get_json(rpc_url, &path, cluster_token, 15).await
             }
         }
@@ -409,6 +434,241 @@ impl WorkerTransport {
                 rpc_url,
                 cluster_token,
             } => http_post_json(rpc_url, "/internal/v1/net-events", cluster_token, &req, 30).await,
+        }
+    }
+
+    pub async fn session_create(&self, req: WorkerSessionCreateRpcRequest) -> Result<SessionInfo> {
+        match self {
+            Self::InProcess(w) => w.session_create(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                http_post_json(
+                    rpc_url,
+                    "/internal/v1/sessions/create",
+                    cluster_token,
+                    &req,
+                    30,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn session_list(
+        &self,
+        req: WorkerSessionListRpcRequest,
+    ) -> Result<Vec<SessionInfo>> {
+        match self {
+            Self::InProcess(w) => w.session_list(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                http_post_json(
+                    rpc_url,
+                    "/internal/v1/sessions/list",
+                    cluster_token,
+                    &req,
+                    15,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn session_exec(
+        &self,
+        req: WorkerSessionExecRpcRequest,
+    ) -> Result<SessionExecResponse> {
+        match self {
+            Self::InProcess(w) => w.session_exec(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                let clamped_ms = req
+                    .req
+                    .timeout_ms
+                    .unwrap_or(crate::session_mgr::DEFAULT_SESSION_EVAL_TIMEOUT_MS)
+                    .clamp(100, crate::session_mgr::MAX_SESSION_EVAL_TIMEOUT_MS);
+                let timeout_s = (clamped_ms / 1000)
+                    .saturating_add(30)
+                    .clamp(30, MAX_RPC_TIMEOUT_SECS);
+                http_post_json(
+                    rpc_url,
+                    "/internal/v1/sessions/exec",
+                    cluster_token,
+                    &req,
+                    timeout_s,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn session_exec_stream(
+        &self,
+        req: WorkerSessionExecRpcRequest,
+    ) -> Result<mpsc::Receiver<SessionStreamEvent>> {
+        match self {
+            Self::InProcess(w) => w.session_exec_stream(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                let clamped_ms = req
+                    .req
+                    .timeout_ms
+                    .unwrap_or(crate::session_mgr::DEFAULT_SESSION_EVAL_TIMEOUT_MS)
+                    .clamp(100, crate::session_mgr::MAX_SESSION_EVAL_TIMEOUT_MS);
+                let timeout_s = (clamped_ms / 1000)
+                    .saturating_add(60)
+                    .clamp(60, MAX_RPC_TIMEOUT_SECS);
+                let body = serde_json::to_string(&req)?;
+                let (tx, rx) = mpsc::channel::<SessionStreamEvent>(64);
+                let rpc_base = rpc_url.clone();
+                let token = cluster_token.clone();
+                let sbx_id = req.sandbox_id.clone();
+                let sess_id = req.session_id.clone();
+                let lease_ep = req.lease_epoch;
+                if is_plain_http(&rpc_base) {
+                    spawn_async_http_session_stream(
+                        rpc_base, token, sbx_id, sess_id, lease_ep, body, timeout_s, tx,
+                    );
+                } else {
+                    spawn_tls_ureq_session_stream(
+                        rpc_base, token, sbx_id, sess_id, lease_ep, body, timeout_s, tx,
+                    );
+                }
+                Ok(rx)
+            }
+        }
+    }
+
+    pub async fn session_interrupt(&self, req: WorkerSessionControlRpcRequest) -> Result<bool> {
+        match self {
+            Self::InProcess(w) => w.session_interrupt(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                let v: Value = http_post_json(
+                    rpc_url,
+                    "/internal/v1/sessions/interrupt",
+                    cluster_token,
+                    &req,
+                    15,
+                )
+                .await?;
+                Ok(v.get("interrupted")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false))
+            }
+        }
+    }
+
+    pub async fn session_close(&self, req: WorkerSessionControlRpcRequest) -> Result<bool> {
+        match self {
+            Self::InProcess(w) => w.session_close(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                let v: Value = http_post_json(
+                    rpc_url,
+                    "/internal/v1/sessions/close",
+                    cluster_token,
+                    &req,
+                    30,
+                )
+                .await?;
+                Ok(v.get("closed").and_then(|b| b.as_bool()).unwrap_or(false))
+            }
+        }
+    }
+
+    pub async fn service_start(&self, req: WorkerServiceStartRpcRequest) -> Result<ServiceInfo> {
+        match self {
+            Self::InProcess(w) => w.service_start(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                http_post_json(
+                    rpc_url,
+                    "/internal/v1/services/start",
+                    cluster_token,
+                    &req,
+                    45,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn service_list(
+        &self,
+        req: WorkerServiceListRpcRequest,
+    ) -> Result<Vec<ServiceInfo>> {
+        match self {
+            Self::InProcess(w) => w.service_list(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                http_post_json(
+                    rpc_url,
+                    "/internal/v1/services/list",
+                    cluster_token,
+                    &req,
+                    15,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn service_logs(
+        &self,
+        req: WorkerServiceLogsRpcRequest,
+    ) -> Result<ServiceLogsResponse> {
+        match self {
+            Self::InProcess(w) => w.service_logs(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                http_post_json(
+                    rpc_url,
+                    "/internal/v1/services/logs",
+                    cluster_token,
+                    &req,
+                    15,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn service_stop(&self, req: WorkerServiceStopRpcRequest) -> Result<bool> {
+        match self {
+            Self::InProcess(w) => w.service_stop(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => {
+                let v: Value = http_post_json(
+                    rpc_url,
+                    "/internal/v1/services/stop",
+                    cluster_token,
+                    &req,
+                    30,
+                )
+                .await?;
+                Ok(v.get("stopped").and_then(|b| b.as_bool()).unwrap_or(false))
+            }
         }
     }
 
@@ -500,32 +760,34 @@ async fn http_json_rpc_async<Resp: DeserializeOwned>(
     );
     let trace_headers = collect_outbound_trace_headers();
 
-    let build_req = |body_opt: Option<&str>| -> Result<axum::http::Request<axum::body::Body>> {
-        let mut req_builder = axum::http::Request::builder()
-            .method(method.clone())
-            .uri(target.path_and_query.as_str())
-            .header(axum::http::header::HOST, target.authority.as_str())
-            .header("x-cluster-token", cluster_token);
-        for (hk, hv) in &trace_headers {
-            req_builder = req_builder.header(hk.as_str(), hv.as_str());
-        }
-        let req_body = match body_opt {
-            Some(body) => {
-                req_builder =
-                    req_builder.header(axum::http::header::CONTENT_TYPE, "application/json");
-                axum::body::Body::from(body.to_string())
+    let payload_bytes = payload.map(bytes::Bytes::from);
+    let build_req =
+        |body_opt: Option<&bytes::Bytes>| -> Result<axum::http::Request<axum::body::Body>> {
+            let mut req_builder = axum::http::Request::builder()
+                .method(method.clone())
+                .uri(target.path_and_query.as_str())
+                .header(axum::http::header::HOST, target.authority.as_str())
+                .header("x-cluster-token", cluster_token);
+            for (hk, hv) in &trace_headers {
+                req_builder = req_builder.header(hk.as_str(), hv.as_str());
             }
-            None => axum::body::Body::empty(),
+            let req_body = match body_opt {
+                Some(body) => {
+                    req_builder =
+                        req_builder.header(axum::http::header::CONTENT_TYPE, "application/json");
+                    axum::body::Body::from(body.clone())
+                }
+                None => axum::body::Body::empty(),
+            };
+            req_builder.body(req_body).map_err(|e| {
+                OrchError::internal(format!("failed to build worker RPC request: {e}"))
+            })
         };
-        req_builder
-            .body(req_body)
-            .map_err(|e| OrchError::internal(format!("failed to build worker RPC request: {e}")))
-    };
 
     let (mut conn, from_pool) =
         acquire_http1_conn(&pool_key, &target, url, deadline, connect_timeout).await?;
 
-    let req = build_req(payload.as_deref())?;
+    let req = build_req(payload_bytes.as_ref())?;
     let resp = if from_pool {
         // Use `try_send_request` on pooled connections so if the remote peer closed the idle
         // socket before any bytes were written, `take_message()` recovers the unsent request
@@ -557,7 +819,7 @@ async fn http_json_rpc_async<Resp: DeserializeOwned>(
                         .unwrap_or_else(|e| e.into_inner())
                         .purge_key(&pool_key);
                     conn = connect_fresh_http1_conn(&target, url, deadline, connect_timeout).await?;
-                    let retry_req = build_req(payload.as_deref())?;
+                    let retry_req = build_req(payload_bytes.as_ref())?;
                     tokio::time::timeout_at(deadline, conn.sender.send_request(retry_req))
                         .await
                         .map_err(|_| {
@@ -676,12 +938,20 @@ async fn http_json_rpc<Resp: DeserializeOwned + Send + 'static>(
     payload: Option<String>,
     timeout_secs: u64,
 ) -> Result<Resp> {
+    let clamped_timeout_secs = timeout_secs.clamp(1, MAX_RPC_TIMEOUT_SECS);
     let url = format!("{}{}", base_url.trim_end_matches('/'), path);
     if is_plain_http(base_url) {
         let hyper_method = axum::http::Method::from_bytes(method.as_bytes())
             .map_err(|e| OrchError::internal(format!("invalid HTTP method '{method}': {e}")))?;
-        return http_json_rpc_async(hyper_method, &url, path, cluster_token, payload, timeout_secs)
-            .await;
+        return http_json_rpc_async(
+            hyper_method,
+            &url,
+            path,
+            cluster_token,
+            payload,
+            clamped_timeout_secs,
+        )
+        .await;
     }
 
     let token = cluster_token.to_string();
@@ -689,7 +959,7 @@ async fn http_json_rpc<Resp: DeserializeOwned + Send + 'static>(
     tokio::task::spawn_blocking(move || {
         let mut req = shared_rpc_agent()
             .request(method, &url)
-            .timeout(Duration::from_secs(timeout_secs))
+            .timeout(Duration::from_secs(clamped_timeout_secs))
             .set("X-Cluster-Token", &token);
         for (hk, hv) in &trace_headers {
             req = req.set(hk, hv);
@@ -742,6 +1012,24 @@ fn spawn_async_kill(
     lease_epoch: u64,
     trace_headers: Vec<(String, String)>,
 ) {
+    if is_plain_http(&rpc_base) {
+        let req = WorkerKillExecRpcRequest {
+            sandbox_id,
+            exec_id,
+            lease_epoch,
+        };
+        tokio::spawn(async move {
+            let _: Result<Value> = http_post_json(
+                &rpc_base,
+                "/internal/v1/exec/kill",
+                &token,
+                &req,
+                5,
+            )
+            .await;
+        });
+        return;
+    }
     tokio::task::spawn_blocking(move || {
         dispatch_kill_sync(
             &rpc_base,
@@ -754,40 +1042,77 @@ fn spawn_async_kill(
     });
 }
 
+fn spawn_async_session_interrupt(
+    rpc_base: String,
+    token: String,
+    sandbox_id: String,
+    session_id: String,
+    lease_epoch: u64,
+) {
+    let req = WorkerSessionControlRpcRequest {
+        sandbox_id,
+        session_id,
+        lease_epoch,
+    };
+    tokio::spawn(async move {
+        let _: Result<Value> = http_post_json(
+            &rpc_base,
+            "/internal/v1/sessions/interrupt",
+            &token,
+            &req,
+            5,
+        )
+        .await;
+    });
+}
+
 async fn poll_next_frame(
     body: &mut hyper::body::Incoming,
 ) -> Option<std::result::Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>> {
     std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
 }
 
-/// Shared bounded NDJSON framer for both pure-async Hyper and TLS `ureq` streaming clients.
-/// Reuses `line_buf` capacity across lines (`clear()` instead of `std::mem::take`) and supports
-/// flushing a final trailing event lacking `\n` on EOF.
-struct NdjsonStreamFramer {
+/// Shared bounded generic NDJSON framer for both pure-async Hyper and TLS `ureq` streaming clients
+/// (reused by both `exec_stream` and `session_exec_stream`).
+struct NdjsonStreamFramer<T = ExecStreamEvent> {
     line_buf: Vec<u8>,
+    _marker: std::marker::PhantomData<T>,
 }
 
-impl NdjsonStreamFramer {
+impl<T: DeserializeOwned> NdjsonStreamFramer<T> {
     fn new() -> Self {
         Self {
             line_buf: Vec::with_capacity(4096),
+            _marker: std::marker::PhantomData,
         }
     }
 
-    fn parse_line_buf(&mut self) -> Option<ExecStreamEvent> {
-        let parsed = std::str::from_utf8(&self.line_buf).ok().and_then(|s| {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                serde_json::from_str::<ExecStreamEvent>(trimmed).ok()
+    fn parse_line_buf(&mut self) -> Option<T> {
+        let parsed = match std::str::from_utf8(&self.line_buf) {
+            Ok(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    match serde_json::from_str::<T>(trimmed) {
+                        Ok(ev) => Some(ev),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "dropping malformed NDJSON worker stream frame");
+                            None
+                        }
+                    }
+                }
             }
-        });
+            Err(e) => {
+                tracing::warn!(error = %e, "dropping non-UTF-8 NDJSON worker stream frame");
+                None
+            }
+        };
         self.line_buf.clear();
         parsed
     }
 
-    fn push_chunk(&mut self, mut slice: &[u8]) -> std::result::Result<Vec<ExecStreamEvent>, ()> {
+    fn push_chunk(&mut self, mut slice: &[u8]) -> std::result::Result<Vec<T>, ()> {
         let mut out = Vec::new();
         while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
             let part = &slice[..nl];
@@ -809,12 +1134,350 @@ impl NdjsonStreamFramer {
         Ok(out)
     }
 
-    fn finish(&mut self) -> Option<ExecStreamEvent> {
+    fn finish(&mut self) -> Option<T> {
         if self.line_buf.is_empty() {
             return None;
         }
         self.parse_line_buf()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_async_http_session_stream(
+    rpc_base: String,
+    token: String,
+    sandbox_id: String,
+    session_id: String,
+    lease_epoch: u64,
+    body: String,
+    stream_timeout_secs: u64,
+    tx: mpsc::Sender<SessionStreamEvent>,
+) {
+    let trace_headers = collect_outbound_trace_headers();
+    crate::telemetry::spawn_traced(async move {
+        let url = format!(
+            "{}/internal/v1/sessions/exec/stream",
+            rpc_base.trim_end_matches('/')
+        );
+        let target = match parse_http_target(&url, "/internal/v1/sessions/exec/stream") {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = tx
+                    .send(SessionStreamEvent::Error {
+                        code: e.code.as_str().to_string(),
+                        message: e.message,
+                    })
+                    .await;
+                return;
+            }
+        };
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(stream_timeout_secs.clamp(1, MAX_RPC_TIMEOUT_SECS));
+        let sleep_deadline = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep_deadline);
+
+        let tcp = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            res = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::TcpStream::connect((target.connect_host.as_str(), target.port)),
+            ) => match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = tx.send(SessionStreamEvent::Error {
+                        code: OrchErrorCode::WorkerUnavailable.as_str().to_string(),
+                        message: format!("session stream connect failed for {url}: {e}"),
+                    }).await;
+                    return;
+                }
+                Err(_) => {
+                    let _ = tx.send(SessionStreamEvent::Error {
+                        code: OrchErrorCode::Timeout.as_str().to_string(),
+                        message: format!("session stream connect timed out for {url}"),
+                    }).await;
+                    return;
+                }
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let (mut sender, conn) = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            _ = &mut sleep_deadline => {
+                let _ = tx.send(SessionStreamEvent::Error {
+                    code: OrchErrorCode::Timeout.as_str().to_string(),
+                    message: format!("session stream handshake timed out for {url}"),
+                }).await;
+                return;
+            }
+            res = hyper::client::conn::http1::handshake(TokioIo::new(tcp)) => match res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = tx.send(SessionStreamEvent::Error {
+                        code: OrchErrorCode::WorkerUnavailable.as_str().to_string(),
+                        message: format!("session stream handshake failed for {url}: {e}"),
+                    }).await;
+                    return;
+                }
+            }
+        };
+        let _conn_guard = AbortHandleOnDrop(Some(tokio::spawn(async move {
+            let _ = conn.await;
+        })));
+
+        let mut req_builder = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(target.path_and_query)
+            .header(axum::http::header::HOST, target.authority)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header("x-cluster-token", token.as_str())
+            .header(axum::http::header::CONNECTION, "close");
+        for (hk, hv) in &trace_headers {
+            req_builder = req_builder.header(hk.as_str(), hv.as_str());
+        }
+        let req = match req_builder.body(axum::body::Body::from(body)) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx
+                    .send(SessionStreamEvent::Error {
+                        code: OrchErrorCode::Internal.as_str().to_string(),
+                        message: format!("failed to build session stream request: {e}"),
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let resp = tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                spawn_async_session_interrupt(rpc_base, token, sandbox_id, session_id, lease_epoch);
+                return;
+            }
+            _ = &mut sleep_deadline => {
+                spawn_async_session_interrupt(rpc_base, token, sandbox_id, session_id, lease_epoch);
+                let _ = tx.send(SessionStreamEvent::Error {
+                    code: OrchErrorCode::Timeout.as_str().to_string(),
+                    message: format!("session stream response headers timed out for {url}"),
+                }).await;
+                return;
+            }
+            res = sender.send_request(req) => match res {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(SessionStreamEvent::Error {
+                        code: OrchErrorCode::WorkerUnavailable.as_str().to_string(),
+                        message: format!("session stream RPC failed for {url}: {e}"),
+                    }).await;
+                    return;
+                }
+            }
+        };
+
+        let status = resp.status();
+        let mut resp_body = resp.into_body();
+        if !status.is_success() {
+            let mut raw = Vec::new();
+            while let Some(Ok(frame)) = poll_next_frame(&mut resp_body).await {
+                if let Some(d) = frame.data_ref() {
+                    let room = (64 * 1024usize).saturating_sub(raw.len());
+                    raw.extend_from_slice(&d[..d.len().min(room)]);
+                    if raw.len() >= 64 * 1024 {
+                        break;
+                    }
+                }
+            }
+            let err = decode_http_status_err(status.as_u16(), &raw, &url);
+            let _ = tx
+                .send(SessionStreamEvent::Error {
+                    code: err.code.as_str().to_string(),
+                    message: err.message,
+                })
+                .await;
+            return;
+        }
+
+        let mut framer = NdjsonStreamFramer::<SessionStreamEvent>::new();
+        let mut saw_terminal = false;
+        loop {
+            let next_frame = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    if !saw_terminal {
+                        spawn_async_session_interrupt(rpc_base, token, sandbox_id, session_id, lease_epoch);
+                    }
+                    return;
+                }
+                _ = &mut sleep_deadline => {
+                    if !saw_terminal {
+                        spawn_async_session_interrupt(rpc_base, token, sandbox_id, session_id, lease_epoch);
+                        let _ = tx.send(SessionStreamEvent::Error {
+                            code: OrchErrorCode::Timeout.as_str().to_string(),
+                            message: "session stream exceeded timeout".to_string(),
+                        }).await;
+                    }
+                    return;
+                }
+                f = poll_next_frame(&mut resp_body) => f,
+            };
+            match next_frame {
+                Some(Ok(frame)) => {
+                    let Some(data) = frame.data_ref() else { continue };
+                    let events = match framer.push_chunk(data) {
+                        Ok(evs) => evs,
+                        Err(()) => {
+                            let _ = tx
+                                .send(SessionStreamEvent::Error {
+                                    code: OrchErrorCode::UpstreamError.as_str().to_string(),
+                                    message: format!(
+                                        "session stream line exceeded {MAX_STREAM_LINE_BYTES} byte limit"
+                                    ),
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    for ev in events {
+                        if matches!(ev, SessionStreamEvent::Exit { .. } | SessionStreamEvent::Error { .. }) {
+                            saw_terminal = true;
+                        }
+                        if tx.send(ev).await.is_err() {
+                            if !saw_terminal {
+                                spawn_async_session_interrupt(rpc_base, token, sandbox_id, session_id, lease_epoch);
+                            }
+                            return;
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    if !saw_terminal {
+                        spawn_async_session_interrupt(rpc_base, token, sandbox_id, session_id, lease_epoch);
+                        let _ = tx
+                            .send(SessionStreamEvent::Error {
+                                code: OrchErrorCode::OutcomeUnknown.as_str().to_string(),
+                                message: format!("session stream read error: {e}"),
+                            })
+                            .await;
+                    }
+                    return;
+                }
+                None => break,
+            }
+        }
+        if let Some(ev) = framer.finish() {
+            if matches!(ev, SessionStreamEvent::Exit { .. } | SessionStreamEvent::Error { .. }) {
+                saw_terminal = true;
+            }
+            let _ = tx.send(ev).await;
+        }
+        if !saw_terminal {
+            let _ = tx
+                .send(SessionStreamEvent::Error {
+                    code: OrchErrorCode::OutcomeUnknown.as_str().to_string(),
+                    message: "session stream ended without terminal exit event".to_string(),
+                })
+                .await;
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tls_ureq_session_stream(
+    rpc_base: String,
+    token: String,
+    sandbox_id: String,
+    session_id: String,
+    lease_epoch: u64,
+    body: String,
+    stream_timeout_secs: u64,
+    tx: mpsc::Sender<SessionStreamEvent>,
+) {
+    let headers = collect_outbound_trace_headers();
+    let url = format!(
+        "{}/internal/v1/sessions/exec/stream",
+        rpc_base.trim_end_matches('/')
+    );
+    tokio::task::spawn_blocking(move || {
+        let mut req_builder = shared_rpc_agent()
+            .post(&url)
+            .timeout(Duration::from_secs(stream_timeout_secs.clamp(1, MAX_RPC_TIMEOUT_SECS)))
+            .set("Content-Type", "application/json")
+            .set("X-Cluster-Token", &token);
+        for (k, v) in headers {
+            req_builder = req_builder.set(&k, &v);
+        }
+        match req_builder.send_string(&body) {
+            Ok(resp) => {
+                let mut reader = std::io::BufReader::new(resp.into_reader());
+                let mut buf = Vec::with_capacity(4096);
+                let mut saw_terminal = false;
+                loop {
+                    match crate::endpoint_pool::read_bounded_line(
+                        &mut reader,
+                        &mut buf,
+                        MAX_STREAM_LINE_BYTES,
+                    ) {
+                        Ok(None) => break,
+                        Ok(Some(true)) => {
+                            let _ = tx.blocking_send(SessionStreamEvent::Error {
+                                code: OrchErrorCode::UpstreamError.as_str().to_string(),
+                                message: format!(
+                                    "session stream line exceeded {MAX_STREAM_LINE_BYTES} byte limit"
+                                ),
+                            });
+                            saw_terminal = true;
+                            break;
+                        }
+                        Ok(Some(false)) => {
+                            let Ok(s) = std::str::from_utf8(&buf) else { continue };
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(ev) = serde_json::from_str::<SessionStreamEvent>(trimmed) {
+                                if matches!(
+                                    ev,
+                                    SessionStreamEvent::Exit { .. }
+                                        | SessionStreamEvent::Error { .. }
+                                ) {
+                                    saw_terminal = true;
+                                }
+                                if tx.blocking_send(ev).is_err() {
+                                    if !saw_terminal {
+                                        let _ = (rpc_base, token, sandbox_id, session_id, lease_epoch);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.blocking_send(SessionStreamEvent::Error {
+                                code: OrchErrorCode::OutcomeUnknown.as_str().to_string(),
+                                message: format!("session stream read failed: {e}"),
+                            });
+                            saw_terminal = true;
+                            break;
+                        }
+                    }
+                }
+                if !saw_terminal {
+                    let _ = tx.blocking_send(SessionStreamEvent::Error {
+                        code: OrchErrorCode::OutcomeUnknown.as_str().to_string(),
+                        message: "session stream ended without terminal exit event".to_string(),
+                    });
+                }
+            }
+            Err(e) => {
+                let err = decode_ureq_err(e, &url);
+                let _ = tx.blocking_send(SessionStreamEvent::Error {
+                    code: err.code.as_str().to_string(),
+                    message: err.message,
+                });
+            }
+        }
+    });
 }
 
 fn spawn_async_http_exec_stream(
@@ -1601,9 +2264,14 @@ mod tests {
                 op: "read".to_string(),
                 path: "/workspace/big.txt".to_string(),
                 content: None,
+                encoding: rsandbox::storage::patch::FsContentEncoding::Utf8,
                 append: false,
                 recursive: false,
                 max_bytes: 16 * 1024 * 1024,
+                patch_spec: None,
+                dry_run: false,
+                glob_opts: None,
+                grep_opts: None,
                 kek_b64: None,
             })
             .await
@@ -1801,7 +2469,7 @@ mod tests {
 
         // 1) 5 sequential unary RPCs MUST reuse a single Keep-Alive TCP connection!
         for _ in 0..5 {
-            let active = transport.list_execs("sbx_p6").await.unwrap();
+            let active = transport.list_execs("sbx_p6", None).await.unwrap();
             assert!(active.is_empty());
         }
         assert_eq!(

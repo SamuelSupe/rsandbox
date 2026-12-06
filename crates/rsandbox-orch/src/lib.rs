@@ -11,6 +11,7 @@ pub mod model;
 pub mod pg_store;
 pub mod pty;
 pub mod scheduler;
+pub mod session_mgr;
 pub mod state;
 pub mod telemetry;
 pub mod ticket;

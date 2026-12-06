@@ -34,11 +34,13 @@ use crate::runtime::net_gateway::{NetExecSummary, PerCliNetFirewall, ShutdownSig
 #[cfg(target_os = "linux")]
 use crate::runtime::supervisor::{kill_stage2, open_pidfd, supervise_execution};
 #[cfg(target_os = "linux")]
-use crate::storage::SandboxLayout;
+use crate::storage::{SandboxLayout, SandboxLock};
 #[cfg(target_os = "linux")]
 use crate::storage::encrypted_ws::{
-    EncryptedWorkspaceIndex, flush_tmpfs_to_encrypted_cache, flush_tmpfs_to_encrypted_dir,
+    EncryptedWorkspaceIndex, flush_tmpfs_to_encrypted_cache,
+    flush_tmpfs_to_encrypted_cache_returning_index, flush_tmpfs_to_encrypted_dir,
     populate_tmpfs_from_encrypted_cache, populate_tmpfs_from_encrypted_dir,
+    sync_encrypted_cache_into_tmpfs,
 };
 #[cfg(target_os = "linux")]
 use crate::storage::sqlite::KeychainEntry;
@@ -87,6 +89,8 @@ pub struct LinuxExecParams<'a> {
     pub data_mounts: &'a [DataMountSpec],
     pub stream_stdio: bool,
     pub tty: bool,
+    pub interactive: bool,
+    pub sync_ctrl_fd: Option<i32>,
     pub encryption_dek: Option<Dek>,
     pub keychain_enabled: bool,
     pub keychain_entries: BTreeMap<String, KeychainEntry>,
@@ -423,6 +427,8 @@ fn run_linux_sandbox_exec_inner(
                 is_rootless,
                 isolate_net,
                 params.tty,
+                params.interactive,
+                params.sync_ctrl_fd,
                 stdin_r,
                 stdout_w,
                 stderr_w,
@@ -447,6 +453,13 @@ fn run_linux_sandbox_exec_inner(
         }
         ForkResult::Parent { child: stage1_pid } => {
             // ---------------- HOST SUPERVISOR ----------------
+            if let Some(ctrl_fd) = params.sync_ctrl_fd
+                && ctrl_fd > 2
+            {
+                unsafe {
+                    let _ = libc::close(ctrl_fd);
+                }
+            }
             let encrypted_persistence =
                 dek_handoff.is_some() || params.data_mounts.iter().any(|m| m.encrypted);
             if let Some(ref mut d) = dek_handoff {
@@ -568,12 +581,13 @@ fn run_linux_sandbox_exec_inner(
             });
             let cg_kill_ref: Option<&dyn Fn()> = cg_kill.as_ref().map(|f| f as &dyn Fn());
 
-            let (sup_stdin_w, sup_stdin_data, sup_stream_stdio) = if params.tty {
-                drop(stdin_w);
-                (None, None, false)
-            } else {
-                (Some(stdin_w), params.stdin_data, params.stream_stdio)
-            };
+            let (sup_stdin_w, sup_stdin_data, sup_stream_stdio) =
+                if params.tty || params.interactive {
+                    drop(stdin_w);
+                    (None, None, false)
+                } else {
+                    (Some(stdin_w), params.stdin_data, params.stream_stdio)
+                };
 
             let sup_outcome = supervise_execution(
                 stage1_pid,
@@ -667,6 +681,8 @@ fn stage1_main(
     is_rootless: bool,
     isolate_net: bool,
     tty: bool,
+    interactive: bool,
+    sync_ctrl_fd: Option<i32>,
     stdin_r: OwnedFd,
     stdout_w: OwnedFd,
     stderr_w: OwnedFd,
@@ -718,11 +734,23 @@ fn stage1_main(
         )
     })?;
 
+    let sync_ctrl_owned = sync_ctrl_fd
+        .filter(|&fd| fd > 2)
+        .map(|fd| unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+
     // If `--encrypted` is enabled, mount a quota-bounded private RAM `tmpfs` inside `mnt_ns_1`
     // (completely invisible on the host!) and decrypt the host ciphertext cache into RAM.
+    // For worker-managed long-lived sessions (`sync_ctrl_owned.is_some()`), hold the exclusive
+    // `SandboxLock` during initial hydration so concurrent sessions or host FS operations never
+    // race on `.staging`/`.previous` flush recovery.
     let mut prev_enc_index: Option<EncryptedWorkspaceIndex> = None;
     let mut mounted_upper_tmpfs = false;
     if let Some(ref dek) = encryption_dek {
+        let _hydrate_lock = if sync_ctrl_owned.is_some() {
+            Some(SandboxLock::exclusive_blocking(&layout.lock_path())?)
+        } else {
+            None
+        };
         let plain_mnt = layout.plain_tmpfs_dir();
         let quota_bytes = cfg.limits.storage_quota_bytes.max(1024 * 1024);
         let opts = format!("size={quota_bytes},mode=0700");
@@ -842,6 +870,13 @@ fn stage1_main(
             }
             drop(prev_enc_index);
             drop(net_s1_fd);
+            if let Some(ctrl_fd) = sync_ctrl_fd
+                && ctrl_fd > 2
+            {
+                unsafe {
+                    let _ = libc::close(ctrl_fd);
+                }
+            }
             // Close Stage 1's status_w pipe fd cleanly by ownership drop (no unsafe raw close).
             drop(status_w);
 
@@ -885,6 +920,7 @@ fn stage1_main(
                 command,
                 is_rootless,
                 tty,
+                interactive,
                 stdin_r,
                 stdout_w,
                 stderr_w,
@@ -916,9 +952,19 @@ fn stage1_main(
             let pid_bytes = stage2_pid.as_raw().to_le_bytes();
             let _ = write_all_fd(&status_w, &pid_bytes);
 
-            // 2) Zero-polling wait for Stage 2 PID 1 (handling dynamic DNS->synthetic-IP binds)
-            let final_status = if let Some(ref helper_fd) = net_s1_fd {
-                wait_with_net_helper(stage2_pid, helper_fd)
+            // 2) Zero-polling wait for Stage 2 PID 1 (handling dynamic DNS->synthetic-IP binds
+            //    and optional Worker live flush/sync/signal control commands).
+            let final_status = if net_s1_fd.is_some() || sync_ctrl_owned.is_some() {
+                wait_stage2_with_controls(
+                    stage2_pid,
+                    net_s1_fd.as_ref(),
+                    sync_ctrl_owned.as_ref(),
+                    layout,
+                    encryption_dek.as_ref(),
+                    &mut prev_enc_index,
+                    mounted_upper_tmpfs,
+                    &mut stage1_enc_vols,
+                )
             } else {
                 waitpid_retry(stage2_pid)
             };
@@ -926,34 +972,18 @@ fn stage1_main(
             let mut persistence_error = None;
             // 3) Flush modified RAM tmpfs back to host encrypted cache & immediately zeroize DEK!
             if let (Some(dek), Some(prev_idx)) = (encryption_dek.as_mut(), prev_enc_index.as_ref()) {
+                let _final_lock = if sync_ctrl_owned.is_some() {
+                    Some(SandboxLock::exclusive_blocking(&layout.lock_path())?)
+                } else {
+                    None
+                };
                 let plain_mnt = layout.plain_tmpfs_dir();
                 let flush_res = flush_tmpfs_to_encrypted_cache(layout, dek, &plain_mnt, prev_idx);
                 let _ = umount2(&plain_mnt, MntFlags::MNT_DETACH);
 
                 if mounted_upper_tmpfs {
                     let up_base = layout.upper_tmpfs_dir();
-                    let up_sub = up_base.join("upper");
-                    let persist_upper = (|| -> Result<()> {
-                        if std::fs::read_dir(&up_sub)?.next().transpose()?.is_some() {
-                            use std::io::Write as _;
-                            // Stream tar -> gzip -> RSBXENC1 directly to host ciphertext tempfile
-                            // (zero plaintext on host disk, zero double-space tmpfs staging!).
-                            let tmp = tempfile::Builder::new()
-                                .prefix(".upper_enc_")
-                                .tempfile_in(&layout.root)?;
-                            let bw = std::io::BufWriter::with_capacity(64 * 1024, tmp.as_file());
-                            let enc = EncryptWriter::new(dek, &upper_domain_aad(&layout.id), bw)?;
-                            let enc = pack_dir_targz_to_writer(&up_sub, enc)?;
-                            let mut bw = enc.finish()?;
-                            bw.flush()?;
-                            drop(bw);
-                            tmp.persist(layout.upper_enc_path()).map_err(|e| e.error)?;
-                        } else if layout.upper_enc_path().exists() {
-                            std::fs::remove_file(layout.upper_enc_path())?;
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = persist_upper {
+                    if let Err(e) = persist_stage1_upper_tmpfs(layout, dek, &up_base) {
                         persistence_error = Some(e);
                     }
                     let _ = umount2(&up_base, MntFlags::MNT_DETACH);
@@ -1003,10 +1033,86 @@ fn stage1_main(
 }
 
 #[cfg(target_os = "linux")]
-fn wait_with_net_helper(stage2_pid: Pid, helper_fd: &OwnedFd) -> Option<WaitStatus> {
+fn persist_stage1_upper_tmpfs(layout: &SandboxLayout, dek: &Dek, up_base: &Path) -> Result<()> {
+    let up_sub = up_base.join("upper");
+    if std::fs::read_dir(&up_sub)?.next().transpose()?.is_some() {
+        use std::io::Write as _;
+        // Stream tar -> gzip -> RSBXENC1 directly to host ciphertext tempfile
+        // (zero plaintext on host disk, zero double-space tmpfs staging!).
+        let tmp = tempfile::Builder::new()
+            .prefix(".upper_enc_")
+            .tempfile_in(&layout.root)?;
+        let bw = std::io::BufWriter::with_capacity(64 * 1024, tmp.as_file());
+        let enc = EncryptWriter::new(dek, &upper_domain_aad(&layout.id), bw)?;
+        let enc = pack_dir_targz_to_writer(&up_sub, enc)?;
+        let mut bw = enc.finish()?;
+        bw.flush()?;
+        drop(bw);
+        tmp.as_file().sync_data()?;
+        tmp.persist(layout.upper_enc_path()).map_err(|e| e.error)?;
+    } else if layout.upper_enc_path().exists() {
+        std::fs::remove_file(layout.upper_enc_path())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn signal_stage2_and_children(stage2_pid: Pid, sig: Signal) {
+    // Recursively walk the Stage 2 descendant tree (BFS with cycle/cap guard) so grandchildren
+    // (e.g. `sh -> make -> gcc`) receive SIGINT/SIGTERM/SIGKILL before Stage 2 PID 1.
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut descendants = Vec::new();
+    let root_raw = stage2_pid.as_raw();
+    visited.insert(root_raw);
+    queue.push_back(root_raw);
+
+    while let Some(pid_raw) = queue.pop_front() {
+        if descendants.len() >= 1024 {
+            break;
+        }
+        let task_dir = format!("/proc/{pid_raw}/task");
+        let Ok(entries) = std::fs::read_dir(&task_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let children_path = entry.path().join("children");
+            if let Ok(raw) = std::fs::read_to_string(&children_path) {
+                for tok in raw.split_whitespace() {
+                    if let Ok(cpid) = tok.parse::<i32>()
+                        && cpid > 1
+                        && visited.insert(cpid)
+                    {
+                        descendants.push(cpid);
+                        queue.push_back(cpid);
+                    }
+                }
+            }
+        }
+    }
+    // Signal deepest descendants first, then Stage 2 PID 1 itself.
+    for cpid in descendants.into_iter().rev() {
+        let _ = kill(Pid::from_raw(cpid), sig);
+    }
+    let _ = kill(stage2_pid, sig);
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn wait_stage2_with_controls(
+    stage2_pid: Pid,
+    helper_fd: Option<&OwnedFd>,
+    sync_ctrl_fd: Option<&OwnedFd>,
+    layout: &SandboxLayout,
+    dek: Option<&Dek>,
+    prev_enc_index: &mut Option<EncryptedWorkspaceIndex>,
+    mounted_upper_tmpfs: bool,
+    stage1_enc_vols: &mut [Stage1EncryptedVolume],
+) -> Option<WaitStatus> {
     let pidfd_opt: Option<OwnedFd> = open_pidfd(stage2_pid);
 
-    let mut helper_active = true;
+    let mut helper_active = helper_fd.is_some();
+    let mut ctrl_active = sync_ctrl_fd.is_some();
     loop {
         match waitpid(stage2_pid, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {}
@@ -1015,32 +1121,178 @@ fn wait_with_net_helper(stage2_pid: Pid, helper_fd: &OwnedFd) -> Option<WaitStat
             Err(_) => return None,
         }
 
-        if !helper_active {
+        if !helper_active && !ctrl_active {
             return waitpid_retry(stage2_pid);
         }
 
-        let helper_rev = if let Some(ref pidfd) = pidfd_opt {
-            let mut pfds = [
-                PollFd::new(helper_fd.as_fd(), PollFlags::POLLIN),
-                PollFd::new(pidfd.as_fd(), PollFlags::POLLIN),
-            ];
-            let _ = poll(&mut pfds, PollTimeout::NONE);
-            pfds[0].revents()
+        let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(3);
+        let mut roles: Vec<u8> = Vec::with_capacity(3); // 1=helper, 2=ctrl, 3=pidfd
+        if helper_active
+            && let Some(hfd) = helper_fd
+        {
+            pfds.push(PollFd::new(hfd.as_fd(), PollFlags::POLLIN));
+            roles.push(1);
+        }
+        if ctrl_active
+            && let Some(cfd) = sync_ctrl_fd
+        {
+            pfds.push(PollFd::new(cfd.as_fd(), PollFlags::POLLIN));
+            roles.push(2);
+        }
+        let timeout = if let Some(ref pidfd) = pidfd_opt {
+            pfds.push(PollFd::new(pidfd.as_fd(), PollFlags::POLLIN));
+            roles.push(3);
+            PollTimeout::NONE
         } else {
-            let mut pfds = [PollFd::new(helper_fd.as_fd(), PollFlags::POLLIN)];
-            if poll(&mut pfds, PollTimeout::from(5u16)).unwrap_or(0) > 0 {
-                pfds[0].revents()
-            } else {
-                None
-            }
+            PollTimeout::from(5u16)
         };
-        if let Some(rev) = helper_rev {
-            if rev.contains(PollFlags::POLLIN) {
-                if !net::handle_stage1_dynamic_bind(helper_fd.as_raw_fd()) {
-                    helper_active = false;
+
+        let ready = match poll(&mut pfds, timeout) {
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => continue,
+        };
+        if ready == 0 {
+            continue;
+        }
+
+        for (pfd, role) in pfds.iter().zip(roles.iter()) {
+            let Some(rev) = pfd.revents() else {
+                continue;
+            };
+            if rev.is_empty() {
+                continue;
+            }
+            match role {
+                1 => {
+                    if let Some(hfd) = helper_fd {
+                        if rev.contains(PollFlags::POLLIN) {
+                            if !net::handle_stage1_dynamic_bind(hfd.as_raw_fd()) {
+                                helper_active = false;
+                            }
+                        } else if rev.intersects(
+                            PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL,
+                        ) {
+                            helper_active = false;
+                        }
+                    }
                 }
-            } else if rev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
-                helper_active = false;
+                2 => {
+                    if let Some(cfd) = sync_ctrl_fd {
+                        if rev.contains(PollFlags::POLLIN) {
+                            let mut cmd = [0u8; 1];
+                            let read_res = loop {
+                                match read(cfd.as_raw_fd(), &mut cmd) {
+                                    Err(nix::errno::Errno::EINTR) => continue,
+                                    other => break other,
+                                }
+                            };
+                            match read_res {
+                                Ok(1) => {
+                                    let reply = match cmd[0] {
+                                        b'F' => {
+                                            if let (Some(d), Some(prev)) =
+                                                (dek, prev_enc_index.as_ref())
+                                            {
+                                                let plain_mnt = layout.plain_tmpfs_dir();
+                                                let res = (|| -> Result<EncryptedWorkspaceIndex> {
+                                                    let _lk = SandboxLock::exclusive_blocking(
+                                                        &layout.lock_path(),
+                                                    )?;
+                                                    let next_idx =
+                                                        flush_tmpfs_to_encrypted_cache_returning_index(
+                                                            layout, d, &plain_mnt, prev,
+                                                        )?;
+                                                    if mounted_upper_tmpfs {
+                                                        persist_stage1_upper_tmpfs(
+                                                            layout,
+                                                            d,
+                                                            &layout.upper_tmpfs_dir(),
+                                                        )?;
+                                                    }
+                                                    for ev in stage1_enc_vols.iter_mut() {
+                                                        if ev.mode == MountAccessMode::Rw {
+                                                            let v_next =
+                                                                crate::storage::encrypted_ws::flush_tmpfs_to_encrypted_dir_returning_index(
+                                                                    &ev.scope_id,
+                                                                    &ev.ct_root,
+                                                                    &ev.index_path,
+                                                                    &ev.vol_dek,
+                                                                    &ev.tmpfs_dir,
+                                                                    &ev.prev_index,
+                                                                )?;
+                                                            ev.prev_index = v_next;
+                                                        }
+                                                    }
+                                                    Ok(next_idx)
+                                                })();
+                                                match res {
+                                                    Ok(next_idx) => {
+                                                        *prev_enc_index = Some(next_idx);
+                                                        b'O'
+                                                    }
+                                                    Err(_) => b'E',
+                                                }
+                                            } else {
+                                                b'O'
+                                            }
+                                        }
+                                        b'S' => {
+                                            if let (Some(d), Some(prev)) =
+                                                (dek, prev_enc_index.as_ref())
+                                            {
+                                                let plain_mnt = layout.plain_tmpfs_dir();
+                                                let res = (|| -> Result<EncryptedWorkspaceIndex> {
+                                                    let _lk = SandboxLock::exclusive_blocking(
+                                                        &layout.lock_path(),
+                                                    )?;
+                                                    sync_encrypted_cache_into_tmpfs(
+                                                        layout, d, &plain_mnt, prev,
+                                                    )
+                                                })();
+                                                match res {
+                                                    Ok(next_idx) => {
+                                                        *prev_enc_index = Some(next_idx);
+                                                        b'O'
+                                                    }
+                                                    Err(_) => b'E',
+                                                }
+                                            } else {
+                                                b'O'
+                                            }
+                                        }
+                                        b'I' => {
+                                            signal_stage2_and_children(stage2_pid, Signal::SIGINT);
+                                            b'O'
+                                        }
+                                        b'T' => {
+                                            signal_stage2_and_children(stage2_pid, Signal::SIGTERM);
+                                            b'O'
+                                        }
+                                        b'K' => {
+                                            // Force-kill Stage 2 & descendants WITHOUT killing Stage 1,
+                                            // so Stage 1 still completes its final encrypted flush!
+                                            signal_stage2_and_children(stage2_pid, Signal::SIGKILL);
+                                            b'O'
+                                        }
+                                        _ => b'E',
+                                    };
+                                    if !write_all_fd(cfd, &[reply]) {
+                                        ctrl_active = false;
+                                    }
+                                }
+                                _ => {
+                                    ctrl_active = false;
+                                }
+                            }
+                        } else if rev.intersects(
+                            PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL,
+                        ) {
+                            ctrl_active = false;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1057,6 +1309,7 @@ fn stage2_pid1_main(
     command: &[String],
     is_rootless: bool,
     tty: bool,
+    interactive: bool,
     stdin_r: OwnedFd,
     stdout_w: OwnedFd,
     stderr_w: OwnedFd,
@@ -1076,6 +1329,11 @@ fn stage2_pid1_main(
             let _ = libc::setsid();
             let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
         }
+    } else if interactive {
+        // Keep inherited streaming pipe FDs (0, 1, 2) directly without PTY/controlling terminal.
+        drop(stdin_r);
+        drop(stdout_w);
+        drop(stderr_w);
     } else {
         dup2(stdin_r.as_raw_fd(), 0).map_err(|e| {
             SandboxError::new(ErrorCode::IsolationFailed, format!("dup2 stdin failed: {e}"))

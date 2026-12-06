@@ -1,7 +1,9 @@
 pub mod encrypted_ws;
+pub mod fork;
 pub mod fs_ops;
 pub mod object_store;
 pub mod overlay;
+pub mod patch;
 pub mod snapshot;
 pub mod sqlite;
 pub mod vfs;

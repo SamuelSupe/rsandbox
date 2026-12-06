@@ -14,6 +14,7 @@ pub enum ErrorCode {
     SnapshotNotFound,
     PathEscapeDenied,
     FileNotFound,
+    PatchConflict,
     QuotaExceeded,
     CliBinaryNotFound,
     CliTampered,
@@ -45,6 +46,7 @@ impl ErrorCode {
             Self::SnapshotNotFound => "SNAPSHOT_NOT_FOUND",
             Self::PathEscapeDenied => "PATH_ESCAPE_DENIED",
             Self::FileNotFound => "FILE_NOT_FOUND",
+            Self::PatchConflict => "PATCH_CONFLICT",
             Self::QuotaExceeded => "QUOTA_EXCEEDED",
             Self::CliBinaryNotFound => "CLI_BINARY_NOT_FOUND",
             Self::CliTampered => "CLI_TAMPERED",
@@ -70,7 +72,7 @@ impl ErrorCode {
             Self::InvalidArgument | Self::NetRuleInvalid => 2,
             Self::ImageNotFound | Self::SandboxNotFound | Self::SnapshotNotFound | Self::FileNotFound | Self::CliBinaryNotFound => 3,
             Self::ImageAlreadyExists | Self::SandboxAlreadyExists => 4,
-            Self::SandboxBusy | Self::SyncConflict | Self::LocalChangesUnsynced => 5,
+            Self::SandboxBusy | Self::SyncConflict | Self::LocalChangesUnsynced | Self::PatchConflict => 5,
             Self::LeaseFenced => 11,
             Self::PathEscapeDenied
             | Self::CliTampered

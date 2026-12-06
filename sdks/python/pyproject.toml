@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rsandbox"
+version = "0.3.0"
+description = "Official Python SDK for rsandbox AI Agent Sandboxes (Sync/Async, 1-Hop LeaseTicket, Persistent Sessions, Managed Services, Multimodal FS, and Agent Framework Adapters)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+langgraph = [
+    "langchain-core>=0.3.0",
+]
+openai-agents = [
+    "openai-agents>=0.0.10",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["rsandbox"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

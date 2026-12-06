@@ -41,6 +41,24 @@ impl OrchErrorCode {
         }
     }
 
+    pub fn from_code_str(code: &str) -> Self {
+        match code {
+            "BAD_REQUEST" => Self::BadRequest,
+            "UNAUTHORIZED" => Self::Unauthorized,
+            "FORBIDDEN" => Self::Forbidden,
+            "NOT_FOUND" => Self::NotFound,
+            "CONFLICT" => Self::Conflict,
+            "LEASE_FENCED" => Self::LeaseFenced,
+            "TOO_MANY_REQUESTS" => Self::TooManyRequests,
+            "NO_CAPACITY" => Self::NoCapacity,
+            "WORKER_UNAVAILABLE" => Self::WorkerUnavailable,
+            "UPSTREAM_ERROR" => Self::UpstreamError,
+            "OUTCOME_UNKNOWN" => Self::OutcomeUnknown,
+            "TIMEOUT" => Self::Timeout,
+            _ => Self::Internal,
+        }
+    }
+
     pub fn http_status(self) -> StatusCode {
         match self {
             Self::BadRequest => StatusCode::BAD_REQUEST,
@@ -149,7 +167,8 @@ impl From<rsandbox::error::SandboxError> for OrchError {
             | Sc::ImageAlreadyExists
             | Sc::SandboxBusy
             | Sc::SyncConflict
-            | Sc::LocalChangesUnsynced => OrchErrorCode::Conflict,
+            | Sc::LocalChangesUnsynced
+            | Sc::PatchConflict => OrchErrorCode::Conflict,
             Sc::LeaseFenced => OrchErrorCode::LeaseFenced,
             Sc::PathEscapeDenied
             | Sc::CliTampered

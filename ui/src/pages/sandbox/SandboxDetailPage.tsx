@@ -7,9 +7,11 @@ import {
   Camera,
   Database,
   FolderOpen,
+  GitFork,
   Globe,
   Info,
   KeyRound,
+  Layers,
   Lock,
   Pause,
   Play,
@@ -28,8 +30,10 @@ import { useToast } from '../../state/toast';
 import { SandboxStateBadge } from '../../components/StatusBadge';
 import { ConfirmModal } from '../../components/SlideOver';
 import { CopyButton } from '../../components/CopyButton';
+import { ForkSandboxModal } from '../../components/ForkSandboxModal';
 import { OverviewTab } from './OverviewTab';
 import { ExecConsoleTab } from './ExecConsoleTab';
+import { SessionsServicesTab } from './SessionsServicesTab';
 import { FilesTab } from './FilesTab';
 import { SqliteTab } from './SqliteTab';
 import { KeychainTab } from './KeychainTab';
@@ -40,6 +44,7 @@ import { AccessMcpTab } from './AccessMcpTab';
 type TabId =
   | 'overview'
   | 'exec'
+  | 'sessions'
   | 'files'
   | 'sqlite'
   | 'keychain'
@@ -47,15 +52,16 @@ type TabId =
   | 'network'
   | 'access';
 
-const TABS: { id: TabId; labelKey: string; fallback: string; icon: typeof Info }[] = [
-  { id: 'overview', labelKey: 'nav.overview', fallback: 'Overview & Execs', icon: Info },
-  { id: 'exec', labelKey: 'sandbox.tab.console', fallback: 'Exec & PTY', icon: Terminal },
-  { id: 'files', labelKey: 'sandbox.tab.files', fallback: 'Workspace Files', icon: FolderOpen },
-  { id: 'sqlite', labelKey: 'sandbox.tab.sqlite', fallback: 'SQLite Studio', icon: Database },
-  { id: 'keychain', labelKey: 'sandbox.tab.keychain', fallback: 'Keychain Vault', icon: KeyRound },
-  { id: 'snapshots', labelKey: 'sandbox.tab.snapshots', fallback: 'Snapshots', icon: Camera },
-  { id: 'network', labelKey: 'sandbox.tab.network', fallback: 'Network', icon: Globe },
-  { id: 'access', labelKey: 'sandbox.tab.access', fallback: 'Access & MCP', icon: Plug },
+const TABS: { id: TabId; labelKey: string; icon: typeof Info }[] = [
+  { id: 'overview', labelKey: 'sandbox.tab.overview', icon: Info },
+  { id: 'exec', labelKey: 'sandbox.tab.console', icon: Terminal },
+  { id: 'sessions', labelKey: 'sandbox.tab.sessions', icon: Layers },
+  { id: 'files', labelKey: 'sandbox.tab.files', icon: FolderOpen },
+  { id: 'sqlite', labelKey: 'sandbox.tab.sqlite', icon: Database },
+  { id: 'keychain', labelKey: 'sandbox.tab.keychain', icon: KeyRound },
+  { id: 'snapshots', labelKey: 'sandbox.tab.snapshots', icon: Camera },
+  { id: 'network', labelKey: 'sandbox.tab.network', icon: Globe },
+  { id: 'access', labelKey: 'sandbox.tab.access', icon: Plug },
 ];
 
 export function SandboxDetailPage() {
@@ -76,26 +82,28 @@ export function SandboxDetailPage() {
 
   const [migrateOpen, setMigrateOpen] = useState(false);
   const [migrateNode, setMigrateNode] = useState('');
+  const [forkOpen, setForkOpen] = useState(false);
   const [destroyOpen, setDestroyOpen] = useState(false);
   const [keepRemote, setKeepRemote] = useState(false);
 
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
+  const refreshAbortRef = useRef<AbortController | null>(null);
 
   const refreshNow = async () => {
     if (!id) return;
+    refreshAbortRef.current?.abort();
+    const ac = new AbortController();
+    refreshAbortRef.current = ac;
     try {
-      const [s, nList] = await Promise.all([
-        api.getSandbox(id),
-        api.listNodes().catch(() => [] as NodeRecord[]),
-      ]);
+      const s = await api.getSandbox(id, ac.signal);
+      if (ac.signal.aborted) return;
       setSandbox(s);
-      setNodes(nList);
       setNotFound(false);
       setLoadError(null);
       markUpdated();
       reportReachabilitySuccess();
     } catch (err) {
-      if (isAbortError(err)) return;
+      if (ac.signal.aborted || isAbortError(err)) return;
       if (err instanceof ApiError && err.status === 404) {
         setNotFound(true);
         setSandbox(null);
@@ -107,17 +115,43 @@ export function SandboxDetailPage() {
     }
   };
 
+  // Reset workbench state cleanly when navigating between different sandboxes
+  useEffect(() => {
+    setSandbox(null);
+    setNotFound(false);
+    setLoadError(null);
+    setLoading(true);
+    setMigrateOpen(false);
+    setForkOpen(false);
+    setDestroyOpen(false);
+    return () => {
+      refreshAbortRef.current?.abort();
+    };
+  }, [id]);
+
+  // Lazy-fetch worker nodes only when Migrate modal is opened (avoids polling /v1/nodes every 10s)
+  useEffect(() => {
+    if (!migrateOpen) return;
+    const ac = new AbortController();
+    void api
+      .listNodes(ac.signal)
+      .then((nList) => {
+        if (!ac.signal.aborted) setNodes(nList);
+      })
+      .catch(() => {
+        // leave existing node list
+      });
+    return () => ac.abort();
+  }, [migrateOpen]);
+
   useEffect(() => {
     if (!id) return;
     const ac = new AbortController();
-    void Promise.all([
-      api.getSandbox(id, ac.signal),
-      api.listNodes(ac.signal).catch(() => [] as NodeRecord[]),
-    ])
-      .then(([s, nList]) => {
+    void api
+      .getSandbox(id, ac.signal)
+      .then((s) => {
         if (ac.signal.aborted) return;
         setSandbox(s);
-        setNodes(nList);
         setNotFound(false);
         setLoadError(null);
         markUpdated();
@@ -140,7 +174,11 @@ export function SandboxDetailPage() {
     return () => ac.abort();
   }, [id, tick, markUpdated, pushError, reportReachabilityFailure, reportReachabilitySuccess]);
 
-  const runAction = async (label: string, fn: () => Promise<unknown>, redirectAfter = false) => {
+  const runAction = async (
+    label: string,
+    fn: () => Promise<unknown>,
+    redirectAfter = false,
+  ): Promise<boolean> => {
     setBusy(true);
     try {
       await fn();
@@ -150,8 +188,10 @@ export function SandboxDetailPage() {
       } else {
         await refreshNow();
       }
+      return true;
     } catch (err) {
       pushError(`${label} failed`, err);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -297,6 +337,19 @@ export function SandboxDetailPage() {
               {sandbox.sync_revision !== null && sandbox.sync_revision !== undefined && (
                 <span>rev={sandbox.sync_revision}</span>
               )}
+              {sandbox.forked_from && (
+                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                  <GitFork className="h-3 w-3" />
+                  forked_from=
+                  <Link
+                    to={`/sandboxes/${encodeURIComponent(sandbox.forked_from)}`}
+                    className="hover:underline"
+                  >
+                    {sandbox.forked_from}
+                  </Link>
+                  {sandbox.forked_from_snapshot ? `@${sandbox.forked_from_snapshot}` : ''}
+                </span>
+              )}
             </div>
           </div>
 
@@ -367,27 +420,38 @@ export function SandboxDetailPage() {
               </>
             )}
             {!isTerminated && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  setKeepRemote(false);
-                  setDestroyOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Destroy
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setForkOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer"
+                >
+                  <GitFork className="h-3.5 w-3.5" />
+                  {t('sandbox.fork')}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setKeepRemote(false);
+                    setDestroyOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Destroy
+                </button>
+              </>
             )}
           </div>
         </div>
 
-        {/* 8 Workbench Tabs with full ARIA tablist & Left/Right arrow navigation */}
+        {/* 9 Workbench Tabs with full ARIA tablist & Left/Right arrow navigation */}
         <div
           role="tablist"
           aria-label="Sandbox workbench sections"
-          className="flex items-center gap-1 border-t border-hairline pt-3 overflow-x-auto"
+          className="flex flex-wrap items-center gap-1 border-t border-hairline pt-3"
         >
           {TABS.map(({ id: tid, labelKey, icon: Icon }, idx) => (
             <button
@@ -403,7 +467,7 @@ export function SandboxDetailPage() {
               type="button"
               onClick={() => setTab(tid)}
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors shrink-0 ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors shrink-0 ${
                 tab === tid
                   ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25'
                   : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 border border-transparent'
@@ -420,6 +484,7 @@ export function SandboxDetailPage() {
       <div id={`wb-panel-${tab}`} role="tabpanel" aria-labelledby={`wb-tab-${tab}`}>
         {tab === 'overview' && <OverviewTab sandbox={sandbox} onUpdated={refreshNow} />}
         {tab === 'exec' && <ExecConsoleTab sandboxId={sandbox.id} onExecFinished={refreshNow} />}
+        {tab === 'sessions' && <SessionsServicesTab sandboxId={sandbox.id} />}
         {tab === 'files' && <FilesTab sandboxId={sandbox.id} />}
         {tab === 'sqlite' && <SqliteTab sandboxId={sandbox.id} />}
         {tab === 'keychain' && <KeychainTab sandboxId={sandbox.id} />}
@@ -428,6 +493,13 @@ export function SandboxDetailPage() {
         {tab === 'access' && <AccessMcpTab sandbox={sandbox} />}
       </div>
 
+      {/* Fork Modal */}
+      <ForkSandboxModal
+        sandbox={forkOpen ? sandbox : null}
+        onClose={() => setForkOpen(false)}
+        onForked={(child) => navigate(`/sandboxes/${encodeURIComponent(child.id)}`)}
+      />
+
       {/* Migrate Modal */}
       <ConfirmModal
         open={migrateOpen}
@@ -435,7 +507,9 @@ export function SandboxDetailPage() {
         onConfirm={() => {
           void runAction('Sandbox migrated', () =>
             api.migrateSandbox(sandbox.id, migrateNode || undefined),
-          ).then(() => setMigrateOpen(false));
+          ).then((ok) => {
+            if (ok) setMigrateOpen(false);
+          });
         }}
         title="Migrate Sandbox to Another Worker"
         description="Checkpoints local state, advances the lease fencing epoch, and wakes on the destination node."

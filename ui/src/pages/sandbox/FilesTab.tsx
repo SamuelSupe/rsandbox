@@ -1,27 +1,45 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
   Code2,
+  Diff,
   Download,
   Edit3,
   FileCode,
   FilePlus,
   Folder,
   FolderPlus,
+  Image as ImageIcon,
   Link2,
   RefreshCw,
   Save,
+  Search,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { api, describeError } from '../../api/client';
-import type { FsEntryInfo, FsReadOutput } from '../../api/types';
+import { api, describeError, isAbortError } from '../../api/client';
+import type { FsEntryInfo, FsGrepOutput, FsPatchOutput, FsReadOutput } from '../../api/types';
+import { useI18n } from '../../state/i18n';
 import { useToast } from '../../state/toast';
 import { ConfirmModal } from '../../components/SlideOver';
 import { formatBytes } from '../../utils/format';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const PREVIEWABLE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to encode file as base64'));
+    reader.readAsDataURL(blob);
+  });
+}
 
 function highlightLine(line: string, ext: string): React.ReactNode {
   const trimmed = line.trimStart();
@@ -82,7 +100,27 @@ function highlightLine(line: string, ext: string): React.ReactNode {
 }
 
 export function FilesTab({ sandboxId }: { sandboxId: string }) {
+  const { t } = useI18n();
   const { pushError, pushSuccess } = useToast();
+
+  // Grep drawer state
+  const [grepOpen, setGrepOpen] = useState(false);
+  const [grepPattern, setGrepPattern] = useState('');
+  const [grepGlob, setGrepGlob] = useState('');
+  const [grepIgnoreCase, setGrepIgnoreCase] = useState(true);
+  const [grepFixed, setGrepFixed] = useState(false);
+  const [grepping, setGrepping] = useState(false);
+  const [grepResult, setGrepResult] = useState<FsGrepOutput | null>(null);
+
+  // Patch drawer state
+  const [patchOpen, setPatchOpen] = useState(false);
+  const [patchMode, setPatchMode] = useState<'search_replace' | 'unified_diff'>('search_replace');
+  const [patchOld, setPatchOld] = useState('');
+  const [patchNew, setPatchNew] = useState('');
+  const [patchReplaceAll, setPatchReplaceAll] = useState(false);
+  const [patchDiff, setPatchDiff] = useState('');
+  const [patching, setPatching] = useState(false);
+  const [patchPreview, setPatchPreview] = useState<FsPatchOutput | null>(null);
 
   const [currentDir, setCurrentDir] = useState('/workspace');
   const [entries, setEntries] = useState<FsEntryInfo[]>([]);
@@ -109,13 +147,23 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
   const [pendingNav, setPendingNav] = useState<(() => void) | null>(null);
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const dirAbortRef = useRef<AbortController | null>(null);
+  const fileAbortRef = useRef<AbortController | null>(null);
+  const grepAbortRef = useRef<AbortController | null>(null);
+  const dirGenRef = useRef(0);
+  const fileGenRef = useRef(0);
 
   const loadDir = useCallback(
     async (dirPath: string) => {
+      dirAbortRef.current?.abort();
+      const ac = new AbortController();
+      dirAbortRef.current = ac;
+      const gen = ++dirGenRef.current;
       setLoadingDir(true);
       setDirError(null);
       try {
-        const list = await api.fsList(sandboxId, dirPath);
+        const list = await api.fsList(sandboxId, dirPath, true, ac.signal);
+        if (ac.signal.aborted || gen !== dirGenRef.current) return;
         const sorted = [...list].sort((a, b) => {
           if (a.kind === 'dir' && b.kind !== 'dir') return -1;
           if (a.kind !== 'dir' && b.kind === 'dir') return 1;
@@ -124,41 +172,65 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
         setEntries(sorted);
         setCurrentDir(dirPath);
       } catch (err) {
+        if (ac.signal.aborted || isAbortError(err) || gen !== dirGenRef.current) return;
         setDirError(describeError(err));
         pushError('Failed to list directory', err);
       } finally {
-        setLoadingDir(false);
+        if (gen === dirGenRef.current) setLoadingDir(false);
       }
     },
     [sandboxId, pushError],
   );
 
   useEffect(() => {
+    fileAbortRef.current?.abort();
+    grepAbortRef.current?.abort();
+    fileGenRef.current += 1;
     setSelectedPath(null);
     setFileData(null);
     setFileError(null);
     setEditorText('');
     setDirty(false);
     setPreviewMode(false);
+    setGrepResult(null);
+    setPatchOpen(false);
+    setPatchPreview(null);
+    setCreateKind(null);
+    setCreatePath('');
+    setDeleteTarget(null);
+    setPendingNav(null);
+    setDirError(null);
     void loadDir('/workspace');
+    return () => {
+      dirAbortRef.current?.abort();
+      fileAbortRef.current?.abort();
+      grepAbortRef.current?.abort();
+    };
   }, [sandboxId, loadDir]);
 
   const openFile = useCallback(
     async (path: string) => {
+      fileAbortRef.current?.abort();
+      const ac = new AbortController();
+      fileAbortRef.current = ac;
+      const gen = ++fileGenRef.current;
       setLoadingFile(true);
       setSelectedPath(path);
       setFileError(null);
+      setPatchPreview(null);
       try {
-        const out = await api.fsRead(sandboxId, path);
+        const out = await api.fsRead(sandboxId, path, 2 * 1024 * 1024, true, ac.signal);
+        if (ac.signal.aborted || gen !== fileGenRef.current) return;
         setFileData(out);
         setEditorText(out.encoding === 'utf-8' ? out.content : '');
         setDirty(false);
       } catch (err) {
+        if (ac.signal.aborted || isAbortError(err) || gen !== fileGenRef.current) return;
         setFileError(describeError(err));
         setFileData(null);
         pushError('Failed to read file', err);
       } finally {
-        setLoadingFile(false);
+        if (gen === fileGenRef.current) setLoadingFile(false);
       }
     },
     [sandboxId, pushError],
@@ -256,23 +328,34 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
         if (file.size > MAX_UPLOAD_BYTES) {
           pushError(
             `Skipped ${file.name}`,
-            `File exceeds ${formatBytes(MAX_UPLOAD_BYTES)} UTF-8 upload limit.`,
-          );
-          continue;
-        }
-        const buf = await file.arrayBuffer();
-        let text: string;
-        try {
-          text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
-        } catch {
-          pushError(
-            `Skipped ${file.name}`,
-            'Binary file upload is not supported on text /fs/write endpoint (use UTF-8 text/code files).',
+            `File exceeds ${formatBytes(MAX_UPLOAD_BYTES)} upload limit.`,
           );
           continue;
         }
         const dest = `${currentDir.replace(/\/$/, '')}/${file.name}`;
-        await api.fsWrite(sandboxId, dest, text, false);
+        // Fast probe on first 8 KiB before reading full UTF-8 or native async base64
+        const headBytes = new Uint8Array(await file.slice(0, 8192).arrayBuffer());
+        let isUtf8Text = !headBytes.includes(0);
+        let text = '';
+        if (isUtf8Text) {
+          try {
+            const fullBuf = await file.arrayBuffer();
+            const fullBytes = new Uint8Array(fullBuf);
+            if (fullBytes.includes(0)) {
+              isUtf8Text = false;
+            } else {
+              text = new TextDecoder('utf-8', { fatal: true }).decode(fullBytes);
+            }
+          } catch {
+            isUtf8Text = false;
+          }
+        }
+        if (isUtf8Text) {
+          await api.fsWrite(sandboxId, dest, text, false, true, 'utf-8');
+        } else {
+          const b64 = await blobToBase64(file);
+          await api.fsWrite(sandboxId, dest, b64, false, true, 'base64');
+        }
         uploaded += 1;
       }
       if (uploaded > 0) {
@@ -284,6 +367,78 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     } finally {
       setUploading(false);
       if (uploadInputRef.current) uploadInputRef.current.value = '';
+    }
+  };
+
+  const handleRunGrep = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pat = grepPattern.trim();
+    if (!pat) return;
+    grepAbortRef.current?.abort();
+    const ac = new AbortController();
+    grepAbortRef.current = ac;
+    setGrepping(true);
+    try {
+      const res = await api.fsGrep(
+        sandboxId,
+        pat,
+        {
+          base_path: currentDir,
+          case_insensitive: grepIgnoreCase,
+          fixed_strings: grepFixed,
+          ...(grepGlob.trim() ? { glob: grepGlob.trim() } : {}),
+          max_matches: 150,
+        },
+        ac.signal,
+      );
+      if (!ac.signal.aborted) setGrepResult(res);
+    } catch (err) {
+      if (ac.signal.aborted || isAbortError(err)) return;
+      pushError('Workspace grep failed', err);
+    } finally {
+      if (!ac.signal.aborted) setGrepping(false);
+    }
+  };
+
+  const executePatch = async (dryRun: boolean) => {
+    if (!selectedPath) return;
+    setPatching(true);
+    try {
+      const out = await api.fsPatch(sandboxId, {
+        path: selectedPath,
+        mode: patchMode,
+        ...(patchMode === 'search_replace'
+          ? {
+              edits: [
+                {
+                  old_string: patchOld,
+                  new_string: patchNew,
+                  replace_all: patchReplaceAll,
+                },
+              ],
+            }
+          : { diff: patchDiff }),
+        dry_run: dryRun,
+        auto_wake: true,
+      });
+      setPatchPreview(out);
+      if (!dryRun && out.applied) {
+        pushSuccess('Patch applied', `${out.path} (${out.replacements} change(s))`);
+        await openFile(selectedPath);
+        await loadDir(currentDir);
+      }
+    } catch (err) {
+      pushError(dryRun ? 'Patch preview failed' : 'Apply patch failed', err);
+    } finally {
+      setPatching(false);
+    }
+  };
+
+  const handleRunPatch = (dryRun: boolean) => {
+    if (!dryRun && dirty) {
+      guardDirty(() => void executePatch(false));
+    } else {
+      void executePatch(dryRun);
     }
   };
 
@@ -308,7 +463,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleDelete = async (entry: FsEntryInfo) => {
@@ -316,11 +471,16 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     try {
       await api.fsDelete(sandboxId, entry.path, entry.kind === 'dir');
       pushSuccess('Deleted', entry.path);
-      if (selectedPath === entry.path) {
+      const deletesSelected =
+        selectedPath === entry.path ||
+        (entry.kind === 'dir' && Boolean(selectedPath?.startsWith(`${entry.path}/`)));
+      if (deletesSelected) {
         setSelectedPath(null);
         setFileData(null);
         setEditorText('');
         setDirty(false);
+        setPatchOpen(false);
+        setPatchPreview(null);
       }
       setDeleteTarget(null);
       await loadDir(currentDir);
@@ -339,6 +499,10 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
   };
 
   const fileExt = (selectedPath?.split('.').pop() ?? '').toLowerCase();
+  const highlightedLines = useMemo(
+    () => (previewMode ? editorText.split('\n').map((line) => highlightLine(line, fileExt)) : []),
+    [previewMode, editorText, fileExt],
+  );
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -349,9 +513,13 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
         }`}
         onDragOver={(e) => {
           e.preventDefault();
-          setDragActive(true);
+          if (!dragActive) setDragActive(true);
         }}
-        onDragLeave={() => setDragActive(false)}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragActive(false);
+          }
+        }}
         onDrop={(e) => {
           e.preventDefault();
           setDragActive(false);
@@ -399,9 +567,22 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
             </button>
             <button
               type="button"
+              onClick={() => setGrepOpen((v) => !v)}
+              title="Search across workspace (fs/grep)"
+              aria-label="Search across workspace"
+              className={`rounded p-1 cursor-pointer ${
+                grepOpen
+                  ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                  : 'text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Search className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
               disabled={uploading}
               onClick={() => uploadInputRef.current?.click()}
-              title="Upload UTF-8 file(s) into current directory"
+              title="Upload UTF-8 or binary file(s) into current directory"
               aria-label="Upload files"
               className="rounded p-1 text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 disabled:opacity-40 cursor-pointer"
             >
@@ -450,6 +631,81 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
               {createKind === 'folder' ? 'Mkdir' : 'Create'}
             </button>
           </form>
+        )}
+
+        {grepOpen && (
+          <div className="border-b border-hairline p-2.5 bg-slate-50/90 dark:bg-[#0c1017] space-y-2 text-xs">
+            <form onSubmit={(e) => void handleRunGrep(e)} className="space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={grepPattern}
+                  onChange={(e) => setGrepPattern(e.target.value)}
+                  placeholder={`${t('files.grep')} pattern (regex or text)…`}
+                  className="flex-1 min-w-0 rounded border border-hairline bg-white dark:bg-[#0b0d12] px-2 py-1 font-mono text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={grepping || !grepPattern.trim()}
+                  className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {grepping ? '…' : t('files.grep')}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                <input
+                  type="text"
+                  value={grepGlob}
+                  onChange={(e) => setGrepGlob(e.target.value)}
+                  placeholder="glob e.g. *.py"
+                  className="w-28 rounded border border-hairline bg-white dark:bg-[#0b0d12] px-1.5 py-0.5 font-mono text-[11px]"
+                />
+                <label className="inline-flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={grepIgnoreCase}
+                    onChange={(e) => setGrepIgnoreCase(e.target.checked)}
+                  />
+                  Aa
+                </label>
+                <label className="inline-flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={grepFixed}
+                    onChange={(e) => setGrepFixed(e.target.checked)}
+                  />
+                  Literal
+                </label>
+              </div>
+            </form>
+            {grepResult && (
+              <div className="max-h-44 overflow-y-auto space-y-1 border-t border-hairline pt-1.5">
+                <div className="text-[10px] font-mono text-slate-500">
+                  {grepResult.matches.length} match(es) across {grepResult.files_scanned} file(s)
+                  {grepResult.truncated ? ' (truncated)' : ''}
+                </div>
+                {grepResult.matches.length === 0 ? (
+                  <div className="text-[11px] text-slate-500">No matches found.</div>
+                ) : (
+                  grepResult.matches.map((m, i) => (
+                    <button
+                      key={`${m.path}:${m.line}:${i}`}
+                      type="button"
+                      onClick={() => guardDirty(() => void openFile(m.path))}
+                      className="w-full text-left rounded px-1.5 py-1 hover:bg-emerald-500/10 cursor-pointer block"
+                    >
+                      <div className="font-mono text-[10px] text-emerald-700 dark:text-emerald-400 truncate">
+                        {m.path}:{m.line}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate">
+                        {m.text}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         <div className="flex-1 overflow-y-auto divide-y divide-slate-200/50 dark:divide-slate-800/60">
@@ -553,7 +809,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
             ? 'Uploading files…'
             : dragActive
               ? 'Drop files to upload into ' + currentDir
-              : 'Tip: drag & drop UTF-8 files here to upload'}
+              : 'Tip: drag & drop UTF-8 or binary files (images, data) to upload'}
         </div>
       </div>
 
@@ -579,24 +835,41 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
           {fileData && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                {formatBytes(fileData.size)} · {fileData.encoding}
+                {formatBytes(fileData.size_bytes ?? fileData.size)} · {fileData.encoding}
+                {fileData.mime_type ? ` · ${fileData.mime_type}` : ''}
               </span>
               {editable && (
-                <button
-                  type="button"
-                  onClick={() => setPreviewMode((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-hairline px-2 py-1 text-[11px] hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  {previewMode ? (
-                    <>
-                      <Edit3 className="h-3 w-3" /> Edit
-                    </>
-                  ) : (
-                    <>
-                      <Code2 className="h-3 w-3" /> Highlighted
-                    </>
-                  )}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPatchPreview(null);
+                      setPatchOpen((v) => !v);
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] cursor-pointer ${
+                      patchOpen
+                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                        : 'border-hairline hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Diff className="h-3 w-3" /> {t('files.patch')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewMode((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-hairline px-2 py-1 text-[11px] hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    {previewMode ? (
+                      <>
+                        <Edit3 className="h-3 w-3" /> Edit
+                      </>
+                    ) : (
+                      <>
+                        <Code2 className="h-3 w-3" /> Highlighted
+                      </>
+                    )}
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -623,6 +896,107 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
             </div>
           )}
         </div>
+
+        {patchOpen && editable && selectedPath && (
+          <div className="border-b border-hairline bg-slate-50/90 dark:bg-[#0d1118] p-3 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg border border-hairline p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setPatchMode('search_replace')}
+                  className={`rounded-md px-2 py-0.5 cursor-pointer ${
+                    patchMode === 'search_replace'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Search &amp; Replace
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPatchMode('unified_diff')}
+                  className={`rounded-md px-2 py-0.5 cursor-pointer ${
+                    patchMode === 'unified_diff'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Unified Diff
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={patching}
+                  onClick={() => void handleRunPatch(true)}
+                  className="rounded-lg border border-hairline px-2.5 py-1 text-[11px] hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                >
+                  Dry Run Preview
+                </button>
+                <button
+                  type="button"
+                  disabled={patching}
+                  onClick={() => void handleRunPatch(false)}
+                  className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 cursor-pointer disabled:opacity-50"
+                >
+                  Apply Patch
+                </button>
+              </div>
+            </div>
+            {patchMode === 'search_replace' ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] uppercase text-slate-500 mb-0.5">old_string</label>
+                  <textarea
+                    rows={2}
+                    value={patchOld}
+                    onChange={(e) => setPatchOld(e.target.value)}
+                    spellCheck={false}
+                    className="w-full rounded border border-hairline bg-white dark:bg-[#0b0d12] p-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] uppercase text-slate-500 mb-0.5">new_string</label>
+                  <textarea
+                    rows={2}
+                    value={patchNew}
+                    onChange={(e) => setPatchNew(e.target.value)}
+                    spellCheck={false}
+                    className="w-full rounded border border-hairline bg-white dark:bg-[#0b0d12] p-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={patchReplaceAll}
+                    onChange={(e) => setPatchReplaceAll(e.target.checked)}
+                  />
+                  replace_all
+                </label>
+              </div>
+            ) : (
+              <textarea
+                rows={4}
+                value={patchDiff}
+                onChange={(e) => setPatchDiff(e.target.value)}
+                placeholder="@@ -1,3 +1,3 @@"
+                spellCheck={false}
+                className="w-full rounded border border-hairline bg-white dark:bg-[#0b0d12] p-2 font-mono text-[11px]"
+              />
+            )}
+            {patchPreview && (
+              <div className="space-y-1">
+                <div className="font-mono text-[10px] text-slate-500">
+                  {patchPreview.dry_run ? 'DRY RUN' : 'APPLIED'} · +{patchPreview.lines_added} / -
+                  {patchPreview.lines_removed} · {patchPreview.replacements} replacement(s)
+                </div>
+                <pre className="rounded-lg bg-[#0d1117] p-2 font-mono text-[11px] text-emerald-200 overflow-auto max-h-40">
+                  {patchPreview.diff_preview || '(no diff output)'}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="flex-1 flex flex-col">
           {loadingFile ? (
@@ -659,28 +1033,49 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
             </div>
           ) : !editable ? (
             <div className="p-5 space-y-3 text-xs">
-              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300 flex items-center gap-2">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <span>
-                  {fileData.encoding !== 'utf-8'
-                    ? `Binary file (${fileData.encoding}, ${formatBytes(fileData.size)}) — use Download above to save locally.`
-                    : `File truncated at ${formatBytes(fileData.size)} — inline editing disabled to prevent accidental truncation.`}
-                </span>
-              </div>
-              <pre className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 font-mono text-[11px] overflow-auto max-h-80 break-all">
-                {fileData.content.slice(0, 4000)}
-              </pre>
+              {fileData.encoding === 'base64' &&
+              fileData.mime_type &&
+              PREVIEWABLE_IMAGE_MIMES.has(fileData.mime_type) ? (
+                <div className="space-y-3">
+                  <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-emerald-800 dark:text-emerald-300">
+                    <ImageIcon className="h-4 w-4 shrink-0" />
+                    <span>
+                      Image preview ({fileData.mime_type},{' '}
+                      {formatBytes(fileData.size_bytes ?? fileData.size)})
+                    </span>
+                  </div>
+                  <div className="rounded-xl border border-hairline bg-slate-100/70 dark:bg-[#0b0d12] p-4 flex items-center justify-center">
+                    <img
+                      src={`data:${fileData.mime_type};base64,${fileData.content}`}
+                      alt={selectedPath ?? 'workspace image'}
+                      className="max-h-96 max-w-full rounded shadow-sm object-contain"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>
+                      {fileData.encoding !== 'utf-8'
+                        ? `Binary file (${fileData.mime_type ?? fileData.encoding}, ${formatBytes(fileData.size_bytes ?? fileData.size)}) — use Download above to save locally.`
+                        : `File truncated at ${formatBytes(fileData.size_bytes ?? fileData.size)} — inline editing disabled to prevent accidental truncation.`}
+                    </span>
+                  </div>
+                  <pre className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 font-mono text-[11px] overflow-auto max-h-80 break-all">
+                    {fileData.content.slice(0, 4000)}
+                  </pre>
+                </>
+              )}
             </div>
           ) : previewMode ? (
             <div className="flex-1 overflow-auto bg-slate-50/50 dark:bg-[#0b0d12] p-3 font-mono text-xs leading-relaxed">
-              {editorText.split('\n').map((line, i) => (
+              {highlightedLines.map((node, i) => (
                 <div key={i} className="flex gap-3 hover:bg-slate-200/40 dark:hover:bg-slate-800/40 px-1">
                   <span className="w-9 shrink-0 select-none text-right text-slate-400 text-[11px]">
                     {i + 1}
                   </span>
-                  <span className="whitespace-pre-wrap break-all flex-1">
-                    {highlightLine(line, fileExt)}
-                  </span>
+                  <span className="whitespace-pre-wrap break-all flex-1">{node}</span>
                 </div>
               ))}
             </div>

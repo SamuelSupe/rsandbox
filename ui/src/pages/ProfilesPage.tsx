@@ -10,8 +10,9 @@ import {
   Code2,
   ListChecks,
   AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, describeError, isAbortError } from '../api/client';
 import type {
   CgroupMode,
   ImageManifest,
@@ -25,6 +26,7 @@ import { useToast } from '../state/toast';
 import { SlideOver, ConfirmModal } from '../components/SlideOver';
 import { MountsEditor, cleanVolumeMounts } from '../components/MountsEditor';
 import { formatBytes, formatCpuCores, formatRelativeTime } from '../utils/format';
+import { formatKvLines, parseKvLines } from '../utils/kv';
 
 function defaultProfile(imageName = 'default'): SandboxProfile {
   return {
@@ -65,32 +67,15 @@ function defaultProfile(imageName = 'default'): SandboxProfile {
   };
 }
 
-function parseKvLines(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const raw of text.split('\n')) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eq = line.indexOf('=');
-    if (eq > 0) {
-      out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
-    }
-  }
-  return out;
-}
-
-function formatKvLines(map: Record<string, string> | undefined): string {
-  return Object.entries(map ?? {})
-    .map(([k, v]) => `${k}=${v}`)
-    .join('\n');
-}
-
 export function ProfilesPage() {
-  const { tick, markUpdated } = usePolling();
+  const { tick, markUpdated, triggerRefresh, reportReachabilityFailure, reportReachabilitySuccess } =
+    usePolling();
   const { pushError, pushSuccess } = useToast();
 
   const [profiles, setProfiles] = useState<SandboxProfile[]>([]);
   const [images, setImages] = useState<ImageManifest[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorMode, setEditorMode] = useState<'form' | 'json'>('form');
@@ -109,26 +94,32 @@ export function ProfilesPage() {
   const [deleteTarget, setDeleteTarget] = useState<SandboxProfile | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const load = async () => {
-    try {
-      const [pList, iList] = await Promise.all([
-        api.listProfiles(),
-        api.listImages().catch(() => [] as ImageManifest[]),
-      ]);
-      setProfiles(pList);
-      setImages(iList);
-      markUpdated();
-    } catch (err) {
-      pushError('Failed to load profiles', err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
+    const ac = new AbortController();
+    const load = async () => {
+      try {
+        const [pList, iList] = await Promise.all([
+          api.listProfiles(ac.signal),
+          api.listImages(ac.signal).catch(() => [] as ImageManifest[]),
+        ]);
+        if (ac.signal.aborted) return;
+        setProfiles(pList);
+        setImages(iList);
+        setLoadError(null);
+        markUpdated();
+        reportReachabilitySuccess();
+      } catch (err) {
+        if (ac.signal.aborted || isAbortError(err)) return;
+        setLoadError(describeError(err));
+        reportReachabilityFailure(err);
+        pushError('Failed to load profiles', err, 'profiles-load-error');
+      } finally {
+        if (!ac.signal.aborted) setLoading(false);
+      }
+    };
     void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tick]);
+    return () => ac.abort();
+  }, [tick, markUpdated, pushError, reportReachabilityFailure, reportReachabilitySuccess]);
 
   const openEditor = (existing?: SandboxProfile) => {
     const p = existing
@@ -249,7 +240,7 @@ export function ProfilesPage() {
       await api.upsertProfile(payload);
       pushSuccess('Profile saved', `Profile '${payload.name}' upserted.`);
       setEditorOpen(false);
-      await load();
+      triggerRefresh();
     } catch (err) {
       pushError('Failed to save profile', err);
     } finally {
@@ -263,7 +254,7 @@ export function ProfilesPage() {
       await api.deleteProfile(prof.name);
       pushSuccess('Profile deleted', `Profile '${prof.name}' removed.`);
       setDeleteTarget(null);
-      await load();
+      triggerRefresh();
     } catch (err) {
       pushError('Delete profile failed', err);
     } finally {
@@ -293,6 +284,26 @@ export function ProfilesPage() {
           New Profile
         </button>
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span className="break-words">{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={triggerRefresh}
+            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 font-medium text-white hover:bg-rose-500 cursor-pointer shrink-0"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Retry
+          </button>
+        </div>
+      )}
 
       {loading && profiles.length === 0 ? (
         <div className="surface-card rounded-xl p-8 text-center text-xs text-slate-500">

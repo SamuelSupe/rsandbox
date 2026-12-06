@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-const MAX_KEYCHAIN_STDIN_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_KEYCHAIN_STDIN_BYTES: u64 = 256 * 1024;
 const MAX_CTL_STREAM_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Args)]
@@ -310,6 +310,27 @@ pub enum CtlSandboxCmd {
         env: Vec<String>,
         #[arg(long)]
         idle_ttl_secs: Option<u64>,
+        #[arg(long)]
+        no_start: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Fork (CoW clone / freshly re-encrypt) an existing sandbox or snapshot into a new sandbox
+    Fork {
+        /// Source sandbox ID or name
+        sandbox: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional point-in-time snapshot name to fork from
+        #[arg(long)]
+        from_snapshot: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long = "type")]
+        sandbox_type: Option<String>,
+        /// Copy parent keychain secrets into the forked child (default: false)
+        #[arg(long)]
+        copy_keychain: bool,
         #[arg(long)]
         no_start: bool,
         #[arg(long)]
@@ -706,9 +727,11 @@ impl CtlClient {
 fn decode_ctl_ureq_err(err: ureq::Error) -> OrchError {
     match err {
         ureq::Error::Status(code, err_resp) => {
-            let text = read_ureq_body_bounded(err_resp, 1024 * 1024, "ctl")
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
+            let bytes = read_ureq_body_bounded(err_resp, 1024 * 1024, "ctl").unwrap_or_default();
+            if let Ok(env) = serde_json::from_slice::<crate::error::ApiErrorEnvelope>(&bytes) {
+                return OrchError::new(env.error.code, env.error.message);
+            }
+            let text = String::from_utf8_lossy(&bytes);
             OrchError::internal(format!("HTTP {code}: {text}"))
         }
         ureq::Error::Transport(t) => OrchError::worker_unavailable(t.to_string()),
@@ -987,6 +1010,32 @@ pub fn run_ctl(args: CtlArgs) -> Result<()> {
                     idempotency_key.as_deref(),
                 )?)?;
             }
+            CtlSandboxCmd::Fork {
+                sandbox,
+                name,
+                from_snapshot,
+                profile,
+                sandbox_type,
+                copy_keychain,
+                no_start,
+                idempotency_key,
+            } => {
+                let body = crate::model::ForkSandboxRequest {
+                    name,
+                    from_snapshot,
+                    profile,
+                    sandbox_type,
+                    start: !no_start,
+                    copy_keychain,
+                    mounts: None,
+                    env: BTreeMap::new(),
+                    idle_ttl_secs: None,
+                    node_selector: BTreeMap::new(),
+                    require_linux_exec: false,
+                };
+                let p = format!("/v1/sandboxes/{}/fork", encode_path_segment(&sandbox));
+                emit_pretty(&client.post_mut(&p, &body, idempotency_key.as_deref())?)?;
+            }
             CtlSandboxCmd::Start {
                 sandbox,
                 mounts,
@@ -1067,6 +1116,7 @@ pub fn run_ctl(args: CtlArgs) -> Result<()> {
                 let body = FsWriteRequest {
                     path,
                     content,
+                    encoding: rsandbox::storage::patch::FsContentEncoding::Utf8,
                     append: false,
                     auto_wake: true,
                 };

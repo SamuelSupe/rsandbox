@@ -9,6 +9,7 @@ import {
   Box,
   ChevronLeft,
   ChevronRight,
+  GitFork,
   Lock,
   Pause,
   Play,
@@ -35,8 +36,10 @@ import { useToast } from '../state/toast';
 import { SandboxStateBadge } from '../components/StatusBadge';
 import { SlideOver, ConfirmModal } from '../components/SlideOver';
 import { CopyButton } from '../components/CopyButton';
+import { ForkSandboxModal } from '../components/ForkSandboxModal';
 import { MountsEditor, cleanVolumeMounts } from '../components/MountsEditor';
 import { formatRelativeTime } from '../utils/format';
+import { parseKvLines } from '../utils/kv';
 
 const STATE_GROUPS: { key: string; label: string; states: SandboxState[] | null }[] = [
   { key: 'all', label: 'All', states: null },
@@ -51,15 +54,13 @@ const STATE_GROUPS: { key: string; label: string; states: SandboxState[] | null 
   { key: 'terminated', label: 'Terminated', states: ['terminated', 'terminating'] },
 ];
 
-function parseKvLines(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const raw of text.split('\n')) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eq = line.indexOf('=');
-    if (eq > 0) out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+const STATE_TO_GROUP = new Map<SandboxState, string>();
+for (const g of STATE_GROUPS) {
+  if (g.states) {
+    for (const st of g.states) {
+      STATE_TO_GROUP.set(st, g.key);
+    }
   }
-  return out;
 }
 
 export function SandboxesPage() {
@@ -112,6 +113,7 @@ export function SandboxesPage() {
   const [keepRemote, setKeepRemote] = useState(false);
   const [migrateTarget, setMigrateTarget] = useState<SandboxInstance | null>(null);
   const [migrateNode, setMigrateNode] = useState('');
+  const [forkTarget, setForkTarget] = useState<SandboxInstance | null>(null);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -244,6 +246,18 @@ export function SandboxesPage() {
     });
   };
 
+  const groupCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: sandboxes.length };
+    for (const g of STATE_GROUPS) {
+      if (g.states) counts[g.key] = 0;
+    }
+    for (const s of sandboxes) {
+      const grp = STATE_TO_GROUP.get(s.state);
+      if (grp) counts[grp] += 1;
+    }
+    return counts;
+  }, [sandboxes]);
+
   const deadSandboxes = useMemo(
     () => sandboxes.filter((s) => s.state === 'terminated' || s.state === 'failed'),
     [sandboxes],
@@ -258,11 +272,20 @@ export function SandboxesPage() {
     setBulkBusy(true);
     let ok = 0;
     let failed = 0;
-    const results = await Promise.allSettled(ids.map((id) => fn(id)));
-    for (const r of results) {
-      if (r.status === 'fulfilled') ok += 1;
-      else failed += 1;
-    }
+    const CONCURRENCY = 6;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < ids.length) {
+        const id = ids[cursor++];
+        try {
+          await fn(id);
+          ok += 1;
+        } catch {
+          failed += 1;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ids.length) }, () => worker()));
     setBulkBusy(false);
     setSelectedIds(new Set());
     if (failed === 0) {
@@ -345,9 +368,7 @@ export function SandboxesPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by state">
           {STATE_GROUPS.map((g) => {
-            const count = g.states
-              ? sandboxes.filter((s) => g.states!.includes(s.state)).length
-              : sandboxes.length;
+            const count = groupCounts[g.key] ?? 0;
             return (
               <button
                 key={g.key}
@@ -684,7 +705,16 @@ export function SandboxesPage() {
                         className="cursor-pointer"
                       />
                     </th>
-                    <th className="py-2.5 pr-3 font-medium">
+                    <th
+                      className="py-2.5 pr-3 font-medium"
+                      aria-sort={
+                        sortKey === 'name'
+                          ? sortDir === 'asc'
+                            ? 'ascending'
+                            : 'descending'
+                          : 'none'
+                      }
+                    >
                       <button
                         type="button"
                         onClick={() => toggleSort('name')}
@@ -693,7 +723,16 @@ export function SandboxesPage() {
                         Sandbox {renderSortIcon('name')}
                       </button>
                     </th>
-                    <th className="py-2.5 pr-3 font-medium">
+                    <th
+                      className="py-2.5 pr-3 font-medium"
+                      aria-sort={
+                        sortKey === 'state'
+                          ? sortDir === 'asc'
+                            ? 'ascending'
+                            : 'descending'
+                          : 'none'
+                      }
+                    >
                       <button
                         type="button"
                         onClick={() => toggleSort('state')}
@@ -702,7 +741,16 @@ export function SandboxesPage() {
                         State {renderSortIcon('state')}
                       </button>
                     </th>
-                    <th className="py-2.5 pr-3 font-medium">
+                    <th
+                      className="py-2.5 pr-3 font-medium"
+                      aria-sort={
+                        sortKey === 'profile'
+                          ? sortDir === 'asc'
+                            ? 'ascending'
+                            : 'descending'
+                          : 'none'
+                      }
+                    >
                       <button
                         type="button"
                         onClick={() => toggleSort('profile')}
@@ -713,7 +761,16 @@ export function SandboxesPage() {
                     </th>
                     <th className="py-2.5 pr-3 font-medium">Node</th>
                     <th className="py-2.5 pr-3 font-medium">Epoch / Rev</th>
-                    <th className="py-2.5 pr-3 font-medium">
+                    <th
+                      className="py-2.5 pr-3 font-medium"
+                      aria-sort={
+                        sortKey === 'last_active_at'
+                          ? sortDir === 'asc'
+                            ? 'ascending'
+                            : 'descending'
+                          : 'none'
+                      }
+                    >
                       <button
                         type="button"
                         onClick={() => toggleSort('last_active_at')}
@@ -779,6 +836,15 @@ export function SandboxesPage() {
                           >
                             <span>{s.id}</span>
                             <CopyButton value={s.id} />
+                            {s.forked_from && (
+                              <span
+                                title={`Forked from ${s.forked_from}`}
+                                className="inline-flex items-center gap-0.5 text-[10px] text-emerald-600 dark:text-emerald-400"
+                              >
+                                <GitFork className="h-2.5 w-2.5" />
+                                fork
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="py-2.5 pr-3">
@@ -905,19 +971,31 @@ export function SandboxesPage() {
                               </>
                             )}
                             {!isTerminated && (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                title="Destroy sandbox"
-                                aria-label={`Destroy ${s.name ?? s.id}`}
-                                onClick={() => {
-                                  setKeepRemote(false);
-                                  setDestroyTarget(s);
-                                }}
-                                className="rounded p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-500 disabled:opacity-40 cursor-pointer"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  title="Fork sandbox"
+                                  aria-label={`Fork ${s.name ?? s.id}`}
+                                  onClick={() => setForkTarget(s)}
+                                  className="rounded p-1.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-40 cursor-pointer"
+                                >
+                                  <GitFork className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  title="Destroy sandbox"
+                                  aria-label={`Destroy ${s.name ?? s.id}`}
+                                  onClick={() => {
+                                    setKeepRemote(false);
+                                    setDestroyTarget(s);
+                                  }}
+                                  className="rounded p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-500 disabled:opacity-40 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </>
                             )}
                           </div>
                         </td>
@@ -1259,6 +1337,13 @@ export function SandboxesPage() {
         confirmLabel="Clean All"
         danger
         busy={bulkBusy}
+      />
+
+      {/* Fork Sandbox Modal */}
+      <ForkSandboxModal
+        sandbox={forkTarget}
+        onClose={() => setForkTarget(null)}
+        onForked={(child) => navigate(`/sandboxes/${encodeURIComponent(child.id)}`)}
       />
     </div>
   );

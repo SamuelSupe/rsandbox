@@ -1084,6 +1084,8 @@ async fn test_pg_ha_state_json_migration_roundtrip() {
             updated_at: now,
             last_active_at: now,
             last_error: None,
+            forked_from: None,
+            forked_from_snapshot: None,
         },
     );
     st.idempotency.insert(
@@ -1534,6 +1536,8 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
         image_digest: None,
         is_warm_provisioning: false,
         pending_shutdown: None,
+        forked_from: None,
+        forked_from_snapshot: None,
     };
     pg_store
         .create_or_claim_sandbox_tx(cand, true, false, false, None, &prof, None, "", None)

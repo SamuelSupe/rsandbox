@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 
 export type Locale = 'en' | 'zh';
 
@@ -65,14 +65,29 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
     'mounts.mode': 'Mode',
     'mounts.exec': 'Allow Exec',
     'mounts.plaintext': 'Plaintext',
+    'sandbox.tab.overview': 'Overview & Execs',
     'sandbox.tab.console': 'Exec Console',
+    'sandbox.tab.sessions': 'Sessions & Services',
     'sandbox.tab.files': 'Workspace Files',
     'sandbox.tab.sqlite': 'SQLite DB',
     'sandbox.tab.keychain': 'Keychain',
     'sandbox.tab.snapshots': 'Snapshots',
     'sandbox.tab.network': 'Network',
     'sandbox.tab.access': 'Access & MCP',
-    'sandbox.tab.audit': 'Audit',
+    'sessions.title': 'Persistent Execution Sessions',
+    'sessions.subtitle': 'Stateful shell, Python, and Node REPLs inside the full Linux isolation stack (auto-flushed on encrypted sandboxes).',
+    'sessions.new': 'New Session',
+    'sessions.starting': 'Starting…',
+    'sessions.empty': 'No active persistent sessions. Start a shell, Python, or Node session above.',
+    'sessions.runSnippet': 'Run Snippet',
+    'sessions.running': 'Running…',
+    'sessions.interrupt': 'Interrupt',
+    'services.title': 'Managed Background Services',
+    'services.subtitle': 'Long-running daemons with bounded 512 KiB ring-buffer logs, readiness regex probing, and automatic cleanup on hibernate/stop.',
+    'services.start': 'Start Service',
+    'services.empty': 'No background services running in this sandbox.',
+    'services.logs': 'Logs',
+    'services.stop': 'Stop',
     'sandboxes.selected': '{count} selected',
     'sandboxes.bulkHibernate': 'Hibernate',
     'sandboxes.bulkStop': 'Stop',
@@ -88,6 +103,14 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
     'mcp.listTools': 'Live tools/list',
     'mcp.formMode': 'Schema Form',
     'mcp.jsonMode': 'Raw JSON',
+    'mcp.toolsTab': 'Tools',
+    'mcp.resourcesTab': 'Resources',
+    'mcp.cancelCall': 'Cancel',
+    'sandbox.fork': 'Fork',
+    'sandbox.forkTitle': 'Fork / Clone Sandbox',
+    'sandbox.forkDesc': 'Create an independent child sandbox (CoW reflink for plaintext, fresh DEK stream re-encryption for encrypted sandboxes).',
+    'files.grep': 'Grep',
+    'files.patch': 'Patch',
   },
   zh: {
     'nav.overview': '集群概览',
@@ -149,14 +172,29 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
     'mounts.mode': '读写模式',
     'mounts.exec': '允许执行',
     'mounts.plaintext': '明文挂载',
+    'sandbox.tab.overview': '概览与执行',
     'sandbox.tab.console': '命令与终端',
+    'sandbox.tab.sessions': '会话与服务',
     'sandbox.tab.files': '工作区文件',
     'sandbox.tab.sqlite': 'SQLite 数据库',
     'sandbox.tab.keychain': '密钥保险箱',
     'sandbox.tab.snapshots': '快照管理',
     'sandbox.tab.network': '网络与日志',
     'sandbox.tab.access': '访问与 MCP',
-    'sandbox.tab.audit': '审计记录',
+    'sessions.title': '持久化执行会话',
+    'sessions.subtitle': '在完整 Linux 隔离栈内运行有状态 shell / Python / Node REPL（加密沙箱自动刷新持久化）。',
+    'sessions.new': '新建会话',
+    'sessions.starting': '启动中…',
+    'sessions.empty': '暂无活跃持久化会话，可在上方启动 shell / Python / Node 会话。',
+    'sessions.runSnippet': '运行代码片段',
+    'sessions.running': '执行中…',
+    'sessions.interrupt': '中断 (SIGINT)',
+    'services.title': '托管后台服务',
+    'services.subtitle': '长驻后台进程，内置 512 KiB 环形日志缓冲、就绪正则探测及休眠/停止自动清理。',
+    'services.start': '启动服务',
+    'services.empty': '当前沙箱暂无运行中的托管后台服务。',
+    'services.logs': '查看日志',
+    'services.stop': '停止',
     'sandboxes.selected': '已选 {count} 项',
     'sandboxes.bulkHibernate': '批量休眠',
     'sandboxes.bulkStop': '批量停止',
@@ -172,6 +210,14 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
     'mcp.listTools': '拉取 tools/list',
     'mcp.formMode': '表单模式',
     'mcp.jsonMode': '原始 JSON',
+    'mcp.toolsTab': '工具调用',
+    'mcp.resourcesTab': '资源浏览',
+    'mcp.cancelCall': '取消执行',
+    'sandbox.fork': '分叉克隆',
+    'sandbox.forkTitle': '分叉克隆沙箱 (Fork)',
+    'sandbox.forkDesc': '基于当前状态或历史快照创建独立子沙箱（明文 CoW 写时复制，加密沙箱自动生成独立 DEK 并流式重加密）。',
+    'files.grep': '全文搜索',
+    'files.patch': '补丁编辑',
   },
 };
 
@@ -210,13 +256,17 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     setLang(lang === 'en' ? 'zh' : 'en');
   }, [lang, setLang]);
 
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
   const t = useCallback(
     (key: string, vars?: Record<string, string | number>): string => {
       const table = MESSAGES[lang] ?? MESSAGES.en;
       let text = table[key] ?? MESSAGES.en[key] ?? key;
       if (vars) {
         for (const [k, v] of Object.entries(vars)) {
-          text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+          text = text.replaceAll(`{${k}}`, () => String(v));
         }
       }
       return text;
@@ -224,11 +274,12 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     [lang],
   );
 
-  return (
-    <I18nContext.Provider value={{ lang, setLang, toggleLang, t }}>
-      {children}
-    </I18nContext.Provider>
+  const ctxValue = useMemo(
+    () => ({ lang, setLang, toggleLang, t }),
+    [lang, setLang, toggleLang, t],
   );
+
+  return <I18nContext.Provider value={ctxValue}>{children}</I18nContext.Provider>;
 }
 
 export function useI18n(): I18nContextValue {
