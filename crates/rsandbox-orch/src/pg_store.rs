@@ -1,8 +1,9 @@
 use crate::error::{OrchError, OrchErrorCode, Result};
 use crate::model::{
-    NodeRecord, NodeState, SandboxInstance, SandboxProfile, SandboxState, SandboxType,
-    ShutdownMode, ShutdownSandboxRequest, StartSandboxRequest, VolumeMountRequest,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerRegisterRequest,
+    AuditEventView, AuditListQuery, AuditListResponse, NodeRecord, NodeState, SandboxInstance,
+    SandboxProfile, SandboxState, SandboxType, ShutdownMode, ShutdownSandboxRequest,
+    StartSandboxRequest, VolumeMountRequest, WorkerHeartbeatRequest, WorkerHeartbeatResponse,
+    WorkerRegisterRequest,
 };
 use crate::scheduler::{PlacementRequest, Scheduler};
 use crate::state::{AuditEvent, ClusterState};
@@ -3637,6 +3638,58 @@ impl PgStore {
     pub fn append_audit_async(self: &Arc<Self>, ev: AuditEvent) {
         // Bounded non-blocking enqueue; background batch writer inserts up to 64 events per query.
         let _ = self.audit_tx.try_send(ev);
+    }
+
+    pub async fn list_audit_events(&self, query: &AuditListQuery) -> Result<AuditListResponse> {
+        let span = tracing::info_span!(
+            "orch.pg.list_audit_events",
+            controller_id = %self.controller_id,
+            limit = query.clamped_limit()
+        );
+        observe_pg_op("list_audit_events", span, async move {
+            let mut client = self.pool.get().await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT id, ts, controller, kind, sandbox_id, node_id, detail \
+                     FROM orch_audit_events \
+                     WHERE ($1::TEXT IS NULL OR sandbox_id = $1) \
+                       AND ($2::TEXT IS NULL OR node_id = $2) \
+                       AND ($3::TEXT IS NULL OR kind = $3) \
+                       AND ($4::TIMESTAMPTZ IS NULL OR ts < $4) \
+                     ORDER BY ts DESC, id DESC \
+                     LIMIT $5",
+                )
+                .await?;
+            let limit = query.clamped_limit();
+            let fetch_limit = (limit + 1) as i64;
+            let sandbox_id = query.sandbox_id.as_deref().filter(|s| !s.is_empty());
+            let node_id = query.node_id.as_deref().filter(|s| !s.is_empty());
+            let kind = query.kind.as_deref().filter(|s| !s.is_empty());
+            let before_ts = query.before_ts;
+            let rows = client
+                .query(
+                    &stmt,
+                    &[&sandbox_id, &node_id, &kind, &before_ts, &fetch_limit],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            let has_more = rows.len() > limit;
+            let events = rows
+                .into_iter()
+                .take(limit)
+                .map(|row| AuditEventView {
+                    id: Some(row.get::<_, i64>(0)),
+                    timestamp: row.get::<_, DateTime<Utc>>(1),
+                    controller: Some(row.get::<_, String>(2)),
+                    kind: row.get::<_, String>(3),
+                    sandbox_id: row.get::<_, Option<String>>(4),
+                    node_id: row.get::<_, Option<String>>(5),
+                    detail: row.get::<_, String>(6),
+                })
+                .collect();
+            Ok(AuditListResponse { events, has_more })
+        })
+        .await
     }
 
     pub async fn import_cluster_state(&self, st: &ClusterState) -> Result<(usize, usize, usize)> {

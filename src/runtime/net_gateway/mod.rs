@@ -3,10 +3,22 @@ pub mod dns;
 pub mod l7;
 pub mod proxy;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetAuditEvent {
+    pub caller_cli: String,
+    pub target: String,
+    pub allowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Persisted per-sandbox NetGateway audit event stored in host-protected `net_events.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxNetEventRecord {
+    pub timestamp: String,
+    pub policy: String,
     pub caller_cli: String,
     pub target: String,
     pub allowed: bool,

@@ -86,6 +86,7 @@ pub struct LinuxExecParams<'a> {
     pub command: &'a [String],
     pub data_mounts: &'a [DataMountSpec],
     pub stream_stdio: bool,
+    pub tty: bool,
     pub encryption_dek: Option<Dek>,
     pub keychain_enabled: bool,
     pub keychain_entries: BTreeMap<String, KeychainEntry>,
@@ -421,6 +422,7 @@ fn run_linux_sandbox_exec_inner(
                 params.data_mounts,
                 is_rootless,
                 isolate_net,
+                params.tty,
                 stdin_r,
                 stdout_w,
                 stderr_w,
@@ -566,19 +568,26 @@ fn run_linux_sandbox_exec_inner(
             });
             let cg_kill_ref: Option<&dyn Fn()> = cg_kill.as_ref().map(|f| f as &dyn Fn());
 
+            let (sup_stdin_w, sup_stdin_data, sup_stream_stdio) = if params.tty {
+                drop(stdin_w);
+                (None, None, false)
+            } else {
+                (Some(stdin_w), params.stdin_data, params.stream_stdio)
+            };
+
             let sup_outcome = supervise_execution(
                 stage1_pid,
                 s2_pid,
                 guard.stage2_pidfd.as_ref(),
                 cg_kill_ref,
-                Some(stdin_w),
-                params.stdin_data,
+                sup_stdin_w,
+                sup_stdin_data,
                 stdout_r,
                 stderr_r,
                 status_r,
                 params.timeout_ms,
                 params.max_output_bytes,
-                params.stream_stdio,
+                sup_stream_stdio,
                 encrypted_persistence,
             )?;
 
@@ -657,6 +666,7 @@ fn stage1_main(
     data_mounts: &[DataMountSpec],
     is_rootless: bool,
     isolate_net: bool,
+    tty: bool,
     stdin_r: OwnedFd,
     stdout_w: OwnedFd,
     stderr_w: OwnedFd,
@@ -874,6 +884,7 @@ fn stage1_main(
                 extra_env,
                 command,
                 is_rootless,
+                tty,
                 stdin_r,
                 stdout_w,
                 stderr_w,
@@ -1045,6 +1056,7 @@ fn stage2_pid1_main(
     extra_env: &BTreeMap<String, String>,
     command: &[String],
     is_rootless: bool,
+    tty: bool,
     stdin_r: OwnedFd,
     stdout_w: OwnedFd,
     stderr_w: OwnedFd,
@@ -1055,18 +1067,29 @@ fn stage2_pid1_main(
     keychain_url: Option<&str>,
     keychain_token: &str,
 ) -> Result<()> {
-    dup2(stdin_r.as_raw_fd(), 0).map_err(|e| {
-        SandboxError::new(ErrorCode::IsolationFailed, format!("dup2 stdin failed: {e}"))
-    })?;
-    dup2(stdout_w.as_raw_fd(), 1).map_err(|e| {
-        SandboxError::new(ErrorCode::IsolationFailed, format!("dup2 stdout failed: {e}"))
-    })?;
-    dup2(stderr_w.as_raw_fd(), 2).map_err(|e| {
-        SandboxError::new(ErrorCode::IsolationFailed, format!("dup2 stderr failed: {e}"))
-    })?;
-    drop(stdin_r);
-    drop(stdout_w);
-    drop(stderr_w);
+    if tty {
+        // Keep inherited PTY slave FDs (0, 1, 2) and attach FD 0 as Stage 2's controlling terminal.
+        drop(stdin_r);
+        drop(stdout_w);
+        drop(stderr_w);
+        unsafe {
+            let _ = libc::setsid();
+            let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+        }
+    } else {
+        dup2(stdin_r.as_raw_fd(), 0).map_err(|e| {
+            SandboxError::new(ErrorCode::IsolationFailed, format!("dup2 stdin failed: {e}"))
+        })?;
+        dup2(stdout_w.as_raw_fd(), 1).map_err(|e| {
+            SandboxError::new(ErrorCode::IsolationFailed, format!("dup2 stdout failed: {e}"))
+        })?;
+        dup2(stderr_w.as_raw_fd(), 2).map_err(|e| {
+            SandboxError::new(ErrorCode::IsolationFailed, format!("dup2 stderr failed: {e}"))
+        })?;
+        drop(stdin_r);
+        drop(stdout_w);
+        drop(stderr_w);
+    }
 
     mount::setup_mounts_and_pivot_root(
         layout,
@@ -1113,7 +1136,8 @@ fn stage2_pid1_main(
     let _ = landlock::apply_landlock(cfg.writable_rootfs, &raw_specs)?;
     seccomp::install_seccomp_filter()?;
 
-    let env_cstrings = build_sandbox_env(cfg, workdir, extra_env, keychain_url, keychain_token)?;
+    let env_cstrings =
+        build_sandbox_env(cfg, workdir, extra_env, keychain_url, keychain_token, tty)?;
     let env_ptrs: Vec<*const libc::c_char> = env_cstrings
         .iter()
         .map(|s| s.as_ptr())
@@ -1302,6 +1326,7 @@ fn build_sandbox_env(
     extra_env: &BTreeMap<String, String>,
     keychain_url: Option<&str>,
     keychain_token: &str,
+    tty: bool,
 ) -> Result<Vec<CString>> {
     let mut env_map = BTreeMap::new();
     env_map.insert(
@@ -1312,7 +1337,10 @@ fn build_sandbox_env(
     env_map.insert("USER".to_string(), "root".to_string());
     env_map.insert("LOGNAME".to_string(), "root".to_string());
     env_map.insert("PWD".to_string(), workdir.to_string());
-    env_map.insert("TERM".to_string(), "xterm".to_string());
+    env_map.insert(
+        "TERM".to_string(),
+        if tty { "xterm-256color" } else { "xterm" }.to_string(),
+    );
     env_map.insert("LANG".to_string(), "C.UTF-8".to_string());
 
     for (k, v) in &cfg.env {

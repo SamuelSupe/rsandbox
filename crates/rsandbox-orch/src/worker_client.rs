@@ -3,8 +3,9 @@ use crate::error::{ApiErrorEnvelope, OrchError, OrchErrorCode, Result};
 use crate::model::{
     ActiveExecInfo, ExecResponse, ExecStreamEvent, WorkerCheckpointRpcRequest,
     WorkerCheckpointRpcResponse, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerFsRpcRequest,
-    WorkerKeychainRpcRequest, WorkerKillExecRpcRequest, WorkerShutdownRpcRequest,
-    WorkerShutdownRpcResponse, WorkerWakeRequest, WorkerWakeResponse,
+    WorkerKeychainRpcRequest, WorkerKillExecRpcRequest, WorkerNetEventsRpcRequest,
+    WorkerShutdownRpcRequest, WorkerShutdownRpcResponse, WorkerSnapshotRpcRequest,
+    WorkerWakeRequest, WorkerWakeResponse,
 };
 use crate::worker::WorkerEngine;
 use hyper::body::Body as _;
@@ -388,6 +389,26 @@ impl WorkerTransport {
                 rpc_url,
                 cluster_token,
             } => http_post_json(rpc_url, "/internal/v1/keychain", cluster_token, &req, 30).await,
+        }
+    }
+
+    pub async fn snapshot_op(&self, req: WorkerSnapshotRpcRequest) -> Result<Value> {
+        match self {
+            Self::InProcess(w) => w.snapshot_op(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => http_post_json(rpc_url, "/internal/v1/snapshot", cluster_token, &req, 120).await,
+        }
+    }
+
+    pub async fn net_events_list(&self, req: WorkerNetEventsRpcRequest) -> Result<Value> {
+        match self {
+            Self::InProcess(w) => w.net_events_list(req).await,
+            Self::Http {
+                rpc_url,
+                cluster_token,
+            } => http_post_json(rpc_url, "/internal/v1/net-events", cluster_token, &req, 30).await,
         }
     }
 

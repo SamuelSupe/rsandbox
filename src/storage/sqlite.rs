@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -237,6 +238,67 @@ pub fn validate_sqlite_db_path(db_path: &str) -> Result<(String, std::path::Path
         ));
     }
     Ok((sbx_path, rel))
+}
+
+/// Returns the canonical, valid 4096-byte empty SQLite 3 database header (`journal_mode = DELETE`,
+/// `user_version = 0`, 0 tables), generated once in memory so sandbox provisioning stays sub-millisecond
+/// with zero transient `-journal`/`-wal`/`-shm` sidecars.
+fn empty_sqlite_db_bytes() -> Result<&'static [u8]> {
+    static BYTES: OnceLock<std::result::Result<Vec<u8>, String>> = OnceLock::new();
+    let res = BYTES.get_or_init(|| {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = DELETE;
+             CREATE TABLE __rsbx_init__(x INTEGER);
+             DROP TABLE __rsbx_init__;
+             VACUUM;",
+        )
+        .map_err(|e| e.to_string())?;
+        let serialized = ZeroizingSerializedData::from_conn(&conn).map_err(|e| e.message)?;
+        Ok(serialized.to_vec())
+    });
+    match res {
+        Ok(bytes) => Ok(bytes.as_slice()),
+        Err(msg) => Err(SandboxError::new(
+            ErrorCode::IoError,
+            format!("failed to synthesize empty sqlite database header: {msg}"),
+        )),
+    }
+}
+
+/// Initializes an empty, valid SQLite repository at `db_path` (default `/workspace/data.db`) if
+/// it does not yet exist. Safe and idempotent for both plaintext and AEAD-encrypted sandboxes
+/// (leaves zero plaintext bytes on host disk in encrypted mode and never overwrites existing data).
+/// Returns whether a database was created.
+pub fn init_sqlite_db_if_missing(
+    layout: &SandboxLayout,
+    dek: Option<&Dek>,
+    db_path: &str,
+    quota_bytes: u64,
+) -> Result<bool> {
+    let (sbx_path, rel) = validate_sqlite_db_path(db_path)?;
+    let empty_bytes = empty_sqlite_db_bytes()?;
+
+    if let Some(dek) = dek {
+        let (mut index, existing) = enc_read_bytes_with_index(layout, dek, &sbx_path)?;
+        if existing.is_some() {
+            return Ok(false);
+        }
+        enc_write_bytes_with_index(layout, dek, &mut index, &sbx_path, empty_bytes, quota_bytes)?;
+        return Ok(true);
+    }
+
+    let host_path = resolve_confined_in_workspace(&layout.workspace_dir(), &rel, true, true)?;
+    if fs::symlink_metadata(&host_path).is_ok() {
+        return Ok(false);
+    }
+    if let Some(parent) = host_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    layout.check_quota_for_write(empty_bytes.len() as u64, quota_bytes)?;
+    crate::storage::atomic_write_file(&host_path, empty_bytes, Some(0o644), false)?;
+    Ok(true)
 }
 
 /// Executes a strictly read-only parameterized SQL query against a confined sandbox SQLite DB.
@@ -2741,5 +2803,85 @@ mod tests {
                 "FIFO -wal sidecar must be rejected before SQLite opens DB, got {err_wal:?}"
             );
         }
+    }
+
+    #[test]
+    fn init_sqlite_db_if_missing_plain_encrypted_and_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = AppContext {
+            home_dir: tmp.path().to_path_buf(),
+            sync_mode: crate::config::SyncMode::Off,
+            object_store_cfg: None,
+            master_kek: None,
+        };
+        let quota = 64 * 1024 * 1024;
+
+        // 1) Plaintext workspace: creates valid 4096-byte SQLite header with 0 tables and no sidecars
+        let plain = SandboxLayout::new(&ctx, "sbx_init_plain");
+        plain.ensure_dirs().unwrap();
+        init_sqlite_db_if_missing(&plain, None, DEFAULT_SQLITE_DB_PATH, quota).unwrap();
+        let raw = fs::read(plain.workspace_dir().join("data.db")).unwrap();
+        assert_eq!(raw.len(), 4096);
+        assert!(raw.starts_with(b"SQLite format 3\0"));
+        assert!(!plain.workspace_dir().join("data.db-wal").exists());
+        assert!(!plain.workspace_dir().join("data.db-shm").exists());
+        assert!(!plain.workspace_dir().join("data.db-journal").exists());
+
+        let schema = db_schema(&plain, None, DEFAULT_SQLITE_DB_PATH).unwrap();
+        assert!(schema.exists);
+        assert!(schema.tables.is_empty());
+        let q0 = db_query(
+            &plain,
+            None,
+            DEFAULT_SQLITE_DB_PATH,
+            "SELECT 42 AS answer",
+            &Value::Null,
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(q0.rows[0].get("answer"), Some(&json!(42)));
+
+        // Write data then call init again -> must be strictly idempotent (never overwrite)
+        db_exec(
+            &plain,
+            None,
+            DEFAULT_SQLITE_DB_PATH,
+            Some("CREATE TABLE keep(v TEXT); INSERT INTO keep VALUES ('alive');"),
+            &Value::Null,
+            &[],
+            None,
+            quota,
+        )
+        .unwrap();
+        init_sqlite_db_if_missing(&plain, None, DEFAULT_SQLITE_DB_PATH, quota).unwrap();
+        let q1 = db_query(
+            &plain,
+            None,
+            DEFAULT_SQLITE_DB_PATH,
+            "SELECT v FROM keep",
+            &Value::Null,
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(q1.rows[0].get("v"), Some(&json!("alive")));
+
+        // 2) Encrypted workspace: valid SQLite repo inside AEAD ciphertext, zero plaintext on host disk
+        let enc = SandboxLayout::new(&ctx, "sbx_init_enc");
+        enc.ensure_dirs().unwrap();
+        let dek = Dek::generate().unwrap();
+        crate::storage::encrypted_ws::save_encrypted_index(
+            &enc,
+            &dek,
+            &crate::storage::encrypted_ws::EncryptedWorkspaceIndex::default(),
+        )
+        .unwrap();
+        init_sqlite_db_if_missing(&enc, Some(&dek), DEFAULT_SQLITE_DB_PATH, quota).unwrap();
+        let host_ct = fs::read(enc.workspace_dir().join("data.db")).unwrap();
+        assert!(!host_ct.starts_with(b"SQLite format 3\0"));
+        let enc_schema = db_schema(&enc, Some(&dek), DEFAULT_SQLITE_DB_PATH).unwrap();
+        assert!(enc_schema.exists);
+        assert!(enc_schema.tables.is_empty());
     }
 }

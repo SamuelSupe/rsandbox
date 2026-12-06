@@ -154,7 +154,15 @@ fn test_isolated_storage_fs_ops_symlink_confinement_quota_and_snapshots() {
     assert!(ok);
     let (ok, ls_after_reset) = run_json(home.path(), &["fs", "ls", "fs-box", "/workspace"]);
     assert!(ok);
-    assert_eq!(ls_after_reset["data"].as_array().unwrap().len(), 0);
+    let entries_after_reset = ls_after_reset["data"].as_array().unwrap();
+    assert_eq!(entries_after_reset.len(), 1);
+    assert_eq!(entries_after_reset[0]["name"], "data.db");
+
+    // Verify default SQLite repo exists immediately after reset with 0 tables
+    let (ok, schema_after_reset) = run_json(home.path(), &["db", "schema", "fs-box"]);
+    assert!(ok);
+    assert_eq!(schema_after_reset["data"]["exists"], true);
+    assert_eq!(schema_after_reset["data"]["tables"].as_array().unwrap().len(), 0);
 
     // 6) Verify `fs mkdir`, `fs stat`, line-range `fs read`, and O(1) local alias index lifecycle
     assert!(home.path().join("aliases/fs-box").is_file());

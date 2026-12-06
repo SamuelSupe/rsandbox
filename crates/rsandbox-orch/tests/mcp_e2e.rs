@@ -1840,7 +1840,8 @@ async fn test_standard_sqlite_mcp_read_write_encrypted_hibernate_and_security() 
     assert_eq!(e_tool["annotations"]["readOnlyHint"], false);
     assert_eq!(e_tool["annotations"]["destructiveHint"], true);
 
-    // 4) Schema before init -> exists=false
+    // 4) Custom db_path (`/workspace/app.db`) before init -> exists=false,
+    //    while default SQLite repo (`/workspace/data.db`) is already initialized!
     let (_, _, s0_body) = http_post_raw(
         mcp_url.clone(),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sqlite_schema","arguments":{}}}),
@@ -1850,6 +1851,18 @@ async fn test_standard_sqlite_mcp_read_write_encrypted_hibernate_and_security() 
     let s0: Value = serde_json::from_str(&s0_body).unwrap();
     assert_eq!(s0["result"]["isError"], false);
     assert_eq!(s0["result"]["structuredContent"]["exists"], false);
+
+    let (st_def, _, def_body) = http_post_raw(
+        format!("{base_url}/v1/sandboxes/{}/db/schema", sbx.id),
+        json!({}),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st_def, 200);
+    let def_schema: Value = serde_json::from_str(&def_body).unwrap();
+    assert_eq!(def_schema["db_path"], "/workspace/data.db");
+    assert_eq!(def_schema["exists"], true);
+    assert_eq!(def_schema["tables"].as_array().unwrap().len(), 0);
 
     // 5) Write DDL + parameterized rows via atomic transaction in `sqlite_exec`
     let (_, _, ex_body) = http_post_raw(

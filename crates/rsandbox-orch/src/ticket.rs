@@ -9,9 +9,20 @@ use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 const TICKET_KEY_DOMAIN: &[u8] = b"rsandbox-orch-lease-ticket-hmac-v1";
+const PTY_TICKET_DOMAIN_PREFIX: &[u8] = b"pty.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseTicketClaims {
+    pub sandbox_id: String,
+    pub rsandbox_id: String,
+    pub node_id: String,
+    pub lease_epoch: u64,
+    pub exp_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtyTicketClaims {
+    pub purpose: String,
     pub sandbox_id: String,
     pub rsandbox_id: String,
     pub node_id: String,
@@ -103,6 +114,67 @@ impl TicketSigner {
 
         if Utc::now().timestamp() > claims.exp_unix {
             return Err(OrchError::unauthorized("lease ticket expired"));
+        }
+        Ok(claims)
+    }
+
+    /// Signs a short-lived (default 30s) single-purpose HMAC ticket for WebSocket PTY attach.
+    /// Uses a distinct MAC domain prefix (`pty.`) so a `LeaseTicket` can never be replayed as a PTY ticket.
+    pub fn sign_pty(
+        &self,
+        sandbox_id: &str,
+        rsandbox_id: &str,
+        node_id: &str,
+        lease_epoch: u64,
+        ttl_secs: u64,
+    ) -> Result<(String, DateTime<Utc>)> {
+        let _ = self.key_bytes()?;
+        let ttl = ttl_secs.clamp(5, 120) as i64;
+        let exp = Utc::now() + Duration::seconds(ttl);
+        let claims = PtyTicketClaims {
+            purpose: "pty".to_string(),
+            sandbox_id: sandbox_id.to_string(),
+            rsandbox_id: rsandbox_id.to_string(),
+            node_id: node_id.to_string(),
+            lease_epoch,
+            exp_unix: exp.timestamp(),
+        };
+        let payload = serde_json::to_vec(&claims)?;
+        let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload);
+        let mut mac_input = Vec::with_capacity(PTY_TICKET_DOMAIN_PREFIX.len() + payload_b64.len());
+        mac_input.extend_from_slice(PTY_TICKET_DOMAIN_PREFIX);
+        mac_input.extend_from_slice(payload_b64.as_bytes());
+        let sig = self.compute_mac(&mac_input)?;
+        let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig);
+        Ok((format!("{payload_b64}.{sig_b64}"), exp))
+    }
+
+    pub fn verify_pty(&self, token: &str) -> Result<PtyTicketClaims> {
+        let key = self.key_bytes()?;
+        let (payload_b64, sig_b64) = token
+            .split_once('.')
+            .ok_or_else(|| OrchError::unauthorized("malformed PTY ticket"))?;
+        let expected_sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| OrchError::unauthorized("invalid PTY ticket signature encoding"))?;
+
+        let mut mac = HmacSha256::new_from_slice(key)
+            .map_err(|_| OrchError::internal("invalid HMAC key"))?;
+        mac.update(PTY_TICKET_DOMAIN_PREFIX);
+        mac.update(payload_b64.as_bytes());
+        mac.verify_slice(&expected_sig)
+            .map_err(|_| OrchError::unauthorized("invalid PTY ticket signature"))?;
+
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .map_err(|_| OrchError::unauthorized("invalid PTY ticket payload encoding"))?;
+        let claims: PtyTicketClaims = serde_json::from_slice(&payload)
+            .map_err(|_| OrchError::unauthorized("corrupted PTY ticket payload"))?;
+        if claims.purpose != "pty" {
+            return Err(OrchError::unauthorized("invalid PTY ticket purpose"));
+        }
+        if Utc::now().timestamp() > claims.exp_unix {
+            return Err(OrchError::unauthorized("PTY ticket expired"));
         }
         Ok(claims)
     }

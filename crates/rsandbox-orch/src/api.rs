@@ -2,17 +2,22 @@ use crate::controller::ControllerEngine;
 use crate::error::{OrchError, Result};
 use crate::mcp;
 use crate::model::{
-    CreateSandboxRequest, DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest,
-    ExecStreamEvent, FsPathRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
-    LeaseTicketRequest, MigrateSandboxRequest, PullImageRequest, SandboxProfile, SandboxType,
-    ShutdownSandboxRequest, StartSandboxRequest, UpdateSandboxRequest, WorkerCheckpointRpcRequest,
-    WorkerDbRpcRequest,
-    WorkerExecRpcRequest, WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerKeychainRpcRequest,
-    WorkerKillExecRpcRequest, WorkerRegisterRequest, WorkerShutdownRpcRequest, WorkerWakeRequest,
+    AuditListQuery, CreateSandboxRequest, DbExecRequest, DbQueryRequest, DbSchemaRequest,
+    ExecRequest, FsMkdirRequest, FsPathRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
+    LeaseTicketRequest, MigrateSandboxRequest, NetEventsQuery, PtyTicketRequest, PtyWsQuery,
+    PullImageRequest, SandboxProfile, SandboxType, ShutdownSandboxRequest, SnapshotCreateRequest,
+    SnapshotOpQuery, StartSandboxRequest, UiBootstrapResponse, UpdateSandboxRequest,
+    WorkerCheckpointRpcRequest, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerFsRpcRequest,
+    WorkerHeartbeatRequest, WorkerKeychainRpcRequest, WorkerKillExecRpcRequest,
+    WorkerNetEventsRpcRequest, WorkerRegisterRequest, WorkerShutdownRpcRequest,
+    WorkerSnapshotRpcRequest, WorkerWakeRequest,
 };
+use crate::pty;
 use crate::ticket::{LeaseTicketClaims, TicketSigner};
+use crate::ui;
 use crate::worker::WorkerEngine;
 use axum::body::Body;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{
     DefaultBodyLimit, FromRequestParts, MatchedPath, Path as AxumPath, Query, Request, State,
 };
@@ -20,7 +25,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream;
@@ -33,6 +38,7 @@ use rsandbox::telemetry::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -55,23 +61,70 @@ pub struct WorkerAppState {
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ControllerRouterOptions {
+    pub expose_mcp: bool,
+    pub ui_enabled: bool,
+    pub ui_dir: Option<PathBuf>,
+}
+
+impl Default for ControllerRouterOptions {
+    fn default() -> Self {
+        Self {
+            expose_mcp: true,
+            ui_enabled: true,
+            ui_dir: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct UiBootstrapState {
+    ctrl: Arc<ControllerEngine>,
+    expose_mcp: bool,
+}
+
 pub fn build_controller_router(ctrl: Arc<ControllerEngine>) -> Router {
-    build_controller_router_with_mcp(ctrl, true)
+    build_controller_router_with_options(ctrl, ControllerRouterOptions::default())
 }
 
 pub fn build_controller_router_with_mcp(ctrl: Arc<ControllerEngine>, expose_mcp: bool) -> Router {
+    build_controller_router_with_options(
+        ctrl,
+        ControllerRouterOptions {
+            expose_mcp,
+            ..ControllerRouterOptions::default()
+        },
+    )
+}
+
+pub fn build_controller_router_with_options(
+    ctrl: Arc<ControllerEngine>,
+    opts: ControllerRouterOptions,
+) -> Router {
     let public = Router::new()
         .route("/v1/healthz", get(ctrl_healthz))
         .route("/v1/readyz", get(ctrl_readyz))
         .with_state(Arc::clone(&ctrl));
 
+    let ui_bootstrap = Router::new()
+        .route("/v1/ui/bootstrap", get(ctrl_ui_bootstrap))
+        .with_state(UiBootstrapState {
+            ctrl: Arc::clone(&ctrl),
+            expose_mcp: opts.expose_mcp,
+        });
+
     let api_routes = Router::new()
         // Metrics (JSON snapshot + Prometheus exposition format on `/metrics`)
         .route("/v1/metrics", get(ctrl_metrics))
         .route("/metrics", get(ctrl_prometheus_metrics))
+        // Audit Events (Admin-only)
+        .route("/v1/audit", get(ctrl_list_audit))
         // Images (Admin-only; never exposed on /mcp)
         .route("/v1/images", get(ctrl_list_images))
         .route("/v1/images/pull", post(ctrl_pull_image))
+        .route("/v1/images/pull/stream", post(ctrl_pull_image_stream))
+        .route("/v1/images/{name}", delete(ctrl_delete_image))
         // Profiles
         .route("/v1/profiles", post(ctrl_upsert_profile).get(ctrl_list_profiles))
         .route(
@@ -111,6 +164,24 @@ pub fn build_controller_router_with_mcp(ctrl: Arc<ControllerEngine>, expose_mcp:
         )
         .route("/v1/sandboxes/{id}/fs/list", post(ctrl_fs_list))
         .route("/v1/sandboxes/{id}/fs/delete", post(ctrl_fs_delete))
+        .route("/v1/sandboxes/{id}/fs/mkdir", post(ctrl_fs_mkdir))
+        // Snapshots (Admin-only)
+        .route(
+            "/v1/sandboxes/{id}/snapshots",
+            get(ctrl_snapshot_list).post(ctrl_snapshot_create),
+        )
+        .route(
+            "/v1/sandboxes/{id}/snapshots/{snap_name}/restore",
+            post(ctrl_snapshot_restore),
+        )
+        .route(
+            "/v1/sandboxes/{id}/snapshots/{snap_name}",
+            delete(ctrl_snapshot_delete),
+        )
+        // Per-CLI NetGateway persisted audit events (Admin-only)
+        .route("/v1/sandboxes/{id}/net-events", get(ctrl_net_events_list))
+        // Interactive PTY ticket minting (Admin-only; WebSocket upgrade validates ticket)
+        .route("/v1/sandboxes/{id}/pty/ticket", post(ctrl_pty_ticket))
         .route("/v1/sandboxes/{id}/db/query", post(ctrl_db_query))
         .route("/v1/sandboxes/{id}/db/exec", post(ctrl_db_exec))
         .route("/v1/sandboxes/{id}/db/schema", post(ctrl_db_schema))
@@ -149,9 +220,20 @@ pub fn build_controller_router_with_mcp(ctrl: Arc<ControllerEngine>, expose_mcp:
         ))
         .with_state(Arc::clone(&ctrl));
 
-    let mut router = public.merge(api_routes).merge(cluster_routes);
+    // Ticket-authenticated WebSocket PTY attach route (browser WebSockets cannot send
+    // `Authorization: Bearer`; requires short-lived HMAC PTY ticket minted via Bearer-protected
+    // `POST /v1/sandboxes/{id}/pty/ticket` + strict Origin/Host check).
+    let pty_ws_routes = Router::new()
+        .route("/v1/sandboxes/{id}/pty", get(ctrl_pty_ws))
+        .with_state(Arc::clone(&ctrl));
 
-    if expose_mcp {
+    let mut router = public
+        .merge(ui_bootstrap)
+        .merge(api_routes)
+        .merge(pty_ws_routes)
+        .merge(cluster_routes);
+
+    if opts.expose_mcp {
         let mcp_routes = Router::new()
             .route(
                 "/mcp",
@@ -183,6 +265,10 @@ pub fn build_controller_router_with_mcp(ctrl: Arc<ControllerEngine>, expose_mcp:
             shutdown_rx: ctrl.subscribe_shutdown(),
         };
         router = router.merge(build_direct_worker_data_routes(ws));
+    }
+
+    if opts.ui_enabled {
+        router = router.merge(ui::build_ui_router(opts.ui_dir));
     }
 
     router
@@ -238,6 +324,8 @@ pub fn build_worker_router_with_shutdown(
             "/internal/v1/keychain",
             post(wk_internal_keychain).layer(DefaultBodyLimit::max(KEYCHAIN_BODY_LIMIT)),
         )
+        .route("/internal/v1/snapshot", post(wk_internal_snapshot))
+        .route("/internal/v1/net-events", post(wk_internal_net_events))
         .route("/internal/v1/checkpoint", post(wk_internal_checkpoint))
         .route("/internal/v1/shutdown", post(wk_internal_shutdown))
         .layer(DefaultBodyLimit::max(CTRL_BODY_LIMIT))
@@ -277,6 +365,11 @@ fn build_direct_worker_data_routes(st: WorkerAppState) -> Router {
             "/worker/v1/sandboxes/{id}/fs/delete",
             post(wk_direct_fs_delete),
         )
+        .route(
+            "/worker/v1/sandboxes/{id}/fs/mkdir",
+            post(wk_direct_fs_mkdir),
+        )
+        .route("/worker/v1/sandboxes/{id}/pty", get(wk_direct_pty_ws))
         .route(
             "/worker/v1/sandboxes/{id}/db/query",
             post(wk_direct_db_query),
@@ -413,7 +506,15 @@ async fn observe_http_inner(role: &'static str, req: Request, next: Next) -> Res
 
     let is_probe = matches!(
         route.as_ref(),
-        "/v1/healthz" | "/v1/readyz" | "/internal/v1/healthz" | "/metrics"
+        "/v1/healthz"
+            | "/v1/readyz"
+            | "/v1/ui/bootstrap"
+            | "/internal/v1/healthz"
+            | "/metrics"
+            | "/"
+            | "/ui"
+            | "/ui/"
+            | "/ui/{*path}"
     );
     let _enter = span.enter();
     if status >= 500 {
@@ -785,11 +886,12 @@ fn validate_keychain_path_key(raw: &str) -> Result<String> {
     Ok(key.to_string())
 }
 
-fn ndjson_stream_response(
-    rx: mpsc::Receiver<ExecStreamEvent>,
+fn ndjson_stream_response<T: serde::Serialize + Send + 'static>(
+    rx: mpsc::Receiver<T>,
     shutdown_rx: watch::Receiver<bool>,
+    stream_kind: &'static str,
 ) -> Response {
-    let stream_guard = crate::telemetry::track_active_stream("exec_ndjson");
+    let stream_guard = crate::telemetry::track_active_stream(stream_kind);
     let stream = stream::unfold(
         (rx, shutdown_rx, stream_guard),
         |(mut rx, mut sd, guard)| async move {
@@ -851,6 +953,29 @@ async fn ctrl_readyz(State(ctrl): State<Arc<ControllerEngine>>) -> Result<impl I
     Ok(Json(ctrl.readiness().await?))
 }
 
+async fn ctrl_ui_bootstrap(
+    State(st): State<UiBootstrapState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let unauthenticated = st.ctrl.cfg.api_token.is_none();
+    check_origin_and_dns_rebinding(&headers, false, unauthenticated)?;
+    Ok(Json(UiBootstrapResponse {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        auth_required: st.ctrl.cfg.api_token.is_some(),
+        ha_mode: st.ctrl.ha_mode_str().to_string(),
+        store_configured: st.ctrl.store_configured(),
+        metrics_enabled: st.ctrl.metrics_enabled(),
+        mcp_exposed: st.expose_mcp,
+    }))
+}
+
+async fn ctrl_list_audit(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Query(query): Query<AuditListQuery>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.list_audit_events(query).await?))
+}
+
 async fn ctrl_metrics(State(ctrl): State<Arc<ControllerEngine>>) -> Result<impl IntoResponse> {
     Ok(Json(ctrl.try_metrics().await?))
 }
@@ -878,6 +1003,33 @@ async fn ctrl_pull_image(
 ) -> Result<impl IntoResponse> {
     let manifest = ctrl.pull_image(req).await?;
     Ok((StatusCode::OK, Json(manifest)))
+}
+
+async fn ctrl_pull_image_stream(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Json(req): Json<PullImageRequest>,
+) -> Result<Response> {
+    let rx = ctrl.pull_image_stream(req).await?;
+    Ok(ndjson_stream_response(
+        rx,
+        ctrl.subscribe_shutdown(),
+        "image_pull_ndjson",
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteImageQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn ctrl_delete_image(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(name): AxumPath<String>,
+    Query(q): Query<DeleteImageQuery>,
+) -> Result<impl IntoResponse> {
+    ctrl.delete_image(&name, q.force).await?;
+    Ok(Json(json!({ "ok": true, "deleted": name })))
 }
 
 async fn ctrl_upsert_profile(
@@ -1067,7 +1219,11 @@ async fn ctrl_exec_stream(
     Json(req): Json<ExecRequest>,
 ) -> Result<Response> {
     let rx = ctrl.exec_sandbox_stream(&id, req).await?;
-    Ok(ndjson_stream_response(rx, ctrl.subscribe_shutdown()))
+    Ok(ndjson_stream_response(
+        rx,
+        ctrl.subscribe_shutdown(),
+        "exec_ndjson",
+    ))
 }
 
 async fn ctrl_list_execs(
@@ -1120,6 +1276,116 @@ async fn ctrl_fs_delete(
 ) -> Result<impl IntoResponse> {
     req.path = validate_fs_path(&req.path)?;
     Ok(Json(ctrl.fs_delete(&id, req).await?))
+}
+
+async fn ctrl_fs_mkdir(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<FsMkdirRequest>,
+) -> Result<impl IntoResponse> {
+    req.path = validate_fs_path(&req.path)?;
+    Ok(Json(ctrl.fs_mkdir(&id, req).await?))
+}
+
+async fn ctrl_snapshot_list(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<SnapshotOpQuery>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.snapshot_list(&id, q.auto_wake).await?))
+}
+
+async fn ctrl_snapshot_create(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SnapshotCreateRequest>,
+) -> Result<impl IntoResponse> {
+    Ok((StatusCode::CREATED, Json(ctrl.snapshot_create(&id, req).await?)))
+}
+
+async fn ctrl_snapshot_restore(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, snap_name)): AxumPath<(String, String)>,
+    Query(q): Query<SnapshotOpQuery>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(
+        ctrl.snapshot_restore(&id, &snap_name, q.auto_wake).await?,
+    ))
+}
+
+async fn ctrl_snapshot_delete(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath((id, snap_name)): AxumPath<(String, String)>,
+    Query(q): Query<SnapshotOpQuery>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(
+        ctrl.snapshot_delete(&id, &snap_name, q.auto_wake).await?,
+    ))
+}
+
+async fn ctrl_net_events_list(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<NetEventsQuery>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(ctrl.net_events_list(&id, q).await?))
+}
+
+async fn ctrl_pty_ticket(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<PtyTicketRequest>>,
+) -> Result<impl IntoResponse> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(ctrl.issue_pty_ticket(&id, req).await?))
+}
+
+async fn ctrl_pty_ws(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<PtyWsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response> {
+    let unauthenticated = ctrl.cfg.api_token.is_none();
+    check_origin_and_dns_rebinding(&headers, false, unauthenticated)?;
+    let claims = ctrl.ticket_signer.verify_pty(&q.ticket)?;
+    if claims.sandbox_id != id {
+        return Err(OrchError::forbidden(format!(
+            "PTY ticket is scoped to sandbox '{}', not '{id}'",
+            claims.sandbox_id
+        )));
+    }
+    let Some(lw) = ctrl.local_worker() else {
+        return Err(OrchError::bad_request(
+            "controller-hosted PTY requires standalone mode; connect via direct_ws_url on multi-node clusters",
+        ));
+    };
+    if claims.node_id != lw.cfg.node_id {
+        return Err(OrchError::forbidden(format!(
+            "PTY ticket is scoped to node '{}', not '{}'",
+            claims.node_id, lw.cfg.node_id
+        )));
+    }
+    let (cols, rows) = pty::clamp_pty_size(q.cols, q.rows);
+    let shell = pty::validate_pty_shell(q.shell.as_deref())?;
+    let workdir = pty::validate_pty_workdir(q.workdir.as_deref())?;
+    let worker = Arc::clone(lw);
+    let shutdown_rx = ctrl.subscribe_shutdown();
+    Ok(ws.on_upgrade(move |socket| {
+        pty::handle_pty_socket(
+            socket,
+            worker,
+            claims.sandbox_id,
+            claims.rsandbox_id,
+            claims.lease_epoch,
+            cols,
+            rows,
+            shell,
+            workdir,
+            shutdown_rx,
+        )
+    }))
 }
 
 async fn ctrl_db_query(
@@ -1309,7 +1575,11 @@ async fn wk_internal_exec_stream(
         Some(req.lease_epoch),
     );
     let rx = st.worker.exec_stream(req).await?;
-    Ok(ndjson_stream_response(rx, st.shutdown_rx.clone()))
+    Ok(ndjson_stream_response(
+        rx,
+        st.shutdown_rx.clone(),
+        "exec_ndjson",
+    ))
 }
 
 async fn wk_internal_list_execs(
@@ -1367,6 +1637,30 @@ async fn wk_internal_keychain(
         Some(req.lease_epoch),
     );
     Ok(Json(st.worker.keychain_op(req).await?))
+}
+
+async fn wk_internal_snapshot(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerSnapshotRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.snapshot_op(req).await?))
+}
+
+async fn wk_internal_net_events(
+    State(st): State<WorkerAppState>,
+    Json(req): Json<WorkerNetEventsRpcRequest>,
+) -> Result<impl IntoResponse> {
+    crate::telemetry::record_span_context(
+        Some(&req.sandbox_id),
+        Some(&st.worker.cfg.node_id),
+        Some(req.lease_epoch),
+    );
+    Ok(Json(st.worker.net_events_list(req).await?))
 }
 
 async fn wk_internal_checkpoint(
@@ -1511,7 +1805,11 @@ async fn wk_direct_exec_stream(
             kek_b64: None,
         })
         .await?;
-    Ok(ndjson_stream_response(rx, st.shutdown_rx.clone()))
+    Ok(ndjson_stream_response(
+        rx,
+        st.shutdown_rx.clone(),
+        "exec_ndjson",
+    ))
 }
 
 async fn wk_direct_list_execs(
@@ -1592,6 +1890,54 @@ async fn wk_direct_fs_delete(
         0,
     )
     .await
+}
+
+async fn wk_direct_fs_mkdir(
+    State(st): State<WorkerAppState>,
+    DirectTicket(claims): DirectTicket,
+    Json(req): Json<FsMkdirRequest>,
+) -> Result<impl IntoResponse> {
+    direct_fs_op(&st, claims, "mkdir", req.path, None, false, false, 0).await
+}
+
+async fn wk_direct_pty_ws(
+    State(st): State<WorkerAppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<PtyWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response> {
+    let claims = st.ticket_signer.verify_pty(&q.ticket)?;
+    if claims.node_id != st.worker.cfg.node_id {
+        return Err(OrchError::forbidden(format!(
+            "PTY ticket is scoped to node '{}', not '{}'",
+            claims.node_id, st.worker.cfg.node_id
+        )));
+    }
+    if claims.sandbox_id != id {
+        return Err(OrchError::forbidden(format!(
+            "PTY ticket is scoped to sandbox '{}', not '{id}'",
+            claims.sandbox_id
+        )));
+    }
+    let (cols, rows) = pty::clamp_pty_size(q.cols, q.rows);
+    let shell = pty::validate_pty_shell(q.shell.as_deref())?;
+    let workdir = pty::validate_pty_workdir(q.workdir.as_deref())?;
+    let worker = Arc::clone(&st.worker);
+    let shutdown_rx = st.shutdown_rx.clone();
+    Ok(ws.on_upgrade(move |socket| {
+        pty::handle_pty_socket(
+            socket,
+            worker,
+            claims.sandbox_id,
+            claims.rsandbox_id,
+            claims.lease_epoch,
+            cols,
+            rows,
+            shell,
+            workdir,
+            shutdown_rx,
+        )
+    }))
 }
 
 async fn wk_direct_db_query(

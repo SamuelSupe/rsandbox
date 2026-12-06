@@ -1335,6 +1335,57 @@ pub struct ReadinessResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiBootstrapResponse {
+    pub version: String,
+    pub auth_required: bool,
+    pub ha_mode: String,
+    pub store_configured: bool,
+    pub metrics_enabled: bool,
+    pub mcp_exposed: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditListQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub sandbox_id: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub before_ts: Option<DateTime<Utc>>,
+}
+
+impl AuditListQuery {
+    pub fn clamped_limit(&self) -> usize {
+        self.limit.unwrap_or(100).clamp(1, 500)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEventView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    pub timestamp: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditListResponse {
+    pub events: Vec<AuditEventView>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
     pub nodes_total: usize,
     pub nodes_ready: usize,
@@ -1424,4 +1475,129 @@ impl std::fmt::Debug for PullImageRequest {
             .field("force", &self.force)
             .finish()
     }
+}
+
+/// NDJSON progress event emitted by `POST /v1/images/pull/stream`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum ImagePullStreamEvent {
+    Resolving {
+        reference: String,
+        local_name: String,
+        platform: String,
+    },
+    ManifestResolved {
+        digest: String,
+        layer_count: usize,
+        cached_layers: usize,
+        to_download_layers: usize,
+    },
+    Layer {
+        index: usize,
+        total: usize,
+        digest: String,
+        status: String,
+    },
+    Publishing {
+        local_name: String,
+        file_count: usize,
+        total_bytes: u64,
+    },
+    Completed {
+        manifest: rsandbox::image::ImageManifest,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsMkdirRequest {
+    pub path: String,
+    #[serde(default = "default_true_flag")]
+    pub auto_wake: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotCreateRequest {
+    pub name: String,
+    #[serde(default = "default_true_flag")]
+    pub auto_wake: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SnapshotOpQuery {
+    #[serde(default = "default_true_flag")]
+    pub auto_wake: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerSnapshotRpcRequest {
+    pub sandbox_id: String,
+    pub rsandbox_id: String,
+    pub lease_epoch: u64,
+    /// One of: `list` | `create` | `restore` | `delete`
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kek_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetEventsQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub auto_wake: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerNetEventsRpcRequest {
+    pub sandbox_id: String,
+    pub rsandbox_id: String,
+    pub lease_epoch: u64,
+    pub limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kek_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PtyTicketRequest {
+    #[serde(default = "default_true_flag")]
+    pub auto_wake: bool,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtyTicketResponse {
+    pub ticket: String,
+    pub sandbox_id: String,
+    pub node_id: String,
+    pub lease_epoch: u64,
+    pub expires_at: DateTime<Utc>,
+    /// Relative WebSocket path on the controller (standalone mode).
+    pub ws_path: String,
+    /// Optional direct Worker WebSocket URL when running in multi-node cluster mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_ws_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PtyWsQuery {
+    pub ticket: String,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
 }

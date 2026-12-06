@@ -253,6 +253,11 @@ impl SandboxLayout {
         self.root.join(".encrypted_index.json")
     }
 
+    /// Host-protected bounded per-sandbox Per-CLI NetGateway allow/block event log (outside `/workspace`).
+    pub fn net_events_path(&self) -> PathBuf {
+        self.root.join("net_events.jsonl")
+    }
+
     /// Empty mountpoint directory on host used ONLY inside Stage 1's private `CLONE_NEWNS`
     /// to mount the in-memory `tmpfs` decrypted workspace (always empty on host!).
     pub fn plain_tmpfs_dir(&self) -> PathBuf {

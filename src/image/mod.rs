@@ -603,6 +603,21 @@ impl ImageManager {
         Ok(())
     }
 
+    /// Removes the published image alias and its legacy archive. Immutable generations remain
+    /// available to sandboxes that were created before the alias was removed.
+    pub fn remove_from_store(name: &str, store: &dyn ObjectStore) -> Result<bool> {
+        validate_identifier(name, "image name")?;
+        let mut removed = false;
+        for file in ["manifest.json", "rootfs.tar.gz"] {
+            let key = format!("images/{name}/{file}");
+            if store.head(&key)?.is_some() {
+                store.delete(&key)?;
+                removed = true;
+            }
+        }
+        Ok(removed)
+    }
+
     /// Scans `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/local/bin` across layers (top-most first).
     pub fn scan_commands(layer_roots: &[PathBuf]) -> Vec<(String, String)> {
         Self::scan_commands_with_extra_dirs(layer_roots, &[])

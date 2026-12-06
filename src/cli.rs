@@ -506,6 +506,10 @@ pub struct ExecArgs {
     #[arg(long)]
     pub stream_stdio: bool,
 
+    /// Attach to an interactive PTY inherited on host stdin/stdout/stderr (requires Linux)
+    #[arg(long)]
+    pub tty: bool,
+
     /// Explicit delegated Linux cgroups v2 root directory (auto-discovered from `/proc/self/cgroup` when omitted)
     #[arg(long, env = "RSANDBOX_CGROUP_ROOT")]
     pub cgroup_root: Option<PathBuf>,

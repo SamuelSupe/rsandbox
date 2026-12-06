@@ -1,15 +1,19 @@
 use crate::error::{OrchError, Result};
-use crate::model::{NodeRecord, SandboxInstance, SandboxProfile, SandboxState, SandboxType};
+use crate::model::{
+    AuditEventView, AuditListQuery, AuditListResponse, NodeRecord, SandboxInstance, SandboxProfile,
+    SandboxState, SandboxType,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_EVENTS_LOG_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_AUDIT_TAIL_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -237,6 +241,95 @@ impl StateStore {
             }
             let _ = w.flush();
         }
+    }
+
+    /// Reads recent audit events from local `events.jsonl` in reverse chronological order,
+    /// bounded to the trailing 4 MiB chunk to prevent unbounded memory usage.
+    pub fn list_audit_events(
+        &self,
+        query: &AuditListQuery,
+        controller_id: &str,
+    ) -> Result<AuditListResponse> {
+        let path = self.events_path();
+        if !path.is_file() {
+            return Ok(AuditListResponse {
+                events: Vec::new(),
+                has_more: false,
+            });
+        }
+        let mut f = fs::File::open(&path)?;
+        let len = f.metadata()?.len();
+        let seek_offset = len.saturating_sub(MAX_AUDIT_TAIL_SCAN_BYTES);
+        if seek_offset > 0 {
+            f.seek(SeekFrom::Start(seek_offset))?;
+        }
+        let mut buf = Vec::with_capacity((len - seek_offset) as usize);
+        f.read_to_end(&mut buf)?;
+
+        // When seeking mid-file, discard the partial leading line before the first newline.
+        let slice = if seek_offset > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(idx) => &buf[idx + 1..],
+                None => &[],
+            }
+        } else {
+            &buf[..]
+        };
+
+        let text = String::from_utf8_lossy(slice);
+        let limit = query.clamped_limit();
+        let filter_sbx = query.sandbox_id.as_deref().filter(|s| !s.is_empty());
+        let filter_node = query.node_id.as_deref().filter(|s| !s.is_empty());
+        let filter_kind = query.kind.as_deref().filter(|s| !s.is_empty());
+        let before_ts = query.before_ts;
+
+        let mut events = Vec::with_capacity(limit.min(64));
+        let mut has_more = false;
+
+        for line in text.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) else {
+                continue;
+            };
+            if let Some(ts) = before_ts
+                && ev.timestamp >= ts
+            {
+                continue;
+            }
+            if let Some(sbx) = filter_sbx
+                && ev.sandbox_id.as_deref() != Some(sbx)
+            {
+                continue;
+            }
+            if let Some(node) = filter_node
+                && ev.node_id.as_deref() != Some(node)
+            {
+                continue;
+            }
+            if let Some(kind) = filter_kind
+                && ev.kind != kind
+            {
+                continue;
+            }
+            if events.len() >= limit {
+                has_more = true;
+                break;
+            }
+            events.push(AuditEventView {
+                id: None,
+                timestamp: ev.timestamp,
+                controller: Some(controller_id.to_string()),
+                kind: ev.kind,
+                sandbox_id: ev.sandbox_id,
+                node_id: ev.node_id,
+                detail: ev.detail,
+            });
+        }
+
+        Ok(AuditListResponse { events, has_more })
     }
 }
 

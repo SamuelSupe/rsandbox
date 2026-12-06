@@ -31,7 +31,8 @@ fn main() {
     let json_mode = cli.json;
     let cmd_label = command_label(&cli.command);
 
-    let is_stream_stdio = matches!(&cli.command, Commands::Exec(args) if args.stream_stdio);
+    let is_stream_stdio =
+        matches!(&cli.command, Commands::Exec(args) if args.stream_stdio || args.tty);
     // Avoid mixing host log lines into live guest `--stream-stdio` stderr (ambient `RUST_LOG`
     // must NOT re-enable host logging on `--stream-stdio`; only explicit `--log-enabled=true`
     // or `--log-level` opts in).
@@ -501,9 +502,9 @@ fn dispatch(cli: &Cli, json_mode: bool, cmd_label: &str, owner_epoch: Option<u64
         },
 
         Commands::Exec(args) => {
-            if json_mode && args.stream_stdio {
+            if json_mode && (args.stream_stdio || args.tty) {
                 return Err(SandboxError::invalid_arg(
-                    "--stream-stdio cannot be combined with --json (raw child stdio would corrupt JSON output)",
+                    "--stream-stdio/--tty cannot be combined with --json (raw child stdio would corrupt JSON output)",
                 ));
             }
             let (id, data, rev) = mgr.exec(args)?;
@@ -512,7 +513,7 @@ fn dispatch(cli: &Cli, json_mode: bool, cmd_label: &str, owner_epoch: Option<u64
 
             if json_mode {
                 emit_success(true, cmd_label, Some(id), rev, data, |_| String::new());
-            } else if !args.stream_stdio {
+            } else if !args.stream_stdio && !args.tty {
                 print!("{}", data.stdout);
                 eprint!("{}", data.stderr);
             }

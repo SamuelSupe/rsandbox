@@ -4,7 +4,8 @@ use crate::model::{
     ShutdownMode, SyncStrategy, VolumeKind, VolumeMountRequest, WorkerCheckpointRpcRequest,
     WorkerCheckpointRpcResponse, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerFsRpcRequest,
     WorkerHeartbeatRequest, WorkerKeychainRpcRequest, WorkerKillExecRpcRequest,
-    WorkerShutdownRpcRequest, WorkerShutdownRpcResponse, WorkerWakeRequest, WorkerWakeResponse,
+    WorkerNetEventsRpcRequest, WorkerShutdownRpcRequest, WorkerShutdownRpcResponse,
+    WorkerSnapshotRpcRequest, WorkerWakeRequest, WorkerWakeResponse,
 };
 use crate::volume::{VolumeManager, is_nested_mount_target};
 use base64::Engine;
@@ -185,6 +186,74 @@ impl Drop for ExecLeafGuard {
                 let _ = mgr.finish_and_remove_exec_leaf(&leaf);
             }
         }
+    }
+}
+
+/// Active Linux interactive PTY session handle owned by a WebSocket task.
+/// Dropping this handle automatically kills any remaining child process group, removes it from
+/// `active_execs`, and cleans up its cgroups v2 leaf.
+#[cfg(target_os = "linux")]
+pub struct PtySessionHandle {
+    pub child: tokio::process::Child,
+    slot_mtx: Arc<Mutex<LocalSandboxSlot>>,
+    lease_epoch: u64,
+    write_through: bool,
+    sandbox_id: String,
+    rsandbox_id: String,
+    active_guard: ActiveExecGuard,
+    _leaf_guard: ExecLeafGuard,
+    _op_read: Option<OwnedRwLockReadGuard<()>>,
+    _op_write: Option<OwnedRwLockWriteGuard<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PtySessionHandle {
+    pub async fn terminate_and_finish(mut self, worker: &WorkerEngine) -> Option<i32> {
+        let exit_code = match tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await
+        {
+            Ok(Ok(status)) => status.code(),
+            _ => {
+                if let Some(ref leaf) = self.active_guard.cgroup_leaf {
+                    kill_cgroup_dir(leaf);
+                }
+                if let Some(pid) = self.active_guard.pid {
+                    kill_process_group(pid, true);
+                }
+                let _ = self.child.kill().await;
+                self.child.wait().await.ok().and_then(|s| s.code())
+            }
+        };
+
+        self.active_guard.disarm();
+        self.active_guard
+            .active_execs
+            .lock()
+            .await
+            .remove(&self.active_guard.exec_id);
+
+        if self.write_through {
+            let mounts = self.slot_mtx.lock().await.checkpoint_mounts();
+            let _ = worker
+                .volumes
+                .sync_rw_volumes_inner(
+                    &self.sandbox_id,
+                    &mounts,
+                    worker.store.clone(),
+                    Some((&self.rsandbox_id, self.lease_epoch)),
+                )
+                .await;
+        }
+        {
+            let mut slot = self.slot_mtx.lock().await;
+            if slot.lease_epoch == self.lease_epoch {
+                slot.last_active_at = Utc::now();
+                if !self.write_through {
+                    slot.dirty = true;
+                }
+            }
+        }
+        let _ = self._leaf_guard.finish_and_remove().await;
+        exit_code
     }
 }
 
@@ -1011,7 +1080,7 @@ impl WorkerEngine {
             }
             let mut fresh_sbx_guard = FreshSandboxGuard(None);
 
-            let (rsandbox_id, sync_rev, hydrated) = if let Some(ref existing_rsbx) = req.rsandbox_id
+            let (rsandbox_id, mut sync_rev, hydrated) = if let Some(ref existing_rsbx) = req.rsandbox_id
             {
                 let local_cfg = self
                     .cfg
@@ -1072,6 +1141,32 @@ impl WorkerEngine {
                 (new_id, final_rev, false)
             };
 
+            let mut initialized_db = false;
+            if req.rsandbox_id.is_some() {
+                let id = rsandbox_id.clone();
+                initialized_db = self
+                    .run_in_process(
+                        SyncMode::Manual,
+                        req.kek_b64.as_deref(),
+                        Some(req.lease_epoch),
+                        move |mgr| mgr.init_default_db_on_wake(&id),
+                    )
+                    .await?;
+                if initialized_db
+                    && self.store.is_some()
+                    && req.profile.sync_strategy == SyncStrategy::WriteThrough
+                {
+                    sync_rev = Some(
+                        self.run_rsandbox_sync_push(
+                            &rsandbox_id,
+                            req.lease_epoch,
+                            req.kek_b64.as_deref(),
+                        )
+                        .await?,
+                    );
+                }
+            }
+
             // Read `config.json` via `spawn_blocking` BEFORE inserting into `self.slots` so a corrupt
             // config never leaves a broken slot installed or leaks RO dataset holders.
             let cfg_path = self
@@ -1094,6 +1189,10 @@ impl WorkerEngine {
             self.ensure_not_fenced()?;
 
             let sbx_id = req.sandbox_id.clone();
+            // Same-lease recovery can bring back acknowledged writes from before the last checkpoint.
+            let dirty = self.store.is_some()
+                && (restore_existing_lease
+                    || (initialized_db && req.profile.sync_strategy == SyncStrategy::WriteBack));
             let slot = LocalSandboxSlot {
                 sandbox_id: sbx_id.clone(),
                 rsandbox_id: rsandbox_id.clone(),
@@ -1103,8 +1202,7 @@ impl WorkerEngine {
                 mount_requests: req.mounts,
                 pending_volumes: Vec::new(),
                 resolved_mounts,
-                // The previous process may have acknowledged writes since its last checkpoint.
-                dirty: restore_existing_lease && self.store.is_some(),
+                dirty,
                 closing: Arc::new(AtomicBool::new(false)),
                 last_active_at: Utc::now(),
                 last_checkpoint_at: Instant::now(),
@@ -1987,7 +2085,7 @@ impl WorkerEngine {
     pub async fn fs_op(&self, req: WorkerFsRpcRequest) -> Result<Value> {
         let is_write = match req.op.as_str() {
             "read" | "list" => false,
-            "write" | "delete" => true,
+            "write" | "delete" | "mkdir" => true,
             other => {
                 return Err(OrchError::bad_request(format!(
                     "unsupported fs op '{other}'"
@@ -2032,6 +2130,10 @@ impl WorkerEngine {
                 "delete" => {
                     let (_, removed, _) = mgr.fs_rm(&rsandbox_id, &path, recursive)?;
                     Ok(serde_json::json!({ "removed": removed }))
+                }
+                "mkdir" => {
+                    let (_, created_dir, _) = mgr.fs_mkdir(&rsandbox_id, &path)?;
+                    Ok(serde_json::json!({ "created_dir": created_dir }))
                 }
                 _ => unreachable!(),
             },
@@ -2202,6 +2304,257 @@ impl WorkerEngine {
             },
         )
         .await
+    }
+
+    /// Point-in-time snapshot management executed directly in-process via `SandboxManager`.
+    pub async fn snapshot_op(&self, req: WorkerSnapshotRpcRequest) -> Result<Value> {
+        let is_write = match req.op.as_str() {
+            "list" => false,
+            "create" | "restore" | "delete" => {
+                if req
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    return Err(OrchError::bad_request(format!(
+                        "snapshot {} requires 'name'",
+                        req.op
+                    )));
+                }
+                true
+            }
+            other => {
+                return Err(OrchError::bad_request(format!(
+                    "unsupported snapshot op '{other}'"
+                )));
+            }
+        };
+        let WorkerSnapshotRpcRequest {
+            sandbox_id,
+            rsandbox_id,
+            lease_epoch,
+            op,
+            name,
+            kek_b64,
+        } = req;
+        let rid_check = rsandbox_id.clone();
+
+        self.run_slot_in_process_op(
+            &sandbox_id,
+            &rid_check,
+            lease_epoch,
+            kek_b64.as_deref(),
+            is_write,
+            move |mgr| match op.as_str() {
+                "list" => {
+                    let (_, snapshots) = mgr.snapshot_list(&rsandbox_id)?;
+                    Ok(serde_json::json!({ "snapshots": snapshots }))
+                }
+                "create" => {
+                    let snap_name = name.as_deref().unwrap_or_default();
+                    let (_, meta, _) = mgr.snapshot_create(&rsandbox_id, snap_name)?;
+                    Ok(serde_json::to_value(meta)?)
+                }
+                "restore" => {
+                    let snap_name = name.as_deref().unwrap_or_default();
+                    let (_, meta, _) = mgr.snapshot_restore(&rsandbox_id, snap_name)?;
+                    Ok(serde_json::to_value(meta)?)
+                }
+                "delete" => {
+                    let snap_name = name.as_deref().unwrap_or_default();
+                    mgr.snapshot_rm(&rsandbox_id, snap_name)?;
+                    Ok(serde_json::json!({ "ok": true, "deleted": snap_name }))
+                }
+                _ => unreachable!(),
+            },
+        )
+        .await
+    }
+
+    /// Reads persisted Per-CLI NetGateway allow/block audit events for a sandbox.
+    pub async fn net_events_list(&self, req: WorkerNetEventsRpcRequest) -> Result<Value> {
+        let WorkerNetEventsRpcRequest {
+            sandbox_id,
+            rsandbox_id,
+            lease_epoch,
+            limit,
+            action,
+            kek_b64,
+        } = req;
+        let rid_check = rsandbox_id.clone();
+        self.run_slot_in_process_op(
+            &sandbox_id,
+            &rid_check,
+            lease_epoch,
+            kek_b64.as_deref(),
+            false,
+            move |mgr| {
+                let (_, events) =
+                    mgr.net_events_list(&rsandbox_id, limit, action.as_deref())?;
+                Ok(serde_json::json!({ "events": events }))
+            },
+        )
+        .await
+    }
+
+    /// Spawns a live Linux interactive PTY session (`rsandbox exec --tty`) attached to the given
+    /// PTY slave FD while holding full slot lease fencing, cgroups v2 leaf, active-exec tracking,
+    /// and encrypted-sandbox KEK handoff.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_pty_session(
+        &self,
+        sandbox_id: &str,
+        rsandbox_id: &str,
+        lease_epoch: u64,
+        shell: &str,
+        workdir: &str,
+        slave_fd: std::os::fd::OwnedFd,
+    ) -> Result<PtySessionHandle> {
+        use std::os::fd::AsRawFd;
+
+        self.ensure_not_fenced()?;
+        let slot_mtx = self
+            .get_fenced_slot_checked(sandbox_id, Some(rsandbox_id), lease_epoch)
+            .await?;
+
+        let (op_lock, profile, resolved_mounts, kek_owned, active_execs, slot_closing) = {
+            let slot = slot_mtx.lock().await;
+            (
+                Arc::clone(&slot.op_lock),
+                slot.profile.clone(),
+                slot.resolved_mounts.clone(),
+                slot.kek_b64.clone(),
+                Arc::clone(&slot.active_execs),
+                Arc::clone(&slot.closing),
+            )
+        };
+
+        let mut _op_read: Option<OwnedRwLockReadGuard<()>> = None;
+        let mut _op_write: Option<OwnedRwLockWriteGuard<()>> = None;
+        if profile.encrypted || profile.writable_rootfs {
+            _op_write = Some(op_lock.write_owned().await);
+        } else {
+            _op_read = Some(op_lock.read_owned().await);
+        }
+
+        self.verify_same_slot(sandbox_id, &slot_mtx, Some(rsandbox_id), lease_epoch)
+            .await?;
+
+        let exec_id = self.next_exec_id();
+        let sync_mode = match profile.sync_strategy {
+            SyncStrategy::WriteBack => SyncMode::Manual,
+            SyncStrategy::WriteThrough => SyncMode::Auto,
+        };
+        let eff_cg_mode =
+            effective_cgroup_mode(self.cfg.cgroup_mode, profile.limits.cgroup_mode);
+        let leaf_guard = self
+            .prepare_exec_cgroup_leaf(sandbox_id, &exec_id, &profile.limits, eff_cg_mode)
+            .await?;
+
+        let mut cmd = self.base_rsandbox_cmd(sync_mode);
+        cmd.env("RSANDBOX_OWNER_EPOCH", lease_epoch.to_string());
+        if let Some(req_id) = crate::telemetry::current_request_id() {
+            cmd.env("RSANDBOX_REQUEST_ID", req_id);
+        }
+        cmd.arg("--log-enabled=false");
+
+        let mut key_pipe_r: Option<std::os::fd::OwnedFd> = None;
+        if let Some(kb64) = kek_owned.as_deref() {
+            key_pipe_r = Some(prepare_key_pipe(kb64)?);
+            cmd.arg("--key-fd").arg("3");
+        }
+
+        cmd.arg("exec")
+            .arg(rsandbox_id)
+            .arg("--tty")
+            .arg("--cgroup-mode")
+            .arg(cgroup_mode_cli_arg(eff_cg_mode))
+            .arg("--workdir")
+            .arg(workdir)
+            .arg("--timeout-ms")
+            .arg("3600000");
+        if let Some(leaf) = leaf_guard.leaf_path() {
+            cmd.arg("--cgroup-leaf").arg(leaf);
+        } else if let Some(ref root) = self.cfg.cgroup_root {
+            cmd.arg("--cgroup-root").arg(root);
+        }
+        for m in &resolved_mounts {
+            cmd.arg("--mount").arg(m.to_cli_arg());
+        }
+        cmd.arg("--").arg(shell);
+
+        // Duplicate slave FD cleanly for stdin, stdout, and stderr.
+        let dup_fd = |fd: i32| -> Result<std::os::fd::OwnedFd> {
+            use std::os::fd::FromRawFd;
+            let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if new_fd < 0 {
+                return Err(OrchError::internal(format!(
+                    "failed to dup PTY slave fd: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(new_fd) })
+        };
+        let slave_out = dup_fd(slave_fd.as_raw_fd())?;
+        let slave_err = dup_fd(slave_fd.as_raw_fd())?;
+        cmd.stdin(Stdio::from(slave_fd));
+        cmd.stdout(Stdio::from(slave_out));
+        cmd.stderr(Stdio::from(slave_err));
+        apply_unix_pre_exec(&mut cmd, key_pipe_r.as_ref());
+
+        let mut active_guard = ActiveExecGuard {
+            active_execs: Arc::clone(&active_execs),
+            exec_id: exec_id.clone(),
+            pid: None,
+            cgroup_leaf: leaf_guard.leaf_path().map(Path::to_path_buf),
+            armed: true,
+        };
+
+        let child = {
+            let mut active = active_execs.lock().await;
+            if slot_closing.load(Ordering::Acquire) {
+                return Err(OrchError::conflict(format!(
+                    "sandbox '{sandbox_id}' is shutting down"
+                )));
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| OrchError::internal(format!("failed to spawn PTY rsandbox: {e}")))?;
+            drop(key_pipe_r);
+            if let Some(pid) = child.id() {
+                active_guard.pid = Some(pid);
+                active.insert(
+                    exec_id.clone(),
+                    RunningExec {
+                        info: ActiveExecInfo {
+                            exec_id: exec_id.clone(),
+                            sandbox_id: sandbox_id.to_string(),
+                            command: vec![shell.to_string()],
+                            started_at: Utc::now(),
+                        },
+                        pid,
+                        cgroup_leaf: leaf_guard.leaf_path().map(Path::to_path_buf),
+                    },
+                );
+            }
+            child
+        };
+
+        Ok(PtySessionHandle {
+            child,
+            slot_mtx,
+            lease_epoch,
+            write_through: profile.sync_strategy == SyncStrategy::WriteThrough,
+            sandbox_id: sandbox_id.to_string(),
+            rsandbox_id: rsandbox_id.to_string(),
+            active_guard,
+            _leaf_guard: leaf_guard,
+            _op_read,
+            _op_write,
+        })
     }
 
     /// Explicit checkpoint: flushes RW data volumes and pushes `/workspace` to Object Storage

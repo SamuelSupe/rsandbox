@@ -20,7 +20,7 @@ use flate2::read::MultiGzDecoder;
 use ruzstd::frame::ReadFrameHeaderError;
 use ruzstd::frame_decoder::FrameDecoderError;
 use ruzstd::{BlockDecodingStrategy, FrameDecoder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -400,6 +400,34 @@ impl fmt::Debug for OciPullOptions {
     }
 }
 
+/// Structured progress events emitted during `pull_oci_image_with_progress`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum OciPullProgress {
+    Resolving {
+        reference: String,
+        local_name: String,
+        platform: String,
+    },
+    ManifestResolved {
+        digest: String,
+        layer_count: usize,
+        cached_layers: usize,
+        to_download_layers: usize,
+    },
+    Layer {
+        index: usize,
+        total: usize,
+        digest: String,
+        status: String,
+    },
+    Publishing {
+        local_name: String,
+        file_count: usize,
+        total_bytes: u64,
+    },
+}
+
 /// Pulls an OCI / Docker image directly from a remote registry without Docker daemon,
 /// verifies manifests, config, compressed layer blobs and uncompressed `diff_id`s,
 /// applies all layers rootlessly (handling usrmerge symlinks, OCI whiteouts, multi-member gzip,
@@ -409,6 +437,19 @@ pub fn pull_oci_image(
     opts: &OciPullOptions,
     store: Option<&dyn ObjectStore>,
 ) -> Result<ImageManifest> {
+    pull_oci_image_with_progress(ctx, opts, store, None::<&fn(OciPullProgress)>)
+}
+
+/// Same as [`pull_oci_image`], while emitting structured [`OciPullProgress`] callbacks at each phase.
+pub fn pull_oci_image_with_progress<F>(
+    ctx: &AppContext,
+    opts: &OciPullOptions,
+    store: Option<&dyn ObjectStore>,
+    on_progress: Option<&F>,
+) -> Result<ImageManifest>
+where
+    F: Fn(OciPullProgress) + Send + Sync,
+{
     let started = Instant::now();
     let reference = OciReference::parse(&opts.reference)?;
     let local_name = match &opts.name {
@@ -461,6 +502,14 @@ pub fn pull_oci_image(
     );
     let _enter = span.enter();
 
+    if let Some(cb) = on_progress {
+        cb(OciPullProgress::Resolving {
+            reference: reference.canonical_string(),
+            local_name: local_name.clone(),
+            platform: platform.display_string(),
+        });
+    }
+
     let result = pull_oci_image_inner(
         ctx,
         opts,
@@ -469,6 +518,7 @@ pub fn pull_oci_image(
         &platform,
         deadline,
         store,
+        on_progress,
     );
     let elapsed_secs = started.elapsed().as_secs_f64();
     let label = if result.is_ok() { "ok" } else { "error" };
@@ -477,7 +527,8 @@ pub fn pull_oci_image(
     result
 }
 
-fn pull_oci_image_inner(
+#[allow(clippy::too_many_arguments)]
+fn pull_oci_image_inner<F>(
     ctx: &AppContext,
     opts: &OciPullOptions,
     reference: &OciReference,
@@ -485,7 +536,11 @@ fn pull_oci_image_inner(
     platform: &OciPlatform,
     deadline: Instant,
     store: Option<&dyn ObjectStore>,
-) -> Result<ImageManifest> {
+    on_progress: Option<&F>,
+) -> Result<ImageManifest>
+where
+    F: Fn(OciPullProgress) + Send + Sync,
+{
     let creds = resolve_registry_credentials(&reference.registry, opts)?;
     let client = OciRegistryClient::new(
         reference.registry.clone(),
@@ -629,10 +684,11 @@ fn pull_oci_image_inner(
             None
         };
 
-        let mut layer_digests: Vec<(String, String)> =
-            Vec::with_capacity(image_manifest.layers.len());
+        let total_layers = image_manifest.layers.len();
+        let mut layer_digests: Vec<(String, String)> = Vec::with_capacity(total_layers);
         let mut unique_to_download: Vec<String> = Vec::new();
         let mut seen_unique: HashSet<String> = HashSet::new();
+        let mut cached_digests: HashSet<String> = HashSet::new();
         for layer in &image_manifest.layers {
             let norm = normalize_sha256_digest(&layer.digest)?;
             let hex_only = norm.strip_prefix("sha256:").unwrap_or(&norm).to_string();
@@ -644,6 +700,7 @@ fn pull_oci_image_inner(
                     && sha256_file(&cached).ok().as_deref() == Some(hex_only.as_str());
                 if hit {
                     touch_file_mtime(&cached);
+                    cached_digests.insert(norm);
                     metrics::counter!("rsandbox_oci_blob_cache_total", "result" => "hit")
                         .increment(1);
                 } else {
@@ -657,6 +714,37 @@ fn pull_oci_image_inner(
             }
         }
 
+        if let Some(cb) = on_progress {
+            let cached_count = layer_digests
+                .iter()
+                .filter(|(d, _)| cached_digests.contains(d))
+                .count();
+            cb(OciPullProgress::ManifestResolved {
+                digest: manifest_digest.clone(),
+                layer_count: total_layers,
+                cached_layers: cached_count,
+                to_download_layers: unique_to_download.len(),
+            });
+            for (idx, (norm_digest, _)) in layer_digests.iter().enumerate() {
+                if cached_digests.contains(norm_digest) {
+                    cb(OciPullProgress::Layer {
+                        index: idx,
+                        total: total_layers,
+                        digest: norm_digest.clone(),
+                        status: "cached".to_string(),
+                    });
+                }
+            }
+        }
+
+        let digest_first_index: HashMap<String, usize> = {
+            let mut map = HashMap::new();
+            for (idx, (d, _)) in layer_digests.iter().enumerate() {
+                map.entry(d.clone()).or_insert(idx);
+            }
+            map
+        };
+
         // 4) Download missing unique blobs concurrently (up to MAX_CONCURRENT_BLOB_DOWNLOADS)
         let downloaded_paths = download_blobs_parallel(
             &client,
@@ -669,6 +757,9 @@ fn pull_oci_image_inner(
             },
             opts.use_blob_cache,
             single_blob_cap,
+            total_layers,
+            &digest_first_index,
+            on_progress,
         )?;
 
         // 5) Apply layers strictly in order 0..N with cumulative decompression budget + diff_id check
@@ -676,6 +767,14 @@ fn pull_oci_image_inner(
         let mut used_cache_hexes: HashSet<String> = HashSet::new();
         for (idx, (norm_digest, media_type)) in layer_digests.iter().enumerate() {
             check_pull_deadline(deadline)?;
+            if let Some(cb) = on_progress {
+                cb(OciPullProgress::Layer {
+                    index: idx,
+                    total: total_layers,
+                    digest: norm_digest.clone(),
+                    status: "unpacking".to_string(),
+                });
+            }
             let hex_only = norm_digest.strip_prefix("sha256:").unwrap_or(norm_digest);
             used_cache_hexes.insert(hex_only.to_string());
             let blob_path = if let Some(p) = downloaded_paths.get(norm_digest) {
@@ -684,6 +783,14 @@ fn pull_oci_image_inner(
                 blob_cache_dir.join(hex_only)
             };
             apply_oci_layer_blob(&blob_path, media_type, &diff_ids[idx], rootfs, &mut budget)?;
+            if let Some(cb) = on_progress {
+                cb(OciPullProgress::Layer {
+                    index: idx,
+                    total: total_layers,
+                    digest: norm_digest.clone(),
+                    status: "unpacked".to_string(),
+                });
+            }
         }
 
         drop(cache_lock);
@@ -702,6 +809,13 @@ fn pull_oci_image_inner(
         }
 
         let (file_count, total_bytes) = count_tree_stats(rootfs);
+        if let Some(cb) = on_progress {
+            cb(OciPullProgress::Publishing {
+                local_name: local_name.to_string(),
+                file_count,
+                total_bytes,
+            });
+        }
         tracing::info!(
             image = %local_name,
             oci_reference = %canonical_ref,
@@ -748,14 +862,21 @@ fn touch_file_mtime(path: &Path) {
     }
 }
 
-fn download_blobs_parallel(
+#[allow(clippy::too_many_arguments)]
+fn download_blobs_parallel<F>(
     client: &OciRegistryClient,
     repository: &str,
     digests: &[String],
     dest_dir: &Path,
     persist_in_cache: bool,
     max_blob_bytes: u64,
-) -> Result<HashMap<String, PathBuf>> {
+    total_layers: usize,
+    digest_first_index: &HashMap<String, usize>,
+    on_progress: Option<&F>,
+) -> Result<HashMap<String, PathBuf>>
+where
+    F: Fn(OciPullProgress) + Send + Sync,
+{
     if digests.is_empty() {
         return Ok(HashMap::new());
     }
@@ -777,6 +898,15 @@ fn download_blobs_parallel(
                 let Some(digest) = next_digest else {
                     break;
                 };
+                let layer_idx = digest_first_index.get(&digest).copied().unwrap_or(0);
+                if let Some(cb) = on_progress {
+                    cb(OciPullProgress::Layer {
+                        index: layer_idx,
+                        total: total_layers,
+                        digest: digest.clone(),
+                        status: "downloading".to_string(),
+                    });
+                }
                 match client.download_blob_to_dir(
                     repository,
                     &digest,
@@ -785,6 +915,14 @@ fn download_blobs_parallel(
                     max_blob_bytes,
                 ) {
                     Ok(path) => {
+                        if let Some(cb) = on_progress {
+                            cb(OciPullProgress::Layer {
+                                index: layer_idx,
+                                total: total_layers,
+                                digest: digest.clone(),
+                                status: "downloaded".to_string(),
+                            });
+                        }
                         results
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())

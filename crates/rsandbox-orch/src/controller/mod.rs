@@ -8,15 +8,17 @@ use crate::error::{OrchError, OrchErrorCode, Result};
 use crate::kms::{KeyProvider, load_or_init_keychain_kek_b64};
 use crate::mcp_schema;
 use crate::model::{
-    ActiveExecInfo, CreateSandboxRequest, DbExecRequest, DbQueryRequest, DbSchemaRequest,
-    ExecRequest, ExecResponse, ExecStreamEvent, FsPathRequest, FsReadRequest, FsWriteRequest,
-    KeychainSetRequest, LeaseTicketRequest, LeaseTicketResponse, MetricsSnapshot, NodeRecord,
-    NodeState, PullImageRequest, ReadinessResponse, SandboxInstance, SandboxProfile, SandboxState,
-    SandboxType,
-    ShutdownMode, ShutdownSandboxRequest, StartSandboxRequest, UpdateSandboxRequest, VolumeKind,
-    VolumeMountRequest, WorkerCheckpointRpcRequest, WorkerDbRpcRequest, WorkerExecRpcRequest,
-    WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerKeychainRpcRequest,
-    WorkerKillExecRpcRequest, WorkerRegisterRequest,
+    ActiveExecInfo, AuditListQuery, AuditListResponse, CreateSandboxRequest, DbExecRequest,
+    DbQueryRequest, DbSchemaRequest, ExecRequest, ExecResponse, ExecStreamEvent, FsMkdirRequest,
+    FsPathRequest, FsReadRequest, FsWriteRequest, ImagePullStreamEvent, KeychainSetRequest,
+    LeaseTicketRequest, LeaseTicketResponse, MetricsSnapshot, NetEventsQuery, NodeRecord,
+    NodeState, PtyTicketRequest, PtyTicketResponse, PullImageRequest, ReadinessResponse,
+    SandboxInstance, SandboxProfile, SandboxState, SandboxType, ShutdownMode,
+    ShutdownSandboxRequest, SnapshotCreateRequest, StartSandboxRequest, UpdateSandboxRequest,
+    VolumeKind, VolumeMountRequest, WorkerCheckpointRpcRequest, WorkerDbRpcRequest,
+    WorkerExecRpcRequest, WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerHeartbeatResponse,
+    WorkerKeychainRpcRequest, WorkerKillExecRpcRequest, WorkerNetEventsRpcRequest,
+    WorkerRegisterRequest, WorkerSnapshotRpcRequest,
 };
 use crate::pg_store::{MAX_IDLE_TTL_SECS, PgCreateOutcome, PgMetricsCounts, PgStore};
 use crate::state::{AuditEvent, ClusterState, StateStore};
@@ -407,6 +409,29 @@ impl ControllerEngine {
         self.metrics_enabled.load(Ordering::Relaxed)
     }
 
+    pub fn store_configured(&self) -> bool {
+        self.store_backend.is_some()
+    }
+
+    pub fn ha_mode_str(&self) -> &'static str {
+        if self.pg.is_some() {
+            "postgres_active_active"
+        } else {
+            "local"
+        }
+    }
+
+    pub async fn list_audit_events(&self, query: AuditListQuery) -> Result<AuditListResponse> {
+        if let Some(ref pg) = self.pg {
+            return pg.list_audit_events(&query).await;
+        }
+        let store = self.state_store.clone();
+        let ctrl_id = self.controller_id.clone();
+        tokio::task::spawn_blocking(move || store.list_audit_events(&query, &ctrl_id))
+            .await
+            .map_err(|e| OrchError::internal(format!("audit log task panicked: {e}")))?
+    }
+
     pub fn pg_pool_stats(&self) -> Option<(usize, usize, usize)> {
         self.pg.as_ref().map(|pg| pg.pool_stats())
     }
@@ -670,6 +695,300 @@ impl ControllerEngine {
             ),
         );
         Ok(manifest)
+    }
+
+    /// Streams structured per-layer OCI pull progress (`ImagePullStreamEvent`) over an `mpsc` channel.
+    /// Existing `POST /v1/images/pull` remains untouched; this powers live progress UIs.
+    pub async fn pull_image_stream(
+        self: &Arc<Self>,
+        req: PullImageRequest,
+    ) -> Result<mpsc::Receiver<ImagePullStreamEvent>> {
+        let local_worker_home = self.local_worker.as_ref().map(|lw| lw.cfg.home_dir.clone());
+        if local_worker_home.is_none() && self.store_backend.is_none() {
+            return Err(OrchError::bad_request(
+                "multi-node controller image pull requires --store-url so workers can hydrate the published image",
+            ));
+        }
+        let max_unpacked_bytes = match req.max_unpacked_mb {
+            Some(0) => {
+                return Err(OrchError::bad_request(
+                    "max_unpacked_mb must be greater than 0",
+                ));
+            }
+            Some(mb) => mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| OrchError::bad_request("max_unpacked_mb overflow"))?,
+            None => rsandbox::image::import::DEFAULT_OCI_MAX_UNPACKED_BYTES,
+        };
+        let parsed_ref = rsandbox::image::oci::OciReference::parse(&req.reference)?;
+        let target_name = match req.name.as_deref() {
+            Some(n) => {
+                rsandbox::image::validate_identifier(n, "image name")?;
+                n.to_string()
+            }
+            None => {
+                let derived = rsandbox::image::oci::derive_local_image_name(&parsed_ref);
+                rsandbox::image::validate_identifier(&derived, "image name")?;
+                derived
+            }
+        };
+        if let Some(ref plat) = req.platform {
+            let _ = rsandbox::image::oci::OciPlatform::parse(plat)?;
+        }
+
+        let (tx, rx) = mpsc::channel::<ImagePullStreamEvent>(64);
+        let ctrl = Arc::clone(self);
+        tokio::spawn(async move {
+            let per_image_lock = ctrl.image_pull_lock_for(&target_name).await;
+            let per_image_guard = per_image_lock.lock_owned().await;
+            let permit = match ctrl.image_pull_semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = tx
+                        .send(ImagePullStreamEvent::Error {
+                            code: "INTERNAL_ERROR".to_string(),
+                            message: "image pull semaphore closed".to_string(),
+                        })
+                        .await;
+                    return;
+                }
+            };
+
+            let PullImageRequest {
+                reference,
+                name,
+                platform,
+                username,
+                password,
+                registry_token,
+                insecure_http,
+                max_unpacked_mb: _,
+                use_blob_cache,
+                force,
+            } = req;
+
+            let shared_blob_cache_dir = if local_worker_home.is_none() {
+                Some(ctrl.cfg.state_dir.join("oci-blobs").join("sha256"))
+            } else {
+                None
+            };
+            let staging_parent = ctrl.cfg.state_dir.join("oci-staging");
+            let opts = rsandbox::image::oci::OciPullOptions {
+                reference,
+                name,
+                platform,
+                username,
+                password: password.map(Zeroizing::new),
+                registry_token: registry_token.map(Zeroizing::new),
+                auth_file: None,
+                use_docker_config: false,
+                insecure_http,
+                max_unpacked_bytes,
+                use_blob_cache,
+                force,
+                shared_blob_cache_dir,
+                pull_timeout: None,
+            };
+            let store = ctrl.store_backend.clone();
+            let tx_blocking = tx.clone();
+
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<rsandbox::image::ImageManifest> {
+                    let _hold_image_lock = per_image_guard;
+                    let _hold_permit = permit;
+                    let _ephemeral_stage;
+                    let home_dir = match local_worker_home {
+                        Some(h) => {
+                            _ephemeral_stage = None;
+                            h
+                        }
+                        None => {
+                            std::fs::create_dir_all(&staging_parent)?;
+                            let tmp = tempfile::Builder::new()
+                                .prefix(".pull_")
+                                .tempdir_in(&staging_parent)?;
+                            let p = tmp.path().to_path_buf();
+                            _ephemeral_stage = Some(tmp);
+                            p
+                        }
+                    };
+                    let ctx = rsandbox::config::AppContext {
+                        home_dir,
+                        sync_mode: rsandbox::config::SyncMode::Off,
+                        object_store_cfg: None,
+                        master_kek: None,
+                    };
+                    let cb = |progress: rsandbox::image::oci::OciPullProgress| {
+                        let ev = match progress {
+                            rsandbox::image::oci::OciPullProgress::Resolving {
+                                reference,
+                                local_name,
+                                platform,
+                            } => ImagePullStreamEvent::Resolving {
+                                reference,
+                                local_name,
+                                platform,
+                            },
+                            rsandbox::image::oci::OciPullProgress::ManifestResolved {
+                                digest,
+                                layer_count,
+                                cached_layers,
+                                to_download_layers,
+                            } => ImagePullStreamEvent::ManifestResolved {
+                                digest,
+                                layer_count,
+                                cached_layers,
+                                to_download_layers,
+                            },
+                            rsandbox::image::oci::OciPullProgress::Layer {
+                                index,
+                                total,
+                                digest,
+                                status,
+                            } => ImagePullStreamEvent::Layer {
+                                index,
+                                total,
+                                digest,
+                                status,
+                            },
+                            rsandbox::image::oci::OciPullProgress::Publishing {
+                                local_name,
+                                file_count,
+                                total_bytes,
+                            } => ImagePullStreamEvent::Publishing {
+                                local_name,
+                                file_count,
+                                total_bytes,
+                            },
+                        };
+                        let _ = tx_blocking.blocking_send(ev);
+                    };
+                    rsandbox::image::oci::pull_oci_image_with_progress(
+                        &ctx,
+                        &opts,
+                        store.as_deref(),
+                        Some(&cb),
+                    )
+                    .map_err(OrchError::from)
+                },
+            )
+            .await;
+
+            match res {
+                Ok(Ok(manifest)) => {
+                    ctrl.invalidate_image_digest_cache(&manifest.name);
+                    *ctrl.image_list_cache.lock().await = None;
+                    if let Some(ref lw) = ctrl.local_worker {
+                        let hb = lw.snapshot_heartbeat_request().await;
+                        let _ = ctrl.heartbeat_node(hb).await;
+                    }
+                    ctrl.audit(
+                        "image.pull",
+                        None,
+                        None,
+                        format!(
+                            "image={} source={} digest={}",
+                            manifest.name,
+                            manifest.source,
+                            manifest.digest.as_deref().unwrap_or("none")
+                        ),
+                    );
+                    let _ = tx.send(ImagePullStreamEvent::Completed { manifest }).await;
+                }
+                Ok(Err(err)) => {
+                    let _ = tx
+                        .send(ImagePullStreamEvent::Error {
+                            code: format!("{:?}", err.code),
+                            message: err.message,
+                        })
+                        .await;
+                }
+                Err(join_err) => {
+                    let _ = tx
+                        .send(ImagePullStreamEvent::Error {
+                            code: "INTERNAL_ERROR".to_string(),
+                            message: format!("image pull task failed: {join_err}"),
+                        })
+                        .await;
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+
+    /// Deletes an image from local standalone worker storage and/or cluster Object Storage.
+    /// Rejects with `409 Conflict` if referenced by any profile unless `force=true`.
+    pub async fn delete_image(&self, name: &str, force: bool) -> Result<()> {
+        rsandbox::image::validate_identifier(name, "image name")?;
+
+        let per_image_lock = self.image_pull_lock_for(name).await;
+        let per_image_guard = per_image_lock.lock_owned().await;
+
+        if !force {
+            let referencing_profiles: Vec<String> = self
+                .try_list_profiles()
+                .await?
+                .into_iter()
+                .filter(|p| p.image == name)
+                .map(|p| p.name)
+                .collect();
+            if !referencing_profiles.is_empty() {
+                return Err(OrchError::conflict(format!(
+                    "image '{name}' is referenced by profile(s): {}; pass force=true to delete",
+                    referencing_profiles.join(", ")
+                )));
+            }
+        }
+
+        let local_worker_home = self.local_worker.as_ref().map(|lw| lw.cfg.home_dir.clone());
+        let store = self.store_backend.clone();
+        let image_name = name.to_string();
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _hold = per_image_guard;
+            let mut removed_any = false;
+            if let Some(home_dir) = local_worker_home {
+                let ctx = rsandbox::config::AppContext {
+                    home_dir,
+                    sync_mode: rsandbox::config::SyncMode::Off,
+                    object_store_cfg: None,
+                    master_kek: None,
+                };
+                match rsandbox::image::ImageManager::remove(&ctx, &image_name) {
+                    Ok(()) => removed_any = true,
+                    Err(e) if e.code == rsandbox::error::ErrorCode::ImageNotFound => {}
+                    Err(e) => return Err(OrchError::from(e)),
+                }
+            }
+            if let Some(st) = store
+                && rsandbox::image::ImageManager::remove_from_store(&image_name, st.as_ref())?
+            {
+                removed_any = true;
+            }
+            if !removed_any {
+                return Err(OrchError::not_found(format!(
+                    "image '{image_name}' not found"
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| OrchError::internal(format!("image delete task failed: {e}")))??;
+
+        self.invalidate_image_digest_cache(name);
+        *self.image_list_cache.lock().await = None;
+        if let Some(ref lw) = self.local_worker {
+            let hb = lw.snapshot_heartbeat_request().await;
+            let _ = self.heartbeat_node(hb).await;
+        }
+        self.audit(
+            "image.delete",
+            None,
+            None,
+            format!("image={name}, force={force}"),
+        );
+        Ok(())
     }
 
     // ---------------- Profile Management ----------------
@@ -1898,6 +2217,252 @@ impl ControllerEngine {
             )
             .await?
             .0)
+    }
+
+    pub async fn fs_mkdir(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        req: FsMkdirRequest,
+    ) -> Result<Value> {
+        Ok(self
+            .run_fs_with_recovery(
+                id_or_name,
+                None,
+                req.auto_wake,
+                "mkdir",
+                req.path,
+                None,
+                false,
+                false,
+                0,
+            )
+            .await?
+            .0)
+    }
+
+    pub async fn snapshot_list(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        auto_wake: bool,
+    ) -> Result<Value> {
+        let (_, _, out) = self
+            .run_snapshot_with_recovery(id_or_name, auto_wake, "list", None)
+            .await?;
+        Ok(out)
+    }
+
+    pub async fn snapshot_create(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        req: SnapshotCreateRequest,
+    ) -> Result<Value> {
+        rsandbox::image::validate_identifier(&req.name, "snapshot name")?;
+        let (sbx, node, out) = self
+            .run_snapshot_with_recovery(id_or_name, req.auto_wake, "create", Some(req.name.clone()))
+            .await?;
+        self.audit(
+            "snapshot.create",
+            Some(&sbx.id),
+            Some(&node.node_id),
+            format!("snapshot={}", req.name),
+        );
+        Ok(out)
+    }
+
+    pub async fn snapshot_restore(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        snap_name: &str,
+        auto_wake: bool,
+    ) -> Result<Value> {
+        rsandbox::image::validate_identifier(snap_name, "snapshot name")?;
+        let (sbx, node, out) = self
+            .run_snapshot_with_recovery(id_or_name, auto_wake, "restore", Some(snap_name.to_string()))
+            .await?;
+        self.audit(
+            "snapshot.restore",
+            Some(&sbx.id),
+            Some(&node.node_id),
+            format!("snapshot={snap_name}"),
+        );
+        Ok(out)
+    }
+
+    pub async fn snapshot_delete(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        snap_name: &str,
+        auto_wake: bool,
+    ) -> Result<Value> {
+        rsandbox::image::validate_identifier(snap_name, "snapshot name")?;
+        let (sbx, node, out) = self
+            .run_snapshot_with_recovery(id_or_name, auto_wake, "delete", Some(snap_name.to_string()))
+            .await?;
+        self.audit(
+            "snapshot.delete",
+            Some(&sbx.id),
+            Some(&node.node_id),
+            format!("snapshot={snap_name}"),
+        );
+        Ok(out)
+    }
+
+    async fn run_snapshot_with_recovery(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        auto_wake: bool,
+        op: &str,
+        name: Option<String>,
+    ) -> Result<(SandboxInstance, NodeRecord, Value)> {
+        let is_ro = op == "list";
+        let op_owned = op.to_string();
+        self.run_sandbox_rpc_with_recovery(
+            id_or_name,
+            None,
+            auto_wake,
+            false,
+            is_ro,
+            move |sbx, _node, transport, rsbx_id, kek_b64| {
+                let op_s = op_owned.clone();
+                let name_s = name.clone();
+                async move {
+                    let out = transport
+                        .snapshot_op(WorkerSnapshotRpcRequest {
+                            sandbox_id: sbx.id,
+                            rsandbox_id: rsbx_id,
+                            lease_epoch: sbx.lease_epoch,
+                            op: op_s,
+                            name: name_s,
+                            kek_b64,
+                        })
+                        .await?;
+                    Ok((out, None))
+                }
+            },
+        )
+        .await
+    }
+
+    pub async fn net_events_list(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        query: NetEventsQuery,
+    ) -> Result<Value> {
+        let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+        let action = query.action.clone();
+        let (_, _, out) = self
+            .run_sandbox_rpc_with_recovery(
+                id_or_name,
+                None,
+                query.auto_wake,
+                false,
+                true,
+                move |sbx, _node, transport, rsbx_id, kek_b64| {
+                    let action_s = action.clone();
+                    async move {
+                        let out = transport
+                            .net_events_list(WorkerNetEventsRpcRequest {
+                                sandbox_id: sbx.id,
+                                rsandbox_id: rsbx_id,
+                                lease_epoch: sbx.lease_epoch,
+                                limit,
+                                action: action_s,
+                                kek_b64,
+                            })
+                            .await?;
+                        Ok((out, None))
+                    }
+                },
+            )
+            .await?;
+        Ok(out)
+    }
+
+    /// Mints a short-lived (default 30s) single-purpose HMAC ticket for WebSocket PTY attach.
+    /// Auto-wakes hibernated sandboxes when `req.auto_wake` is true.
+    pub async fn issue_pty_ticket(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        req: PtyTicketRequest,
+    ) -> Result<PtyTicketResponse> {
+        let (sbx, node_opt, _) = self.load_sandbox_target(id_or_name).await?;
+        let (sbx, node) = if sbx.state == SandboxState::Running {
+            let (node, _, _) = self.build_active_target(&sbx, node_opt, None, false).await?;
+            (sbx, node)
+        } else if req.auto_wake {
+            let woke = self
+                .start_sandbox(
+                    &sbx.id,
+                    StartSandboxRequest {
+                        require_linux_exec: true,
+                        ..StartSandboxRequest::default()
+                    },
+                )
+                .await?;
+            let (fresh_sbx, fresh_node_opt, _) = self.load_sandbox_target(&woke.id).await?;
+            let (node, _, _) = self
+                .build_active_target(&fresh_sbx, fresh_node_opt, None, false)
+                .await?;
+            (fresh_sbx, node)
+        } else {
+            return Err(OrchError::conflict(format!(
+                "sandbox '{}' is {:?} (pass auto_wake=true or start it first)",
+                sbx.id, sbx.state
+            )));
+        };
+
+        if !node.capabilities.linux_namespaces {
+            return Err(OrchError::bad_request(
+                "interactive PTY terminal requires a Linux execution worker node",
+            ));
+        }
+
+        let rsbx_id = sbx
+            .rsandbox_id
+            .clone()
+            .ok_or_else(|| OrchError::internal("running sandbox missing rsandbox_id"))?;
+        let ttl = req.ttl_secs.unwrap_or(30).clamp(10, 120);
+        let (ticket, expires_at) = self.ticket_signer.sign_pty(
+            &sbx.id,
+            &rsbx_id,
+            &node.node_id,
+            sbx.lease_epoch,
+            ttl,
+        )?;
+        let ws_path = format!("/v1/sandboxes/{}/pty", sbx.id);
+        let direct_ws_url = if self.local_worker.is_none() {
+            node.direct_url
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .map(|u| {
+                    let base = u.trim_end_matches('/');
+                    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+                        format!("wss://{rest}")
+                    } else if let Some(rest) = base.strip_prefix("http://") {
+                        format!("ws://{rest}")
+                    } else {
+                        base.to_string()
+                    };
+                    format!("{ws_base}/worker/v1/sandboxes/{}/pty", sbx.id)
+                })
+        } else {
+            None
+        };
+        self.audit(
+            "sandbox.pty_ticket",
+            Some(&sbx.id),
+            Some(&node.node_id),
+            format!("lease_epoch={} ttl={ttl}s", sbx.lease_epoch),
+        );
+        Ok(PtyTicketResponse {
+            ticket,
+            sandbox_id: sbx.id,
+            node_id: node.node_id,
+            lease_epoch: sbx.lease_epoch,
+            expires_at,
+            ws_path,
+            direct_ws_url,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

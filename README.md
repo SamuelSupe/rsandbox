@@ -167,10 +167,11 @@ rsandbox sync push my-agent --lease-epoch 2
 
 ## 7. Single-Node & Multi-Node Cluster Orchestration (`rsandboxd`)
 
-Build both binaries in the Cargo workspace (`rsandbox` + `rsandboxd`):
+先在 Linux 构建 Web 资产，再编译工作区。这样会将控制台嵌入 `rsandboxd`，部署时可直接使用二进制。
 
 ```bash
-cargo build --workspace --release
+(cd ui && npm ci && npm run build)
+cargo build --locked --workspace --release
 ```
 
 ### Single-Node All-in-One Mode (`standalone`)
@@ -188,6 +189,10 @@ rsandboxd standalone \
 ```
 
 使用同一个数据目录重启 `standalone` 时，服务会在接收请求前恢复本地节点上运行中和预热的沙箱，并沿用现有租约。已有本地缓存且租约仍有效时，待写回的工作区和已挂载可写卷可继续使用。正常退出会尝试提交待写数据。主机或本地数据目录丢失后，从对象存储恢复到最近一次成功提交的检查点。
+
+控制台默认位于 `/ui/`。配置管理 API 令牌后，使用该令牌登录。可用 `--ui-enabled=false` 关闭页面，或用 `--ui-dir` 指定外部静态资源目录。工作台支持文件、SQLite、快照和交互式终端。新建或重置沙箱会初始化默认数据库 `/workspace/data.db`。唤醒旧沙箱时，Worker 会在工作区配额允许且默认数据库缺失时补建它。
+
+在控制台删除镜像别名后，已有沙箱仍可从共享存储读取其固定摘要对应的镜像版本。
 
 ### Multi-Node Cluster Mode (`controller` + N `worker` nodes)
 
@@ -216,6 +221,8 @@ rsandboxd worker \
 ```
 
 Controller 和 Worker 默认只监听回环地址。对外提供服务时须设置私有集群令牌，Controller 和 standalone 还需要管理 API 令牌。非回环监听仅在配置独立的 `RSANDBOXD_MCP_TOKEN` 后开放 MCP 端点，工具令牌仅可访问 MCP。仅监听回环地址的旧部署仍可用管理令牌连接 MCP。
+
+集群控制台的交互式终端通过 WebSocket 直连目标 Worker。浏览器需要能够访问该 Worker 的公布地址。控制台通过 HTTPS 提供时，Worker 的公布地址也应使用 HTTPS，以便浏览器建立 WSS 连接。
 
 可写对象卷需要独立前缀，系统保留 `sandboxes/` 和 `images/`。Worker 将待写批次登记在租约清单上，接手节点会先完成遗留批次。对象存储持续不可写时，交接会返回错误，修复存储后可重试。
 

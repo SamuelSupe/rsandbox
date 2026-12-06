@@ -1,14 +1,15 @@
 use clap::{Args, Parser, Subcommand};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use rsandbox::telemetry::{
     DEFAULT_LOG_LEVEL, HEADER_REQUEST_ID, LogFormat, ObservabilityConfig, OtlpProtocol,
     init_tracing, inject_current_trace_headers, parse_otlp_headers,
     sanitize_or_generate_request_id,
 };
-use rsandbox_orch::api::{build_controller_router_with_mcp, build_worker_router_with_shutdown};
+use rsandbox_orch::api::{
+    ControllerRouterOptions, build_controller_router_with_options, build_worker_router_with_shutdown,
+};
 use rsandbox_orch::controller::{ControllerConfig, ControllerEngine};
 use rsandbox_orch::ctl::{CtlArgs, run_ctl};
 use rsandbox_orch::endpoint_pool::{EndpointPool, MAX_HTTP_BODY_BYTES, read_ureq_body_bounded};
@@ -32,7 +33,9 @@ use tokio::sync::Semaphore;
 use tokio::time::MissedTickBehavior;
 
 const MAX_CONCURRENT_HTTP_CONNS: usize = 2048;
-const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+// 25s stays below hyper's 30s default for Slowloris protection while staying off-phase from
+// standard 3s / 10s / 30s control-plane UI polling intervals to avoid keep-alive close races.
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(25);
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 const BG_TASK_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const OTLP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -214,6 +217,20 @@ struct CommonControllerArgs {
     controller_id: Option<String>,
     #[arg(long, default_value_t = 6)]
     controller_lease_ttl_secs: u64,
+    /// Enable the embedded Control Plane Web UI at `/ui/` (enabled by default; pass --ui-enabled=false to disable)
+    #[arg(
+        long,
+        env = "RSANDBOXD_UI_ENABLED",
+        default_value_t = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    ui_enabled: bool,
+    /// Optional directory override serving Control Plane UI static assets from disk instead of the embedded bundle
+    #[arg(long, env = "RSANDBOXD_UI_DIR")]
+    ui_dir: Option<PathBuf>,
     #[command(flatten)]
     store: CommonStoreArgs,
 }
@@ -558,7 +575,7 @@ async fn serve_http_with_limits<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    let graceful = GracefulShutdown::new();
+    let (conn_sd_tx, conn_sd_rx) = tokio::sync::watch::channel(false);
     let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
     let mut http1_builder = http1::Builder::new();
     http1_builder
@@ -597,20 +614,34 @@ where
         };
         let _ = stream.set_nodelay(true);
         let svc = TowerToHyperService::new(app.clone());
-        let conn = http1_builder.serve_connection(TokioIo::new(stream), svc);
-        let watched = graceful.watch(conn);
+        let builder = http1_builder.clone();
+        let mut sd_rx = conn_sd_rx.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = watched.await;
+            let conn = builder
+                .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades();
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = &mut conn => {}
+                _ = sd_rx.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
         });
     }
 
     // Close the listening socket BEFORE draining in-flight connections so no new TCP
     // handshakes queue up during shutdown and rolling restarts can rebind immediately.
     drop(listener);
-    if tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, graceful.shutdown())
-        .await
-        .is_err()
+    let _ = conn_sd_tx.send(true);
+    if tokio::time::timeout(
+        GRACEFUL_SHUTDOWN_TIMEOUT,
+        conn_sem.acquire_many(MAX_CONCURRENT_HTTP_CONNS as u32),
+    )
+    .await
+    .is_err()
     {
         tracing::warn!(
             timeout_secs = GRACEFUL_SHUTDOWN_TIMEOUT.as_secs(),
@@ -629,6 +660,7 @@ async fn join_handles_bounded(handles: Vec<tokio::task::JoinHandle<()>>) {
     let _ = tokio::time::timeout(BG_TASK_JOIN_TIMEOUT, join_all).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_controller_plane(
     listen: SocketAddr,
     listener: TcpListener,
@@ -637,6 +669,8 @@ async fn serve_controller_plane(
     embedded_worker: Option<Arc<WorkerEngine>>,
     reconcile_interval_secs: u64,
     controller_lease_ttl_secs: u64,
+    ui_enabled: bool,
+    ui_dir: Option<PathBuf>,
 ) -> Result<()> {
     // Separate reconcile shutdown (fires immediately on SIGTERM/SIGINT so no new background work
     // starts) from HA heartbeat/checkpoint shutdown (fires ONLY AFTER graceful HTTP drain finishes)
@@ -664,14 +698,21 @@ async fn serve_controller_plane(
         })
     });
 
+    let ui_url = ui_enabled.then(|| format!("http://{listen}/ui/"));
     tracing::info!(
         listen = %listen,
         metrics_enabled = ctrl.metrics_enabled(),
+        ui_enabled,
+        ui_url = ui_url.as_deref().unwrap_or("disabled"),
         "{banner}"
     );
-    let app = build_controller_router_with_mcp(
+    let app = build_controller_router_with_options(
         Arc::clone(&ctrl),
-        listen.ip().is_loopback() || ctrl.cfg.mcp_token.is_some(),
+        ControllerRouterOptions {
+            expose_mcp: listen.ip().is_loopback() || ctrl.cfg.mcp_token.is_some(),
+            ui_enabled,
+            ui_dir,
+        },
     );
     let ctrl_sd = Arc::clone(&ctrl);
     let reconcile_sd_srv = reconcile_sd_tx.clone();
@@ -752,6 +793,8 @@ async fn run_standalone(args: StandaloneArgs) -> Result<()> {
 
     let reconcile_interval_secs = args.common.reconcile_interval_secs;
     let controller_lease_ttl_secs = args.common.controller_lease_ttl_secs;
+    let ui_enabled = args.common.ui_enabled;
+    let ui_dir = args.common.ui_dir.clone();
     let listen = args.common.listen;
     let ctrl = ControllerEngine::new_async(
         args.common
@@ -770,6 +813,8 @@ async fn run_standalone(args: StandaloneArgs) -> Result<()> {
         Some(worker),
         reconcile_interval_secs,
         controller_lease_ttl_secs,
+        ui_enabled,
+        ui_dir,
     )
     .await
 }
@@ -802,6 +847,8 @@ async fn run_controller(args: ControllerArgs) -> Result<()> {
 
     let reconcile_interval_secs = args.common.reconcile_interval_secs;
     let controller_lease_ttl_secs = args.common.controller_lease_ttl_secs;
+    let ui_enabled = args.common.ui_enabled;
+    let ui_dir = args.common.ui_dir.clone();
     let ctrl = ControllerEngine::new_async(
         args.common
             .into_config(state_dir, args.cluster_token, args.node_timeout_secs, None),
@@ -818,6 +865,8 @@ async fn run_controller(args: ControllerArgs) -> Result<()> {
         None,
         reconcile_interval_secs,
         controller_lease_ttl_secs,
+        ui_enabled,
+        ui_dir,
     )
     .await
 }

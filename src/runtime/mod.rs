@@ -18,7 +18,7 @@ use crate::image::sealed_cli::{
     resolve_rootfs_parent_cli_path,
 };
 use crate::image::{ImageManager, force_remove_dir_all, validate_identifier};
-use crate::runtime::net_gateway::NetExecSummary;
+use crate::runtime::net_gateway::{NetExecSummary, SandboxNetEventRecord};
 use crate::storage::encrypted_ws::{
     EncryptedWorkspaceIndex, enc_fs_cp_in, enc_fs_cp_out, enc_fs_ls, enc_fs_mkdir, enc_fs_read,
     enc_fs_rm, enc_fs_stat, enc_fs_write, save_encrypted_index,
@@ -359,6 +359,12 @@ impl SandboxManager {
             keychain_db: Some(String::new()),
         };
         layout.save_config(&cfg)?;
+        crate::storage::sqlite::init_sqlite_db_if_missing(
+            &layout,
+            created_dek.as_ref(),
+            crate::storage::sqlite::DEFAULT_SQLITE_DB_PATH,
+            cfg.limits.storage_quota_bytes,
+        )?;
         rollback.disarm();
 
         let rev = self.auto_flush_if_enabled(&layout, created_dek.as_ref())?;
@@ -764,6 +770,11 @@ impl SandboxManager {
                 "exec accepts at most one of --stdin, --stdin-file, or --pass-stdin",
             ));
         }
+        if args.tty && (stdin_sources > 0 || args.stream_stdio) {
+            return Err(SandboxError::invalid_arg(
+                "--tty cannot be combined with --stdin, --stdin-file, --pass-stdin, or --stream-stdio",
+            ));
+        }
 
         let (layout, mut cfg, shared_lock) =
             self.resolve_and_hydrate_locked(&args.sandbox, LockMode::Shared)?;
@@ -923,6 +934,7 @@ impl SandboxManager {
                 command: &args.command,
                 data_mounts: &data_mounts,
                 stream_stdio: args.stream_stdio,
+                tty: args.tty,
                 encryption_dek: dek.clone(),
                 keychain_enabled,
                 keychain_entries,
@@ -931,6 +943,12 @@ impl SandboxManager {
                 cgroup_leaf: args.cgroup_leaf.as_deref(),
                 cgroup_mode_override: args.cgroup_mode,
             })?;
+
+            if let Some(ref net_summary) = result.net
+                && !net_summary.events.is_empty()
+            {
+                append_sandbox_net_events(&layout, net_summary);
+            }
 
             // Serialize auto-flush against concurrent shared execs on unencrypted sandboxes.
             let rev = if !is_exclusive
@@ -1086,6 +1104,25 @@ impl SandboxManager {
             Some(d) => enc_fs_cp_out(layout, d, sandbox_src, host_dst),
             None => fs_ops::fs_cp_out(layout, sandbox_src, host_dst),
         })
+    }
+
+    /// Backfill the default database on wake when the workspace has room for it.
+    pub fn init_default_db_on_wake(&self, name_or_id: &str) -> Result<bool> {
+        let (_, created, _) = self.with_sandbox_write(name_or_id, |layout, cfg, dek| {
+            match crate::storage::sqlite::init_sqlite_db_if_missing(
+                layout,
+                dek,
+                crate::storage::sqlite::DEFAULT_SQLITE_DB_PATH,
+                cfg.limits.storage_quota_bytes,
+            ) {
+                Err(error) if error.code == ErrorCode::QuotaExceeded => {
+                    tracing::warn!(sandbox_id = %layout.id, "workspace quota prevents default SQLite initialization");
+                    Ok(false)
+                }
+                result => result,
+            }
+        })?;
+        Ok(created)
     }
 
     pub fn db_query(
@@ -1319,6 +1356,59 @@ impl SandboxManager {
         Ok(id)
     }
 
+    /// Reads persisted host-protected Per-CLI NetGateway allow/block events for a sandbox,
+    /// returning up to `limit` newest events first.
+    pub fn net_events_list(
+        &self,
+        name_or_id: &str,
+        limit: usize,
+        action_filter: Option<&str>,
+    ) -> Result<(String, Vec<SandboxNetEventRecord>)> {
+        let id = self.resolve_id_any(name_or_id)?;
+        let layout = SandboxLayout::new(&self.ctx, &id);
+        let _lock = if layout.root.exists() {
+            Some(SandboxLock::shared(&layout.lock_path())?)
+        } else {
+            None
+        };
+        let eff_limit = limit.clamp(1, 1000);
+        let want_allowed = match action_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("all") => None,
+            Some("allow") | Some("allowed") => Some(true),
+            Some("block") | Some("blocked") => Some(false),
+            Some(other) => {
+                return Err(SandboxError::invalid_arg(format!(
+                    "invalid net-events action filter '{other}' (expected allow|block|all)"
+                )));
+            }
+        };
+
+        let mut all = Vec::new();
+        let active_path = layout.net_events_path();
+        let rotated_path = layout.root.join("net_events.jsonl.1");
+        for path in [rotated_path, active_path] {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(rec) = serde_json::from_str::<SandboxNetEventRecord>(trimmed) {
+                        if let Some(flag) = want_allowed
+                            && rec.allowed != flag
+                        {
+                            continue;
+                        }
+                        all.push(rec);
+                    }
+                }
+            }
+        }
+        all.reverse();
+        all.truncate(eff_limit);
+        Ok((id, all))
+    }
+
     pub fn reset(&self, name_or_id: &str) -> Result<(String, Option<u64>)> {
         let (id, (), rev) = self.with_sandbox_write(name_or_id, |layout, cfg, dek| {
             reset_sandbox_storage(layout)?;
@@ -1327,6 +1417,12 @@ impl SandboxManager {
             if let Some(d) = dek {
                 save_encrypted_index(layout, d, &EncryptedWorkspaceIndex::default())?;
             }
+            crate::storage::sqlite::init_sqlite_db_if_missing(
+                layout,
+                dek,
+                crate::storage::sqlite::DEFAULT_SQLITE_DB_PATH,
+                cfg.limits.storage_quota_bytes,
+            )?;
             Ok(())
         })?;
         Ok((id, rev))
@@ -1783,4 +1879,49 @@ fn parse_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>> {
         map.insert(key.to_string(), v.to_string());
     }
     Ok(map)
+}
+
+#[cfg(target_os = "linux")]
+const MAX_NET_EVENTS_FILE_BYTES: u64 = 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn append_sandbox_net_events(layout: &SandboxLayout, summary: &NetExecSummary) {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if summary.events.is_empty() {
+        return;
+    }
+    let path = layout.net_events_path();
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() >= MAX_NET_EVENTS_FILE_BYTES
+    {
+        let rotated = layout.root.join("net_events.jsonl.1");
+        let _ = fs::rename(&path, &rotated);
+    }
+    let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+    else {
+        return;
+    };
+    let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut buf = String::new();
+    for ev in &summary.events {
+        let rec = SandboxNetEventRecord {
+            timestamp: ts.clone(),
+            policy: summary.policy.clone(),
+            caller_cli: ev.caller_cli.clone(),
+            target: ev.target.clone(),
+            allowed: ev.allowed,
+            reason: ev.reason.clone(),
+        };
+        if let Ok(line) = serde_json::to_string(&rec) {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+    }
+    let _ = file.write_all(buf.as_bytes());
 }
