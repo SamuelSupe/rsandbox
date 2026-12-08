@@ -2,12 +2,20 @@
 
 Official **zero-dependency** TypeScript / JavaScript SDK for **rsandbox** AI Agent Sandboxes.
 
+[Project documentation](https://samuelsupe.github.io/rsandbox/) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
+
 - **Zero runtime dependencies**: built exclusively on native `fetch`, `ReadableStream`, and `AbortSignal` (ESM + CJS + full `.d.ts`)
 - **Automatic 1-Hop `LeaseTicket` acceleration**: per-sandbox ticket cache with pre-expiry refresh and transparent Controller fallback on `401` / `409 LEASE_FENCED` / worker disconnect
 - **Explicit Resource Management**: `await using sbx = await client.createSandbox({ profile: "default", autoHibernate: true })`
 - **Built-in Agent Adapters**: Vercel AI SDK (`@rsandbox/sdk/adapters/vercel-ai`), OpenAI (`@rsandbox/sdk/adapters/openai`), and Anthropic Claude (`@rsandbox/sdk/adapters/anthropic` with multimodal image `tool_result`)
 
 ## Quick Start
+
+With Node.js 20 or later, download the SDK tarball for your release and install it locally.
+
+```bash
+npm install ./rsandbox-sdk-0.3.3.tgz
+```
 
 ```ts
 import { RSandboxClient, createAnthropicTools } from "@rsandbox/sdk";

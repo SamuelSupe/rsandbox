@@ -2,6 +2,8 @@
 
 Official lightweight Python SDK for **rsandbox** AI Agent Sandboxes.
 
+[Project documentation](https://samuelsupe.github.io/rsandbox/) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
+
 - **Minimal dependency**: only `httpx>=0.27`
 - **Sync & Async**: `RSandboxClient` / `Sandbox` and `AsyncRSandboxClient` / `AsyncSandbox` with context managers (`auto_hibernate` / `auto_destroy`)
 - **Automatic 1-Hop `LeaseTicket` acceleration**: caches per-sandbox worker tickets, pre-refreshes before expiry, and falls back transparently to the Controller on `401` / `409 LEASE_FENCED` / worker network failure
@@ -9,6 +11,12 @@ Official lightweight Python SDK for **rsandbox** AI Agent Sandboxes.
 - **Framework Adapters**: built-in `rsandbox.adapters.openai_agents`, `rsandbox.adapters.anthropic` (with multimodal image `tool_result`), and `rsandbox.adapters.langgraph`
 
 ## Quick Start
+
+With Python 3.10 or later, download the wheel for your release and install it locally.
+
+```bash
+python -m pip install ./rsandbox-0.3.3-py3-none-any.whl
+```
 
 ```python
 from rsandbox import RSandboxClient

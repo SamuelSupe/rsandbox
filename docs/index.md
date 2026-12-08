@@ -1,0 +1,27 @@
+---
+title: rsandbox
+---
+
+[安装与快速上手](getting-started.html) · [架构图](architecture.html) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases) · [源码与完整配置](https://github.com/SamuelSupe/rsandbox#readme)
+
+`rsandbox` 在 Linux 上隔离 AI Agent 的命令执行、工作区和网络。`rsandboxd` 将这些能力接入 Web 工作台、REST API 和 MCP，并支持在多台 Linux 节点间调度沙箱。
+
+## 选择运行方式
+
+| 方式 | 适用场景 |
+| --- | --- |
+| `rsandbox` | 在一台 Linux 主机或虚拟机上直接创建沙箱、执行命令、操作文件和快照。 |
+| `rsandboxd standalone` | 在一个进程内运行 Controller 和 Worker，通过工作台或 SDK 管理沙箱。 |
+| `rsandboxd controller` + `rsandboxd worker` | 多节点调度、共享对象存储和滚动升级。Controller 可选 PostgreSQL 高可用。 |
+
+## 接入 Agent
+
+- 使用 [Python SDK](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/python) 或 [TypeScript SDK](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/typescript) 操作持久会话、后台服务、工作区文件、SQLite、快照和分叉。
+- 使用 [MCP 工具注册](https://github.com/SamuelSupe/rsandbox#native-mcp-server--sandboxtype-tool-registry) 为沙箱声明可调用工具，经 Streamable HTTP 或 stdio 桥接提供给 MCP 客户端。
+
+## 部署参考
+
+- [单机和多节点编排](https://github.com/SamuelSupe/rsandbox#7-single-node--multi-node-cluster-orchestration-rsandboxd)
+- [滚动升级与对象存储验收](https://github.com/SamuelSupe/rsandbox#滚动升级与对象存储验收)
+- [PostgreSQL 高可用](https://github.com/SamuelSupe/rsandbox#controller-active-active-high-availability-postgresql--global-capacity-cap)
+- [架构与 Linux 执行边界](architecture.html#execution)

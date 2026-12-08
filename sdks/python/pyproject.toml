@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rsandbox"
-version = "0.3.2"
+version = "0.3.3"
 description = "Official Python SDK for rsandbox AI Agent Sandboxes (Sync/Async, 1-Hop LeaseTicket, Persistent Sessions, Managed Services, Multimodal FS, and Agent Framework Adapters)"
 readme = "README.md"
 requires-python = ">=3.10"

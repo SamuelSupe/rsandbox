@@ -1,8 +1,8 @@
 # `rsandbox`
 
-`rsandbox` 是一个面向 AI Agent 设计的 **Linux 原生无守护进程（Daemonless）、无特权（Rootless）安全沙箱**，基于纯 Rust 实现（零外部 C 库编译依赖）。
+`rsandbox` 是面向 AI Agent 的 Linux 原生执行沙箱。`rsandbox` CLI 以非特权用户运行，无需守护进程。`rsandboxd` 提供单机和集群控制面、Web 工作台、REST API 和 MCP 服务。
 
-[项目架构图（系统总览与 Linux 执行边界）](docs/architecture.html)
+[文档站](https://samuelsupe.github.io/rsandbox/) · [安装与快速上手](https://samuelsupe.github.io/rsandbox/getting-started.html) · [项目架构图](https://samuelsupe.github.io/rsandbox/architecture.html) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
 
 它聚焦于解决 AI Agent 代码/命令执行场景中的四大核心诉求：
 
@@ -23,10 +23,17 @@
 
 ## 快速上手（Linux 环境）
 
-### 1. 编译
+### 1. 安装
+
+从 [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases/latest) 下载与主机架构匹配的 Linux 压缩包（`amd64` 对应 `x86_64`，`arm64` 对应 `aarch64`），并用同一版本的 `SHA256SUMS` 核对。压缩包要求 glibc 2.39 或以上，包含 `rsandbox` 和带有内嵌工作台的 `rsandboxd`。解压后将两个程序放到 `PATH` 下，例如 `~/.local/bin`，再运行 `rsandbox --version` 和 `rsandboxd --version`。
+
+从源码编译 CLI 需要 Linux、Rust 1.88+ 和 C 工具链。构建含完整工作台的 `rsandboxd` 请参阅下方的集群编排章节。
 
 ```bash
-cargo build --release
+git clone https://github.com/SamuelSupe/rsandbox.git
+cd rsandbox
+cargo build --locked --release -p rsandbox --bin rsandbox
+export PATH="$PWD/target/release:$PATH"
 ```
 
 ### 2. 初始化独立基础命令层并创建沙箱
@@ -161,6 +168,8 @@ cargo test --locked --workspace --all-targets -- --nocapture
 开启 `auto_attach_images` 时，会话结果会附带新生成或内容变化的工作区图像，包括大小保持不变的更新。
 
 两套 SDK 各自提供测试。运行真实服务测试时，将 `RSANDBOX_E2E_URL` 和 `RSANDBOX_E2E_TOKEN` 指向测试用 `rsandboxd`，并通过 `RSANDBOX_E2E_PROFILE` 选择包含 `/bin/sh` 的镜像配置（默认 `default`）。
+
+Python wheel 和 TypeScript npm tarball 随 [GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/latest) 一起提供。安装命令与客户端示例见 [Python SDK](sdks/python/README.md) 和 [TypeScript SDK](sdks/typescript/README.md)。
 
 
 ## 6. On-Demand Data Volume Mounting & Storage Fencing (`rsandbox`)
