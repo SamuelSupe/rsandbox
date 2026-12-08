@@ -49,10 +49,7 @@ pub fn emit_success<T: Serialize>(
 ) {
     if json_mode {
         let env = ResponseEnvelope::success(command, sandbox_id, sync_revision, data);
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&env).expect("failed to serialize response envelope")
-        );
+        println!("{}", serde_json::to_string_pretty(&env).expect("failed to serialize response envelope"));
     } else {
         let rendered = human_render(&data);
         if !rendered.is_empty() {
@@ -69,15 +66,9 @@ pub fn emit_error(json_mode: bool, command: &str, sandbox_id: Option<String>, er
             sandbox_id,
             sync_revision: None,
             data: None,
-            error: Some(ErrorPayload {
-                code: err.code,
-                message: err.message.clone(),
-            }),
+            error: Some(ErrorPayload { code: err.code, message: err.message.clone() }),
         };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&env).expect("failed to serialize error envelope")
-        );
+        println!("{}", serde_json::to_string_pretty(&env).expect("failed to serialize error envelope"));
     } else {
         eprintln!("error [{}]: {}", err.code, err.message);
     }

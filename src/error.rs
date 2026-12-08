@@ -2,91 +2,56 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ErrorCode {
-    InvalidArgument,
-    ImageNotFound,
-    ImageAlreadyExists,
-    SandboxNotFound,
-    SandboxAlreadyExists,
-    SandboxBusy,
-    SnapshotNotFound,
-    PathEscapeDenied,
-    FileNotFound,
-    PatchConflict,
-    QuotaExceeded,
-    CliBinaryNotFound,
-    CliTampered,
-    CliNetDenied,
-    NetRuleInvalid,
-    CommandNotAllowed,
-    ExecTimeout,
-    SyncConflict,
-    LeaseFenced,
-    LocalChangesUnsynced,
-    ObjectStoreError,
-    RegistryError,
-    CryptoKeyRequired,
-    CryptoAuthFailed,
-    IsolationFailed,
-    UnsupportedPlatform,
-    IoError,
+macro_rules! define_error_codes {
+    ($($variant:ident => ($name:literal, $exit:literal)),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        pub enum ErrorCode { $($variant,)* }
+
+        impl ErrorCode {
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $name,)* }
+            }
+            pub fn exit_code(self) -> i32 {
+                match self { $(Self::$variant => $exit,)* }
+            }
+        }
+    };
 }
 
-impl ErrorCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidArgument => "INVALID_ARGUMENT",
-            Self::ImageNotFound => "IMAGE_NOT_FOUND",
-            Self::ImageAlreadyExists => "IMAGE_ALREADY_EXISTS",
-            Self::SandboxNotFound => "SANDBOX_NOT_FOUND",
-            Self::SandboxAlreadyExists => "SANDBOX_ALREADY_EXISTS",
-            Self::SandboxBusy => "SANDBOX_BUSY",
-            Self::SnapshotNotFound => "SNAPSHOT_NOT_FOUND",
-            Self::PathEscapeDenied => "PATH_ESCAPE_DENIED",
-            Self::FileNotFound => "FILE_NOT_FOUND",
-            Self::PatchConflict => "PATCH_CONFLICT",
-            Self::QuotaExceeded => "QUOTA_EXCEEDED",
-            Self::CliBinaryNotFound => "CLI_BINARY_NOT_FOUND",
-            Self::CliTampered => "CLI_TAMPERED",
-            Self::CliNetDenied => "CLI_NET_DENIED",
-            Self::NetRuleInvalid => "NET_RULE_INVALID",
-            Self::CommandNotAllowed => "COMMAND_NOT_ALLOWED",
-            Self::ExecTimeout => "EXEC_TIMEOUT",
-            Self::SyncConflict => "SYNC_CONFLICT",
-            Self::LeaseFenced => "LEASE_FENCED",
-            Self::LocalChangesUnsynced => "LOCAL_CHANGES_UNSYNCED",
-            Self::ObjectStoreError => "OBJECT_STORE_ERROR",
-            Self::RegistryError => "REGISTRY_ERROR",
-            Self::CryptoKeyRequired => "CRYPTO_KEY_REQUIRED",
-            Self::CryptoAuthFailed => "CRYPTO_AUTH_FAILED",
-            Self::IsolationFailed => "ISOLATION_FAILED",
-            Self::UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
-            Self::IoError => "IO_ERROR",
-        }
-    }
+define_error_codes! {
+    InvalidArgument => ("INVALID_ARGUMENT", 2),
+    ImageNotFound => ("IMAGE_NOT_FOUND", 3),
+    ImageAlreadyExists => ("IMAGE_ALREADY_EXISTS", 4),
+    SandboxNotFound => ("SANDBOX_NOT_FOUND", 3),
+    SandboxAlreadyExists => ("SANDBOX_ALREADY_EXISTS", 4),
+    SandboxBusy => ("SANDBOX_BUSY", 5),
+    SnapshotNotFound => ("SNAPSHOT_NOT_FOUND", 3),
+    PathEscapeDenied => ("PATH_ESCAPE_DENIED", 6),
+    FileNotFound => ("FILE_NOT_FOUND", 3),
+    PatchConflict => ("PATCH_CONFLICT", 5),
+    QuotaExceeded => ("QUOTA_EXCEEDED", 7),
+    CliBinaryNotFound => ("CLI_BINARY_NOT_FOUND", 3),
+    CliTampered => ("CLI_TAMPERED", 6),
+    CliNetDenied => ("CLI_NET_DENIED", 6),
+    NetRuleInvalid => ("NET_RULE_INVALID", 2),
+    CommandNotAllowed => ("COMMAND_NOT_ALLOWED", 6),
+    ExecTimeout => ("EXEC_TIMEOUT", 124),
+    SyncConflict => ("SYNC_CONFLICT", 5),
+    LeaseFenced => ("LEASE_FENCED", 11),
+    LocalChangesUnsynced => ("LOCAL_CHANGES_UNSYNCED", 5),
+    ObjectStoreError => ("OBJECT_STORE_ERROR", 8),
+    RegistryError => ("REGISTRY_ERROR", 8),
+    CryptoKeyRequired => ("CRYPTO_KEY_REQUIRED", 6),
+    CryptoAuthFailed => ("CRYPTO_AUTH_FAILED", 6),
+    IsolationFailed => ("ISOLATION_FAILED", 9),
+    UnsupportedPlatform => ("UNSUPPORTED_PLATFORM", 10),
+    IoError => ("IO_ERROR", 1),
+}
 
-    pub fn exit_code(self) -> i32 {
-        match self {
-            Self::InvalidArgument | Self::NetRuleInvalid => 2,
-            Self::ImageNotFound | Self::SandboxNotFound | Self::SnapshotNotFound | Self::FileNotFound | Self::CliBinaryNotFound => 3,
-            Self::ImageAlreadyExists | Self::SandboxAlreadyExists => 4,
-            Self::SandboxBusy | Self::SyncConflict | Self::LocalChangesUnsynced | Self::PatchConflict => 5,
-            Self::LeaseFenced => 11,
-            Self::PathEscapeDenied
-            | Self::CliTampered
-            | Self::CliNetDenied
-            | Self::CommandNotAllowed
-            | Self::CryptoKeyRequired
-            | Self::CryptoAuthFailed => 6,
-            Self::QuotaExceeded => 7,
-            Self::ExecTimeout => 124,
-            Self::ObjectStoreError | Self::RegistryError => 8,
-            Self::IsolationFailed => 9,
-            Self::UnsupportedPlatform => 10,
-            Self::IoError => 1,
-        }
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -97,12 +62,20 @@ pub struct SandboxError {
     pub message: String,
 }
 
+macro_rules! err_ctors {
+    ($($fn_name:ident => $variant:ident),* $(,)?) => {
+        $(
+            #[allow(dead_code)]
+            pub(crate) fn $fn_name(msg: impl Into<String>) -> Self {
+                Self::new(ErrorCode::$variant, msg)
+            }
+        )*
+    };
+}
+
 impl SandboxError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
+        Self { code, message: message.into() }
     }
 
     pub fn invalid_arg(msg: impl Into<String>) -> Self {
@@ -110,15 +83,35 @@ impl SandboxError {
     }
 
     pub fn io(context: impl fmt::Display, err: std::io::Error) -> Self {
-        if let Some(inner) = find_embedded_sandbox_error(&err) {
-            return Self::new(inner.code, format!("{context}: {}", inner.message));
-        }
-        let code = if err.kind() == std::io::ErrorKind::NotFound {
-            ErrorCode::FileNotFound
-        } else {
-            ErrorCode::IoError
-        };
-        Self::new(code, format!("{context}: {err}"))
+        let base = Self::from(err);
+        Self::new(base.code, format!("{context}: {}", base.message))
+    }
+
+    err_ctors! {
+        io_err => IoError,
+        obj_store => ObjectStoreError,
+        registry => RegistryError,
+        isolation => IsolationFailed,
+        conflict => SyncConflict,
+        fenced => LeaseFenced,
+        unsynced => LocalChangesUnsynced,
+        not_found => FileNotFound,
+        sbx_not_found => SandboxNotFound,
+        sbx_exists => SandboxAlreadyExists,
+        img_not_found => ImageNotFound,
+        img_exists => ImageAlreadyExists,
+        snap_not_found => SnapshotNotFound,
+        crypto_key => CryptoKeyRequired,
+        crypto_auth => CryptoAuthFailed,
+        path_escape => PathEscapeDenied,
+        quota => QuotaExceeded,
+        net_rule => NetRuleInvalid,
+        cmd_denied => CommandNotAllowed,
+        busy => SandboxBusy,
+        unsupported => UnsupportedPlatform,
+        patch_conflict => PatchConflict,
+        cli_not_found => CliBinaryNotFound,
+        cli_tampered => CliTampered,
     }
 }
 
@@ -126,18 +119,12 @@ fn find_embedded_sandbox_error(err: &std::io::Error) -> Option<&SandboxError> {
     let mut cur: Option<&(dyn std::error::Error + 'static)> =
         err.get_ref().map(|e| e as &(dyn std::error::Error + 'static));
     while let Some(e) = cur {
-        if let Some(sbx_err) = e.downcast_ref::<SandboxError>() {
-            return Some(sbx_err);
+        if let Some(sbx) = e.downcast_ref::<SandboxError>() {
+            return Some(sbx);
         }
         cur = e.source();
     }
     None
-}
-
-impl fmt::Display for ErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 impl From<std::io::Error> for SandboxError {
@@ -156,7 +143,7 @@ impl From<std::io::Error> for SandboxError {
 
 impl From<serde_json::Error> for SandboxError {
     fn from(err: serde_json::Error) -> Self {
-        Self::new(ErrorCode::InvalidArgument, format!("JSON serialization error: {err}"))
+        Self::invalid_arg(format!("JSON serialization error: {err}"))
     }
 }
 

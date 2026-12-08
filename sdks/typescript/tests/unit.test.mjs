@@ -23,7 +23,8 @@ test("CommonJS consumers can typecheck the package and adapter exports", async (
       'import sdk = require("@rsandbox/sdk");',
       'import openai = require("@rsandbox/sdk/adapters/openai");',
       'const client = new sdk.RSandboxClient({ baseUrl: "http://localhost" });',
-      'void client; void openai;',
+      'const execInfo: sdk.ActiveExecInfo = { exec_id: "e1", sandbox_id: "s1", command: ["echo"], started_at: "2026-12-08T00:00:00Z" };',
+      'void client; void openai; void execInfo;',
     ].join("\n"));
     execFileSync(process.execPath, [
       req.resolve("typescript/bin/tsc"), "--strict", "--noEmit", "--target", "ES2022",
@@ -343,4 +344,163 @@ test("sessionList/serviceList unwrap, fsRead size normalization, and non-idempot
     }
   });
   assert.equal(ctrlExecHits, 0);
+});
+
+test("Property: non-idempotent & stream fallback only on strict pre-connect errors (150+ generated cases)", async () => {
+  const PRE_CONNECT = [
+    "ECONNREFUSED",
+    "ENOTFOUND",
+    "EAI_AGAIN",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+    "UND_ERR_CONNECT_TIMEOUT",
+  ];
+  const PRE_SET = new Set(PRE_CONNECT);
+  const POST_OR_OTHER = [
+    "ECONNRESET",
+    "UND_ERR_SOCKET",
+    "ETIMEDOUT",
+    "EPIPE",
+    "ECONNABORTED",
+    "UND_ERR_BODY_TIMEOUT",
+    "UND_ERR_HEADERS_TIMEOUT",
+    "UND_ERR_CLOSED",
+    "ERR_SOCKET_CLOSED",
+    "",
+    undefined,
+  ];
+
+  // Deterministic seeded PRNG (mulberry32)
+  let seed = 0x5eed1234;
+  const rand = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+
+  const makeError = (code, shape) => {
+    if (shape === "typeerror_cause") {
+      return new TypeError("fetch failed", { cause: code === undefined ? new Error("boom") : Object.assign(new Error("boom"), { code }) });
+    }
+    if (shape === "typeerror_direct") {
+      return code === undefined ? new TypeError("fetch failed") : Object.assign(new TypeError("fetch failed"), { code });
+    }
+    if (shape === "error_cause") {
+      return Object.assign(new Error("net boom"), { cause: code === undefined ? {} : { code } });
+    }
+    if (shape === "error_direct") {
+      return code === undefined ? new Error("net boom") : Object.assign(new Error("net boom"), { code });
+    }
+    // AggregateError inside TypeError.cause (Node happy-eyeballs)
+    const inner = code === undefined ? new Error("agg") : Object.assign(new Error("agg"), { code });
+    return new TypeError("fetch failed", { cause: new AggregateError([inner], "connect") });
+  };
+
+  const SHAPES = ["typeerror_cause", "typeerror_direct", "error_cause", "error_direct", "typeerror_aggregate"];
+  const NON_IDEMPOTENT_OPS = ["exec", "fsWriteAppend", "fsDelete", "dbExec", "sessionCreate", "execStream", "sessionExecStream"];
+  const IDEMPOTENT_OPS = ["fsRead", "fsList", "listExecs", "dbQuery"];
+
+  // Build 150 deterministic test cases ensuring full coverage of all pre-connect and post-connect codes + random mutations
+  const cases = [];
+  for (const code of [...PRE_CONNECT, "ECONNRESET", "UND_ERR_SOCKET", "ETIMEDOUT", undefined]) {
+    cases.push({ code, shape: "typeerror_cause", op: "exec", idempotent: false });
+    cases.push({ code, shape: "typeerror_cause", op: "execStream", idempotent: false });
+    cases.push({ code, shape: "typeerror_cause", op: "fsRead", idempotent: true });
+  }
+  while (cases.length < 150) {
+    const r = rand();
+    const code =
+      r < 0.35
+        ? pick(PRE_CONNECT)
+        : r < 0.8
+          ? pick(POST_OR_OTHER)
+          : `ERR_SYNTH_${Math.floor(rand() * 10000)}`;
+    const shape = pick(SHAPES);
+    const idempotent = rand() < 0.35;
+    const op = pick(idempotent ? IDEMPOTENT_OPS : NON_IDEMPOTENT_OPS);
+    cases.push({ code, shape, op, idempotent });
+  }
+
+  for (let i = 0; i < cases.length; i++) {
+    const { code, shape, op, idempotent } = cases[i];
+    const thrown = makeError(code, shape);
+    let ctrlHits = 0;
+    let workerHits = 0;
+
+    const mockFetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/lease-ticket")) {
+        return new Response(
+          JSON.stringify({
+            sandbox_id: "sbx-p",
+            node_id: "n1",
+            lease_epoch: 1,
+            worker_direct_url: "http://worker.local:9100",
+            ticket: `tk-${i}`,
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("http://worker.local:9100/")) {
+        workerHits++;
+        throw thrown;
+      }
+      if (url.startsWith("http://ctrl.local:8080/v1/sandboxes/sbx-p/")) {
+        ctrlHits++;
+        if (op === "execStream" || op === "sessionExecStream") {
+          const line = JSON.stringify({ event: "exit", exec_id: "e", session_id: "s", exit_code: 0, signal: null, timed_out: false, cwd: "/workspace", duration_ms: 1 }) + "\n";
+          return new Response(line, { status: 200, headers: { "Content-Type": "application/x-ndjson" } });
+        }
+        if (op === "fsRead") {
+          return new Response(JSON.stringify({ path: "/workspace/x", size_bytes: 2, truncated: false, encoding: "utf-8", content: "ok" }), { status: 200 });
+        }
+        if (op === "fsList" || op === "listExecs") {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: true, fetch: mockFetch });
+    const runOp = async () => {
+      switch (op) {
+        case "exec": return client.exec("sbx-p", ["/bin/echo", "hi"]);
+        case "fsWriteAppend": return client.fsWrite("sbx-p", "/workspace/a", "x", { append: true });
+        case "fsDelete": return client.fsDelete("sbx-p", "/workspace/a");
+        case "dbExec": return client.dbExec("sbx-p", "CREATE TABLE t (x INT)");
+        case "sessionCreate": return client.sessionCreate("sbx-p");
+        case "execStream": {
+          const evs = [];
+          for await (const ev of client.execStream("sbx-p", ["/bin/echo", "hi"])) evs.push(ev);
+          return evs;
+        }
+        case "sessionExecStream": {
+          const evs = [];
+          for await (const ev of client.sessionExecStream("sbx-p", "s1", "echo hi")) evs.push(ev);
+          return evs;
+        }
+        case "fsRead": return client.fsRead("sbx-p", "/workspace/x");
+        case "fsList": return client.fsList("sbx-p");
+        case "listExecs": return client.listExecs("sbx-p");
+        case "dbQuery": return client.dbQuery("sbx-p", "SELECT 1");
+      }
+    };
+
+    const isPreConnect = typeof code === "string" && PRE_SET.has(code);
+    const shouldFallback = isPreConnect || (idempotent && thrown instanceof TypeError);
+
+    if (shouldFallback) {
+      await runOp();
+      assert.equal(workerHits, 1, `case ${i} (${op}, ${code}, ${shape}): expected 1 worker attempt`);
+      assert.equal(ctrlHits, 1, `case ${i} (${op}, ${code}, ${shape}): expected controller fallback`);
+    } else {
+      await assert.rejects(runOp, (err) => err === thrown, `case ${i} (${op}, ${code}, ${shape}): must rethrow`);
+      assert.equal(workerHits, 1, `case ${i} (${op}, ${code}, ${shape}): expected 1 worker attempt`);
+      assert.equal(ctrlHits, 0, `case ${i} (${op}, ${code}, ${shape}): MUST NOT fall back to controller`);
+    }
+  }
 });

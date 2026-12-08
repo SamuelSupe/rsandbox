@@ -1,11 +1,12 @@
 {
   "name": "rsandboxd-ui",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test": "node --test tests/unit.test.mjs",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview"
   },

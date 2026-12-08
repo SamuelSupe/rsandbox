@@ -145,6 +145,9 @@ rsandbox --key-file /var/tmp/master.key --json key-rotate vault-01 --new-key-fil
 ```bash
 # CLI、Linux 内核隔离、对象存储、Controller、Worker 和 MCP
 cargo test --locked --workspace --all-targets -- --nocapture
+
+# 管理界面类型检查与客户端测试
+(cd ui && npm ci && npm run typecheck && npm test)
 ```
 
 需要实际验证 PostgreSQL HA 时，设置 `RSANDBOXD_TEST_POSTGRES_URL` 指向允许创建临时数据库的测试实例。未配置该变量时，测试会尝试使用 Docker 启动 PostgreSQL。验证 cgroup 硬限制时，在拥有 `cpu`、`memory` 和 `pids` 控制器的委派子树中运行测试，并将 `RSANDBOX_CGROUP_ROOT` 指向该子树。环境不足时，相关测试会输出跳过原因。

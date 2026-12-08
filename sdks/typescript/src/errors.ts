@@ -1,48 +1,33 @@
+export type ErrorOptions = { statusCode?: number; code?: string; payload?: unknown };
+
 export class RSandboxError extends Error {
   readonly statusCode?: number;
   readonly code?: string;
   readonly payload?: unknown;
-
-  constructor(
-    message: string,
-    opts?: { statusCode?: number; code?: string; payload?: unknown }
-  ) {
+  constructor(message: string, opts?: ErrorOptions) {
     super(message);
     this.name = "RSandboxError";
-    this.statusCode = opts?.statusCode;
-    this.code = opts?.code;
-    this.payload = opts?.payload;
+    Object.assign(this, { statusCode: opts?.statusCode, code: opts?.code, payload: opts?.payload });
   }
 }
 
 export class LeaseFencedError extends RSandboxError {
-  constructor(message: string, opts?: { statusCode?: number; code?: string; payload?: unknown }) {
+  constructor(message: string, opts?: ErrorOptions) {
     super(message, opts);
     this.name = "LeaseFencedError";
   }
 }
 
-export function errorFromResponse(
-  statusCode: number,
-  bodyText: string,
-  payload?: unknown
-): RSandboxError {
-  let code: string | undefined;
-  let message = bodyText.trim() || `HTTP ${statusCode}`;
-  if (payload && typeof payload === "object") {
-    const obj = payload as Record<string, unknown>;
-    const err = obj.error;
-    if (err && typeof err === "object") {
-      const errRec = err as Record<string, unknown>;
-      if (typeof errRec.code === "string") code = errRec.code;
-      if (typeof errRec.message === "string") message = errRec.message;
-    } else if (typeof obj.message === "string") {
-      if (typeof obj.code === "string") code = obj.code;
-      message = obj.message;
-    }
-  }
-  if (code === "LEASE_FENCED") {
-    return new LeaseFencedError(message, { statusCode, code, payload });
-  }
-  return new RSandboxError(message, { statusCode, code, payload });
+export function extractErrorInfo(payload: unknown): { code?: string; message?: string } {
+  if (!payload || typeof payload !== "object") return {};
+  const obj = payload as Record<string, unknown>;
+  const src = obj.error && typeof obj.error === "object" ? (obj.error as Record<string, unknown>) : obj;
+  return { code: typeof src.code === "string" ? src.code : undefined, message: typeof src.message === "string" ? src.message : undefined };
+}
+
+export function errorFromResponse(statusCode: number, bodyText: string, payload?: unknown): RSandboxError {
+  const { code, message } = extractErrorInfo(payload);
+  const opts = { statusCode, code, payload };
+  const msg = message ?? (bodyText.trim() || `HTTP ${statusCode}`);
+  return code === "LEASE_FENCED" ? new LeaseFencedError(msg, opts) : new RSandboxError(msg, opts);
 }

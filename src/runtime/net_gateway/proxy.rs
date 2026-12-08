@@ -1,1371 +1,701 @@
 #[cfg(target_os = "linux")]
-use crate::runtime::net_gateway::l7::{
-    AllowedL7, HttpRequestBodyGate, L7InspectResult, find_header_end_from,
-    has_mixed_header_newline, inspect_stream_l7, parse_host_header_value,
-    validate_http_proxy_headers,
-};
-#[cfg(target_os = "linux")]
-use crate::runtime::net_gateway::{
-    AuthorizedTarget, PerCliNetFirewall, ShutdownSignal, WaitOutcome, extract_v4,
-};
-#[cfg(target_os = "linux")]
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-#[cfg(target_os = "linux")]
-use std::io::{Cursor, ErrorKind, Read, Write};
-#[cfg(target_os = "linux")]
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
-
-#[cfg(target_os = "linux")]
-const MAX_HTTP_PROXY_HEADER_BYTES: usize = 16 * 1024;
-#[cfg(target_os = "linux")]
-const PUMP_BUF_CAP: usize = 64 * 1024;
-#[cfg(target_os = "linux")]
-const HALF_CLOSE_GRACE: Duration = Duration::from_secs(10);
-
-#[cfg(target_os = "linux")]
-struct ShutdownDeadlineReader<'a> {
-    stream: &'a mut TcpStream,
-    shutdown: &'a ShutdownSignal,
-    deadline: Instant,
-}
-
-#[cfg(target_os = "linux")]
-impl Read for ShutdownDeadlineReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            let now = Instant::now();
-            if self.shutdown.is_stopped() {
-                // MUST return ConnectionAborted (never Interrupted), because std::io::Read::read_exact
-                // and l7::read_chunk_retry retry infinitely on ErrorKind::Interrupted!
-                return Err(std::io::Error::new(
-                    ErrorKind::ConnectionAborted,
-                    "gateway shutting down",
-                ));
-            }
-            if now >= self.deadline {
-                return Err(std::io::Error::new(
-                    ErrorKind::TimedOut,
-                    "L7 inspection deadline elapsed",
-                ));
-            }
-            let rem_ms = self
-                .deadline
-                .duration_since(now)
-                .as_millis()
-                .min(u16::MAX as u128) as u16;
-            match self.shutdown.wait_readable_timeout(self.stream, rem_ms.max(1)) {
-                WaitOutcome::Ready => {}
-                WaitOutcome::Timeout => {
-                    return Err(std::io::Error::new(
-                        ErrorKind::TimedOut,
-                        "L7 inspection read timed out",
-                    ));
-                }
-                WaitOutcome::Shutdown => {
-                    return Err(std::io::Error::new(
-                        ErrorKind::ConnectionAborted,
-                        "gateway shutting down",
-                    ));
-                }
-            }
-            match self.stream.read(buf) {
-                Err(ref e)
-                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted =>
-                {
-                    continue;
-                }
-                other => return other,
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn read_exact_deadline(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    deadline: Instant,
-    shutdown: &ShutdownSignal,
-) -> bool {
-    let mut reader = ShutdownDeadlineReader {
-        stream,
-        shutdown,
-        deadline,
+mod imp {
+    use crate::runtime::net_gateway::l7::{
+        AllowedL7, HttpRequestBodyGate, L7InspectResult, find_header_end_from,
+        has_mixed_header_newline, inspect_stream_l7, parse_host_header_value,
+        validate_http_proxy_headers,
     };
-    reader.read_exact(buf).is_ok()
-}
-
-#[cfg(target_os = "linux")]
-fn connect_nonblocking_with_shutdown(
-    addr: SocketAddr,
-    timeout: Duration,
-    shutdown: &ShutdownSignal,
-) -> std::io::Result<TcpStream> {
-    let domain = match addr {
-        SocketAddr::V4(_) => libc::AF_INET,
-        SocketAddr::V6(_) => libc::AF_INET6,
+    use crate::runtime::net_gateway::{
+        AuthorizedTarget, PerCliNetFirewall, ShutdownSignal, WaitOutcome, extract_v4,
     };
-    let raw_fd = unsafe {
-        libc::socket(
-            domain,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let rc = match addr {
-        SocketAddr::V4(v4) => {
-            let sin = libc::sockaddr_in {
-                sin_family: libc::AF_INET as libc::sa_family_t,
-                sin_port: v4.port().to_be(),
-                sin_addr: libc::in_addr {
-                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
-                },
-                sin_zero: [0; 8],
-            };
-            unsafe {
-                libc::connect(
-                    owned.as_raw_fd(),
-                    (&sin as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                )
-            }
-        }
-        SocketAddr::V6(v6) => {
-            let sin6 = libc::sockaddr_in6 {
-                sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                sin6_port: v6.port().to_be(),
-                sin6_flowinfo: v6.flowinfo(),
-                sin6_addr: libc::in6_addr {
-                    s6_addr: v6.ip().octets(),
-                },
-                sin6_scope_id: v6.scope_id(),
-            };
-            unsafe {
-                libc::connect(
-                    owned.as_raw_fd(),
-                    (&sin6 as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
-                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                )
-            }
-        }
-    };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if !matches!(err.raw_os_error(), Some(libc::EINPROGRESS) | Some(libc::EINTR)) {
-            return Err(err);
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            if shutdown.is_stopped() {
-                return Err(std::io::Error::new(
-                    ErrorKind::Interrupted,
-                    "gateway shutting down",
-                ));
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(std::io::Error::new(
-                    ErrorKind::TimedOut,
-                    "upstream connect timed out",
-                ));
-            }
-            let rem_ms = deadline.duration_since(now).as_millis().min(u16::MAX as u128) as u16;
-            let mut pfds = [
-                PollFd::new(owned.as_fd(), PollFlags::POLLOUT),
-                PollFd::new(shutdown.efd_fd(), PollFlags::POLLIN),
-            ];
-            match poll(&mut pfds, PollTimeout::from(rem_ms.max(1))) {
-                Ok(0) => continue,
-                Ok(_) => {
-                    if shutdown.is_stopped()
-                        || pfds[1]
-                            .revents()
-                            .is_some_and(|r| r.contains(PollFlags::POLLIN))
-                    {
-                        return Err(std::io::Error::new(
-                            ErrorKind::Interrupted,
-                            "gateway shutting down",
-                        ));
-                    }
-                    if pfds[0].revents().is_some_and(|r| !r.is_empty()) {
-                        let mut so_err: libc::c_int = 0;
-                        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                        let grc = unsafe {
-                            libc::getsockopt(
-                                owned.as_raw_fd(),
-                                libc::SOL_SOCKET,
-                                libc::SO_ERROR,
-                                (&mut so_err as *mut libc::c_int).cast(),
-                                &mut len,
-                            )
-                        };
-                        if grc != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if so_err != 0 {
-                            return Err(std::io::Error::from_raw_os_error(so_err));
-                        }
-                        break;
-                    }
-                }
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(e) => return Err(std::io::Error::from_raw_os_error(e as i32)),
-            }
-        }
-    }
-    Ok(TcpStream::from(owned))
-}
+    use crate::util::lock_unpoisoned;
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::io::{self, Cursor, ErrorKind, Read, Write};
+    use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-fn run_tcp_accept_loop<F>(
-    listener: TcpListener,
-    firewall: Arc<PerCliNetFirewall>,
-    shutdown: Arc<ShutdownSignal>,
-    handler: F,
-) where
-    F: Fn(TcpStream, SocketAddr, SocketAddr, Arc<PerCliNetFirewall>, Arc<ShutdownSignal>)
-        + Send
-        + Sync
-        + 'static,
-{
-    let _ = listener.set_nonblocking(true);
-    let listener_local = listener
-        .local_addr()
-        .unwrap_or_else(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-    let handler = Arc::new(handler);
-    let mut conn_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    while shutdown.wait_readable(&listener) {
-        conn_handles.retain(|h| !h.is_finished());
-        loop {
-            if shutdown.is_stopped() {
-                for h in conn_handles {
-                    let _ = h.join();
+    const MAX_HTTP_PROXY_HEADER_BYTES: usize = 16 * 1024;
+    const PUMP_BUF_CAP: usize = 64 * 1024;
+    const HALF_CLOSE_GRACE: Duration = Duration::from_secs(10);
+
+    const HTTP_400: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+    const HTTP_403_FW: &[u8] = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 36\r\n\r\nBlocked by rsandbox per-CLI firewall";
+    const HTTP_403_HTTPS_ONLY: &[u8] = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 39\r\n\r\nBlocked by rsandbox L7 HTTPS-only rule\n";
+    const HTTP_403_L7: &[u8] = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 40\r\n\r\nBlocked by rsandbox L7 HTTP/HTTPS filter";
+    const HTTP_200_CONN: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+    const HTTP_502: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
+    const SOCKS5_OK: &[u8] = &[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0];
+
+    #[inline]
+    fn socks5_err(rep: u8) -> [u8; 10] { [0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0] }
+
+    #[inline]
+    fn rem_poll_ms(deadline: Instant) -> Option<u16> {
+        let now = Instant::now();
+        (now < deadline).then(|| (deadline.duration_since(now).as_millis().min(u16::MAX as u128) as u16).max(1))
+    }
+
+    struct ShutdownDeadlineReader<'a> {
+        stream: &'a mut TcpStream,
+        shutdown: &'a ShutdownSignal,
+        deadline: Instant,
+    }
+
+    impl Read for ShutdownDeadlineReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                // MUST return ConnectionAborted (never Interrupted) so read_exact/read_chunk_retry stop.
+                if self.shutdown.is_stopped() {
+                    return Err(io::Error::new(ErrorKind::ConnectionAborted, "gateway shutting down"));
                 }
-                return;
-            }
-            match listener.accept() {
-                Ok((client, peer_addr)) => {
-                    let Some(slot_guard) = firewall.try_acquire_gateway_slot() else {
-                        let _ = client.shutdown(Shutdown::Both);
-                        continue;
-                    };
-                    let local_addr = client.local_addr().unwrap_or(listener_local);
-                    let _ = client.set_nonblocking(true);
-                    let fw = Arc::clone(&firewall);
-                    let sd = Arc::clone(&shutdown);
-                    let h = Arc::clone(&handler);
-                    if let Ok(handle) = std::thread::Builder::new()
-                        .name("rsbx-gw-conn".to_string())
-                        .spawn(move || {
-                            let _slot = slot_guard;
-                            h(client, peer_addr, local_addr, fw, sd);
-                        })
-                    {
-                        conn_handles.push(handle);
-                        if conn_handles.len() >= 64 {
-                            conn_handles.retain(|h| !h.is_finished());
-                        }
-                    }
+                let rem_ms = rem_poll_ms(self.deadline)
+                    .ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "L7 inspection deadline elapsed"))?;
+                match self.shutdown.wait_readable_timeout(self.stream, rem_ms) {
+                    WaitOutcome::Ready => {}
+                    WaitOutcome::Timeout => return Err(io::Error::new(ErrorKind::TimedOut, "L7 inspection read timed out")),
+                    WaitOutcome::Shutdown => return Err(io::Error::new(ErrorKind::ConnectionAborted, "gateway shutting down")),
                 }
-                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    // Back off briefly on transient accept errors (e.g. EMFILE/ECONNABORTED)
-                    // rather than permanently killing the gateway listener.
-                    std::thread::sleep(Duration::from_millis(20));
-                    break;
+                match self.stream.read(buf) {
+                    Err(ref e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                    other => return other,
                 }
             }
         }
     }
-    for h in conn_handles {
-        let _ = h.join();
-    }
-}
 
-#[cfg(target_os = "linux")]
-fn handle_transparent_client(
-    client: TcpStream,
-    peer_addr: SocketAddr,
-    local_addr: SocketAddr,
-    domain: &str,
-    port: u16,
-    fw: &Arc<PerCliNetFirewall>,
-    sd: &Arc<ShutdownSignal>,
-) {
-    let peer_v4 = extract_v4(peer_addr);
-    let local_v4 = extract_v4(local_addr);
-    if let Some(auth) = fw.authorize_tcp_connection(
-        peer_v4,
-        peer_addr.port(),
-        local_v4,
-        local_addr.port(),
-        domain,
-        port,
-    ) {
-        let _ = inspect_and_relay_stream(client, Vec::new(), auth, fw, sd);
-    } else {
-        let _ = client.shutdown(Shutdown::Both);
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn run_http_proxy_listener(
-    listener: TcpListener,
-    firewall: Arc<PerCliNetFirewall>,
-    shutdown: Arc<ShutdownSignal>,
-) {
-    run_tcp_accept_loop(
-        listener,
-        firewall,
-        shutdown,
-        |client, peer_addr, local_addr, fw, sd| {
-            handle_http_proxy_client(client, peer_addr, local_addr, &fw, &sd);
-        },
-    );
-}
-
-/// Reads an HTTP proxy request head up to `MAX_HTTP_PROXY_HEADER_BYTES` with a strict wall-clock
-/// deadline, returning `(header_text, already_read_body_bytes)`. Rejects truncated/incomplete heads.
-#[cfg(target_os = "linux")]
-fn read_http_proxy_head(
-    client: &mut TcpStream,
-    shutdown: &ShutdownSignal,
-) -> Option<(String, Vec<u8>)> {
-    let _ = client.set_nonblocking(true);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 2048];
-    let mut header_end = None;
-    let mut reader = ShutdownDeadlineReader {
-        stream: client,
-        shutdown,
-        deadline,
-    };
-
-    let mut scan_from = 0usize;
-    while buf.len() < MAX_HTTP_PROXY_HEADER_BYTES {
-        let max_read = (MAX_HTTP_PROXY_HEADER_BYTES - buf.len()).min(chunk.len());
-        match reader.read(&mut chunk[..max_read]) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if let Some(end) = find_header_end_from(&buf, scan_from) {
-                    header_end = Some(end);
-                    break;
-                }
-                scan_from = buf.len().saturating_sub(3);
-            }
-            Err(_) => break,
-        }
+    pub(crate) fn read_exact_deadline(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant, shutdown: &ShutdownSignal) -> bool {
+        ShutdownDeadlineReader { stream, shutdown, deadline }.read_exact(buf).is_ok()
     }
 
-    let end = header_end?;
-    if has_mixed_header_newline(&buf[..end]) {
-        return None;
-    }
-    let leftover = buf[end..].to_vec();
-    let head = String::from_utf8(buf[..end].to_vec()).ok()?;
-    Some((head, leftover))
-}
-
-#[cfg(target_os = "linux")]
-fn write_reply_brief(client: &mut TcpStream, bytes: &[u8], shutdown: &ShutdownSignal) -> bool {
-    shutdown.write_all_deadline(client, bytes, Instant::now() + Duration::from_secs(5))
-}
-
-#[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-fn dial_reply_and_pump_any_tcp(
-    mut client: TcpStream,
-    auth: &AuthorizedTarget,
-    ok_reply: &[u8],
-    err_reply: &[u8],
-    initial_tx: Option<&[u8]>,
-    firewall: &Arc<PerCliNetFirewall>,
-    shutdown: &ShutdownSignal,
-) {
-    match connect_nonblocking_with_shutdown(auth.remote_addr, auth.connect_timeout, shutdown) {
-        Ok(upstream) => {
-            firewall.record_connection_allowed(auth);
-            if write_reply_brief(&mut client, ok_reply, shutdown) {
-                let _ = pump_bidirectional(
-                    client,
-                    upstream,
-                    auth,
-                    firewall,
-                    shutdown,
-                    initial_tx,
-                    None,
-                );
+    fn connect_nonblocking_with_shutdown(addr: SocketAddr, timeout: Duration, shutdown: &ShutdownSignal) -> io::Result<TcpStream> {
+        let domain = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
+        let raw_fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+        if raw_fd < 0 { return Err(io::Error::last_os_error()); }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let rc = match addr {
+            SocketAddr::V4(v4) => {
+                let sin = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) },
+                    sin_zero: [0; 8],
+                };
+                unsafe { libc::connect(owned.as_raw_fd(), (&sin as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t) }
             }
-        }
-        Err(_) => {
-            let _ = write_reply_brief(&mut client, err_reply, shutdown);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn run_multiplexed_transparent_listeners(
-    shared_listeners: Arc<std::sync::Mutex<Vec<(TcpListener, String, u16)>>>,
-    wakeup_efd: Arc<std::os::fd::OwnedFd>,
-    firewall: Arc<PerCliNetFirewall>,
-    shutdown: Arc<ShutdownSignal>,
-) {
-    use std::os::fd::AsRawFd;
-    let mut active: Vec<(TcpListener, String, u16)> = Vec::new();
-    let mut conn_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(16);
-
-    loop {
-        if shutdown.is_stopped() {
-            break;
-        }
-        {
-            let mut pending = shared_listeners.lock().unwrap_or_else(|e| e.into_inner());
-            if !pending.is_empty() {
-                active.append(&mut *pending);
+            SocketAddr::V6(v6) => {
+                let sin6 = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                unsafe { libc::connect(owned.as_raw_fd(), (&sin6 as *const libc::sockaddr_in6).cast(), std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t) }
             }
-        }
-        conn_handles.retain(|h| !h.is_finished());
-
-        pfds.clear();
-        pfds.push(libc::pollfd {
-            fd: shutdown.efd_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        pfds.push(libc::pollfd {
-            fd: wakeup_efd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        for (l, _, _) in &active {
-            pfds.push(libc::pollfd {
-                fd: l.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-        }
-
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-        if rc < 0 {
-            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-
-        if shutdown.is_stopped() || (pfds[0].revents & libc::POLLIN) != 0 {
-            break;
-        }
-        if (pfds[1].revents & libc::POLLIN) != 0 {
-            let mut val: u64 = 0;
-            unsafe {
-                let _ = libc::read(
-                    wakeup_efd.as_raw_fd(),
-                    &mut val as *mut u64 as *mut libc::c_void,
-                    std::mem::size_of::<u64>(),
-                );
-            }
-        }
-
-        for (idx, (listener, domain, target_port)) in active.iter().enumerate() {
-            if (pfds[idx + 2].revents & (libc::POLLIN | libc::POLLERR)) == 0 {
-                continue;
-            }
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) { return Err(err); }
+            let deadline = Instant::now() + timeout;
             loop {
                 if shutdown.is_stopped() {
-                    break;
+                    return Err(io::Error::new(ErrorKind::Interrupted, "gateway shutting down"));
                 }
+                let rem_ms = rem_poll_ms(deadline)
+                    .ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "upstream connect timed out"))?;
+                let mut pfds = [
+                    PollFd::new(owned.as_fd(), PollFlags::POLLOUT),
+                    PollFd::new(shutdown.efd_fd(), PollFlags::POLLIN),
+                ];
+                match poll(&mut pfds, PollTimeout::from(rem_ms)) {
+                    Ok(0) | Err(nix::errno::Errno::EINTR) => {}
+                    Ok(_) => {
+                        if shutdown.is_stopped() || pfds[1].revents().is_some_and(|r| r.contains(PollFlags::POLLIN)) {
+                            return Err(io::Error::new(ErrorKind::Interrupted, "gateway shutting down"));
+                        }
+                        if pfds[0].revents().is_some_and(|r| !r.is_empty()) {
+                            let (mut so_err, mut len) = (0 as libc::c_int, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+                            if unsafe { libc::getsockopt(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&mut so_err as *mut libc::c_int).cast(), &mut len) } != 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            if so_err != 0 { return Err(io::Error::from_raw_os_error(so_err)); }
+                            break;
+                        }
+                    }
+                    Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
+                }
+            }
+        }
+        Ok(TcpStream::from(owned))
+    }
+
+    fn spawn_conn_with_slot(
+        name: String,
+        client: TcpStream,
+        firewall: &PerCliNetFirewall,
+        handles: &mut Vec<std::thread::JoinHandle<()>>,
+        work: impl FnOnce(TcpStream) + Send + 'static,
+    ) {
+        let Some(slot_guard) = firewall.try_acquire_gateway_slot() else {
+            let _ = client.shutdown(Shutdown::Both);
+            return;
+        };
+        if let Ok(h) = std::thread::Builder::new().name(name).spawn(move || { let _slot = slot_guard; work(client); }) {
+            handles.push(h);
+            if handles.len() >= 64 { handles.retain(|h| !h.is_finished()); }
+        }
+    }
+
+    pub(crate) fn run_tcp_accept_loop<F>(
+        listener: TcpListener,
+        firewall: Arc<PerCliNetFirewall>,
+        shutdown: Arc<ShutdownSignal>,
+        handler: F,
+    ) where
+        F: Fn(TcpStream, SocketAddr, SocketAddr, Arc<PerCliNetFirewall>, Arc<ShutdownSignal>) + Send + Sync + 'static,
+    {
+        let _ = listener.set_nonblocking(true);
+        let default_local = listener.local_addr().unwrap_or_else(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let handler = Arc::new(handler);
+        let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        'outer: while shutdown.wait_readable(&listener) {
+            handles.retain(|h| !h.is_finished());
+            loop {
+                if shutdown.is_stopped() { break 'outer; }
                 match listener.accept() {
                     Ok((client, peer_addr)) => {
-                        let local_addr = client.local_addr().unwrap_or_else(|_| {
-                            SocketAddr::from((Ipv4Addr::LOCALHOST, *target_port))
-                        });
-                        let Some(slot_guard) = firewall.try_acquire_gateway_slot() else {
-                            let _ = client.shutdown(Shutdown::Both);
-                            continue;
-                        };
-                        let fw = Arc::clone(&firewall);
-                        let sd = Arc::clone(&shutdown);
-                        let dom = domain.clone();
-                        let tport = *target_port;
-                        if let Ok(h) = std::thread::Builder::new()
-                            .name(format!("rsbx-tconn-{tport}"))
-                            .spawn(move || {
-                                let _slot = slot_guard;
-                                handle_transparent_client(client, peer_addr, local_addr, &dom, tport, &fw, &sd);
-                            })
-                        {
-                            conn_handles.push(h);
-                            if conn_handles.len() >= 64 {
-                                conn_handles.retain(|h| !h.is_finished());
-                            }
-                        }
+                        let local_addr = client.local_addr().unwrap_or(default_local);
+                        let _ = client.set_nonblocking(true);
+                        let (fw, sd, h) = (Arc::clone(&firewall), Arc::clone(&shutdown), Arc::clone(&handler));
+                        spawn_conn_with_slot("rsbx-gw-conn".into(), client, &firewall, &mut handles, move |c| h(c, peer_addr, local_addr, fw, sd));
                     }
                     Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(20));
-                        break;
+                    Err(_) => { std::thread::sleep(Duration::from_millis(20)); break; }
+                }
+            }
+        }
+        for h in handles { let _ = h.join(); }
+    }
+
+    pub fn run_http_proxy_listener(listener: TcpListener, firewall: Arc<PerCliNetFirewall>, shutdown: Arc<ShutdownSignal>) {
+        run_tcp_accept_loop(listener, firewall, shutdown, |c, p, l, fw, sd| handle_http_proxy_client(c, p, l, &fw, &sd));
+    }
+
+    pub fn run_socks5_proxy_listener(listener: TcpListener, firewall: Arc<PerCliNetFirewall>, shutdown: Arc<ShutdownSignal>) {
+        run_tcp_accept_loop(listener, firewall, shutdown, |c, p, l, fw, sd| handle_socks5_client(c, p, l, &fw, &sd));
+    }
+
+    pub fn run_multiplexed_transparent_listeners(
+        shared_listeners: Arc<Mutex<Vec<(TcpListener, String, u16)>>>,
+        wakeup_efd: Arc<OwnedFd>,
+        firewall: Arc<PerCliNetFirewall>,
+        shutdown: Arc<ShutdownSignal>,
+    ) {
+        let (mut active, mut pfds) = (Vec::new(), Vec::with_capacity(16));
+        let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        while !shutdown.is_stopped() {
+            {
+                let mut pending = lock_unpoisoned(&shared_listeners);
+                if !pending.is_empty() { active.append(&mut *pending); }
+            }
+            handles.retain(|h| !h.is_finished());
+            pfds.clear();
+            let push_pfd = |pfds: &mut Vec<libc::pollfd>, fd: i32| pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+            push_pfd(&mut pfds, shutdown.efd_fd().as_raw_fd());
+            push_pfd(&mut pfds, wakeup_efd.as_raw_fd());
+            for (l, _, _) in &active { push_pfd(&mut pfds, l.as_raw_fd()); }
+
+            if unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) } < 0 {
+                if io::Error::last_os_error().kind() == ErrorKind::Interrupted { continue; }
+                break;
+            }
+            if shutdown.is_stopped() || (pfds[0].revents & libc::POLLIN) != 0 { break; }
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                let mut val: u64 = 0;
+                unsafe { let _ = libc::read(wakeup_efd.as_raw_fd(), (&mut val as *mut u64).cast(), 8); }
+            }
+            for (idx, (listener, domain, target_port)) in active.iter().enumerate() {
+                if (pfds[idx + 2].revents & (libc::POLLIN | libc::POLLERR)) == 0 { continue; }
+                while !shutdown.is_stopped() {
+                    match listener.accept() {
+                        Ok((client, peer_addr)) => {
+                            let local_addr = client.local_addr().unwrap_or_else(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, *target_port)));
+                            let (fw, sd, dom, tport) = (Arc::clone(&firewall), Arc::clone(&shutdown), domain.clone(), *target_port);
+                            spawn_conn_with_slot(format!("rsbx-tconn-{tport}"), client, &firewall, &mut handles, move |c| {
+                                if let Some(auth) = fw.authorize_tcp_connection(extract_v4(peer_addr), peer_addr.port(), extract_v4(local_addr), local_addr.port(), &dom, tport) {
+                                    let _ = inspect_and_relay_stream(c, Vec::new(), auth, &fw, &sd);
+                                } else {
+                                    let _ = c.shutdown(Shutdown::Both);
+                                }
+                            });
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => { std::thread::sleep(Duration::from_millis(20)); break; }
                     }
                 }
             }
         }
+        for h in handles { let _ = h.join(); }
     }
 
-    for h in conn_handles {
-        let _ = h.join();
+    fn write_reply_brief(client: &mut TcpStream, bytes: &[u8], shutdown: &ShutdownSignal) -> bool {
+        shutdown.write_all_deadline(client, bytes, Instant::now() + Duration::from_secs(5))
     }
-}
 
-#[cfg(target_os = "linux")]
-fn handle_http_proxy_client(
-    mut client: TcpStream,
-    peer_addr: SocketAddr,
-    local_addr: SocketAddr,
-    firewall: &Arc<PerCliNetFirewall>,
-    shutdown: &Arc<ShutdownSignal>,
-) {
-    let peer_v4 = extract_v4(peer_addr);
-    let local_v4 = extract_v4(local_addr);
-    // Verify caller identity IMMEDIATELY upon accept before reading any request bytes.
-    if !firewall.precheck_tcp_caller(peer_v4, peer_addr.port(), local_v4, local_addr.port()) {
-        let _ = write_reply_brief(
-            &mut client,
-            b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 36\r\n\r\nBlocked by rsandbox per-CLI firewall",
-            shutdown,
-        );
-        return;
-    }
-    let Some((head_text, leftover)) = read_http_proxy_head(&mut client, shutdown) else {
-        return;
-    };
-
-    let mut lines = head_text.split('\n');
-    let Some(raw_req_line) = lines.next() else {
-        return;
-    };
-    let req_line = raw_req_line.strip_suffix('\r').unwrap_or(raw_req_line);
-    if req_line.contains('\r') || req_line.bytes().any(|b| b.is_ascii_control()) {
-        let _ = write_reply_brief(
-            &mut client,
-            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
-            shutdown,
-        );
-        return;
-    }
-    let parts: Vec<&str> = req_line.split(' ').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-        let _ = write_reply_brief(
-            &mut client,
-            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
-            shutdown,
-        );
-        return;
-    }
-    let method = parts[0];
-    let raw_target = parts[1];
-    let version = parts[2];
-
-    let mut headers = Vec::new();
-    let mut host_hdr: Option<String> = None;
-    for raw_line in lines {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.is_empty() {
-            break;
-        }
-        let mut strip_hop_by_hop = line
-            .get(..6)
-            .is_some_and(|p| p.eq_ignore_ascii_case("proxy-"));
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("host") {
-                host_hdr = Some(v.trim_matches([' ', '\t']).to_string());
-            } else if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("keep-alive")
-            {
-                strip_hop_by_hop = true;
+    fn finish_proxy_tunnel(
+        mut client: TcpStream,
+        leftover: Vec<u8>,
+        auth: AuthorizedTarget,
+        ok_reply: &[u8],
+        err_reply: &[u8],
+        firewall: &Arc<PerCliNetFirewall>,
+        shutdown: &Arc<ShutdownSignal>,
+    ) {
+        if auth.allowed_l7 == AllowedL7::AnyTcp {
+            match connect_nonblocking_with_shutdown(auth.remote_addr, auth.connect_timeout, shutdown) {
+                Ok(upstream) => {
+                    firewall.record_connection_allowed(&auth);
+                    if write_reply_brief(&mut client, ok_reply, shutdown) {
+                        let init = (!leftover.is_empty()).then_some(leftover.as_slice());
+                        let _ = pump_bidirectional(client, upstream, &auth, firewall, shutdown, init, None);
+                    }
+                }
+                Err(_) => { let _ = write_reply_brief(&mut client, err_reply, shutdown); }
             }
-        }
-        if !strip_hop_by_hop {
-            headers.push(format!("{line}\r\n"));
+        } else if write_reply_brief(&mut client, ok_reply, shutdown) {
+            let _ = inspect_and_relay_stream(client, leftover, auth, firewall, shutdown);
         }
     }
 
-    if method.eq_ignore_ascii_case("CONNECT") {
-        let Some((host, port)) = split_host_port_default(raw_target, 443) else {
-            let _ = write_reply_brief(
-                &mut client,
-                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
-                shutdown,
-            );
-            return;
-        };
-        match firewall.authorize_tcp_connection(
-            peer_v4,
-            peer_addr.port(),
-            local_v4,
-            local_addr.port(),
-            &host,
-            port,
-        ) {
-            Some(auth) => {
-                if auth.allowed_l7 == AllowedL7::AnyTcp {
-                    dial_reply_and_pump_any_tcp(
-                        client,
-                        &auth,
-                        b"HTTP/1.1 200 Connection Established\r\n\r\n",
-                        b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n",
-                        if leftover.is_empty() {
-                            None
-                        } else {
-                            Some(&leftover)
-                        },
-                        firewall,
-                        shutdown,
-                    );
-                } else if write_reply_brief(
-                    &mut client,
-                    b"HTTP/1.1 200 Connection Established\r\n\r\n",
-                    shutdown,
-                ) {
-                    // For Layer-7 HTTP/HTTPS rules, accept CONNECT so the client transmits its
-                    // TLS ClientHello (SNI) or HTTP request, then verify strictly BEFORE dialing upstream!
-                    let _ = inspect_and_relay_stream(client, leftover, auth, firewall, shutdown);
+    fn read_http_proxy_head(client: &mut TcpStream, shutdown: &ShutdownSignal) -> Option<(String, Vec<u8>)> {
+        let _ = client.set_nonblocking(true);
+        let mut reader = ShutdownDeadlineReader { stream: client, shutdown, deadline: Instant::now() + Duration::from_secs(10) };
+        let (mut buf, mut chunk, mut header_end, mut scan_from) = (Vec::with_capacity(1024), [0u8; 2048], None, 0usize);
+        while buf.len() < MAX_HTTP_PROXY_HEADER_BYTES {
+            let max_read = (MAX_HTTP_PROXY_HEADER_BYTES - buf.len()).min(chunk.len());
+            match reader.read(&mut chunk[..max_read]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = find_header_end_from(&buf, scan_from) { header_end = Some(end); break; }
+                    scan_from = buf.len().saturating_sub(3);
                 }
             }
-            None => {
-                let _ = write_reply_brief(
-                    &mut client,
-                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 36\r\n\r\nBlocked by rsandbox per-CLI firewall",
-                    shutdown,
-                );
-            }
         }
-    } else {
-        let Some((host, port, path_and_query)) =
-            parse_plain_http_proxy_url(raw_target, host_hdr.as_deref())
-        else {
-            let _ = write_reply_brief(
-                &mut client,
-                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
-                shutdown,
-            );
+        let end = header_end?;
+        if has_mixed_header_newline(&buf[..end]) { return None; }
+        Some((String::from_utf8(buf[..end].to_vec()).ok()?, buf[end..].to_vec()))
+    }
+
+    fn handle_http_proxy_client(
+        mut client: TcpStream,
+        peer_addr: SocketAddr,
+        local_addr: SocketAddr,
+        firewall: &Arc<PerCliNetFirewall>,
+        shutdown: &Arc<ShutdownSignal>,
+    ) {
+        let (peer_v4, local_v4) = (extract_v4(peer_addr), extract_v4(local_addr));
+        if !firewall.precheck_tcp_caller(peer_v4, peer_addr.port(), local_v4, local_addr.port()) {
+            let _ = write_reply_brief(&mut client, HTTP_403_FW, shutdown);
+            return;
+        }
+        let Some((head_text, leftover)) = read_http_proxy_head(&mut client, shutdown) else { return; };
+        let mut lines = head_text.split('\n');
+        let Some(raw_req) = lines.next() else { return; };
+        let req_line = raw_req.strip_suffix('\r').unwrap_or(raw_req);
+        let parts: Vec<&str> = req_line.split(' ').collect();
+        if req_line.contains('\r') || req_line.bytes().any(|b| b.is_ascii_control()) || parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+            let _ = write_reply_brief(&mut client, HTTP_400, shutdown);
+            return;
+        }
+        let (method, raw_target, version) = (parts[0], parts[1], parts[2]);
+
+        let (mut headers, mut host_hdr) = (Vec::new(), None);
+        for raw_line in lines {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if line.is_empty() { break; }
+            let mut strip = line.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("proxy-"));
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("host") { host_hdr = Some(v.trim_matches([' ', '\t']).to_string()); }
+                else if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("keep-alive") { strip = true; }
+            }
+            if !strip { headers.push(format!("{line}\r\n")); }
+        }
+
+        if method.eq_ignore_ascii_case("CONNECT") {
+            let Some((host, port)) = split_host_port_default(raw_target, 443) else {
+                let _ = write_reply_brief(&mut client, HTTP_400, shutdown);
+                return;
+            };
+            let Some(auth) = firewall.authorize_tcp_connection(peer_v4, peer_addr.port(), local_v4, local_addr.port(), &host, port) else {
+                let _ = write_reply_brief(&mut client, HTTP_403_FW, shutdown);
+                return;
+            };
+            finish_proxy_tunnel(client, leftover, auth, HTTP_200_CONN, HTTP_502, firewall, shutdown);
+            return;
+        }
+
+        let Some((host, port, path_and_query)) = parse_plain_http_proxy_url(raw_target, host_hdr.as_deref()) else {
+            let _ = write_reply_brief(&mut client, HTTP_400, shutdown);
             return;
         };
-        match firewall.authorize_tcp_connection(
-            peer_v4,
-            peer_addr.port(),
-            local_v4,
-            local_addr.port(),
-            &host,
-            port,
-        ) {
-            Some(auth) => {
-                if auth.allowed_l7 == AllowedL7::HttpsOnly {
-                    firewall.record_l7_block(&auth, "L7_HTTP_NOT_ALLOWED");
-                    let _ = write_reply_brief(
-                        &mut client,
-                        b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 39\r\n\r\nBlocked by rsandbox L7 HTTPS-only rule\n",
-                        shutdown,
-                    );
+        let Some(auth) = firewall.authorize_tcp_connection(peer_v4, peer_addr.port(), local_v4, local_addr.port(), &host, port) else {
+            let _ = write_reply_brief(&mut client, HTTP_403_FW, shutdown);
+            return;
+        };
+        if auth.allowed_l7 == AllowedL7::HttpsOnly {
+            firewall.record_l7_block(&auth, "L7_HTTP_NOT_ALLOWED");
+            let _ = write_reply_brief(&mut client, HTTP_403_HTTPS_ONLY, shutdown);
+            return;
+        }
+        let (forward_headers, body_gate) = if auth.allowed_l7 != AllowedL7::AnyTcp {
+            match validate_http_proxy_headers(method, version, &headers, &host, port, &leftover) {
+                Ok((sanitized, gate)) => (sanitized, Some(gate)),
+                Err(reason) => {
+                    firewall.record_l7_block(&auth, reason);
+                    let _ = write_reply_brief(&mut client, HTTP_403_L7, shutdown);
                     return;
                 }
-                let (forward_headers, body_gate) = if auth.allowed_l7 != AllowedL7::AnyTcp {
-                    match validate_http_proxy_headers(
-                        method,
-                        version,
-                        &headers,
-                        &host,
-                        port,
-                        &leftover,
-                    ) {
-                        Ok((sanitized, gate)) => (sanitized, Some(gate)),
-                        Err(reason) => {
-                            firewall.record_l7_block(&auth, reason);
-                            let _ = write_reply_brief(
-                                &mut client,
-                                b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 40\r\n\r\nBlocked by rsandbox L7 HTTP/HTTPS filter",
-                                shutdown,
-                            );
-                            return;
-                        }
-                    }
-                } else {
-                    (headers, None)
-                };
-                let mut rebuilt = format!("{method} {path_and_query} {version}\r\n");
-                for h in forward_headers {
-                    rebuilt.push_str(&h);
-                }
-                rebuilt.push_str("Connection: close\r\n\r\n");
-                let mut initial_payload = rebuilt.into_bytes();
-                initial_payload.extend_from_slice(&leftover);
-
-                let _ = relay_authorized_stream(
-                    client,
-                    auth,
-                    Some(&initial_payload),
-                    body_gate,
-                    firewall,
-                    shutdown,
-                    true,
-                );
             }
-            None => {
-                let _ = write_reply_brief(
-                    &mut client,
-                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 36\r\n\r\nBlocked by rsandbox per-CLI firewall",
-                    shutdown,
-                );
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn run_socks5_proxy_listener(
-    listener: TcpListener,
-    firewall: Arc<PerCliNetFirewall>,
-    shutdown: Arc<ShutdownSignal>,
-) {
-    run_tcp_accept_loop(
-        listener,
-        firewall,
-        shutdown,
-        |client, peer_addr, local_addr, fw, sd| {
-            handle_socks5_client(client, peer_addr, local_addr, &fw, &sd);
-        },
-    );
-}
-
-#[cfg(target_os = "linux")]
-fn handle_socks5_client(
-    mut client: TcpStream,
-    peer_addr: SocketAddr,
-    local_addr: SocketAddr,
-    firewall: &Arc<PerCliNetFirewall>,
-    shutdown: &Arc<ShutdownSignal>,
-) {
-    let _ = client.set_nonblocking(true);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let peer_v4 = extract_v4(peer_addr);
-    let local_v4 = extract_v4(local_addr);
-    if !firewall.precheck_tcp_caller(peer_v4, peer_addr.port(), local_v4, local_addr.port()) {
-        let _ = write_reply_brief(&mut client, &[0x05, 0xFF], shutdown);
-        return;
-    }
-
-    let mut hdr = [0u8; 2];
-    if !read_exact_deadline(&mut client, &mut hdr, deadline, shutdown) || hdr[0] != 0x05 {
-        return;
-    }
-    let nmethods = hdr[1] as usize;
-    let mut methods = vec![0u8; nmethods];
-    if !read_exact_deadline(&mut client, &mut methods, deadline, shutdown) {
-        return;
-    }
-    if !methods.contains(&0x00) {
-        let _ = write_reply_brief(&mut client, &[0x05, 0xFF], shutdown);
-        return;
-    }
-    if !write_reply_brief(&mut client, &[0x05, 0x00], shutdown) {
-        return;
-    }
-
-    let mut req = [0u8; 4];
-    if !read_exact_deadline(&mut client, &mut req, deadline, shutdown)
-        || req[0] != 0x05
-        || req[1] != 0x01
-    {
-        let _ = write_reply_brief(
-            &mut client,
-            &[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
-            shutdown,
-        );
-        return;
-    }
-
-    let host = match req[3] {
-        0x01 => {
-            let mut ip = [0u8; 4];
-            if !read_exact_deadline(&mut client, &mut ip, deadline, shutdown) {
-                return;
-            }
-            Ipv4Addr::from(ip).to_string()
-        }
-        0x03 => {
-            let mut dlen = [0u8; 1];
-            if !read_exact_deadline(&mut client, &mut dlen, deadline, shutdown) || dlen[0] == 0 {
-                return;
-            }
-            let mut dom = vec![0u8; dlen[0] as usize];
-            if !read_exact_deadline(&mut client, &mut dom, deadline, shutdown) {
-                return;
-            }
-            match String::from_utf8(dom) {
-                Ok(s) if !s.is_empty() => s,
-                _ => return,
-            }
-        }
-        0x04 => {
-            let mut ip6 = [0u8; 16];
-            if !read_exact_deadline(&mut client, &mut ip6, deadline, shutdown) {
-                return;
-            }
-            std::net::Ipv6Addr::from(ip6).to_string()
-        }
-        _ => return,
-    };
-
-    let mut pbuf = [0u8; 2];
-    if !read_exact_deadline(&mut client, &mut pbuf, deadline, shutdown) {
-        return;
-    }
-    let port = u16::from_be_bytes(pbuf);
-    if port == 0 {
-        let _ = write_reply_brief(
-            &mut client,
-            &[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
-            shutdown,
-        );
-        return;
-    }
-
-    match firewall.authorize_tcp_connection(
-        peer_v4,
-        peer_addr.port(),
-        local_v4,
-        local_addr.port(),
-        &host,
-        port,
-    ) {
-        Some(auth) => {
-            if auth.allowed_l7 == AllowedL7::AnyTcp {
-                dial_reply_and_pump_any_tcp(
-                    client,
-                    &auth,
-                    &[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0],
-                    &[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
-                    None,
-                    firewall,
-                    shutdown,
-                );
-            } else if write_reply_brief(
-                &mut client,
-                &[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0],
-                shutdown,
-            ) {
-                let _ = inspect_and_relay_stream(client, Vec::new(), auth, firewall, shutdown);
-            }
-        }
-        None => {
-            let _ = write_reply_brief(
-                &mut client,
-                &[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
-                shutdown,
-            );
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn inspect_and_relay_stream(
-    mut client: TcpStream,
-    leftover: Vec<u8>,
-    auth: AuthorizedTarget,
-    firewall: &Arc<PerCliNetFirewall>,
-    shutdown: &Arc<ShutdownSignal>,
-) -> std::io::Result<()> {
-    if auth.allowed_l7 == AllowedL7::AnyTcp {
-        let init = if leftover.is_empty() {
-            None
         } else {
-            Some(leftover.as_slice())
+            (headers, None)
         };
-        return relay_authorized_stream(client, auth, init, None, firewall, shutdown, false);
+        let mut rebuilt = format!("{method} {path_and_query} {version}\r\n");
+        for h in forward_headers { rebuilt.push_str(&h); }
+        rebuilt.push_str("Connection: close\r\n\r\n");
+        let mut initial_payload = rebuilt.into_bytes();
+        initial_payload.extend_from_slice(&leftover);
+        let _ = relay_authorized_stream(client, auth, Some(&initial_payload), body_gate, firewall, shutdown, true);
     }
 
-    let _ = client.set_nonblocking(true);
-    let outcome = {
-        let deadline_reader = ShutdownDeadlineReader {
-            stream: &mut client,
-            shutdown,
-            deadline: Instant::now() + Duration::from_secs(5),
-        };
-        let mut chained = Cursor::new(leftover).chain(deadline_reader);
-        inspect_stream_l7(
-            &mut chained,
-            auth.allowed_l7,
-            &auth.target_host,
-            auth.target_port,
-        )
-    };
-
-    match outcome {
-        L7InspectResult::AllowedHttp {
-            rewritten_initial,
-            body_gate,
-            ..
-        } => relay_authorized_stream(
-            client,
-            auth,
-            Some(&rewritten_initial),
-            Some(body_gate),
-            firewall,
-            shutdown,
-            false,
-        ),
-        L7InspectResult::AllowedHttps { initial_bytes, .. } => relay_authorized_stream(
-            client,
-            auth,
-            Some(&initial_bytes),
-            None,
-            firewall,
-            shutdown,
-            false,
-        ),
-        L7InspectResult::Blocked { reason } => {
-            firewall.record_l7_block(&auth, reason);
-            let _ = client.shutdown(Shutdown::Both);
-            Ok(())
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn relay_authorized_stream(
-    mut client: TcpStream,
-    auth: AuthorizedTarget,
-    initial_tx: Option<&[u8]>,
-    http_body_gate: Option<HttpRequestBodyGate>,
-    firewall: &Arc<PerCliNetFirewall>,
-    shutdown: &Arc<ShutdownSignal>,
-    send_502_on_dial_err: bool,
-) -> std::io::Result<()> {
-    let upstream = match connect_nonblocking_with_shutdown(
-        auth.remote_addr,
-        auth.connect_timeout,
-        shutdown,
+    fn handle_socks5_client(
+        mut client: TcpStream,
+        peer_addr: SocketAddr,
+        local_addr: SocketAddr,
+        firewall: &Arc<PerCliNetFirewall>,
+        shutdown: &Arc<ShutdownSignal>,
     ) {
-        Ok(s) => s,
-        Err(e) => {
-            if send_502_on_dial_err {
-                let _ = write_reply_brief(
-                    &mut client,
-                    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n",
-                    shutdown,
-                );
+        let _ = client.set_nonblocking(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (peer_v4, local_v4) = (extract_v4(peer_addr), extract_v4(local_addr));
+        if !firewall.precheck_tcp_caller(peer_v4, peer_addr.port(), local_v4, local_addr.port()) {
+            let _ = write_reply_brief(&mut client, &[0x05, 0xFF], shutdown);
+            return;
+        }
+        let mut hdr = [0u8; 2];
+        if !read_exact_deadline(&mut client, &mut hdr, deadline, shutdown) || hdr[0] != 0x05 { return; }
+        let mut methods = vec![0u8; hdr[1] as usize];
+        if !read_exact_deadline(&mut client, &mut methods, deadline, shutdown) { return; }
+        if !methods.contains(&0x00) {
+            let _ = write_reply_brief(&mut client, &[0x05, 0xFF], shutdown);
+            return;
+        }
+        if !write_reply_brief(&mut client, &[0x05, 0x00], shutdown) { return; }
+        let mut req = [0u8; 4];
+        if !read_exact_deadline(&mut client, &mut req, deadline, shutdown) || req[0] != 0x05 || req[1] != 0x01 {
+            let _ = write_reply_brief(&mut client, &socks5_err(0x07), shutdown);
+            return;
+        }
+        let host = match req[3] {
+            0x01 => {
+                let mut ip = [0u8; 4];
+                if !read_exact_deadline(&mut client, &mut ip, deadline, shutdown) { return; }
+                Ipv4Addr::from(ip).to_string()
             }
-            return Err(e);
-        }
-    };
-    firewall.record_connection_allowed(&auth);
-    pump_bidirectional(
-        client,
-        upstream,
-        &auth,
-        firewall,
-        shutdown,
-        initial_tx,
-        http_body_gate,
-    )
-}
-
-#[cfg(target_os = "linux")]
-struct DirBuf {
-    data: Vec<u8>,
-    off: usize,
-}
-
-#[cfg(target_os = "linux")]
-impl DirBuf {
-    fn new() -> Self {
-        Self {
-            data: Vec::new(),
-            off: 0,
-        }
-    }
-
-    #[inline]
-    fn pending(&self) -> usize {
-        self.data.len() - self.off
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.off >= self.data.len()
-    }
-
-    #[inline]
-    fn unread(&self) -> &[u8] {
-        &self.data[self.off..]
-    }
-
-    fn extend(&mut self, bytes: &[u8]) {
-        if self.off >= self.data.len() {
-            self.data.clear();
-            self.off = 0;
-        } else if self.off > 8192 {
-            self.data.drain(..self.off);
-            self.off = 0;
-        }
-        self.data.extend_from_slice(bytes);
-    }
-
-    fn advance(&mut self, n: usize) {
-        self.off += n;
-        if self.off >= self.data.len() {
-            self.data.clear();
-            self.off = 0;
-        }
-    }
-}
-
-/// Single-thread non-blocking `poll()` multiplexed bidirectional stream pump.
-/// - Zero extra threads per connection.
-/// - Handles `initial_tx` non-blockingly via `c2u`.
-/// - Enforces optional `HttpRequestBodyGate` so plaintext HTTP/1.x streams immediately close
-///   upstream write side upon request termination (blocking delayed pipelining / tunneling).
-/// - Handles `O_NONBLOCK` write backpressure, half-close grace, and per-CLI byte quotas.
-#[cfg(target_os = "linux")]
-fn pump_bidirectional(
-    mut client: TcpStream,
-    mut upstream: TcpStream,
-    auth: &AuthorizedTarget,
-    firewall: &PerCliNetFirewall,
-    shutdown: &ShutdownSignal,
-    initial_tx: Option<&[u8]>,
-    mut http_body_gate: Option<HttpRequestBodyGate>,
-) -> std::io::Result<()> {
-    client.set_nonblocking(true)?;
-    upstream.set_nonblocking(true)?;
-
-    let mut c2u = DirBuf::new();
-    let mut u2c = DirBuf::new();
-    if let Some(init) = initial_tx
-        && !init.is_empty()
-    {
-        if !firewall.record_bytes(auth, init.len() as u64, true) {
-            let _ = client.shutdown(Shutdown::Both);
-            let _ = upstream.shutdown(Shutdown::Both);
-            return Ok(());
-        }
-        c2u.extend(init);
-    }
-
-    // Separate L7 single-request body completion (`gate_finished`) from true client TCP EOF (`c_eof`):
-    // - When `gate_finished` becomes true, stop forwarding client->upstream bytes, DO NOT send a
-    //   premature `upstream.shutdown(Shutdown::Write)` (which breaks strict HTTP/1.1 servers/proxies),
-    //   and continue polling client POLLIN so any delayed pipelined second request triggers
-    //   `L7_HTTP_PIPELINING_BLOCKED` and aborts the connection immediately!
-    let mut gate_finished = http_body_gate
-        .as_ref()
-        .is_some_and(HttpRequestBodyGate::is_finished);
-    let mut c_eof = false;
-    let mut u_eof = false;
-    let mut c_write_closed = false;
-    let mut u_write_closed = false;
-    let mut half_closed_since: Option<Instant> = None;
-    let mut scratch = [0u8; 16 * 1024];
-
-    loop {
-        if shutdown.is_stopped() {
-            let _ = client.shutdown(Shutdown::Both);
-            let _ = upstream.shutdown(Shutdown::Both);
-            break;
-        }
-
-        if c_eof && c2u.is_empty() && !u_write_closed {
-            let _ = upstream.shutdown(Shutdown::Write);
-            u_write_closed = true;
-            half_closed_since.get_or_insert_with(Instant::now);
-        }
-        if u_eof && u2c.is_empty() && !c_write_closed {
-            let _ = client.shutdown(Shutdown::Write);
-            c_write_closed = true;
-            half_closed_since.get_or_insert_with(Instant::now);
-            // Single HTTP/1.x request-response exchange finished cleanly (`Connection: close`).
-            if gate_finished && c2u.is_empty() {
-                let _ = upstream.shutdown(Shutdown::Both);
-                break;
+            0x03 => {
+                let mut dlen = [0u8; 1];
+                if !read_exact_deadline(&mut client, &mut dlen, deadline, shutdown) || dlen[0] == 0 { return; }
+                let mut dom = vec![0u8; dlen[0] as usize];
+                if !read_exact_deadline(&mut client, &mut dom, deadline, shutdown) { return; }
+                match String::from_utf8(dom) { Ok(s) if !s.is_empty() => s, _ => return }
             }
+            0x04 => {
+                let mut ip6 = [0u8; 16];
+                if !read_exact_deadline(&mut client, &mut ip6, deadline, shutdown) { return; }
+                Ipv6Addr::from(ip6).to_string()
+            }
+            _ => return,
+        };
+        let mut pbuf = [0u8; 2];
+        if !read_exact_deadline(&mut client, &mut pbuf, deadline, shutdown) { return; }
+        let port = u16::from_be_bytes(pbuf);
+        if port == 0 {
+            let _ = write_reply_brief(&mut client, &socks5_err(0x01), shutdown);
+            return;
         }
-        if c_write_closed && u_write_closed {
-            break;
-        }
+        let Some(auth) = firewall.authorize_tcp_connection(peer_v4, peer_addr.port(), local_v4, local_addr.port(), &host, port) else {
+            let _ = write_reply_brief(&mut client, &socks5_err(0x02), shutdown);
+            return;
+        };
+        finish_proxy_tunnel(client, Vec::new(), auth, SOCKS5_OK, &socks5_err(0x05), firewall, shutdown);
+    }
 
-        let poll_timeout = if let Some(since) = half_closed_since {
-            let elapsed = since.elapsed();
-            if elapsed >= HALF_CLOSE_GRACE {
+    fn inspect_and_relay_stream(
+        mut client: TcpStream,
+        leftover: Vec<u8>,
+        auth: AuthorizedTarget,
+        firewall: &Arc<PerCliNetFirewall>,
+        shutdown: &Arc<ShutdownSignal>,
+    ) -> io::Result<()> {
+        if auth.allowed_l7 == AllowedL7::AnyTcp {
+            let init = (!leftover.is_empty()).then_some(leftover.as_slice());
+            return relay_authorized_stream(client, auth, init, None, firewall, shutdown, false);
+        }
+        let _ = client.set_nonblocking(true);
+        let outcome = {
+            let reader = ShutdownDeadlineReader { stream: &mut client, shutdown, deadline: Instant::now() + Duration::from_secs(5) };
+            let mut chained = Cursor::new(leftover).chain(reader);
+            inspect_stream_l7(&mut chained, auth.allowed_l7, &auth.target_host, auth.target_port)
+        };
+        match outcome {
+            L7InspectResult::AllowedHttp { rewritten_initial, body_gate, .. } => {
+                relay_authorized_stream(client, auth, Some(&rewritten_initial), Some(body_gate), firewall, shutdown, false)
+            }
+            L7InspectResult::AllowedHttps { initial_bytes, .. } => {
+                relay_authorized_stream(client, auth, Some(&initial_bytes), None, firewall, shutdown, false)
+            }
+            L7InspectResult::Blocked { reason } => {
+                firewall.record_l7_block(&auth, reason);
                 let _ = client.shutdown(Shutdown::Both);
-                let _ = upstream.shutdown(Shutdown::Both);
+                Ok(())
+            }
+        }
+    }
+
+    fn relay_authorized_stream(
+        mut client: TcpStream,
+        auth: AuthorizedTarget,
+        initial_tx: Option<&[u8]>,
+        http_body_gate: Option<HttpRequestBodyGate>,
+        firewall: &Arc<PerCliNetFirewall>,
+        shutdown: &Arc<ShutdownSignal>,
+        send_502_on_dial_err: bool,
+    ) -> io::Result<()> {
+        let upstream = match connect_nonblocking_with_shutdown(auth.remote_addr, auth.connect_timeout, shutdown) {
+            Ok(s) => s,
+            Err(e) => {
+                if send_502_on_dial_err { let _ = write_reply_brief(&mut client, HTTP_502, shutdown); }
+                return Err(e);
+            }
+        };
+        firewall.record_connection_allowed(&auth);
+        pump_bidirectional(client, upstream, &auth, firewall, shutdown, initial_tx, http_body_gate)
+    }
+
+    struct DirBuf { data: Vec<u8>, off: usize }
+    impl DirBuf {
+        fn new() -> Self { Self { data: Vec::new(), off: 0 } }
+        #[inline] fn pending(&self) -> usize { self.data.len() - self.off }
+        #[inline] fn is_empty(&self) -> bool { self.off >= self.data.len() }
+        #[inline] fn unread(&self) -> &[u8] { &self.data[self.off..] }
+        fn clear(&mut self) { self.data.clear(); self.off = 0; }
+        fn extend(&mut self, bytes: &[u8]) {
+            if self.off >= self.data.len() { self.clear(); }
+            else if self.off > 8192 { self.data.drain(..self.off); self.off = 0; }
+            self.data.extend_from_slice(bytes);
+        }
+        fn advance(&mut self, n: usize) {
+            self.off += n;
+            if self.off >= self.data.len() { self.clear(); }
+        }
+    }
+
+    struct DirState { stream: TcpStream, rx_buf: DirBuf, eof: bool, write_closed: bool }
+    impl DirState {
+        fn new(stream: TcpStream) -> Self { Self { stream, rx_buf: DirBuf::new(), eof: false, write_closed: false } }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_into_buf(
+        src: &mut DirState,
+        scratch: &mut [u8],
+        auth: &AuthorizedTarget,
+        firewall: &PerCliNetFirewall,
+        is_tx: bool,
+        mut gate: Option<(&mut Option<HttpRequestBodyGate>, &mut bool)>,
+        half_closed_since: &mut Option<Instant>,
+    ) -> Option<bool> {
+        let mut did_read = false;
+        while !src.eof && (gate.as_ref().is_some_and(|(_, f)| **f) || src.rx_buf.pending() < PUMP_BUF_CAP) {
+            let cap = if gate.as_ref().is_some_and(|(_, f)| **f) { scratch.len() } else { (PUMP_BUF_CAP - src.rx_buf.pending()).min(scratch.len()) };
+            match src.stream.read(&mut scratch[..cap]) {
+                Ok(0) => { src.eof = true; break; }
+                Ok(n) => {
+                    if let Some((Some(g), finished)) = gate.as_mut() {
+                        match g.consume(&scratch[..n]) {
+                            Ok(true) => **finished = true,
+                            Ok(false) => {}
+                            Err(reason) => { firewall.record_l7_block(auth, reason); return None; }
+                        }
+                    }
+                    if half_closed_since.is_some() { *half_closed_since = Some(Instant::now()); }
+                    if !firewall.record_bytes(auth, n as u64, is_tx) { return None; }
+                    src.rx_buf.extend(&scratch[..n]);
+                    did_read = true;
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => { src.eof = true; break; }
+            }
+        }
+        Some(did_read)
+    }
+
+    fn flush_buf_to_stream(src: &mut DirState, dst: &mut DirState, half_closed_since: &mut Option<Instant>) {
+        while !src.rx_buf.is_empty() {
+            match dst.stream.write(src.rx_buf.unread()) {
+                Ok(n) if n > 0 => {
+                    src.rx_buf.advance(n);
+                    if half_closed_since.is_some() { *half_closed_since = Some(Instant::now()); }
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                Ok(_) | Err(_) => {
+                    let _ = dst.stream.shutdown(Shutdown::Write);
+                    dst.write_closed = true;
+                    src.eof = true;
+                    src.rx_buf.clear();
+                    half_closed_since.get_or_insert_with(Instant::now);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn shutdown_pair(a: &TcpStream, b: &TcpStream) {
+        let _ = a.shutdown(Shutdown::Both);
+        let _ = b.shutdown(Shutdown::Both);
+    }
+
+    /// Single-thread non-blocking `poll()` multiplexed bidirectional stream pump (`[0]=client`, `[1]=upstream`).
+    fn pump_bidirectional(
+        client: TcpStream,
+        upstream: TcpStream,
+        auth: &AuthorizedTarget,
+        firewall: &PerCliNetFirewall,
+        shutdown: &ShutdownSignal,
+        initial_tx: Option<&[u8]>,
+        mut http_body_gate: Option<HttpRequestBodyGate>,
+    ) -> io::Result<()> {
+        client.set_nonblocking(true)?;
+        upstream.set_nonblocking(true)?;
+        let mut dirs = [DirState::new(client), DirState::new(upstream)];
+        if let Some(init) = initial_tx.filter(|b| !b.is_empty()) {
+            if !firewall.record_bytes(auth, init.len() as u64, true) {
+                shutdown_pair(&dirs[0].stream, &dirs[1].stream);
+                return Ok(());
+            }
+            dirs[0].rx_buf.extend(init);
+        }
+
+        // Separate `gate_finished` from `dirs[0].eof`: stop forwarding client bytes without prematurely
+        // half-closing upstream while continuing to poll client POLLIN to detect delayed pipelining.
+        let mut gate_finished = http_body_gate.as_ref().is_some_and(HttpRequestBodyGate::is_finished);
+        let (mut half_closed_since, mut scratch) = (None::<Instant>, [0u8; 16 * 1024]);
+        let (read_flags, write_flags) = (PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR, PollFlags::POLLOUT | PollFlags::POLLERR | PollFlags::POLLHUP);
+
+        loop {
+            if shutdown.is_stopped() { shutdown_pair(&dirs[0].stream, &dirs[1].stream); break; }
+            let mut close_done = false;
+            for i in 0..2 {
+                let peer = 1 - i;
+                if dirs[i].eof && dirs[i].rx_buf.is_empty() && !dirs[peer].write_closed {
+                    let _ = dirs[peer].stream.shutdown(Shutdown::Write);
+                    dirs[peer].write_closed = true;
+                    half_closed_since.get_or_insert_with(Instant::now);
+                    if i == 1 && gate_finished && dirs[0].rx_buf.is_empty() {
+                        let _ = dirs[1].stream.shutdown(Shutdown::Both);
+                        close_done = true;
+                        break;
+                    }
+                }
+            }
+            if close_done || (dirs[0].write_closed && dirs[1].write_closed) { break; }
+
+            let poll_timeout = match half_closed_since {
+                Some(since) => {
+                    let elapsed = since.elapsed();
+                    if elapsed >= HALF_CLOSE_GRACE { shutdown_pair(&dirs[0].stream, &dirs[1].stream); break; }
+                    PollTimeout::from(((HALF_CLOSE_GRACE - elapsed).as_millis().min(u16::MAX as u128) as u16).max(1))
+                }
+                None => PollTimeout::NONE,
+            };
+
+            let mut evs = [PollFlags::empty(); 2];
+            for i in 0..2 {
+                let peer = 1 - i;
+                if !dirs[i].eof && !dirs[peer].write_closed && ((i == 0 && gate_finished) || dirs[i].rx_buf.pending() < PUMP_BUF_CAP) {
+                    evs[i] |= PollFlags::POLLIN;
+                }
+                if !dirs[peer].rx_buf.is_empty() && !dirs[i].write_closed { evs[i] |= PollFlags::POLLOUT; }
+            }
+            if evs[0].is_empty() && evs[1].is_empty() { break; }
+
+            let mut pfds = [
+                PollFd::new(dirs[0].stream.as_fd(), evs[0]),
+                PollFd::new(dirs[1].stream.as_fd(), evs[1]),
+                PollFd::new(shutdown.efd_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut pfds, poll_timeout) {
+                Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            if shutdown.is_stopped() || pfds[2].revents().is_some_and(|r| r.contains(PollFlags::POLLIN)) {
+                shutdown_pair(&dirs[0].stream, &dirs[1].stream);
                 break;
             }
-            let rem = (HALF_CLOSE_GRACE - elapsed).as_millis().min(u16::MAX as u128) as u16;
-            PollTimeout::from(rem.max(1))
-        } else {
-            PollTimeout::NONE
-        };
-
-        let mut c_events = PollFlags::empty();
-        if !c_eof && !u_write_closed && (gate_finished || c2u.pending() < PUMP_BUF_CAP) {
-            c_events |= PollFlags::POLLIN;
-        }
-        if !u2c.is_empty() && !c_write_closed {
-            c_events |= PollFlags::POLLOUT;
-        }
-
-        let mut u_events = PollFlags::empty();
-        if !u_eof && !c_write_closed && u2c.pending() < PUMP_BUF_CAP {
-            u_events |= PollFlags::POLLIN;
-        }
-        if !c2u.is_empty() && !u_write_closed {
-            u_events |= PollFlags::POLLOUT;
-        }
-
-        if c_events.is_empty() && u_events.is_empty() {
-            break;
-        }
-
-        let mut pfds = [
-            PollFd::new(client.as_fd(), c_events),
-            PollFd::new(upstream.as_fd(), u_events),
-            PollFd::new(shutdown.efd_fd(), PollFlags::POLLIN),
-        ];
-
-        match poll(&mut pfds, poll_timeout) {
-            Ok(0) => continue,
-            Ok(_) => {}
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => break,
-        }
-
-        if pfds[2]
-            .revents()
-            .is_some_and(|r| r.contains(PollFlags::POLLIN))
-            || shutdown.is_stopped()
-        {
-            let _ = client.shutdown(Shutdown::Both);
-            let _ = upstream.shutdown(Shutdown::Both);
-            break;
-        }
-
-        let c_rev = pfds[0].revents().unwrap_or_else(PollFlags::empty);
-        let u_rev = pfds[1].revents().unwrap_or_else(PollFlags::empty);
-
-        // Drain client -> c2u (or detect forbidden delayed pipelining when `gate_finished`)
-        let mut did_read_client = false;
-        if c_rev.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) && !c_eof {
-            while !c_eof && (gate_finished || c2u.pending() < PUMP_BUF_CAP) {
-                let cap = if gate_finished {
-                    scratch.len()
-                } else {
-                    (PUMP_BUF_CAP - c2u.pending()).min(scratch.len())
-                };
-                match client.read(&mut scratch[..cap]) {
-                    Ok(0) => {
-                        c_eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        if let Some(ref mut gate) = http_body_gate {
-                            match gate.consume(&scratch[..n]) {
-                                Ok(finished) => {
-                                    if finished {
-                                        gate_finished = true;
-                                    }
-                                }
-                                Err(reason) => {
-                                    firewall.record_l7_block(auth, reason);
-                                    let _ = client.shutdown(Shutdown::Both);
-                                    let _ = upstream.shutdown(Shutdown::Both);
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        if half_closed_since.is_some() {
-                            half_closed_since = Some(Instant::now());
-                        }
-                        if !firewall.record_bytes(auth, n as u64, true) {
-                            let _ = client.shutdown(Shutdown::Both);
-                            let _ = upstream.shutdown(Shutdown::Both);
-                            return Ok(());
-                        }
-                        c2u.extend(&scratch[..n]);
-                        did_read_client = true;
-                    }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        c_eof = true;
-                        break;
-                    }
+            let revs = [pfds[0].revents().unwrap_or_else(PollFlags::empty), pfds[1].revents().unwrap_or_else(PollFlags::empty)];
+            for i in 0..2 {
+                let peer = 1 - i;
+                let (src, dst) = { let [d0, d1] = &mut dirs; if i == 0 { (d0, d1) } else { (d1, d0) } };
+                let did_read = if revs[i].intersects(read_flags) && !src.eof {
+                    let gate = (i == 0).then_some((&mut http_body_gate, &mut gate_finished));
+                    let Some(r) = drain_into_buf(src, &mut scratch, auth, firewall, i == 0, gate, &mut half_closed_since) else {
+                        shutdown_pair(&src.stream, &dst.stream);
+                        return Ok(());
+                    };
+                    r
+                } else { false };
+                if !src.rx_buf.is_empty() && !dst.write_closed && (did_read || revs[peer].intersects(write_flags)) {
+                    flush_buf_to_stream(src, dst, &mut half_closed_since);
                 }
             }
         }
-
-        // Flush c2u -> upstream only when POLLOUT/error fired or fresh client bytes just arrived.
-        if !c2u.is_empty()
-            && !u_write_closed
-            && (did_read_client
-                || u_rev.intersects(PollFlags::POLLOUT | PollFlags::POLLERR | PollFlags::POLLHUP))
-        {
-            while !c2u.is_empty() {
-                match upstream.write(c2u.unread()) {
-                    Ok(0) => {
-                        let _ = upstream.shutdown(Shutdown::Write);
-                        u_write_closed = true;
-                        c_eof = true;
-                        c2u.data.clear();
-                        c2u.off = 0;
-                        half_closed_since.get_or_insert_with(Instant::now);
-                        break;
-                    }
-                    Ok(n) => {
-                        c2u.advance(n);
-                        if half_closed_since.is_some() {
-                            half_closed_since = Some(Instant::now());
-                        }
-                    }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        let _ = upstream.shutdown(Shutdown::Write);
-                        u_write_closed = true;
-                        c_eof = true;
-                        c2u.data.clear();
-                        c2u.off = 0;
-                        half_closed_since.get_or_insert_with(Instant::now);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Drain upstream -> u2c
-        let mut did_read_upstream = false;
-        if u_rev.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) && !u_eof {
-            while u2c.pending() < PUMP_BUF_CAP {
-                let cap = (PUMP_BUF_CAP - u2c.pending()).min(scratch.len());
-                match upstream.read(&mut scratch[..cap]) {
-                    Ok(0) => {
-                        u_eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        if half_closed_since.is_some() {
-                            half_closed_since = Some(Instant::now());
-                        }
-                        if !firewall.record_bytes(auth, n as u64, false) {
-                            let _ = client.shutdown(Shutdown::Both);
-                            let _ = upstream.shutdown(Shutdown::Both);
-                            return Ok(());
-                        }
-                        u2c.extend(&scratch[..n]);
-                        did_read_upstream = true;
-                    }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        u_eof = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Flush u2c -> client only when POLLOUT/error fired or fresh upstream bytes just arrived.
-        if !u2c.is_empty()
-            && !c_write_closed
-            && (did_read_upstream
-                || c_rev.intersects(PollFlags::POLLOUT | PollFlags::POLLERR | PollFlags::POLLHUP))
-        {
-            while !u2c.is_empty() {
-                match client.write(u2c.unread()) {
-                    Ok(0) => {
-                        let _ = client.shutdown(Shutdown::Write);
-                        c_write_closed = true;
-                        u_eof = true;
-                        u2c.data.clear();
-                        u2c.off = 0;
-                        half_closed_since.get_or_insert_with(Instant::now);
-                        break;
-                    }
-                    Ok(n) => {
-                        u2c.advance(n);
-                        if half_closed_since.is_some() {
-                            half_closed_since = Some(Instant::now());
-                        }
-                    }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        let _ = client.shutdown(Shutdown::Write);
-                        c_write_closed = true;
-                        u_eof = true;
-                        u2c.data.clear();
-                        u2c.off = 0;
-                        half_closed_since.get_or_insert_with(Instant::now);
-                        break;
-                    }
-                }
-            }
-        }
+        Ok(())
     }
 
-    Ok(())
+    fn split_host_port_default(raw: &str, default_port: u16) -> Option<(String, u16)> {
+        let (host, port) = parse_host_header_value(raw)?;
+        Some((host, port.unwrap_or(default_port)))
+    }
+
+    fn parse_plain_http_proxy_url(raw_url: &str, host_header: Option<&str>) -> Option<(String, u16, String)> {
+        if raw_url.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
+            let rest = &raw_url[7..];
+            let (authority, path) = match rest.find(['/', '?', '#']) {
+                Some(idx) => {
+                    let tail = &rest[idx..];
+                    (&rest[..idx], if tail.starts_with('/') { tail.to_string() } else { format!("/{tail}") })
+                }
+                None => (rest, "/".to_string()),
+            };
+            let (host, port) = split_host_port_default(authority, 80)?;
+            return Some((host, port, path));
+        }
+        if raw_url.starts_with('/') && let Some(hdr) = host_header {
+            let (host, port) = split_host_port_default(hdr, 80)?;
+            return Some((host, port, raw_url.to_string()));
+        }
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn split_host_port_default(raw: &str, default_port: u16) -> Option<(String, u16)> {
-    let (host, port_opt) = parse_host_header_value(raw)?;
-    Some((host, port_opt.unwrap_or(default_port)))
-}
-
+pub(crate) use imp::{read_exact_deadline, run_tcp_accept_loop};
 #[cfg(target_os = "linux")]
-fn parse_plain_http_proxy_url(
-    raw_url: &str,
-    host_header: Option<&str>,
-) -> Option<(String, u16, String)> {
-    if raw_url
-        .as_bytes()
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
-    {
-        let rest = &raw_url[7..];
-        let split_pos = rest.find(['/', '?', '#']);
-        let (authority, path) = match split_pos {
-            Some(idx) => {
-                let tail = &rest[idx..];
-                let p = if tail.starts_with('/') {
-                    tail.to_string()
-                } else {
-                    format!("/{tail}")
-                };
-                (&rest[..idx], p)
-            }
-            None => (rest, "/".to_string()),
-        };
-        let (host, port) = split_host_port_default(authority, 80)?;
-        return Some((host, port, path));
-    }
-    if raw_url.starts_with('/')
-        && let Some(hdr) = host_header
-    {
-        let (host, port) = split_host_port_default(hdr, 80)?;
-        return Some((host, port, raw_url.to_string()));
-    }
-    None
-}
+pub use imp::{run_http_proxy_listener, run_multiplexed_transparent_listeners, run_socks5_proxy_listener};

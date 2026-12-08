@@ -1,0 +1,967 @@
+//! Seeded, shrinking property-based test suite covering every bug fixed and every
+//! hot-path optimization implemented in `rsandbox-orch`.
+//!
+//! Zero external dev-dependencies (`cargo test --locked` stays offline-compatible).
+
+use axum::http::{HeaderMap, HeaderValue, header};
+use base64::Engine;
+use chrono::{Duration as ChronoDuration, Utc};
+use rsandbox_orch::api::check_origin_and_dns_rebinding;
+use rsandbox_orch::controller::redactor::SecretRedactor;
+use rsandbox_orch::controller::{
+    ControllerConfig, ControllerEngine, check_rw_volume_conflicts, rw_volume_prefixes_overlap,
+};
+use rsandbox_orch::error::OrchErrorCode;
+use rsandbox_orch::kms::{KeyProvider, LocalKeyProvider};
+use rsandbox_orch::mcp::{max_bytes_for_allowed_resource, type_allowed_fs_read_rules};
+use rsandbox_orch::mcp_schema::is_forbidden_env_key;
+use rsandbox_orch::model::{
+    AuditListQuery, CreateSandboxRequest, ForkSandboxRequest, NodeCapabilities, NodeState,
+    SandboxInstance, SandboxProfile, SandboxState, SandboxToolSpec, SandboxType, SessionKind,
+    SessionStatus, StartSandboxRequest, SyncStrategy, ToolBinding, TypeSessionMode, VolumeKind,
+    VolumeMountRequest, WorkerHeartbeatRequest, WorkerRegisterRequest,
+};
+use rsandbox_orch::session_mgr::{PersistentSessionHandle, RingLogBuffer, SessionMeta};
+use rsandbox_orch::state::{AuditEvent, StateStore};
+use rsandbox_orch::ticket::TicketSigner;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::Arc;
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+
+// ---------------- Minimal Deterministic PRNG ----------------
+
+#[derive(Clone)]
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    fn bool(&mut self) -> bool {
+        (self.next_u64() & 1) == 1
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.range(items.len())]
+    }
+
+    fn ascii_token(&mut self, min_len: usize, max_len: usize, alphabet: &[u8]) -> String {
+        let len = min_len + self.range(max_len - min_len + 1);
+        (0..len)
+            .map(|_| alphabet[self.range(alphabet.len())] as char)
+            .collect()
+    }
+}
+
+fn dummy_sandbox(id: &str, state: SandboxState, mounts: Vec<VolumeMountRequest>) -> SandboxInstance {
+    let now = Utc::now();
+    SandboxInstance {
+        pending_shutdown: None,
+        is_warm_provisioning: false,
+        profile_updated_at: None,
+        image_digest: None,
+        id: id.to_string(),
+        name: None,
+        profile: "p".to_string(),
+        sandbox_type: None,
+        state,
+        rsandbox_id: Some(format!("sbx_{id}")),
+        assigned_node: Some("node-1".to_string()),
+        last_node: Some("node-1".to_string()),
+        lease_epoch: 1,
+        sync_revision: None,
+        encrypted: false,
+        sync_strategy: SyncStrategy::WriteBack,
+        idle_ttl_secs: 300,
+        mounts,
+        env: BTreeMap::new(),
+        node_selector: BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+        last_active_at: now,
+        last_error: None,
+        forked_from: None,
+        forked_from_snapshot: None,
+    }
+}
+
+fn rw_mount(name: &str, source: &str) -> VolumeMountRequest {
+    VolumeMountRequest {
+        name: name.to_string(),
+        kind: VolumeKind::ObjectStoreRw,
+        source: source.to_string(),
+        target: Some(format!("/data/{name}")),
+        mode: None,
+        allow_exec: false,
+        plaintext: false,
+    }
+}
+
+// =========================================================================
+// Property 1: ORCH-BUG-13 + Wu-Manber SecretRedactor completeness & equivalence
+// =========================================================================
+#[test]
+fn prop_secret_redactor_completeness_variants_and_no_self_corruption() {
+    const SECRET_ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=?&-_\"\\";
+    let mut rng = Rng::new(0x02C4_0001);
+
+    for _ in 0..120 {
+        let n_secrets = 1 + rng.range(8);
+        let mut secrets = Vec::new();
+        for k in 0..n_secrets {
+            let key = format!("k{k}");
+            let val = if k == 0 && rng.bool() {
+                // Adversarial: secret literally collides with redaction marker vocabulary!
+                (*rng.pick(&["keychain", "REDACTED", "REDACTED:keychain"])).to_string()
+            } else {
+                rng.ascii_token(6, 28, SECRET_ALPHA)
+            };
+            secrets.push((key, val));
+        }
+        let redactor = SecretRedactor::compile(&secrets);
+
+        // Build text containing raw, JSON-escaped, percent-encoded (both safe_slash=false/true),
+        // standard/URL-safe base64, AND alignment-shifted base64 (`Basic user:<secret>`)!
+        let mut text = String::from("log prefix ");
+        for (_, val) in &secrets {
+            text.push_str(val);
+            text.push(' ');
+            if let Ok(jq) = serde_json::to_string(val) {
+                text.push_str(&jq[1..jq.len() - 1]);
+                text.push(' ');
+            }
+            text.push_str(&rsandbox_orch::endpoint_pool::percent_encode(val, true, false));
+            text.push(' ');
+            text.push_str(&rsandbox_orch::endpoint_pool::percent_encode(val, false, true));
+            text.push(' ');
+            text.push_str(&base64::engine::general_purpose::STANDARD.encode(val.as_bytes()));
+            text.push(' ');
+            text.push_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(val.as_bytes()));
+            text.push(' ');
+            if val.len() >= 11 {
+                let prefix_len = 1 + rng.range(3); // tests offsets 1, 2, 0
+                let pref = "u".repeat(prefix_len);
+                let combined = format!("{pref}{val}");
+                text.push_str(
+                    &base64::engine::general_purpose::STANDARD_NO_PAD.encode(combined.as_bytes()),
+                );
+                text.push(' ');
+            }
+        }
+        text.push_str("benign_tail_12345");
+
+        redactor.redact_text(&mut text);
+
+        // Invariant 1: No raw secret or full base64 secret remains unredacted.
+        for (_, val) in &secrets {
+            if val != "keychain" && val != "REDACTED" && val != "REDACTED:keychain" {
+                assert!(!text.contains(val.as_str()), "raw secret leaked in {text:?}");
+            }
+            let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(val.as_bytes());
+            assert!(!text.contains(&b64), "base64 secret leaked in {text:?}");
+        }
+        // Invariant 2: No corrupted nested markers like `[REDACTED:[REDACTED:`!
+        assert!(
+            !text.contains("[REDACTED:[REDACTED:") && !text.contains("[REDACTED:keychain:[REDACTED:"),
+            "marker self-corruption detected: {text:?}"
+        );
+        // Invariant 3: Benign tail untouched.
+        assert!(text.ends_with("benign_tail_12345"));
+    }
+}
+
+// =========================================================================
+// Property 2: `StateStore::list_audit_events` BMH fast path ≡ naive oracle
+// =========================================================================
+#[test]
+fn prop_state_store_audit_filter_fast_path_matches_naive() {
+    let mut rng = Rng::new(0x02C4_0002);
+    let tmp = TempDir::new().unwrap();
+    let store = StateStore::new(tmp.path()).unwrap();
+
+    let sbxs = ["orch_a", "orch_b", "orch_special_1", "orch_quote\"x"];
+    let nodes = ["worker-1", "worker-2", "worker-3"];
+    let kinds = ["sandbox.exec", "sandbox.create", "node.drain", "sandbox.fork"];
+    let base_ts = Utc::now() - ChronoDuration::seconds(1000);
+
+    let mut all_events = Vec::new();
+    let mut lines = Vec::new();
+    for i in 0..400usize {
+        let ev = AuditEvent {
+            timestamp: base_ts + ChronoDuration::seconds(i as i64),
+            kind: (*rng.pick(&kinds)).to_string(),
+            sandbox_id: if rng.range(5) == 0 {
+                None
+            } else {
+                Some((*rng.pick(&sbxs)).to_string())
+            },
+            node_id: if rng.range(5) == 0 {
+                None
+            } else {
+                Some((*rng.pick(&nodes)).to_string())
+            },
+            // Intentionally put another sandbox id inside `detail` to stress false-positive prefilter hits!
+            detail: format!("ref={} step={i}", rng.pick(&sbxs)),
+        };
+        lines.push(serde_json::to_string(&ev).unwrap());
+        all_events.push(ev);
+    }
+    store.append_events_lines(&lines);
+
+    for _ in 0..150 {
+        let filter_sbx = if rng.bool() {
+            Some((*rng.pick(&sbxs)).to_string())
+        } else {
+            None
+        };
+        let filter_node = if rng.bool() {
+            Some((*rng.pick(&nodes)).to_string())
+        } else {
+            None
+        };
+        let filter_kind = if rng.bool() {
+            Some((*rng.pick(&kinds)).to_string())
+        } else {
+            None
+        };
+        let limit = 1 + rng.range(30);
+        let before_ts = if rng.bool() {
+            Some(base_ts + ChronoDuration::seconds(rng.range(420) as i64))
+        } else {
+            None
+        };
+
+        let q = AuditListQuery {
+            sandbox_id: filter_sbx.clone(),
+            node_id: filter_node.clone(),
+            kind: filter_kind.clone(),
+            limit: Some(limit),
+            before_ts,
+        };
+        let got = store.list_audit_events(&q, "ctrl-p").unwrap();
+
+        // Naive reference oracle over `all_events` in reverse order
+        let mut exp = Vec::new();
+        let mut exp_more = false;
+        for ev in all_events.iter().rev() {
+            if let Some(ts) = before_ts
+                && ev.timestamp >= ts
+            {
+                continue;
+            }
+            if let Some(ref s) = filter_sbx
+                && ev.sandbox_id.as_deref() != Some(s.as_str())
+            {
+                continue;
+            }
+            if let Some(ref n) = filter_node
+                && ev.node_id.as_deref() != Some(n.as_str())
+            {
+                continue;
+            }
+            if let Some(ref k) = filter_kind
+                && ev.kind != *k
+            {
+                continue;
+            }
+            if exp.len() >= limit {
+                exp_more = true;
+                break;
+            }
+            exp.push(ev);
+        }
+
+        assert_eq!(got.has_more, exp_more, "has_more mismatch for q={q:?}");
+        assert_eq!(got.events.len(), exp.len(), "len mismatch for q={q:?}");
+        for (g, e) in got.events.iter().zip(exp.iter()) {
+            assert_eq!(g.timestamp, e.timestamp);
+            assert_eq!(g.kind, e.kind);
+            assert_eq!(g.sandbox_id, e.sandbox_id);
+            assert_eq!(g.node_id, e.node_id);
+            assert_eq!(g.detail, e.detail);
+        }
+    }
+}
+
+// =========================================================================
+// Property 3: ORCH-BUG-4 — MCP resources respects subpaths, template, enum & cap
+// =========================================================================
+#[test]
+fn prop_mcp_resources_respects_subpaths_template_enum_and_max_bytes() {
+    let mut rng = Rng::new(0x02C4_0003);
+    for _ in 0..200 {
+        let allow_subpaths = rng.bool();
+        let has_enum = rng.bool();
+        let has_const = rng.bool();
+        let restricted_tpl = rng.bool();
+        let max_bytes = 64 + rng.range(16_384);
+        let base_dir = (*rng.pick(&["/workspace", "/workspace/public", "/workspace/reports"]))
+            .to_string();
+        let path_template = if restricted_tpl {
+            (*rng.pick(&[
+                "/workspace/public/{{name}}.md",
+                "/workspace/fixed.txt",
+                "/workspace/prefix_{{name}}",
+            ]))
+            .to_string()
+        } else {
+            format!("{base_dir}/{{{{path}}}}")
+        };
+
+        let mut prop_obj = serde_json::Map::new();
+        prop_obj.insert("type".into(), json!("string"));
+        if has_enum {
+            prop_obj.insert("enum".into(), json!(["only_this.txt"]));
+        }
+        if has_const {
+            prop_obj.insert("const".into(), json!("only_this.txt"));
+        }
+        let stype = SandboxType {
+            name: "t".into(),
+            description: String::new(),
+            profile: "p".into(),
+            session_mode: TypeSessionMode::Stateful,
+            default_mounts: Vec::new(),
+            tools: vec![SandboxToolSpec {
+                name: "read".into(),
+                description: String::new(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "path": prop_obj },
+                    "required": ["path"]
+                }),
+                binding: ToolBinding::FsRead {
+                    base_dir: base_dir.clone(),
+                    path_template,
+                    max_bytes,
+                    allow_subpaths,
+                    multimodal: false,
+                },
+            }],
+            updated_at: Utc::now(),
+        };
+
+        let rules = type_allowed_fs_read_rules(&stype);
+        let should_allow = allow_subpaths && !restricted_tpl && !has_enum && !has_const;
+        if should_allow {
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0], (base_dir.clone(), max_bytes));
+            let file_inside = format!("{base_dir}/sub/doc.txt");
+            assert_eq!(
+                max_bytes_for_allowed_resource(&file_inside, &rules),
+                Some(max_bytes)
+            );
+            // Sibling prefix boundary (`/workspace/public_secret/x` must NOT match `/workspace/public`)
+            if base_dir != "/workspace" {
+                let sibling = format!("{base_dir}_secret/x.txt");
+                assert_eq!(max_bytes_for_allowed_resource(&sibling, &rules), None);
+            }
+        } else {
+            assert!(
+                rules.is_empty(),
+                "restricted FsRead (subpaths={allow_subpaths}, tpl_restricted={restricted_tpl}, enum={has_enum}, const={has_const}) must NOT grant resource base access"
+            );
+        }
+    }
+}
+
+// =========================================================================
+// Property 4: ORCH-BUG-22 — `FORBIDDEN_ENV_KEYS` blocks hijack vars case-insensitively
+// =========================================================================
+#[test]
+fn prop_mcp_forbidden_env_keys_case_insensitive_blocking() {
+    let mut rng = Rng::new(0x02C4_0004);
+    let hijack_vars = [
+        "HOME",
+        "ZDOTDIR",
+        "XDG_CONFIG_HOME",
+        "PROMPT_COMMAND",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "PERL5DB",
+        "MALLOC_CONF",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "RSANDBOX_MASTER_KEY",
+    ];
+    for _ in 0..300 {
+        let base = *rng.pick(&hijack_vars);
+        let randomized_case: String = base
+            .chars()
+            .map(|c| {
+                if rng.bool() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                }
+            })
+            .collect();
+        assert!(
+            is_forbidden_env_key(&randomized_case),
+            "'{randomized_case}' must be forbidden"
+        );
+    }
+    assert!(!is_forbidden_env_key("APP_MODE"));
+    assert!(!is_forbidden_env_key("LOG_LEVEL"));
+}
+
+// =========================================================================
+// Property 5: ORCH-BUG-6 — Cross-sandbox `ObjectStoreRw` prefix exclusion
+// =========================================================================
+#[test]
+fn prop_rw_volume_cross_sandbox_prefix_exclusion() {
+    let mut rng = Rng::new(0x02C4_0005);
+    let active_states = [
+        SandboxState::Running,
+        SandboxState::Provisioning,
+        SandboxState::Migrating,
+        SandboxState::Hibernating,
+        SandboxState::Stopping,
+        SandboxState::WarmPooled,
+    ];
+    let inactive_states = [
+        SandboxState::Created,
+        SandboxState::Hibernated,
+        SandboxState::Stopped,
+        SandboxState::Failed,
+        SandboxState::Terminated,
+    ];
+
+    // Reflexive & symmetric prefix overlap invariants
+    let prefixes = ["vol/a", "vol/a/", "/vol/a/sub", "vol/ab", "other/x"];
+    for a in prefixes {
+        assert!(rw_volume_prefixes_overlap(a, a));
+        for b in prefixes {
+            assert_eq!(
+                rw_volume_prefixes_overlap(a, b),
+                rw_volume_prefixes_overlap(b, a)
+            );
+        }
+    }
+    assert!(rw_volume_prefixes_overlap("vol/a", "vol/a/sub"));
+    assert!(!rw_volume_prefixes_overlap("vol/a", "vol/ab"));
+
+    for _ in 0..200 {
+        let base = format!("team_{}/repo", rng.range(10));
+        let candidate_src = match rng.range(4) {
+            0 => base.clone(),
+            1 => format!("{base}/nested"),
+            2 => format!("/{base}/"),
+            _ => format!("{base}_disjoint"),
+        };
+        let overlaps = rw_volume_prefixes_overlap(&base, &candidate_src);
+
+        let is_active = rng.bool();
+        let st = if is_active {
+            *rng.pick(&active_states)
+        } else {
+            *rng.pick(&inactive_states)
+        };
+        let existing = vec![dummy_sandbox("sbx_existing", st, vec![rw_mount("v", &base)])];
+        let req_mounts = vec![rw_mount("v", &candidate_src)];
+
+        let res = check_rw_volume_conflicts(&req_mounts, &existing, None);
+        if is_active && overlaps {
+            assert_eq!(res.unwrap_err().code, OrchErrorCode::Conflict);
+        } else {
+            assert!(res.is_ok(), "unexpected conflict: base={base} cand={candidate_src} st={st:?}");
+        }
+        // Self-exclusion always succeeds (same sandbox waking/restarting itself).
+        assert!(check_rw_volume_conflicts(&req_mounts, &existing, Some("sbx_existing")).is_ok());
+    }
+}
+
+// =========================================================================
+// Property 6: ORCH-BUG-10, 7, 11, 14, 5 — Controller state-machine invariants
+// =========================================================================
+#[tokio::test]
+async fn prop_controller_uncordon_heartbeat_pin_warm_claim_and_fork_profile() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ControllerConfig {
+        state_dir: tmp.path().join("ctrl"),
+        store_url: None,
+        s3_endpoint: None,
+        s3_region: "us-east-1".into(),
+        s3_access_key: None,
+        s3_secret_key: None,
+        s3_path_style: false,
+        api_token: Some("tok".into()),
+        mcp_token: None,
+        cluster_token: "ctok".into(),
+        node_timeout_secs: 30,
+        standalone_direct_url: None,
+        max_running_sandboxes: None,
+        default_idle_ttl_secs: None,
+        database_url: None,
+        db_max_connections: 4,
+        controller_id: Some("ctrl-prop".into()),
+        controller_lease_ttl_secs: 15,
+    };
+    let ctrl = ControllerEngine::new(cfg, Arc::new(LocalKeyProvider::default()), None).unwrap();
+
+    // Register two nodes (node-a Ready, node-b Ready)
+    for nid in ["node-a", "node-b"] {
+        ctrl.register_node(WorkerRegisterRequest {
+            node_id: nid.into(),
+            rpc_url: format!("http://127.0.0.1:{}", if nid == "node-a" { 19001 } else { 19002 }),
+            direct_url: None,
+            capabilities: NodeCapabilities {
+                worker_protocol: 2,
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                linux_namespaces: false,
+                rootless_overlay: false,
+                cgroup_v2: false,
+                cgroup_controllers: Vec::new(),
+            },
+            max_sandboxes: 8,
+            cache_budget_bytes: 1024 * 1024 * 1024,
+            labels: BTreeMap::new(),
+            images: vec!["tiny".into()],
+            image_digests: BTreeMap::new(), // digestless image!
+        })
+        .await
+        .unwrap();
+    }
+
+    // 1) ORCH-BUG-10: Uncordoning an Offline node MUST fail with 409 Conflict!
+    {
+        let mut st = ctrl.local_state().write().await;
+        st.nodes.get_mut("node-b").unwrap().state = NodeState::Offline;
+    }
+    let err = ctrl.uncordon_node("node-b").await.unwrap_err();
+    assert_eq!(err.code, OrchErrorCode::Conflict);
+    // Restore node-b to Draining -> uncordon succeeds -> Ready!
+    {
+        let mut st = ctrl.local_state().write().await;
+        st.nodes.get_mut("node-b").unwrap().state = NodeState::Draining;
+    }
+    let rec = ctrl.uncordon_node("node-b").await.unwrap();
+    assert_eq!(rec.state, NodeState::Ready);
+
+    // 2) ORCH-BUG-7: Heartbeat MUST preserve `SandboxState::Terminating` leases!
+    {
+        let mut st = ctrl.local_state().write().await;
+        let mut term_sbx = dummy_sandbox("sbx_term", SandboxState::Terminating, Vec::new());
+        term_sbx.assigned_node = Some("node-a".into());
+        term_sbx.lease_epoch = 7;
+        st.sandboxes.insert("sbx_term".into(), term_sbx);
+    }
+    let hb = ctrl
+        .heartbeat_node(WorkerHeartbeatRequest {
+            node_id: "node-a".into(),
+            active_sandboxes: 1,
+            cache_used_bytes: 0,
+            images: vec!["tiny".into()],
+            image_digests: BTreeMap::new(),
+            cached_sandboxes: Vec::new(),
+            cached_datasets: Vec::new(),
+            held_leases: BTreeMap::from([("sbx_term".to_string(), 7u64)]),
+            lease_activity: BTreeMap::new(),
+            busy_sandboxes: Vec::new(),
+            observed_at: Some(Utc::now()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        hb.valid_leases.get("sbx_term"),
+        Some(&7),
+        "Terminating sandbox lease MUST stay in valid_leases until worker completes teardown"
+    );
+
+    // 3) ORCH-BUG-11: Local-only Failed/Stopped sandbox with rsandbox_id is pinned to its node
+    //    and MUST reject a conflicting `target_node`!
+    let prof_a: SandboxProfile = serde_json::from_value(json!({
+        "name": "prof-a",
+        "image": "tiny",
+        "min_warm_pool": 1
+    }))
+    .unwrap();
+    let prof_b: SandboxProfile = serde_json::from_value(json!({
+        "name": "prof-b",
+        "image": "tiny"
+    }))
+    .unwrap();
+    ctrl.upsert_profile(prof_a.clone()).await.unwrap();
+    ctrl.upsert_profile(prof_b).await.unwrap();
+
+    for st_kind in [SandboxState::Stopped, SandboxState::Failed] {
+        let id = format!("sbx_pin_{st_kind:?}");
+        {
+            let mut st = ctrl.local_state().write().await;
+            let mut s = dummy_sandbox(&id, st_kind, Vec::new());
+            s.profile = "prof-a".into();
+            s.assigned_node = if st_kind == SandboxState::Stopped {
+                Some("node-a".into())
+            } else {
+                None
+            };
+            s.last_node = Some("node-a".into());
+            s.rsandbox_id = Some("sbx_local123456".into());
+            st.sandboxes.insert(id.clone(), s);
+        }
+        let err = ctrl
+            .start_sandbox(
+                &id,
+                StartSandboxRequest {
+                    mounts: None,
+                    target_node: Some("node-b".into()),
+                    require_linux_exec: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            OrchErrorCode::Conflict,
+            "local-only {st_kind:?} sandbox must reject conflicting target_node"
+        );
+    }
+
+    // 4) ORCH-BUG-14: WarmPooled slot for digestless image (`image_digest: None`) IS claimed!
+    let prof_a_fresh = ctrl.get_profile("prof-a").await.unwrap();
+    {
+        let mut st = ctrl.local_state().write().await;
+        let mut warm = dummy_sandbox("sbx_warm_nodigest", SandboxState::WarmPooled, Vec::new());
+        warm.profile = "prof-a".into();
+        warm.profile_updated_at = Some(prof_a_fresh.updated_at);
+        warm.assigned_node = Some("node-a".into());
+        warm.image_digest = None;
+        st.sandboxes.insert("sbx_warm_nodigest".into(), warm);
+    }
+    let claimed = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                name: None,
+                profile: "prof-a".into(),
+                sandbox_type: None,
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                node_selector: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed.id, "sbx_warm_nodigest",
+        "warm pool slot for digestless image must be claimable!"
+    );
+
+    // 5) ORCH-BUG-5: Fork with explicit mismatched `profile` and inherited `sandbox_type` MUST fail!
+    let stype = SandboxType {
+        name: "typed-a".into(),
+        description: String::new(),
+        profile: "prof-a".into(),
+        session_mode: TypeSessionMode::Stateful,
+        default_mounts: Vec::new(),
+        tools: Vec::new(),
+        updated_at: Utc::now(),
+    };
+    ctrl.upsert_type(stype).await.unwrap();
+    {
+        let mut st = ctrl.local_state().write().await;
+        let mut typed_src = dummy_sandbox("sbx_typed_src", SandboxState::Running, Vec::new());
+        typed_src.profile = "prof-a".into();
+        typed_src.sandbox_type = Some("typed-a".into());
+        st.sandboxes.insert("sbx_typed_src".into(), typed_src);
+    }
+    let fork_err = ctrl
+        .fork_sandbox(
+            "sbx_typed_src",
+            ForkSandboxRequest {
+                name: None,
+                profile: Some("prof-b".into()),
+                sandbox_type: None,
+                from_snapshot: None,
+                copy_keychain: false,
+                mounts: None,
+                env: BTreeMap::new(),
+                node_selector: BTreeMap::new(),
+                idle_ttl_secs: None,
+                start: true,
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        fork_err.code,
+        OrchErrorCode::BadRequest,
+        "fork with mismatched profile + inherited sandbox_type must be rejected"
+    );
+}
+
+// =========================================================================
+// Property 7: ORCH-BUG-19 — KMS key loading matches crypto.rs & enforces cap
+// =========================================================================
+#[test]
+fn prop_kms_key_loading_preserves_spaces_strips_crlf_and_caps_size() {
+    let mut rng = Rng::new(0x02C4_0007);
+    let tmp = TempDir::new().unwrap();
+
+    // Preserves leading/trailing spaces (matching `rsandbox::crypto::Kek`), strips only trailing \r/\n.
+    for i in 0..60 {
+        let core = format!("  key-{}  ", rng.ascii_token(8, 24, b"abcdef0123456789 "));
+        let with_eol = format!("{core}\r\n\n");
+        let p = tmp.path().join(format!("k_{i}.key"));
+        fs::write(&p, with_eol.as_bytes()).unwrap();
+
+        let from_file = LocalKeyProvider::from_sources(Some(&p), None)
+            .unwrap()
+            .resolve_raw_key(None)
+            .unwrap()
+            .unwrap();
+        let from_env = LocalKeyProvider::from_sources(None, Some(&with_eol))
+            .unwrap()
+            .resolve_raw_key(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_file.as_slice(), core.as_bytes());
+        assert_eq!(from_env.as_slice(), core.as_bytes());
+    }
+
+    // Oversized key file (> 64 KiB) MUST be rejected!
+    let big = tmp.path().join("huge.key");
+    fs::write(&big, vec![b'A'; 65 * 1024]).unwrap();
+    assert_eq!(
+        LocalKeyProvider::from_sources(Some(&big), None)
+            .err()
+            .unwrap()
+            .code,
+        OrchErrorCode::BadRequest
+    );
+
+    // Directory path as --key-file MUST be rejected!
+    assert_eq!(
+        LocalKeyProvider::from_sources(Some(tmp.path()), None)
+            .err()
+            .unwrap()
+            .code,
+        OrchErrorCode::BadRequest
+    );
+}
+
+// =========================================================================
+// Property 8: ORCH-BUG-12 — HTTP/1.0 missing `Host` rejected on unauth loopback
+// =========================================================================
+#[test]
+fn prop_http10_missing_host_and_non_loopback_host_rejected() {
+    let mut rng = Rng::new(0x02C4_0008);
+
+    // Missing Host on unauthenticated endpoint MUST fail closed with Forbidden!
+    let empty_headers = HeaderMap::new();
+    let err = check_origin_and_dns_rebinding(&empty_headers, false, true).unwrap_err();
+    assert_eq!(err.code, OrchErrorCode::Forbidden);
+    // Authenticated endpoint allows missing Host.
+    assert!(check_origin_and_dns_rebinding(&empty_headers, false, false).is_ok());
+
+    let loopback_hosts = [
+        "127.0.0.1",
+        "127.0.0.1:8080",
+        "localhost",
+        "localhost:3000",
+        "[::1]",
+        "[::1]:8080",
+    ];
+    let evil_hosts = [
+        "evil.com",
+        "127.0.0.1.evil.com",
+        "localhost.attacker.io:8080",
+        "192.168.1.1:8080",
+        "0.0.0.0:8080",
+    ];
+    for _ in 0..100 {
+        let mut ok_h = HeaderMap::new();
+        ok_h.insert(
+            header::HOST,
+            HeaderValue::from_str(rng.pick::<&str>(&loopback_hosts)).unwrap(),
+        );
+        assert!(check_origin_and_dns_rebinding(&ok_h, false, true).is_ok());
+
+        let mut bad_h = HeaderMap::new();
+        bad_h.insert(
+            header::HOST,
+            HeaderValue::from_str(rng.pick::<&str>(&evil_hosts)).unwrap(),
+        );
+        assert_eq!(
+            check_origin_and_dns_rebinding(&bad_h, false, true)
+                .unwrap_err()
+                .code,
+            OrchErrorCode::Forbidden
+        );
+
+        // Multiple Host headers (even both loopback) MUST fail closed!
+        let mut dup_h = HeaderMap::new();
+        dup_h.append(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        dup_h.append(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        assert_eq!(
+            check_origin_and_dns_rebinding(&dup_h, false, true)
+                .unwrap_err()
+                .code,
+            OrchErrorCode::Forbidden
+        );
+    }
+}
+
+// =========================================================================
+// Property 9: Ticket domain separation (Direct vs PTY) & tamper rejection
+// =========================================================================
+#[test]
+fn prop_ticket_domain_separation_and_tamper_rejection() {
+    let mut rng = Rng::new(0x02C4_0009);
+    let signer = TicketSigner::new("cluster-secret-key-for-props");
+    let other_signer = TicketSigner::new("different-cluster-secret-key");
+
+    for _ in 0..150 {
+        let sbx_id = format!("orch_{}", rng.ascii_token(8, 12, b"abcdef0123456789"));
+        let rsbx_id = format!("sbx_{}", rng.ascii_token(8, 12, b"abcdef0123456789"));
+        let node_id = format!("worker-{}", rng.range(16));
+        let epoch = 1 + (rng.next_u64() % 10_000);
+        let (direct_tok, _) = signer
+            .sign(&sbx_id, &rsbx_id, &node_id, epoch, 300)
+            .unwrap();
+        let (pty_tok, _) = signer
+            .sign_pty(&sbx_id, &rsbx_id, &node_id, epoch, 60)
+            .unwrap();
+
+        // Valid verification succeeds
+        assert_eq!(signer.verify(&direct_tok).unwrap().sandbox_id, sbx_id);
+        assert_eq!(signer.verify_pty(&pty_tok).unwrap().sandbox_id, sbx_id);
+
+        // Strict cross-domain separation: PTY ticket cannot authenticate Direct API and vice versa!
+        assert!(signer.verify(&pty_tok).is_err());
+        assert!(signer.verify_pty(&direct_tok).is_err());
+
+        // Wrong signing secret always fails
+        assert!(other_signer.verify(&direct_tok).is_err());
+        assert!(other_signer.verify_pty(&pty_tok).is_err());
+
+        // Single-character mutation in token always fails
+        let mut bytes = direct_tok.into_bytes();
+        let idx = rng.range(bytes.len());
+        bytes[idx] = if bytes[idx] == b'a' { b'b' } else { b'a' };
+        let tampered = String::from_utf8(bytes).unwrap();
+        assert!(signer.verify(&tampered).is_err());
+    }
+}
+
+// =========================================================================
+// Property 10: `RingLogBuffer::snapshot` O(1) indexing ≡ naive filter oracle
+// =========================================================================
+#[test]
+fn prop_ring_log_buffer_snapshot_matches_naive_filter() {
+    let mut rng = Rng::new(0x02C4_0010);
+    let mut ring = RingLogBuffer::default();
+    let mut history: Vec<(u64, String)> = Vec::new();
+    let mut seq = 1u64;
+
+    for _ in 0..300 {
+        let pushes = 1 + rng.range(25);
+        for _ in 0..pushes {
+            let line = format!("msg-{}-{}", seq, rng.ascii_token(4, 30, b"abcdef0123456789 "));
+            ring.push("stdout", line.clone());
+            history.push((seq, line));
+            seq += 1;
+        }
+        let tail = if rng.bool() { Some(1 + rng.range(80)) } else { None };
+        let since_seq = if rng.bool() {
+            Some(rng.range((seq as usize) + 10) as u64)
+        } else {
+            None
+        };
+        let (out, cursor, _trunc) = ring.snapshot(tail, since_seq);
+        let min_seq = since_seq.unwrap_or(0);
+        let limit = tail.unwrap_or(200).clamp(1, 4096);
+        let tail_kept = history.len().saturating_sub(ring.len());
+        let in_ring = &history[tail_kept..];
+        let matched: Vec<_> = in_ring.iter().filter(|(s, _)| *s > min_seq).collect();
+        let skip = matched.len().saturating_sub(limit);
+        let exp: Vec<_> = matched.into_iter().skip(skip).collect();
+
+        assert_eq!(out.len(), exp.len());
+        for (got_e, (exp_s, exp_l)) in out.iter().zip(exp.iter()) {
+            assert_eq!(got_e.seq, *exp_s);
+            assert_eq!(&got_e.line, exp_l);
+        }
+        let exp_cursor = exp.last().map(|(s, _)| *s).unwrap_or(seq - 1);
+        assert_eq!(cursor, exp_cursor);
+    }
+}
+
+// =========================================================================
+// Property 11: ORCH-BUG-9 — Session Busy status never wedges on future cancel
+// =========================================================================
+#[tokio::test]
+async fn prop_session_busy_recovers_to_failed_on_cancellation() {
+    let now = Utc::now();
+    let meta = Arc::new(Mutex::new(SessionMeta {
+        session_id: "sess_cancel".into(),
+        sandbox_id: "sbx_cancel".into(),
+        kind: SessionKind::Shell,
+        status: SessionStatus::Running,
+        cwd: "/workspace".into(),
+        exec_count: 0,
+        idle_timeout_secs: 60,
+        created_at: now,
+        last_active_at: now,
+        exit_code: None,
+        error: None,
+        keychain_isolated: true,
+    }));
+    let (sync_ctrl, _child_fd) = rsandbox_orch::session_mgr::create_sync_ctrl_socketpair().unwrap();
+    // Hold `io` lock externally so `eval()` transitions `Running -> Busy` and blocks waiting on `io`,
+    // then cancel `eval()` mid-flight and verify `BusyCancelGuard` transitions `Busy -> Failed`!
+    let io_mtx = Arc::new(Mutex::new(None));
+    let io_hold = io_mtx.lock().await;
+    let handle = PersistentSessionHandle {
+        meta: Arc::clone(&meta),
+        io: Arc::clone(&io_mtx),
+        sync_ctrl: sync_ctrl.clone(),
+        pid: None,
+        cgroup_mgr: None,
+        cgroup_leaf: None,
+        encrypted: false,
+    };
+
+    let eval_fut = handle.eval("echo hi", 5_000, 4096, None);
+    let timed = tokio::time::timeout(std::time::Duration::from_millis(30), eval_fut).await;
+    assert!(timed.is_err(), "eval should be cancelled while blocked on io");
+    drop(io_hold);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let info = handle.info().await;
+    assert_eq!(
+        info.status,
+        SessionStatus::Failed,
+        "cancelled session MUST transition Busy -> Failed instead of wedging in Busy"
+    );
+    assert!(info.keychain_isolated);
+    let _ = sync_ctrl;
+}

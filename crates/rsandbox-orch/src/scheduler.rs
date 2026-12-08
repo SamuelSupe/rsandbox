@@ -24,26 +24,16 @@ pub struct PlacementRequest<'a> {
 pub struct Scheduler;
 
 impl Scheduler {
-    pub fn select_node<'a>(
-        nodes: &'a BTreeMap<String, NodeRecord>,
-        req: &PlacementRequest<'_>,
-    ) -> Result<&'a NodeRecord> {
+    pub fn select_node<'a>(nodes: &'a BTreeMap<String, NodeRecord>, req: &PlacementRequest<'_>) -> Result<&'a NodeRecord> {
         Self::select_node_inner(nodes, |n| n.active_sandboxes, req)
     }
 
-    pub fn select_node_with_active_counts<'a, K>(
+    pub fn select_node_with_active_counts<'a, K: Borrow<str> + Eq + Hash>(
         nodes: &'a BTreeMap<String, NodeRecord>,
         live_counts: &HashMap<K, usize>,
         req: &PlacementRequest<'_>,
-    ) -> Result<&'a NodeRecord>
-    where
-        K: Borrow<str> + Eq + Hash,
-    {
-        Self::select_node_inner(
-            nodes,
-            |n| live_counts.get(n.node_id.as_str()).copied().unwrap_or(0),
-            req,
-        )
+    ) -> Result<&'a NodeRecord> {
+        Self::select_node_inner(nodes, |n| live_counts.get(n.node_id.as_str()).copied().unwrap_or(0), req)
     }
 
     fn select_node_inner<'a>(
@@ -51,14 +41,11 @@ impl Scheduler {
         active_of: impl Fn(&NodeRecord) -> usize,
         req: &PlacementRequest<'_>,
     ) -> Result<&'a NodeRecord> {
-        // Fast-path O(1) lookup before allocating dataset lists when caller pinned preferred_node.
         if let Some(pref) = req.preferred_node {
-            if let Some(node) = nodes.get(pref)
-                && Self::is_eligible(node, active_of(node), req)
-            {
-                return Ok(node);
-            }
-            return Err(no_capacity_err(req));
+            return nodes
+                .get(pref)
+                .filter(|node| Self::is_eligible(node, active_of(node), req))
+                .ok_or_else(|| no_capacity_err(req));
         }
 
         let ro_datasets: Vec<&str> = req
@@ -76,113 +63,65 @@ impl Scheduler {
                 continue;
             }
             let score = Self::score_node(node, active, req, &ro_datasets);
-            match best {
-                None => best = Some((score, node)),
-                Some((best_score, best_node)) => {
-                    if score > best_score
-                        || (score == best_score && node.node_id < best_node.node_id)
-                    {
-                        best = Some((score, node));
-                    }
-                }
+            if best.is_none_or(|(bs, bn)| score > bs || (score == bs && node.node_id < bn.node_id)) {
+                best = Some((score, node));
             }
         }
-
         best.map(|(_, n)| n).ok_or_else(|| no_capacity_err(req))
     }
 
-    fn is_eligible(node: &NodeRecord, active_sandboxes: usize, req: &PlacementRequest<'_>) -> bool {
-        if node.state != NodeState::Ready || !node.capabilities.supports_current_protocol() {
-            return false;
-        }
-        if req.exclude_node == Some(node.node_id.as_str()) {
-            return false;
-        }
-        if active_sandboxes >= node.max_sandboxes {
-            return false;
-        }
-        if req.require_linux_exec && !node.capabilities.linux_namespaces {
-            return false;
-        }
-        if req.require_cgroup_v2
-            && !has_required_cgroup_controllers(node, req.required_cgroup_controllers)
-        {
-            return false;
-        }
-        labels_match(&node.labels, req.node_selector)
+    fn is_eligible(node: &NodeRecord, active: usize, req: &PlacementRequest<'_>) -> bool {
+        node.state == NodeState::Ready
+            && node.capabilities.supports_current_protocol()
+            && req.exclude_node != Some(node.node_id.as_str())
+            && active < node.max_sandboxes
+            && (!req.require_linux_exec || node.capabilities.linux_namespaces)
+            && (!req.require_cgroup_v2 || has_required_cgroup_controllers(node, req.required_cgroup_controllers))
+            && req.node_selector.iter().all(|(k, v)| node.labels.get(k).map(String::as_str) == Some(v.as_str()))
     }
 
-    fn score_node(
-        node: &NodeRecord,
-        active_sandboxes: usize,
-        req: &PlacementRequest<'_>,
-        ro_datasets: &[&str],
-    ) -> i64 {
+    fn score_node(node: &NodeRecord, active: usize, req: &PlacementRequest<'_>, ro_datasets: &[&str]) -> i64 {
         let mut score: i64 = 0;
 
         // 1) Sandbox local cache / soft locality affinity (+50)
-        let has_sbx_cache = node.cached_sandboxes.iter().any(|id| {
-            id == req.sandbox_id || req.rsandbox_id == Some(id.as_str())
-        }) || req.soft_preferred_node == Some(node.node_id.as_str());
-        if has_sbx_cache {
+        if node.cached_sandboxes.iter().any(|id| id == req.sandbox_id || req.rsandbox_id == Some(id.as_str()))
+            || req.soft_preferred_node == Some(node.node_id.as_str())
+        {
             score += 50;
         }
-
         // 2) Read-only dataset locality affinity (+25 max)
         if !ro_datasets.is_empty() {
-            let hits = ro_datasets
-                .iter()
-                .filter(|src| node.cached_datasets.iter().any(|d| d == *src))
-                .count();
+            let hits = ro_datasets.iter().filter(|src| node.cached_datasets.iter().any(|d| d == *src)).count();
             score += (hits.saturating_mul(25) / ro_datasets.len()) as i64;
         }
-
         // 3) Least-loaded spread (+30 max)
-        let free_slots = node.max_sandboxes.saturating_sub(active_sandboxes);
-        score += (free_slots.saturating_mul(30) / node.max_sandboxes.max(1)) as i64;
-
-        // 4) Image already present locally (+15); when expected_image_digest is known, require exact
-        //    digest match so stale local image caches do not steal locality from up-to-date nodes.
-        let has_matching_image = match req.expected_image_digest {
+        score += (node.max_sandboxes.saturating_sub(active).saturating_mul(30) / node.max_sandboxes.max(1)) as i64;
+        // 4) Image already present locally (+15), requiring exact digest match when expected_image_digest is known
+        let has_img = match req.expected_image_digest {
             Some(exp) => node.image_digests.get(req.image).is_some_and(|d| d == exp),
             None => node.images.iter().any(|img| img == req.image),
         };
-        if has_matching_image {
+        if has_img {
             score += 15;
         }
-
-        // 5) Hard cgroups v2 resource isolation preference (+15 when full required controllers exist)
+        // 5) Hard cgroups v2 resource isolation preference (+15)
         if has_required_cgroup_controllers(node, req.required_cgroup_controllers) {
             score += 15;
         }
-
         score
     }
 }
 
 fn has_required_cgroup_controllers(node: &NodeRecord, required: &[&'static str]) -> bool {
     node.capabilities.cgroup_v2
-        && required
-            .iter()
-            .all(|needed| node.capabilities.cgroup_controllers.iter().any(|c| c == needed))
+        && required.iter().all(|needed| node.capabilities.cgroup_controllers.iter().any(|c| c == needed))
 }
 
 fn no_capacity_err(req: &PlacementRequest<'_>) -> OrchError {
     OrchError::no_capacity(format!(
         "no eligible Ready worker node found for sandbox '{}' (image='{}', require_linux_exec={}, require_cgroup_v2={}, required_cgroup_controllers={:?}, preferred={:?})",
-        req.sandbox_id,
-        req.image,
-        req.require_linux_exec,
-        req.require_cgroup_v2,
-        req.required_cgroup_controllers,
-        req.preferred_node
+        req.sandbox_id, req.image, req.require_linux_exec, req.require_cgroup_v2, req.required_cgroup_controllers, req.preferred_node
     ))
-}
-
-fn labels_match(node_labels: &BTreeMap<String, String>, selector: &BTreeMap<String, String>) -> bool {
-    selector
-        .iter()
-        .all(|(k, v)| node_labels.get(k).map(String::as_str) == Some(v.as_str()))
 }
 
 #[cfg(test)]
@@ -221,6 +160,23 @@ mod tests {
         }
     }
 
+    fn base_req<'a>(sandbox_id: &'a str, empty: &'a BTreeMap<String, String>) -> PlacementRequest<'a> {
+        PlacementRequest {
+            sandbox_id,
+            rsandbox_id: None,
+            image: "default",
+            expected_image_digest: None,
+            node_selector: empty,
+            mounts: &[],
+            require_linux_exec: true,
+            require_cgroup_v2: false,
+            required_cgroup_controllers: &[],
+            preferred_node: None,
+            soft_preferred_node: None,
+            exclude_node: None,
+        }
+    }
+
     #[test]
     fn scheduler_prefers_locality_spread_and_filters_draining() {
         let mut nodes = BTreeMap::new();
@@ -230,53 +186,15 @@ mod tests {
         let mut n3 = make_node("worker-c", 0, 10, true);
         n3.state = NodeState::Draining;
         let n4 = make_node("worker-mac", 0, 10, false);
-
-        nodes.insert(n1.node_id.clone(), n1);
-        nodes.insert(n2.node_id.clone(), n2);
-        nodes.insert(n3.node_id.clone(), n3);
-        nodes.insert(n4.node_id.clone(), n4);
+        for n in [n1, n2, n3, n4] {
+            nodes.insert(n.node_id.clone(), n);
+        }
 
         let empty = BTreeMap::new();
-        // Sandbox already cached on worker-a gets +50 locality bonus -> picks worker-a
-        let picked = Scheduler::select_node(
-            &nodes,
-            &PlacementRequest {
-                sandbox_id: "orch_1",
-                rsandbox_id: Some("sbx_1"),
-                image: "default",
-                expected_image_digest: None,
-                node_selector: &empty,
-                mounts: &[],
-                require_linux_exec: true,
-                require_cgroup_v2: false,
-                required_cgroup_controllers: &[],
-                preferred_node: None,
-                soft_preferred_node: None,
-                exclude_node: None,
-            },
-        )
-        .unwrap();
+        let picked = Scheduler::select_node(&nodes, &PlacementRequest { rsandbox_id: Some("sbx_1"), ..base_req("orch_1", &empty) }).unwrap();
         assert_eq!(picked.node_id, "worker-a");
 
-        // Fresh sandbox prefers least-loaded Ready Linux node -> worker-b (never Draining worker-c or macOS)
-        let picked2 = Scheduler::select_node(
-            &nodes,
-            &PlacementRequest {
-                sandbox_id: "orch_2",
-                rsandbox_id: None,
-                image: "default",
-                expected_image_digest: None,
-                node_selector: &empty,
-                mounts: &[],
-                require_linux_exec: true,
-                require_cgroup_v2: false,
-                required_cgroup_controllers: &[],
-                preferred_node: None,
-                soft_preferred_node: None,
-                exclude_node: None,
-            },
-        )
-        .unwrap();
+        let picked2 = Scheduler::select_node(&nodes, &base_req("orch_2", &empty)).unwrap();
         assert_eq!(picked2.node_id, "worker-b");
     }
 
@@ -289,76 +207,32 @@ mod tests {
         n_partial.capabilities.cgroup_controllers = vec!["memory".into(), "pids".into()];
         let mut n_full = make_node("worker-full", 0, 10, true);
         n_full.capabilities.cgroup_v2 = true;
-        n_full.capabilities.cgroup_controllers =
-            vec!["cpu".into(), "memory".into(), "pids".into()];
-
-        nodes.insert(n_plain.node_id.clone(), n_plain);
-        nodes.insert(n_partial.node_id.clone(), n_partial);
-        nodes.insert(n_full.node_id.clone(), n_full);
+        n_full.capabilities.cgroup_controllers = vec!["cpu".into(), "memory".into(), "pids".into()];
+        for n in [n_plain, n_partial, n_full] {
+            nodes.insert(n.node_id.clone(), n);
+        }
 
         let empty = BTreeMap::new();
-
-        // 1) Required mode with ["cpu", "memory", "pids"] MUST select ONLY `worker-full`.
+        let ctrls = &["cpu", "memory", "pids"];
         let picked = Scheduler::select_node(
             &nodes,
-            &PlacementRequest {
-                sandbox_id: "orch_cg1",
-                rsandbox_id: None,
-                image: "default",
-                expected_image_digest: None,
-                node_selector: &empty,
-                mounts: &[],
-                require_linux_exec: true,
-                require_cgroup_v2: true,
-                required_cgroup_controllers: &["cpu", "memory", "pids"],
-                preferred_node: None,
-                soft_preferred_node: None,
-                exclude_node: None,
-            },
-        )
-        .unwrap();
+            &PlacementRequest { require_cgroup_v2: true, required_cgroup_controllers: ctrls, ..base_req("orch_cg1", &empty) },
+        ).unwrap();
         assert_eq!(picked.node_id, "worker-full");
 
-        // 2) Required mode pinning `worker-partial` (missing `cpu`) MUST fail with NoCapacity.
         let err = Scheduler::select_node(
             &nodes,
             &PlacementRequest {
-                sandbox_id: "orch_cg2",
-                rsandbox_id: None,
-                image: "default",
-                expected_image_digest: None,
-                node_selector: &empty,
-                mounts: &[],
-                require_linux_exec: true,
-                require_cgroup_v2: true,
-                required_cgroup_controllers: &["cpu", "memory", "pids"],
-                preferred_node: Some("worker-partial"),
-                soft_preferred_node: None,
-                exclude_node: None,
+                require_cgroup_v2: true, required_cgroup_controllers: ctrls, preferred_node: Some("worker-partial"),
+                ..base_req("orch_cg2", &empty)
             },
-        )
-        .unwrap_err();
+        ).unwrap_err();
         assert_eq!(err.code, crate::error::OrchErrorCode::NoCapacity);
 
-        // 3) Auto mode (`require_cgroup_v2: false`) prefers `worker-full` over equally loaded `worker-plain`.
         let auto_picked = Scheduler::select_node(
             &nodes,
-            &PlacementRequest {
-                sandbox_id: "orch_cg3",
-                rsandbox_id: None,
-                image: "default",
-                expected_image_digest: None,
-                node_selector: &empty,
-                mounts: &[],
-                require_linux_exec: true,
-                require_cgroup_v2: false,
-                required_cgroup_controllers: &["cpu", "memory", "pids"],
-                preferred_node: None,
-                soft_preferred_node: None,
-                exclude_node: None,
-            },
-        )
-        .unwrap();
+            &PlacementRequest { required_cgroup_controllers: ctrls, ..base_req("orch_cg3", &empty) },
+        ).unwrap();
         assert_eq!(auto_picked.node_id, "worker-full");
     }
 
@@ -367,82 +241,21 @@ mod tests {
         let mut nodes = BTreeMap::new();
         let mut n_stale = make_node("worker-a", 1, 10, true);
         n_stale.images = vec!["py-app".to_string()];
-        n_stale
-            .image_digests
-            .insert("py-app".to_string(), "sha256:old-digest".to_string());
-
+        n_stale.image_digests.insert("py-app".to_string(), "sha256:old-digest".to_string());
         let mut n_fresh = make_node("worker-b", 1, 10, true);
         n_fresh.images = vec!["py-app".to_string()];
-        n_fresh
-            .image_digests
-            .insert("py-app".to_string(), "sha256:new-digest".to_string());
-
-        nodes.insert(n_stale.node_id.clone(), n_stale);
-        nodes.insert(n_fresh.node_id.clone(), n_fresh);
+        n_fresh.image_digests.insert("py-app".to_string(), "sha256:new-digest".to_string());
+        for n in [n_stale, n_fresh] {
+            nodes.insert(n.node_id.clone(), n);
+        }
 
         let empty = BTreeMap::new();
-        // 1) When `expected_image_digest` is provided, stale local cache on worker-a MUST NOT
-        //    win the +15 locality bonus over worker-b carrying the current digest!
-        let picked = Scheduler::select_node(
-            &nodes,
-            &PlacementRequest {
-                sandbox_id: "orch_dig",
-                rsandbox_id: None,
-                image: "py-app",
-                expected_image_digest: Some("sha256:new-digest"),
-                node_selector: &empty,
-                mounts: &[],
-                require_linux_exec: true,
-                require_cgroup_v2: false,
-                required_cgroup_controllers: &[],
-                preferred_node: None,
-                soft_preferred_node: None,
-                exclude_node: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(picked.node_id, "worker-b");
-
-        // 2) `soft_preferred_node` prefers an eligible node even without `cached_sandboxes`,
-        //    and falls back cleanly to another Ready node if the soft-preferred node is absent/offline!
-        let picked_soft = Scheduler::select_node(
-            &nodes,
-            &PlacementRequest {
-                sandbox_id: "orch_soft1",
-                rsandbox_id: None,
-                image: "py-app",
-                expected_image_digest: Some("sha256:new-digest"),
-                node_selector: &empty,
-                mounts: &[],
-                require_linux_exec: true,
-                require_cgroup_v2: false,
-                required_cgroup_controllers: &[],
-                preferred_node: None,
-                soft_preferred_node: Some("worker-a"),
-                exclude_node: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(picked_soft.node_id, "worker-a");
-
-        let picked_fallback = Scheduler::select_node(
-            &nodes,
-            &PlacementRequest {
-                sandbox_id: "orch_soft2",
-                rsandbox_id: None,
-                image: "py-app",
-                expected_image_digest: Some("sha256:new-digest"),
-                node_selector: &empty,
-                mounts: &[],
-                require_linux_exec: true,
-                require_cgroup_v2: false,
-                required_cgroup_controllers: &[],
-                preferred_node: None,
-                soft_preferred_node: Some("worker-offline"),
-                exclude_node: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(picked_fallback.node_id, "worker-b");
+        let dig_req = |id, soft| PlacementRequest {
+            image: "py-app", expected_image_digest: Some("sha256:new-digest"), soft_preferred_node: soft,
+            ..base_req(id, &empty)
+        };
+        assert_eq!(Scheduler::select_node(&nodes, &dig_req("orch_dig", None)).unwrap().node_id, "worker-b");
+        assert_eq!(Scheduler::select_node(&nodes, &dig_req("orch_soft1", Some("worker-a"))).unwrap().node_id, "worker-a");
+        assert_eq!(Scheduler::select_node(&nodes, &dig_req("orch_soft2", Some("worker-offline"))).unwrap().node_id, "worker-b");
     }
 }

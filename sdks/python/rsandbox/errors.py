@@ -26,71 +26,32 @@ class RSandboxError(Exception):
         return f"{prefix}{self.message}{status}"
 
 
-class BadRequestError(RSandboxError):
-    pass
+class BadRequestError(RSandboxError): pass
+class UnauthorizedError(RSandboxError): pass
+class ForbiddenError(RSandboxError): pass
+class NotFoundError(RSandboxError): pass
+class ConflictError(RSandboxError): pass
+class LeaseFencedError(ConflictError): pass
+class RateLimitError(RSandboxError): pass
+class TimeoutError(RSandboxError): pass
+class ServerError(RSandboxError): pass
 
-
-class UnauthorizedError(RSandboxError):
-    pass
-
-
-class ForbiddenError(RSandboxError):
-    pass
-
-
-class NotFoundError(RSandboxError):
-    pass
-
-
-class ConflictError(RSandboxError):
-    pass
-
-
-class LeaseFencedError(ConflictError):
-    pass
-
-
-class RateLimitError(RSandboxError):
-    pass
-
-
-class TimeoutError(RSandboxError):
-    pass
-
-
-class ServerError(RSandboxError):
-    pass
+_STATUS_ERRORS: dict[int, type[RSandboxError]] = {
+    400: BadRequestError, 401: UnauthorizedError, 403: ForbiddenError, 404: NotFoundError,
+    408: TimeoutError, 409: ConflictError, 429: RateLimitError, 504: TimeoutError,
+}
 
 
 def error_from_response(status_code: int, body_text: str, payload: Any = None) -> RSandboxError:
     code: str | None = None
     message = body_text.strip() or f"HTTP {status_code}"
     if isinstance(payload, dict):
-        err_obj = payload.get("error")
-        if isinstance(err_obj, dict):
-            code = err_obj.get("code")
-            if isinstance(err_obj.get("message"), str):
-                message = err_obj["message"]
-        elif isinstance(payload.get("message"), str):
-            code = payload.get("code")
-            message = payload["message"]
-
-    if code == "LEASE_FENCED":
-        return LeaseFencedError(message, status_code=status_code, code=code, payload=payload)
-    if status_code == 400:
-        return BadRequestError(message, status_code=status_code, code=code, payload=payload)
-    if status_code == 401:
-        return UnauthorizedError(message, status_code=status_code, code=code, payload=payload)
-    if status_code == 403:
-        return ForbiddenError(message, status_code=status_code, code=code, payload=payload)
-    if status_code == 404:
-        return NotFoundError(message, status_code=status_code, code=code, payload=payload)
-    if status_code == 409:
-        return ConflictError(message, status_code=status_code, code=code, payload=payload)
-    if status_code == 429:
-        return RateLimitError(message, status_code=status_code, code=code, payload=payload)
-    if status_code in (408, 504):
-        return TimeoutError(message, status_code=status_code, code=code, payload=payload)
-    if status_code >= 500:
-        return ServerError(message, status_code=status_code, code=code, payload=payload)
-    return RSandboxError(message, status_code=status_code, code=code, payload=payload)
+        src = payload["error"] if isinstance(payload.get("error"), dict) else payload
+        if src is not payload or isinstance(src.get("message"), str):
+            code = src.get("code")
+            if isinstance(src.get("message"), str):
+                message = src["message"]
+    err_cls = LeaseFencedError if code == "LEASE_FENCED" else _STATUS_ERRORS.get(
+        status_code, ServerError if status_code >= 500 else RSandboxError
+    )
+    return err_cls(message, status_code=status_code, code=code, payload=payload)

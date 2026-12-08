@@ -1,12 +1,10 @@
 use crate::error::{ErrorCode, Result, SandboxError};
 use nix::sched::{CloneFlags, unshare};
-use nix::unistd::{ getegid, geteuid };
+use nix::unistd::{getegid, geteuid};
 use std::fs;
 
 pub fn enter_sandbox_namespaces(isolate_network: bool) -> Result<()> {
-    let host_uid = geteuid().as_raw();
-    let host_gid = getegid().as_raw();
-
+    let (host_uid, host_gid) = (geteuid().as_raw(), getegid().as_raw());
     let mut flags = CloneFlags::CLONE_NEWUSER
         | CloneFlags::CLONE_NEWNS
         | CloneFlags::CLONE_NEWPID
@@ -15,7 +13,6 @@ pub fn enter_sandbox_namespaces(isolate_network: bool) -> Result<()> {
     if isolate_network {
         flags |= CloneFlags::CLONE_NEWNET;
     }
-
     unshare(flags).map_err(|e| {
         SandboxError::new(
             ErrorCode::IsolationFailed,
@@ -23,27 +20,16 @@ pub fn enter_sandbox_namespaces(isolate_network: bool) -> Result<()> {
         )
     })?;
 
-    // Required since Linux 3.19 before writing gid_map in an unprivileged user namespace
-    fs::write("/proc/self/setgroups", b"deny").map_err(|e| {
-        SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("failed to write 'deny' to /proc/self/setgroups: {e}"),
-        )
-    })?;
-
-    fs::write("/proc/self/uid_map", format!("0 {host_uid} 1\n")).map_err(|e| {
-        SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("failed to write /proc/self/uid_map: {e}"),
-        )
-    })?;
-
-    fs::write("/proc/self/gid_map", format!("0 {host_gid} 1\n")).map_err(|e| {
-        SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("failed to write /proc/self/gid_map: {e}"),
-        )
-    })?;
-
+    let uid_map = format!("0 {host_uid} 1\n");
+    let gid_map = format!("0 {host_gid} 1\n");
+    for (path, content) in [
+        ("/proc/self/setgroups", "deny"),
+        ("/proc/self/uid_map", uid_map.as_str()),
+        ("/proc/self/gid_map", gid_map.as_str()),
+    ] {
+        fs::write(path, content).map_err(|e| {
+            SandboxError::new(ErrorCode::IsolationFailed, format!("failed to write {path}: {e}"))
+        })?;
+    }
     Ok(())
 }

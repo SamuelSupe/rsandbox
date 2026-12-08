@@ -1,6 +1,6 @@
 [package]
 name = "rsandbox-orch"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Unified single-node and multi-node cluster orchestration plane (rsandboxd) for rsandbox."

@@ -1,33 +1,73 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import MISSING, dataclass, field, fields
+from typing import Any, ClassVar, TypeVar
+
+T = TypeVar("T", bound="_Model")
+_SCALAR: dict[str, Any] = {"str": str, "int": int, "bool": bool}
+_ZERO: dict[str, Any] = {"str": "", "int": 0, "bool": False}
+
+
+def _coerce(ftype: str, val: Any) -> Any:
+    if val is None:
+        return None
+    if ftype in _SCALAR:
+        return _SCALAR[ftype](val)
+    if ftype == "list[str]":
+        return [str(x) for x in val]
+    if ftype.startswith("list[") and ftype.endswith("]"):
+        inner = globals().get(ftype[5:-1])
+        return [inner.from_dict(x) for x in val] if isinstance(inner, type) and issubclass(inner, _Model) else list(val)
+    return val
+
+
+class _Model:
+    __slots__ = ()
+    _required: ClassVar[tuple[str, ...]] = ()
+    _defaults: ClassVar[dict[str, Any]] = {}
+
+    @classmethod
+    def from_dict(cls: type[T], data: dict[str, Any]) -> T:
+        kw: dict[str, Any] = {}
+        for f in fields(cls):  # type: ignore[arg-type]
+            name, ftype = f.name, str(f.type)
+            if name == "raw":
+                kw[name] = data
+            elif name in cls._required:
+                kw[name] = _coerce(ftype, data[name])
+            elif name in data and data[name] is not None:
+                kw[name] = _coerce(ftype, data[name])
+            elif name in cls._defaults:
+                kw[name] = _coerce(ftype, cls._defaults[name])
+            elif f.default is not MISSING:
+                kw[name] = _coerce(ftype, f.default)
+            elif f.default_factory is not MISSING:
+                kw[name] = f.default_factory()
+            else:
+                kw[name] = [] if ftype.startswith("list[") else _ZERO.get(ftype)
+        return cls(**kw)
 
 
 @dataclass(slots=True)
-class LeaseTicket:
+class LeaseTicket(_Model):
     sandbox_id: str
     node_id: str
     lease_epoch: int
     worker_direct_url: str
     ticket: str
     expires_at: str
+    _required: ClassVar[tuple[str, ...]] = ("sandbox_id", "node_id", "lease_epoch", "worker_direct_url", "ticket", "expires_at")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LeaseTicket:
-        return cls(
-            sandbox_id=str(data["sandbox_id"]),
-            node_id=str(data["node_id"]),
-            lease_epoch=int(data["lease_epoch"]),
-            worker_direct_url=str(data["worker_direct_url"]).rstrip("/"),
-            ticket=str(data["ticket"]),
-            expires_at=str(data["expires_at"]),
-        )
-
+        # slots=True replaces the class captured by zero-argument super().
+        obj = super(LeaseTicket, cls).from_dict(data)
+        obj.worker_direct_url = obj.worker_direct_url.rstrip("/")
+        return obj
 
 @dataclass(slots=True)
-class SandboxInfo:
+class SandboxInfo(_Model):
     id: str
     profile: str
     state: str
@@ -40,27 +80,10 @@ class SandboxInfo:
     forked_from: str | None = None
     forked_from_snapshot: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> SandboxInfo:
-        return cls(
-            id=str(data["id"]),
-            profile=str(data.get("profile", "")),
-            state=str(data.get("state", "")),
-            encrypted=bool(data.get("encrypted", False)),
-            name=data.get("name"),
-            sandbox_type=data.get("sandbox_type"),
-            assigned_node=data.get("assigned_node"),
-            lease_epoch=int(data.get("lease_epoch", 0)),
-            sync_revision=data.get("sync_revision"),
-            forked_from=data.get("forked_from"),
-            forked_from_snapshot=data.get("forked_from_snapshot"),
-            raw=data,
-        )
-
+    _required: ClassVar[tuple[str, ...]] = ("id",)
 
 @dataclass(slots=True)
-class ExecResult:
+class ExecResult(_Model):
     sandbox_id: str
     exec_id: str
     node_id: str
@@ -77,58 +100,27 @@ class ExecResult:
     sync_revision: int | None = None
     resource_usage: dict[str, Any] | None = None
 
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ExecResult:
-        return cls(
-            sandbox_id=str(data.get("sandbox_id", "")),
-            exec_id=str(data.get("exec_id", "")),
-            node_id=str(data.get("node_id", "")),
-            lease_epoch=int(data.get("lease_epoch", 0)),
-            exit_code=data.get("exit_code"),
-            signal=data.get("signal"),
-            timed_out=bool(data.get("timed_out", False)),
-            oom_killed=bool(data.get("oom_killed", False)),
-            duration_ms=int(data.get("duration_ms", 0)),
-            stdout=str(data.get("stdout", "")),
-            stderr=str(data.get("stderr", "")),
-            stdout_truncated=bool(data.get("stdout_truncated", False)),
-            stderr_truncated=bool(data.get("stderr_truncated", False)),
-            sync_revision=data.get("sync_revision"),
-            resource_usage=data.get("resource_usage"),
-        )
-
-
 @dataclass(slots=True)
-class FsReadResult:
+class FsReadResult(_Model):
     path: str
     size_bytes: int
     truncated: bool
     encoding: str
     content: str
     mime_type: str | None = None
+    _defaults: ClassVar[dict[str, Any]] = {"encoding": "utf-8"}
 
     def as_bytes(self) -> bytes:
-        if self.encoding == "base64":
-            return base64.b64decode(self.content)
-        return self.content.encode("utf-8")
+        return base64.b64decode(self.content) if self.encoding == "base64" else self.content.encode("utf-8")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FsReadResult:
-        raw_size = data.get("size_bytes")
-        if raw_size is None:
-            raw_size = data.get("size", 0)
-        return cls(
-            path=str(data.get("path", "")),
-            size_bytes=int(raw_size),
-            truncated=bool(data.get("truncated", False)),
-            encoding=str(data.get("encoding", "utf-8")),
-            content=str(data.get("content", "")),
-            mime_type=data.get("mime_type"),
-        )
-
+        if data.get("size_bytes") is None:
+            data = {**data, "size_bytes": data.get("size", 0)}
+        return super(FsReadResult, cls).from_dict(data)
 
 @dataclass(slots=True)
-class FsPatchResult:
+class FsPatchResult(_Model):
     path: str
     applied: bool
     dry_run: bool
@@ -140,118 +132,56 @@ class FsPatchResult:
     lines_removed: int
     diff_preview: str
 
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> FsPatchResult:
-        return cls(
-            path=str(data.get("path", "")),
-            applied=bool(data.get("applied", False)),
-            dry_run=bool(data.get("dry_run", False)),
-            hunks_applied=int(data.get("hunks_applied", 0)),
-            replacements=int(data.get("replacements", 0)),
-            bytes_before=int(data.get("bytes_before", 0)),
-            bytes_after=int(data.get("bytes_after", 0)),
-            lines_added=int(data.get("lines_added", 0)),
-            lines_removed=int(data.get("lines_removed", 0)),
-            diff_preview=str(data.get("diff_preview", "")),
-        )
-
-
 @dataclass(slots=True)
-class FsGlobEntry:
+class FsGlobEntry(_Model):
     path: str
     kind: str
     size: int
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> FsGlobEntry:
-        return cls(
-            path=str(data["path"]),
-            kind=str(data.get("kind", "file")),
-            size=int(data.get("size", 0)),
-        )
-
+    _required: ClassVar[tuple[str, ...]] = ("path",)
+    _defaults: ClassVar[dict[str, Any]] = {"kind": "file"}
 
 @dataclass(slots=True)
-class FsGlobResult:
+class FsGlobResult(_Model):
     base_path: str
     pattern: str
     entries: list[FsGlobEntry]
     truncated: bool
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> FsGlobResult:
-        return cls(
-            base_path=str(data.get("base_path", "/workspace")),
-            pattern=str(data.get("pattern", "")),
-            entries=[FsGlobEntry.from_dict(e) for e in data.get("entries", [])],
-            truncated=bool(data.get("truncated", False)),
-        )
-
+    _defaults: ClassVar[dict[str, Any]] = {"base_path": "/workspace"}
 
 @dataclass(slots=True)
-class FsGrepMatch:
+class FsGrepMatch(_Model):
     path: str
     line: int
     column: int
     text: str
     context_before: list[str] = field(default_factory=list)
     context_after: list[str] = field(default_factory=list)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> FsGrepMatch:
-        return cls(
-            path=str(data["path"]),
-            line=int(data["line"]),
-            column=int(data.get("column", 1)),
-            text=str(data.get("text", "")),
-            context_before=list(data.get("context_before", [])),
-            context_after=list(data.get("context_after", [])),
-        )
-
+    _required: ClassVar[tuple[str, ...]] = ("path", "line")
+    _defaults: ClassVar[dict[str, Any]] = {"column": 1}
 
 @dataclass(slots=True)
-class FsGrepResult:
+class FsGrepResult(_Model):
     base_path: str
     pattern: str
     matches: list[FsGrepMatch]
     files_scanned: int
     bytes_scanned: int
     truncated: bool
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> FsGrepResult:
-        return cls(
-            base_path=str(data.get("base_path", "/workspace")),
-            pattern=str(data.get("pattern", "")),
-            matches=[FsGrepMatch.from_dict(m) for m in data.get("matches", [])],
-            files_scanned=int(data.get("files_scanned", 0)),
-            bytes_scanned=int(data.get("bytes_scanned", 0)),
-            truncated=bool(data.get("truncated", False)),
-        )
-
+    _defaults: ClassVar[dict[str, Any]] = {"base_path": "/workspace"}
 
 @dataclass(slots=True)
-class AttachedImage:
+class AttachedImage(_Model):
     path: str
     mime_type: str
     data_base64: str
     size_bytes: int
+    _required: ClassVar[tuple[str, ...]] = ("path", "mime_type", "data_base64")
 
     def as_bytes(self) -> bytes:
         return base64.b64decode(self.data_base64)
 
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> AttachedImage:
-        return cls(
-            path=str(data["path"]),
-            mime_type=str(data["mime_type"]),
-            data_base64=str(data["data_base64"]),
-            size_bytes=int(data.get("size_bytes", 0)),
-        )
-
-
 @dataclass(slots=True)
-class SessionInfo:
+class SessionInfo(_Model):
     session_id: str
     sandbox_id: str
     kind: str
@@ -263,26 +193,11 @@ class SessionInfo:
     last_active_at: str
     exit_code: int | None = None
     error: str | None = None
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> SessionInfo:
-        return cls(
-            session_id=str(data["session_id"]),
-            sandbox_id=str(data["sandbox_id"]),
-            kind=str(data["kind"]),
-            status=str(data["status"]),
-            cwd=str(data.get("cwd", "/workspace")),
-            exec_count=int(data.get("exec_count", 0)),
-            idle_timeout_secs=int(data.get("idle_timeout_secs", 900)),
-            created_at=str(data.get("created_at", "")),
-            last_active_at=str(data.get("last_active_at", "")),
-            exit_code=data.get("exit_code"),
-            error=data.get("error"),
-        )
-
+    _required: ClassVar[tuple[str, ...]] = ("session_id", "sandbox_id", "kind", "status")
+    _defaults: ClassVar[dict[str, Any]] = {"cwd": "/workspace", "idle_timeout_secs": 900}
 
 @dataclass(slots=True)
-class SessionExecResult:
+class SessionExecResult(_Model):
     session_id: str
     sandbox_id: str
     exit_code: int
@@ -294,28 +209,11 @@ class SessionExecResult:
     cwd: str
     duration_ms: int
     attached_images: list[AttachedImage] = field(default_factory=list)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> SessionExecResult:
-        return cls(
-            session_id=str(data["session_id"]),
-            sandbox_id=str(data["sandbox_id"]),
-            exit_code=int(data.get("exit_code", 0)),
-            stdout=str(data.get("stdout", "")),
-            stderr=str(data.get("stderr", "")),
-            stdout_truncated=bool(data.get("stdout_truncated", False)),
-            stderr_truncated=bool(data.get("stderr_truncated", False)),
-            timed_out=bool(data.get("timed_out", False)),
-            cwd=str(data.get("cwd", "/workspace")),
-            duration_ms=int(data.get("duration_ms", 0)),
-            attached_images=[
-                AttachedImage.from_dict(img) for img in data.get("attached_images", [])
-            ],
-        )
-
+    _required: ClassVar[tuple[str, ...]] = ("session_id", "sandbox_id")
+    _defaults: ClassVar[dict[str, Any]] = {"cwd": "/workspace"}
 
 @dataclass(slots=True)
-class ServiceInfo:
+class ServiceInfo(_Model):
     name: str
     sandbox_id: str
     command: list[str]
@@ -328,58 +226,24 @@ class ServiceInfo:
     ready_matched: bool
     exit_code: int | None = None
     error: str | None = None
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ServiceInfo:
-        return cls(
-            name=str(data["name"]),
-            sandbox_id=str(data["sandbox_id"]),
-            command=[str(c) for c in data.get("command", [])],
-            workdir=str(data.get("workdir", "/workspace")),
-            status=str(data["status"]),
-            started_at=str(data.get("started_at", "")),
-            updated_at=str(data.get("updated_at", "")),
-            log_lines=int(data.get("log_lines", 0)),
-            log_bytes=int(data.get("log_bytes", 0)),
-            ready_matched=bool(data.get("ready_matched", False)),
-            exit_code=data.get("exit_code"),
-            error=data.get("error"),
-        )
-
+    _required: ClassVar[tuple[str, ...]] = ("name", "sandbox_id", "status")
+    _defaults: ClassVar[dict[str, Any]] = {"workdir": "/workspace"}
 
 @dataclass(slots=True)
-class ServiceLogEntry:
+class ServiceLogEntry(_Model):
     seq: int
     timestamp: str
     stream: str
     line: str
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ServiceLogEntry:
-        return cls(
-            seq=int(data["seq"]),
-            timestamp=str(data.get("timestamp", "")),
-            stream=str(data.get("stream", "stdout")),
-            line=str(data.get("line", "")),
-        )
-
+    _required: ClassVar[tuple[str, ...]] = ("seq",)
+    _defaults: ClassVar[dict[str, Any]] = {"stream": "stdout"}
 
 @dataclass(slots=True)
-class ServiceLogsResult:
+class ServiceLogsResult(_Model):
     name: str
     sandbox_id: str
     status: str
     next_seq: int
     entries: list[ServiceLogEntry]
     truncated: bool
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ServiceLogsResult:
-        return cls(
-            name=str(data["name"]),
-            sandbox_id=str(data["sandbox_id"]),
-            status=str(data["status"]),
-            next_seq=int(data.get("next_seq", 0)),
-            entries=[ServiceLogEntry.from_dict(e) for e in data.get("entries", [])],
-            truncated=bool(data.get("truncated", False)),
-        )
+    _required: ClassVar[tuple[str, ...]] = ("name", "sandbox_id", "status")

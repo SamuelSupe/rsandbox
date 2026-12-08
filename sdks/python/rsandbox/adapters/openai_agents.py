@@ -19,14 +19,7 @@ class OpenAISandboxToolkit:
     def tools(self) -> list[dict[str, Any]]:
         """OpenAI `tools=[...]` function calling schema list."""
         return [
-            {
-                "type": "function",
-                "function": {
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.input_schema,
-                },
-            }
+            {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.input_schema}}
             for t in self._defs
         ]
 
@@ -39,8 +32,7 @@ class OpenAISandboxToolkit:
             args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments)
             if not isinstance(args, dict):
                 return json.dumps({"error": "Tool arguments must decode to a JSON object"})
-            out = tool.handler(args)
-            return out.text
+            return tool.handler(args).text
         except Exception as exc:
             return json.dumps({"error": str(exc)})
 
@@ -54,21 +46,14 @@ class OpenAISandboxToolkit:
                     parsed = json.loads(args_json) if args_json else {}
                     if not isinstance(parsed, dict):
                         return json.dumps({"error": "Tool arguments must decode to a JSON object"})
-                    out = await asyncio.to_thread(tool_def.handler, parsed)
-                    return out.text
+                    return (await asyncio.to_thread(tool_def.handler, parsed)).text
                 except Exception as exc:
                     return json.dumps({"error": str(exc)})
-
             return _invoke
 
         return [
-            FunctionTool(
-                name=tool.name,
-                description=tool.description,
-                params_json_schema=tool.input_schema,
-                on_invoke_tool=_make_invoker(tool),
-            )
-            for tool in self._defs
+            FunctionTool(name=t.name, description=t.description, params_json_schema=t.input_schema, on_invoke_tool=_make_invoker(t))
+            for t in self._defs
         ]
 
 
@@ -80,11 +65,9 @@ def build_openai_tools(
     include_services: bool = False,
     include_sqlite: bool = True,
 ) -> OpenAISandboxToolkit:
-    defs = build_sandbox_tool_definitions(
-        sandbox,
-        include_shell=include_shell,
-        include_python=include_python,
-        include_services=include_services,
-        include_sqlite=include_sqlite,
+    return OpenAISandboxToolkit(
+        build_sandbox_tool_definitions(
+            sandbox, include_shell=include_shell, include_python=include_python,
+            include_services=include_services, include_sqlite=include_sqlite,
+        )
     )
-    return OpenAISandboxToolkit(defs)

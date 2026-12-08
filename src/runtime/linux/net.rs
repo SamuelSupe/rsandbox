@@ -1,153 +1,70 @@
 use crate::error::{ErrorCode, Result, SandboxError};
 use nix::cmsg_space;
-use nix::sys::socket::{
-    ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg,
-};
+use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 use std::io::{IoSlice, IoSliceMut};
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
+fn iso_err(msg: impl Into<String>) -> SandboxError {
+    SandboxError::new(ErrorCode::IsolationFailed, msg)
+}
+
 /// Activates `lo` (`127.0.0.0/8`) inside the isolated `CLONE_NEWNET` via `SIOCSIFFLAGS`.
 pub fn bring_up_loopback() -> Result<()> {
     unsafe {
-        let sock = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        if sock < 0 {
-            return Err(SandboxError::new(
-                ErrorCode::IsolationFailed,
-                format!(
-                    "socket(AF_INET) for loopback failed: {}",
-                    std::io::Error::last_os_error()
-                ),
-            ));
+        let raw = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if raw < 0 {
+            return Err(iso_err(format!("socket(AF_INET) for loopback failed: {}", std::io::Error::last_os_error())));
         }
-
+        let sock = OwnedFd::from_raw_fd(raw);
         let mut ifr: libc::ifreq = std::mem::zeroed();
         ifr.ifr_name[0] = b'l' as libc::c_char;
         ifr.ifr_name[1] = b'o' as libc::c_char;
-        ifr.ifr_name[2] = 0;
-
-        if libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut ifr) < 0 {
-            let err = std::io::Error::last_os_error();
-            libc::close(sock);
-            return Err(SandboxError::new(
-                ErrorCode::IsolationFailed,
-                format!("ioctl(SIOCGIFFLAGS, lo) failed: {err}"),
-            ));
+        if libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut ifr) < 0 {
+            return Err(iso_err(format!("ioctl(SIOCGIFFLAGS, lo) failed: {}", std::io::Error::last_os_error())));
         }
-
         ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as i16;
-
-        if libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &ifr) < 0 {
-            let err = std::io::Error::last_os_error();
-            libc::close(sock);
-            return Err(SandboxError::new(
-                ErrorCode::IsolationFailed,
-                format!("ioctl(SIOCSIFFLAGS, lo UP) failed: {err}"),
-            ));
+        if libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS as _, &ifr) < 0 {
+            return Err(iso_err(format!("ioctl(SIOCSIFFLAGS, lo UP) failed: {}", std::io::Error::last_os_error())));
         }
-
-        libc::close(sock);
     }
     Ok(())
 }
 
-/// Binds DNS (`127.0.0.53:53` UDP+TCP), HTTP Proxy (`127.0.0.1:3128`), and SOCKS5h (`127.0.0.1:1080`)
-/// inside the sandbox's `CLONE_NEWNET` and passes the 4 file descriptors via `SCM_RIGHTS` to Host Supervisor.
 pub fn bind_and_pass_initial_gateway_sockets(seqpacket_fd: RawFd) -> Result<()> {
-    let dns_udp = UdpSocket::bind("127.0.0.53:53").map_err(|e| {
-        SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("bind sandbox DNS UDP 127.0.0.53:53 failed: {e}"),
-        )
-    })?;
-    let dns_tcp = TcpListener::bind("127.0.0.53:53").map_err(|e| {
-        SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("bind sandbox DNS TCP 127.0.0.53:53 failed: {e}"),
-        )
-    })?;
-    let http_proxy = TcpListener::bind("127.0.0.1:3128").map_err(|e| {
-        SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("bind sandbox HTTP proxy 127.0.0.1:3128 failed: {e}"),
-        )
-    })?;
-    let socks_proxy = TcpListener::bind("127.0.0.1:1080").map_err(|e| {
-        SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("bind sandbox SOCKS5 proxy 127.0.0.1:1080 failed: {e}"),
-        )
-    })?;
-
-    let fds = [
-        dns_udp.as_raw_fd(),
-        dns_tcp.as_raw_fd(),
-        http_proxy.as_raw_fd(),
-        socks_proxy.as_raw_fd(),
-    ];
-    send_seqpacket_fds(seqpacket_fd, b"INIT", &fds)?;
-    // Dropping `dns_udp`, `dns_tcp`, `http_proxy`, `socks_proxy` closes Stage 1's copies immediately!
-    Ok(())
+    let dns_udp = UdpSocket::bind("127.0.0.53:53").map_err(|e| iso_err(format!("bind sandbox DNS UDP 127.0.0.53:53 failed: {e}")))?;
+    let dns_tcp = TcpListener::bind("127.0.0.53:53").map_err(|e| iso_err(format!("bind sandbox DNS TCP 127.0.0.53:53 failed: {e}")))?;
+    let http_proxy = TcpListener::bind("127.0.0.1:3128").map_err(|e| iso_err(format!("bind sandbox HTTP proxy 127.0.0.1:3128 failed: {e}")))?;
+    let socks_proxy = TcpListener::bind("127.0.0.1:1080").map_err(|e| iso_err(format!("bind sandbox SOCKS5 proxy 127.0.0.1:1080 failed: {e}")))?;
+    send_seqpacket_fds(seqpacket_fd, b"INIT", &[dns_udp.as_raw_fd(), dns_tcp.as_raw_fd(), http_proxy.as_raw_fd(), socks_proxy.as_raw_fd()])
 }
 
-pub fn recv_initial_gateway_sockets(
-    seqpacket_fd: RawFd,
-) -> Result<(UdpSocket, TcpListener, TcpListener, TcpListener)> {
+pub fn recv_initial_gateway_sockets(seqpacket_fd: RawFd) -> Result<(UdpSocket, TcpListener, TcpListener, TcpListener)> {
     let mut fds = recv_seqpacket_fds(seqpacket_fd, 4)?;
     if fds.len() != 4 {
-        return Err(SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("expected 4 gateway socket FDs from Stage 1, got {}", fds.len()),
-        ));
+        return Err(iso_err(format!("expected 4 gateway socket FDs from Stage 1, got {}", fds.len())));
     }
     let mut it = fds.drain(..);
-    Ok((
-        UdpSocket::from(it.next().unwrap()),
-        TcpListener::from(it.next().unwrap()),
-        TcpListener::from(it.next().unwrap()),
-        TcpListener::from(it.next().unwrap()),
-    ))
+    Ok((UdpSocket::from(it.next().unwrap()), TcpListener::from(it.next().unwrap()), TcpListener::from(it.next().unwrap()), TcpListener::from(it.next().unwrap())))
 }
 
-/// Binds an ephemeral read-only Keychain HTTP listener (`127.0.0.2:0`, fallback `127.0.0.1:0`)
-/// inside the sandbox network namespace and passes the socket FD to Host Supervisor via `SCM_RIGHTS`.
-/// Returns the bound `http://<ip>:<port>` URL for `RSANDBOX_KEYCHAIN_URL`.
 pub fn bind_and_pass_keychain_listener(seqpacket_fd: RawFd) -> Result<String> {
     let listener = TcpListener::bind("127.0.0.2:0")
         .or_else(|_| TcpListener::bind("127.0.0.1:0"))
-        .map_err(|e| {
-            SandboxError::new(
-                ErrorCode::IsolationFailed,
-                format!("bind sandbox keychain listener failed: {e}"),
-            )
-        })?;
-    let addr = listener.local_addr().map_err(|e| {
-        SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("keychain listener local_addr failed: {e}"),
-        )
-    })?;
+        .map_err(|e| iso_err(format!("bind sandbox keychain listener failed: {e}")))?;
+    let addr = listener.local_addr().map_err(|e| iso_err(format!("keychain listener local_addr failed: {e}")))?;
     send_seqpacket_fds(seqpacket_fd, b"KC", &[listener.as_raw_fd()])?;
-    // Dropping `listener` closes Stage 1's copy immediately; only Host Supervisor holds the FD.
     Ok(format!("http://{}:{}", addr.ip(), addr.port()))
 }
 
 pub fn recv_keychain_listener(seqpacket_fd: RawFd) -> Result<TcpListener> {
     let mut fds = recv_seqpacket_fds(seqpacket_fd, 1)?;
     if fds.len() != 1 {
-        return Err(SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!(
-                "expected 1 keychain listener FD from Stage 1, got {}",
-                fds.len()
-            ),
-        ));
+        return Err(iso_err(format!("expected 1 keychain listener FD from Stage 1, got {}", fds.len())));
     }
     Ok(TcpListener::from(fds.pop().unwrap()))
 }
 
-/// Services a single dynamic synthetic-IP bind request (`[b'B', ip0..3, port_hi, port_lo]`) inside Stage 1.
-/// Returns `false` if the socket was closed by Host Supervisor.
 pub fn handle_stage1_dynamic_bind(seqpacket_fd: RawFd) -> bool {
     let mut buf = [0u8; 16];
     let bytes = loop {
@@ -173,92 +90,53 @@ pub fn handle_stage1_dynamic_bind(seqpacket_fd: RawFd) -> bool {
     true
 }
 
-pub fn send_seqpacket_bytes(fd: RawFd, payload: &[u8]) -> Result<()> {
+fn send_seqpacket_raw(fd: RawFd, payload: &[u8], cmsgs: &[ControlMessage<'_>], label: &str) -> Result<()> {
     let iov = [IoSlice::new(payload)];
     loop {
-        match sendmsg::<()>(fd, &iov, &[], MsgFlags::MSG_NOSIGNAL, None) {
+        match sendmsg::<()>(fd, &iov, cmsgs, MsgFlags::MSG_NOSIGNAL, None) {
             Ok(_) => return Ok(()),
             Err(nix::errno::Errno::EINTR) => continue,
-            Err(e) => {
-                return Err(SandboxError::new(
-                    ErrorCode::IsolationFailed,
-                    format!("sendmsg(SOCK_SEQPACKET) failed: {e}"),
-                ));
-            }
+            Err(e) => return Err(iso_err(format!("sendmsg({label}) failed: {e}"))),
         }
     }
+}
+
+pub fn send_seqpacket_bytes(fd: RawFd, payload: &[u8]) -> Result<()> {
+    send_seqpacket_raw(fd, payload, &[], "SOCK_SEQPACKET")
 }
 
 pub fn send_seqpacket_fds(fd: RawFd, payload: &[u8], fds: &[RawFd]) -> Result<()> {
-    let iov = [IoSlice::new(payload)];
-    let cmsg = [ControlMessage::ScmRights(fds)];
-    loop {
-        match sendmsg::<()>(fd, &iov, &cmsg, MsgFlags::MSG_NOSIGNAL, None) {
-            Ok(_) => return Ok(()),
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(e) => {
-                return Err(SandboxError::new(
-                    ErrorCode::IsolationFailed,
-                    format!("sendmsg(SCM_RIGHTS) failed: {e}"),
-                ));
-            }
-        }
-    }
+    send_seqpacket_raw(fd, payload, &[ControlMessage::ScmRights(fds)], "SCM_RIGHTS")
 }
 
 pub fn recv_seqpacket_fds(fd: RawFd, max_fds: usize) -> Result<Vec<OwnedFd>> {
-    let mut buf = [0u8; 32];
-    let mut cmsg_buf = cmsg_space!([RawFd; 4]);
-    let cap = max_fds.min(4);
-
+    let (mut buf, mut cmsg_buf, cap) = ([0u8; 32], cmsg_space!([RawFd; 4]), max_fds.min(4));
     let mut iov = [IoSliceMut::new(&mut buf)];
     let msg = loop {
-        match recvmsg::<()>(
-            fd,
-            &mut iov,
-            Some(&mut cmsg_buf),
-            MsgFlags::MSG_CMSG_CLOEXEC,
-        ) {
+        match recvmsg::<()>(fd, &mut iov, Some(&mut cmsg_buf), MsgFlags::MSG_CMSG_CLOEXEC) {
             Ok(m) => break m,
             Err(nix::errno::Errno::EINTR) => continue,
-            Err(e) => {
-                return Err(SandboxError::new(
-                    ErrorCode::IsolationFailed,
-                    format!("recvmsg(SCM_RIGHTS) failed: {e}"),
-                ));
-            }
+            Err(e) => return Err(iso_err(format!("recvmsg(SCM_RIGHTS) failed: {e}"))),
         }
     };
-
     if msg.bytes == 0 {
-        return Err(SandboxError::new(
-            ErrorCode::IsolationFailed,
-            "unexpected EOF on Stage 1 netns socket helper",
-        ));
+        return Err(iso_err("unexpected EOF on Stage 1 netns socket helper"));
     }
-
     let mut received = Vec::with_capacity(cap);
     if let Ok(cmsgs) = msg.cmsgs() {
         for cmsg in cmsgs {
             if let ControlMessageOwned::ScmRights(fds) = cmsg {
                 for raw in fds {
-                    // Wrap every received FD in OwnedFd immediately so none can ever leak on error.
                     received.push(unsafe { OwnedFd::from_raw_fd(raw) });
                 }
             }
         }
     }
     if msg.flags.contains(MsgFlags::MSG_CTRUNC) {
-        return Err(SandboxError::new(
-            ErrorCode::IsolationFailed,
-            "SCM_RIGHTS control message truncated (MSG_CTRUNC)",
-        ));
+        return Err(iso_err("SCM_RIGHTS control message truncated (MSG_CTRUNC)"));
     }
     if received.len() > cap {
-        return Err(SandboxError::new(
-            ErrorCode::IsolationFailed,
-            format!("received {} FDs exceeding expected max {cap}", received.len()),
-        ));
+        return Err(iso_err(format!("received {} FDs exceeding expected max {cap}", received.len())));
     }
     Ok(received)
 }

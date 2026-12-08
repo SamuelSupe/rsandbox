@@ -330,3 +330,145 @@ def test_lease_nanosecond_timestamp_monotonic_epoch_and_non_idempotent_safety() 
         with pytest.raises(ServerError):
             client.exec("sbx-ni", ["/bin/true"])
     assert ctrl_exec_hits == 0
+
+
+@pytest.mark.asyncio
+async def test_property_keychain_key_path_encoding_no_double_slashes() -> None:
+    import random
+    from urllib.parse import quote
+
+    rng = random.Random(0x5EED2026)
+    special_alphabet = list("abcXYZ019-_~ .?#%&+=:@;!$,()[]") + ["é", "中", "🚀"]
+    captured: list[tuple[str, bytes, bytes, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.method, request.url.raw_path, request.url.query, request.url.fragment))
+        return httpx.Response(200, json={"ok": True})
+
+    # 150 deterministic seeded cases with 0..5 leading slashes, 1..4 nested segments, special chars
+    cases: list[tuple[str, list[str], str]] = [
+        # Explicit edge cases first
+        ("/secret", ["secret"], "get"),
+        ("/////a/b/c", ["a", "b", "c"], "set"),
+        ("/prod/db password/v1?x=1#frag%20", ["prod", "db password", "v1?x=1#frag%20"], "delete"),
+        ("plain_key", ["plain_key"], "get"),
+        ("///nested//empty///seg", ["nested", "empty", "seg"], "set"),
+    ]
+    ops = ("get", "set", "delete")
+    while len(cases) < 150:
+        lead = "/" * rng.randint(0, 5)
+        n_segs = rng.randint(1, 4)
+        segs: list[str] = []
+        for _ in range(n_segs):
+            length = rng.randint(1, 10)
+            seg = "".join(rng.choice(special_alphabet) for _ in range(length))
+            # Avoid bare RFC 3986 dot-segments "." / ".." which HTTP clients normalize before wire
+            if seg in (".", ".."):
+                seg = f"k{seg}k"
+            segs.append(seg)
+        sep_join = "/".join(segs)
+        cases.append((f"{lead}{sep_join}", segs, rng.choice(ops)))
+
+    with RSandboxClient(
+        "http://ctrl.local:8080",
+        direct_worker=False,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    ) as client:
+        for idx, (raw_key, expected_segs, op) in enumerate(cases):
+            captured.clear()
+            if op == "get":
+                client.keychain_get("sbx-kc", raw_key)
+                expected_method = "GET"
+            elif op == "set":
+                client.keychain_set("sbx-kc", raw_key, "val")
+                expected_method = "PUT"
+            else:
+                client.keychain_delete("sbx-kc", raw_key)
+                expected_method = "DELETE"
+            assert len(captured) == 1
+            method, raw_path_bytes, query, fragment = captured[0]
+            raw_path = raw_path_bytes.decode("ascii")
+            assert method == expected_method, f"case {idx}: wrong method"
+            assert "//" not in raw_path, f"case {idx} ({raw_key!r}): double slash in {raw_path!r}"
+            assert query == b"", f"case {idx} ({raw_key!r}): unencoded '?' leaked into query {query!r}"
+            assert fragment == "", f"case {idx} ({raw_key!r}): unencoded '#' leaked into fragment {fragment!r}"
+            expected_suffix = "/".join(quote(s, safe="") for s in expected_segs)
+            assert raw_path == f"/v1/sandboxes/sbx-kc/keychain/{expected_suffix}", (
+                f"case {idx} ({raw_key!r}): got {raw_path!r}, expected suffix {expected_suffix!r}"
+            )
+
+    # Also verify AsyncRSandboxClient across get/set/delete with leading slashes and special chars
+    async with AsyncRSandboxClient(
+        "http://ctrl.local:8080",
+        direct_worker=False,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    ) as aclient:
+        for raw_key, expected_segs, op in cases[:30]:
+            captured.clear()
+            if op == "get":
+                await aclient.keychain_get("sbx-kc", raw_key)
+            elif op == "set":
+                await aclient.keychain_set("sbx-kc", raw_key, "val")
+            else:
+                await aclient.keychain_delete("sbx-kc", raw_key)
+            raw_path = captured[0][1].decode("ascii")
+            assert "//" not in raw_path
+            expected_suffix = "/".join(quote(s, safe="") for s in expected_segs)
+            assert raw_path == f"/v1/sandboxes/sbx-kc/keychain/{expected_suffix}"
+
+
+@pytest.mark.asyncio
+async def test_models_from_dict_and_async_sandbox_handle_delegation() -> None:
+    from rsandbox.models import (
+        FsGlobResult, FsGrepResult, FsReadResult, SandboxInfo, ServiceLogsResult, SessionExecResult,
+    )
+
+    # FsReadResult size_bytes=0 must not be overwritten by fallback size
+    r0 = FsReadResult.from_dict({"path": "/workspace/empty", "size_bytes": 0, "size": 99, "content": ""})
+    assert r0.size_bytes == 0
+    r_fb = FsReadResult.from_dict({"path": "/workspace/a", "size": 42, "content": "x"})
+    assert r_fb.size_bytes == 42
+    assert not hasattr(r_fb, "__dict__")  # slots preserved through _Model
+
+    lt = LeaseTicket.from_dict({
+        "sandbox_id": "s1", "node_id": "n1", "lease_epoch": 1,
+        "worker_direct_url": "http://w:9000///", "ticket": "t", "expires_at": "2026-12-08T00:00:00Z",
+    })
+    assert lt.worker_direct_url == "http://w:9000"
+
+    info = SandboxInfo.from_dict({"id": "sbx-m", "extra_field": 123})
+    assert info.raw["extra_field"] == 123
+    assert FsGlobResult.from_dict({"entries": [{"path": "/workspace/a.py"}]}).entries[0].kind == "file"
+    assert FsGrepResult.from_dict({"matches": [{"path": "/a", "line": 3}]}).matches[0].column == 1
+    assert ServiceLogsResult.from_dict({"name": "s", "sandbox_id": "x", "status": "ready", "entries": [{"seq": 1}]}).entries[0].stream == "stdout"
+    se = SessionExecResult.from_dict({"session_id": "s1", "sandbox_id": "x", "attached_images": [{"path": "/p.png", "mime_type": "image/png", "data_base64": "AQID"}]})
+    assert se.attached_images[0].as_bytes() == b"\x01\x02\x03"
+
+    # AsyncSandbox pure-forwarding + specialized methods (read_bytes, sessions.create, refresh, aenter/aexit)
+    closed: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and url.endswith("/v1/sandboxes/sbx-a"):
+            return httpx.Response(200, json={"id": "sbx-a", "profile": "p1", "state": "running", "encrypted": False})
+        if request.method == "POST" and url.endswith("/v1/sandboxes/sbx-a/fs/read"):
+            return httpx.Response(200, json={"path": "/workspace/b", "size_bytes": 3, "truncated": False, "encoding": "base64", "content": base64.b64encode(b"abc").decode()})
+        if request.method == "POST" and url.endswith("/v1/sandboxes/sbx-a/sessions"):
+            return httpx.Response(200, json={"session_id": "sess-a", "sandbox_id": "sbx-a", "kind": "shell", "status": "running"})
+        if request.method == "DELETE" and url.endswith("/v1/sandboxes/sbx-a/sessions/sess-a"):
+            closed.append("sess-a")
+            return httpx.Response(200, json={"closed": True})
+        if request.method == "DELETE" and url.endswith("/v1/sandboxes/sbx-a"):
+            closed.append("sbx-a")
+            return httpx.Response(200, json={"deleted": True})
+        raise AssertionError(f"unexpected: {request.method} {url}")
+
+    async with AsyncRSandboxClient(
+        "http://ctrl.local:8080", direct_worker=False, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ) as aclient:
+        async with await aclient.sandbox("sbx-a", auto_destroy=True) as sbx:
+            assert await sbx.fs.read_bytes("/workspace/b") == b"abc"
+            assert (await sbx.refresh()).id == "sbx-a"
+            async with await sbx.sessions.create(kind="shell") as sess:
+                assert sess.session_id == "sess-a"
+    assert closed == ["sess-a", "sbx-a"]

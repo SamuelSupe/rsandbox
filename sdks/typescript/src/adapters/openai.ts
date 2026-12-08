@@ -3,29 +3,15 @@ import { buildSandboxTools, type AdapterOptions, type SandboxToolDef } from "./c
 
 export interface OpenAiFunctionTool {
   type: "function";
-  function: {
-    name: string;
-    description: string;
-    parameters: Record<string, unknown>;
-  };
+  function: { name: string; description: string; parameters: Record<string, unknown> };
 }
 
 export class OpenAiSandboxToolkit {
   private readonly byName: Map<string, SandboxToolDef>;
-
-  constructor(private readonly defs: SandboxToolDef[]) {
-    this.byName = new Map(defs.map((d) => [d.name, d]));
-  }
+  constructor(private readonly defs: SandboxToolDef[]) { this.byName = new Map(defs.map((d) => [d.name, d])); }
 
   get tools(): OpenAiFunctionTool[] {
-    return this.defs.map((d) => ({
-      type: "function",
-      function: {
-        name: d.name,
-        description: d.description,
-        parameters: d.inputSchema,
-      },
-    }));
+    return this.defs.map((d) => ({ type: "function", function: { name: d.name, description: d.description, parameters: d.inputSchema } }));
   }
 
   async executeToolCall(name: string, args: string | Record<string, unknown>): Promise<string> {
@@ -33,11 +19,8 @@ export class OpenAiSandboxToolkit {
     if (!def) return JSON.stringify({ error: `Unknown tool '${name}'` });
     try {
       const parsed: unknown = typeof args === "string" ? JSON.parse(args) : args;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return JSON.stringify({ error: "Tool arguments must decode to a JSON object" });
-      }
-      const res = await def.execute(parsed as Record<string, unknown>);
-      return res.text;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return JSON.stringify({ error: "Tool arguments must decode to a JSON object" });
+      return (await def.execute(parsed as Record<string, unknown>)).text;
     } catch (err) {
       return JSON.stringify({ error: err instanceof Error ? err.message : String(err) });
     }
