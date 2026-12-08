@@ -352,8 +352,8 @@ export class RSandboxClient {
     return this.dataPost(sandboxId, `sessions/${enc(sessionId)}/exec`, compact({ code, timeout_ms: opts?.timeout_ms, max_output_bytes: opts?.max_output_bytes, auto_attach_images: opts?.auto_attach_images ?? false, auto_wake: true }), false, { signal: opts?.signal, timeoutMs: this.effectiveTimeoutMs(opts?.timeout_ms) });
   }
 
-  sessionExecStream(sandboxId: string, sessionId: string, code: string, opts?: { timeout_ms?: number; auto_attach_images?: boolean; signal?: AbortSignal }): AsyncGenerator<SessionStreamEvent, void, unknown> {
-    const stream = this.dataStream<SessionStreamEvent>(sandboxId, `sessions/${enc(sessionId)}/exec/stream`, compact({ code, timeout_ms: opts?.timeout_ms, auto_attach_images: opts?.auto_attach_images ?? false, auto_wake: true }), opts?.signal, this.effectiveTimeoutMs(opts?.timeout_ms));
+  sessionExecStream(sandboxId: string, sessionId: string, code: string, opts?: { timeout_ms?: number; max_output_bytes?: number; auto_attach_images?: boolean; signal?: AbortSignal }): AsyncGenerator<SessionStreamEvent, void, unknown> {
+    const stream = this.dataStream<SessionStreamEvent>(sandboxId, `sessions/${enc(sessionId)}/exec/stream`, compact({ code, timeout_ms: opts?.timeout_ms, max_output_bytes: opts?.max_output_bytes, auto_attach_images: opts?.auto_attach_images ?? false, auto_wake: true }), opts?.signal, this.effectiveTimeoutMs(opts?.timeout_ms));
     return this.abortableStream(stream, opts?.signal, () => true, () => this.sessionInterrupt(sandboxId, sessionId));
   }
 

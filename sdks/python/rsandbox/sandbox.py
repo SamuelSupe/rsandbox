@@ -80,8 +80,14 @@ class _SessionBase:
     def exec(self, code: str, *, timeout_ms: int | None = None, auto_attach_images: bool = False) -> Any:
         return self._client.session_exec(self.sandbox_id, self.session_id, code, timeout_ms=timeout_ms, auto_attach_images=auto_attach_images)
 
-    def exec_stream(self, code: str, *, timeout_ms: int | None = None, auto_attach_images: bool = False) -> Any:
-        return self._client.session_exec_stream(self.sandbox_id, self.session_id, code, timeout_ms=timeout_ms, auto_attach_images=auto_attach_images)
+    def exec_stream(
+        self, code: str, *, timeout_ms: int | None = None,
+        max_output_bytes: int | None = None, auto_attach_images: bool = False,
+    ) -> Any:
+        return self._client.session_exec_stream(
+            self.sandbox_id, self.session_id, code, timeout_ms=timeout_ms,
+            max_output_bytes=max_output_bytes, auto_attach_images=auto_attach_images,
+        )
 
     def interrupt(self) -> Any: return self._client.session_interrupt(self.sandbox_id, self.session_id)
     def close(self) -> Any: return self._client.session_close(self.sandbox_id, self.session_id)

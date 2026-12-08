@@ -32,4 +32,6 @@ with RSandboxClient("http://127.0.0.1:8080", api_token="...") as client:
 
 ## Build and test
 
+Persistent `session.exec_stream(code, max_output_bytes=1024)` yields NDJSON events. The limit applies separately to stdout and stderr, and the stream still delivers the command's exit event when output is truncated.
+
 Run `python -m pip install '.[dev]'` and `python -m pytest` in this directory. Set `RSANDBOX_E2E_URL` to a running test `rsandboxd` to include the live tests. Use `RSANDBOX_E2E_TOKEN` for its API token and `RSANDBOX_E2E_PROFILE` for its sandbox profile (defaults to `default`).

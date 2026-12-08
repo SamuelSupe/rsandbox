@@ -71,6 +71,23 @@ test(
           "cd /workspace/ts4 && export TSSDK=yes7 && pwd"
         );
         assert.equal(s1.exit_code, 0);
+        const events = [];
+        for await (const event of sbx.sessions.execStream(
+          sess.session_id,
+          "printf 'session-stdout:%2048s' ''; printf 'session-stderr:%2048s' '' >&2",
+          { max_output_bytes: 1024 },
+        )) {
+          events.push(event);
+        }
+        assert.equal(events[0]?.event, "started");
+        assert.equal(events[0].session_id, sess.session_id);
+        assert.equal(events.at(-1)?.event, "exit");
+        assert.equal(events.at(-1).exit_code, 0);
+        for (const channel of ["stdout", "stderr"]) {
+          const output = events.filter((event) => event.event === channel).map((event) => event.data).join("");
+          assert.ok(output.startsWith(`session-${channel}:`));
+          assert.equal(Buffer.byteLength(output), 1024);
+        }
         const s2 = await sbx.sessions.exec(sess.session_id, 'echo "$PWD:$TSSDK"');
         assert.ok(s2.stdout.includes("/workspace/ts4:yes7"));
       } finally {

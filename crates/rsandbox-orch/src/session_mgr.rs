@@ -6,7 +6,8 @@ use crate::model::{
 use chrono::{DateTime, Utc};
 use regex::RegexBuilder;
 use rsandbox::runtime::linux::cgroup::{WorkerCgroupManager, kill_cgroup_dir};
-use std::collections::VecDeque;
+use rsandbox::storage::patch::{FsGlobEntry, FsGlobOptions};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -511,21 +512,15 @@ impl<'a> EvalBuffers<'a> {
         Self { stdout: String::new(), stderr: String::new(), stdout_trunc: false, stderr_trunc: false, max_bytes, stream_tx }
     }
 
-    async fn push(&mut self, is_err: bool, data: String) {
+    async fn push(&mut self, is_err: bool, mut data: String) {
         let (buf, trunc) = if is_err { (&mut self.stderr, &mut self.stderr_trunc) } else { (&mut self.stdout, &mut self.stdout_trunc) };
-        if !*trunc && !data.is_empty() {
-            if buf.len() + data.len() <= self.max_bytes {
-                buf.push_str(&data);
-            } else {
-                let avail = self.max_bytes.saturating_sub(buf.len());
-                if avail > 0 {
-                    let mut end = avail.min(data.len());
-                    while end > 0 && !data.is_char_boundary(end) { end -= 1; }
-                    buf.push_str(&data[..end]);
-                }
-                *trunc = true;
-            }
-        }
+        if *trunc || data.is_empty() { return; }
+        let mut end = data.len().min(self.max_bytes.saturating_sub(buf.len()));
+        while !data.is_char_boundary(end) { end -= 1; }
+        *trunc = end < data.len();
+        data.truncate(end);
+        if data.is_empty() { return; }
+        buf.push_str(&data);
         if let Some(tx) = self.stream_tx {
             let ev = if is_err { SessionStreamEvent::Stderr { data } } else { SessionStreamEvent::Stdout { data } };
             let _ = tx.send(ev).await;
@@ -911,18 +906,32 @@ pub fn create_sync_ctrl_socketpair() -> Result<(Stage1SyncCtrl, std::os::fd::Own
     }
 }
 
-pub fn collect_attached_images(
-    mgr: &rsandbox::runtime::SandboxManager, rsandbox_id: &str, before_sizes: &std::collections::HashMap<String, u64>,
-) -> Vec<AttachedImage> {
-    let Ok((_, glob_out, _)) = mgr.fs_glob(rsandbox_id, &rsandbox::storage::patch::FsGlobOptions {
+fn attachment_candidates(mgr: &rsandbox::runtime::SandboxManager, rsandbox_id: &str) -> impl Iterator<Item = FsGlobEntry> {
+    mgr.fs_glob(rsandbox_id, &FsGlobOptions {
         pattern: "**/*.{png,jpg,jpeg,webp,gif}".into(), base_path: None, include_dirs: false, max_results: 64,
-    }) else { return Vec::new() };
+    }).map(|(_, output, _)| output.entries).unwrap_or_default().into_iter()
+        .filter(|entry| entry.kind == "file" && entry.size > 0 && entry.size <= MAX_ATTACHED_IMAGE_BYTES as u64)
+}
 
+pub(crate) fn snapshot_attachment_digests(
+    mgr: &rsandbox::runtime::SandboxManager, rsandbox_id: &str,
+) -> HashMap<String, (u64, String)> {
+    attachment_candidates(mgr, rsandbox_id).filter_map(|entry| {
+        let (_, stat, _) = mgr.fs_stat(rsandbox_id, &entry.path).ok()?;
+        Some((entry.path, (stat.size?, stat.sha256?)))
+    }).collect()
+}
+
+pub fn collect_attached_images(
+    mgr: &rsandbox::runtime::SandboxManager, rsandbox_id: &str, before: &HashMap<String, (u64, String)>,
+) -> Vec<AttachedImage> {
     let mut attached = Vec::new();
-    for entry in glob_out.entries {
+    for entry in attachment_candidates(mgr, rsandbox_id) {
         if attached.len() >= MAX_ATTACHED_IMAGES { break; }
-        if entry.kind != "file" || entry.size == 0 || entry.size > MAX_ATTACHED_IMAGE_BYTES as u64
-            || before_sizes.get(&entry.path) == Some(&entry.size)
+        if let Some((size, sha256)) = before.get(&entry.path)
+            && *size == entry.size
+            && let Ok((_, stat, _)) = mgr.fs_stat(rsandbox_id, &entry.path)
+            && stat.sha256.as_ref() == Some(sha256)
         {
             continue;
         }

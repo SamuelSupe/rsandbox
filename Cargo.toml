@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "rsandbox"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.88"
 description = "Daemonless rootless Linux sandbox in Rust with isolated 1:1 object-backed storage, independent command layers, and kernel-verified per-CLI network whitelisting."

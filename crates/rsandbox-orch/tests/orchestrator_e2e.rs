@@ -1329,9 +1329,9 @@ async fn test_stability_concurrent_shutdown_direct_activity_and_graceful_drain()
     .await;
     let direct_hdr = vec![("X-Lease-Ticket".to_string(), ticket.ticket)];
 
-    // Sleep 1.4s, then perform direct Worker write -> Worker heartbeat must refresh last_active_at
-    // so reconciler tick at t=2.2s does NOT prematurely hibernate the actively-used sandbox!
-    tokio::time::sleep(Duration::from_millis(1400)).await;
+    // Age the Controller's timestamp past the TTL before the direct write. The manually
+    // driven reconciliation then observes fresh Worker activity without racing a second sleep.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     let (wst, _): (u16, Value) = http_post_json(
         format!("{}/worker/v1/sandboxes/{}/fs/write", ticket.worker_direct_url, sbx.id),
         serde_json::to_value(FsWriteRequest {
@@ -1347,7 +1347,6 @@ async fn test_stability_concurrent_shutdown_direct_activity_and_graceful_drain()
     .await;
     assert_eq!(wst, 200);
 
-    tokio::time::sleep(Duration::from_millis(800)).await;
     ctrl.run_reconcile_tick().await;
     let (_, still_alive): (u16, SandboxInstance) =
         http_get_json(format!("{base_url}/v1/sandboxes/{}", sbx.id), Vec::new()).await;

@@ -63,6 +63,16 @@ def test_python_sdk_live_e2e_sync() -> None:
                 r1 = sh.exec("cd /workspace/p4 && export PYSDK_VAR=ok42 && pwd")
                 assert r1.exit_code == 0
                 assert "/workspace/p4" in r1.stdout
+                frames = list(sh.exec_stream(
+                    "printf 'python-stream:%2048s' ''", max_output_bytes=1024,
+                ))
+                assert frames[0]["event"] == "started"
+                assert frames[0]["session_id"] == sh.session_id
+                stdout = "".join(ev["data"] for ev in frames if ev["event"] == "stdout")
+                assert stdout.startswith("python-stream:")
+                assert len(stdout.encode()) == 1024
+                assert frames[-1]["event"] == "exit"
+                assert frames[-1]["exit_code"] == 0
                 r2 = sh.exec('echo "$PWD:$PYSDK_VAR"')
                 assert r2.exit_code == 0
                 assert "/workspace/p4:ok42" in r2.stdout
@@ -116,3 +126,9 @@ async def test_python_sdk_live_e2e_async() -> None:
             await sbx.fs.write("/workspace/async.txt", "async-hello")
             rd = await sbx.fs.read("/workspace/async.txt")
             assert rd.content == "async-hello"
+            async with await sbx.sessions.create(kind="shell") as sh:
+                frames = [ev async for ev in sh.exec_stream("cat /workspace/async.txt")]
+                assert frames[0]["session_id"] == sh.session_id
+                assert any(ev["event"] == "stdout" and "async-hello" in ev["data"] for ev in frames)
+                assert frames[-1]["event"] == "exit"
+                assert frames[-1]["exit_code"] == 0

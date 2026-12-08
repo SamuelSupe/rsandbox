@@ -34,7 +34,7 @@ def wait_for(check):
     raise RuntimeError("timed out waiting for cluster readiness")
 
 
-def run(old, new, directory, processes, encrypted):
+def run(old, new, directory, processes, encrypted, same_protocol):
     address = f"127.0.0.1:{free_port()}"
     token = secrets.token_hex(24)
     env = {
@@ -149,22 +149,23 @@ def run(old, new, directory, processes, encrypted):
         stdout=subprocess.DEVNULL,
     )
     ctrl = controller(old)
-    early = start(
-        new,
-        "worker",
-        "--node-id",
-        "early",
-        "--home-dir",
-        directory / "early",
-        "--listen",
-        "127.0.0.1:0",
-        "--controller-url",
-        "http://" + address,
-        "--rsandbox-bin",
-        new / "rsandbox",
-    )
-    assert early.wait(8) != 0
-    assert all(n["node_id"] != "early" for n in api("/v1/nodes"))
+    if not same_protocol:
+        early = start(
+            new,
+            "worker",
+            "--node-id",
+            "early",
+            "--home-dir",
+            directory / "early",
+            "--listen",
+            "127.0.0.1:0",
+            "--controller-url",
+            "http://" + address,
+            "--rsandbox-bin",
+            new / "rsandbox",
+        )
+        assert early.wait(8) != 0
+        assert all(n["node_id"] != "early" for n in api("/v1/nodes"))
     a = worker(old, "a")
     api(
         "/v1/profiles",
@@ -183,7 +184,7 @@ def run(old, new, directory, processes, encrypted):
 
     def read(expected):
         result = api(path + "/fs/read", {"path": file})
-        assert expected in result.values(), result
+        assert result["content"] == expected, result
 
     api(path + "/fs/write", {"path": file, "content": "legacy"})
     api(path + "/keychain/roll.key", {"value": "legacy-secret"}, "PUT")
@@ -191,22 +192,28 @@ def run(old, new, directory, processes, encrypted):
     api(path + "/db/exec", {"sql": "INSERT INTO records VALUES ('from-old')"})
     stop(ctrl)
     ctrl = controller(new)
-    a.send_signal(signal.SIGSTOP)
-    try:
-        wait_for(
-            lambda: any(n["node_id"] == "a" and n["state"] == "offline" for n in api("/v1/nodes"))
-        )
-        state = api(path)
-        assert state["state"] == "running" and state["assigned_node"] == "a"
-    finally:
-        a.send_signal(signal.SIGCONT)
+    if not same_protocol:
+        a.send_signal(signal.SIGSTOP)
+        try:
+            wait_for(
+                lambda: any(n["node_id"] == "a" and n["state"] == "offline" for n in api("/v1/nodes"))
+            )
+            state = api(path)
+            assert state["state"] == "running" and state["assigned_node"] == "a"
+        finally:
+            a.send_signal(signal.SIGCONT)
     wait_for(lambda: any(n["node_id"] == "a" and n["state"] == "ready" for n in api("/v1/nodes")))
-    api(path + "/exec", {"command": ["/bin/sh", "-c", "true"], "keychain_keys": []}, expect=409)
+    cmd = {"command": ["/bin/sh", "-c", "true"], "keychain_keys": []}
+    if same_protocol:
+        assert api(path + "/exec", cmd)["exit_code"] == 0
+    else:
+        api(path + "/exec", cmd, expect=409)
     read("legacy")
     api(path + "/fs/write", {"path": file, "append": True, "content": "-mixed"})
     worker(new, "b")
-    fresh = api("/v1/sandboxes", {"profile": "roll", "name": "fresh", "auto_start": True})
-    assert fresh["assigned_node"] == "b"
+    if not same_protocol:
+        fresh = api("/v1/sandboxes", {"profile": "roll", "name": "fresh", "auto_start": True})
+        assert fresh["assigned_node"] == "b"
     moved = api(path + "/migrate", {"target_node": "b"})
     assert moved["assigned_node"] == "b" and moved["lease_epoch"] > sandbox["lease_epoch"], moved
     read("legacy-mixed")
@@ -215,13 +222,14 @@ def run(old, new, directory, processes, encrypted):
     api(path + "/fs/write", {"path": file, "append": True, "content": "-new"})
     api(path + "/keychain/roll.key", {"value": "written-by-new"}, "PUT")
     state = api(path)
-    api(path + "/migrate", {"target_node": "a"}, expect=409)
-    unchanged = api(path)
-    assert (unchanged["state"], unchanged["assigned_node"], unchanged["lease_epoch"]) == (
-        "running",
-        "b",
-        state["lease_epoch"],
-    )
+    if not same_protocol:
+        api(path + "/migrate", {"target_node": "a"}, expect=409)
+        unchanged = api(path)
+        assert (unchanged["state"], unchanged["assigned_node"], unchanged["lease_epoch"]) == (
+            "running",
+            "b",
+            state["lease_epoch"],
+        )
     assert api("/v1/nodes/a/drain", {})["state"] == "draining"
     stop(a)
     worker(new, "a")
@@ -233,9 +241,9 @@ def run(old, new, directory, processes, encrypted):
     read("legacy-mixed-new")
     assert api(path + "/keychain/roll.key")["value"] == "written-by-new"
     assert "from-old" in json.dumps(api(path + "/db/query", {"sql": "SELECT v FROM records"}))
-    print(
-        "PASS: legacy writes, mixed-cluster migration, old-target rejection, worker replacement, controller restart and readback"
-    )
+    protocol = "same protocol" if same_protocol else "protocol 1 to 2"
+    storage = "encrypted" if encrypted else "plain"
+    print(f"PASS: {protocol}, {storage} workspace, mixed-version migration, Worker replacement and Controller restart")
 
 
 if __name__ == "__main__":
@@ -243,6 +251,7 @@ if __name__ == "__main__":
     parser.add_argument("old", type=Path)
     parser.add_argument("new", type=Path)
     parser.add_argument("--encrypted", action="store_true")
+    parser.add_argument("--same-protocol", action="store_true", help="test two releases using the current Worker protocol")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp, ExitStack() as processes:
-        run(args.old.resolve(), args.new.resolve(), Path(temp), processes, args.encrypted)
+        run(args.old.resolve(), args.new.resolve(), Path(temp), processes, args.encrypted, args.same_protocol)

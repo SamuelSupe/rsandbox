@@ -33,4 +33,6 @@ console.log(claude.tools.map((t) => t.name));
 
 ## Build and test
 
+Use `sbx.sessions.execStream(sessionId, code, { max_output_bytes: 1024 })` to bound streamed stdout and stderr separately. The stream still delivers the command's exit event when output is truncated.
+
 Use Node.js 20 or later. `npm ci` installs the TypeScript compiler and `npm run test:unit` builds and tests both package formats. `npm run test:e2e` exercises a running test `rsandboxd` when `RSANDBOX_E2E_URL` is set. Use `RSANDBOX_E2E_TOKEN` for its API token and `RSANDBOX_E2E_PROFILE` for its sandbox profile (defaults to `default`).

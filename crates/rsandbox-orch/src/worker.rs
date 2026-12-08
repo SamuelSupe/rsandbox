@@ -16,7 +16,7 @@ use crate::model::SessionKind;
 use crate::session_mgr::{
     DEFAULT_SESSION_EVAL_TIMEOUT_MS, DEFAULT_SESSION_MAX_OUTPUT_BYTES,
     MAX_SESSION_EVAL_TIMEOUT_MS, MAX_SESSION_MAX_OUTPUT_BYTES, ManagedServiceHandle,
-    PersistentSessionHandle, collect_attached_images,
+    PersistentSessionHandle, collect_attached_images, snapshot_attachment_digests,
 };
 #[cfg(target_os = "linux")]
 use crate::session_mgr::{
@@ -1609,17 +1609,12 @@ impl WorkerEngine {
         }
         let eff_kek = req.kek_b64.as_ref().map(|s| Zeroizing::new(s.clone())).or(locked.slot_kek);
 
-        let before_images: HashMap<String, u64> = if req.req.auto_attach_images {
+        let before_images = if req.req.auto_attach_images {
             let rid = req.rsandbox_id.clone();
-            self.run_in_process(SyncMode::Manual, eff_kek.as_deref().map(String::as_str), Some(req.lease_epoch), move |mgr| {
-                let mut map = HashMap::new();
-                if let Ok((_, g, _)) = mgr.fs_glob(&rid, &rsandbox::storage::patch::FsGlobOptions {
-                    pattern: "**/*.{png,jpg,jpeg,webp,gif}".into(), base_path: None, include_dirs: false, max_results: 64,
-                }) {
-                    for e in g.entries.into_iter().filter(|e| e.kind == "file") { map.insert(e.path, e.size); }
-                }
-                Ok(map)
-            }).await.unwrap_or_default()
+            self.run_in_process(
+                SyncMode::Manual, eff_kek.as_deref().map(String::as_str), Some(req.lease_epoch),
+                move |mgr| Ok(snapshot_attachment_digests(mgr, &rid)),
+            ).await.unwrap_or_default()
         } else {
             HashMap::new()
         };

@@ -12,7 +12,7 @@ use rsandbox_orch::model::{
 #[cfg(target_os = "linux")]
 use rsandbox_orch::model::{
     CreateSessionRequest, ServiceInfo, ServiceLogsResponse, ServiceStatus, SessionExecRequest,
-    SessionExecResponse, SessionInfo, SessionKind, ShutdownMode, ShutdownSandboxRequest,
+    SessionExecResponse, SessionInfo, SessionKind, SessionStreamEvent, ShutdownMode, ShutdownSandboxRequest,
     StartServiceRequest,
 };
 use rsandbox_orch::worker::{WorkerConfig, WorkerEngine, WorkerStoreConfig};
@@ -638,6 +638,58 @@ async fn linux_persistent_shell_session_encrypted_sync_and_managed_service() {
         )
         .await;
         assert_eq!(st, 200);
+
+        let gif = base64::engine::general_purpose::STANDARD.decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7").unwrap();
+        for path in ["/workspace/chart.gif", "/workspace/unchanged.gif"] {
+            let (status, _): (u16, Value) = post_json(
+                format!("{base_url}/v1/sandboxes/{}/fs/write", sbx.id),
+                serde_json::json!({ "path": path, "encoding": "base64", "content": base64::engine::general_purpose::STANDARD.encode(&gif) }),
+                auth.clone(),
+            ).await;
+            assert_eq!(status, 200);
+        }
+        let mut updated_gif = gif;
+        updated_gif[13] = 0x80;
+        let escaped_gif: String = updated_gif.iter().map(|byte| format!("\\{byte:03o}")).collect();
+        let stream_url = format!("{base_url}/v1/sandboxes/{}/sessions/{}/exec/stream", sbx.id, sess.session_id);
+        let stream_auth = auth.clone();
+        let events = tokio::task::spawn_blocking(move || {
+            let mut request = ureq::post(&stream_url)
+                .timeout(std::time::Duration::from_secs(15))
+                .set("Content-Type", "application/json");
+            for (k, v) in stream_auth {
+                request = request.set(&k, &v);
+            }
+            let body = serde_json::json!({
+                "code": format!("printf '{escaped_gif}' > /workspace/chart.gif; printf '%s' 'x{}'; printf '%768s\\n' '' >&2; printf '%768s\\n' '' >&2", "é".repeat(600)),
+                "max_output_bytes": 1024,
+                "auto_attach_images": true,
+            });
+            let response = request.send_string(&body.to_string()).unwrap();
+            assert_eq!(response.header("content-type"), Some("application/x-ndjson"));
+            response.into_string().unwrap().lines()
+                .map(|line| serde_json::from_str::<SessionStreamEvent>(line).unwrap())
+                .collect::<Vec<_>>()
+        }).await.unwrap();
+        assert!(matches!(events.first(), Some(SessionStreamEvent::Started { session_id, .. }) if session_id.as_str() == sess.session_id.as_str()));
+        let Some(SessionStreamEvent::Exit { exit_code: 0, timed_out: false, attached_images, .. }) = events.last() else {
+            panic!("expected session stream to finish successfully: {:?}", events.last());
+        };
+        assert_eq!(attached_images.len(), 1);
+        assert_eq!(attached_images[0].path, "/workspace/chart.gif");
+        assert_eq!(attached_images[0].mime_type, "image/gif");
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(&attached_images[0].data_base64).unwrap(), updated_gif);
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        for event in events {
+            match event {
+                SessionStreamEvent::Stdout { data } => stdout.push_str(&data),
+                SessionStreamEvent::Stderr { data } => stderr.push_str(&data),
+                SessionStreamEvent::Error { code, message } => panic!("session stream failed: {code} {message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(stdout, format!("x{}", "é".repeat(511)));
+        assert_eq!(stderr, format!("{}\n{}", " ".repeat(768), " ".repeat(255)));
 
         // 5) Step 2: verify cwd + env var persisted AND host-written file is readable inside session!
         let (st, r2): (u16, SessionExecResponse) = post_json(

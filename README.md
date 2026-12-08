@@ -154,9 +154,11 @@ cargo test --locked --workspace --all-targets -- --nocapture
 
 ## Agent 工作台和 SDK
 
-在沙箱工作台的 **Files** 页可预览或应用文件补丁，并用 Glob 和 Grep 查找工作区内容。统一差异补丁要求上下文准确匹配，应用失败时保留原文件。**Sessions & Services** 页可创建持久会话、执行命令和管理后台服务。会话在多次执行之间保留当前目录和环境，关闭沙箱会结束会话和服务。
+在沙箱工作台的 **Files** 页可预览或应用文件补丁，并用 Glob 和 Grep 查找工作区内容。统一差异补丁要求上下文准确匹配，应用失败时保留原文件。**Sessions & Services** 页可创建持久会话、执行命令和管理后台服务。会话在多次执行之间保留当前目录和环境，关闭沙箱会结束会话和服务。会话执行的 `max_output_bytes` 分别限制 stdout 和 stderr 的 UTF-8 字节数，超限时截断输出，流式调用仍会返回命令结束状态。
 
 可从沙箱当前工作区或指定快照创建分叉。子沙箱的文件改动独立于父沙箱，默认不复制 Keychain。通过 Controller REST API 调用 `POST /v1/sandboxes/{id}/fork`，或使用 [TypeScript SDK](sdks/typescript/README.md) 和 [Python SDK](sdks/python/README.md) 的 `fork` 方法。
+
+开启 `auto_attach_images` 时，会话结果会附带新生成或内容变化的工作区图像，包括大小保持不变的更新。
 
 两套 SDK 各自提供测试。运行真实服务测试时，将 `RSANDBOX_E2E_URL` 和 `RSANDBOX_E2E_TOKEN` 指向测试用 `rsandboxd`，并通过 `RSANDBOX_E2E_PROFILE` 选择包含 `/bin/sh` 的镜像配置（默认 `default`）。
 
@@ -254,6 +256,8 @@ RSANDBOX_TEST_S3_URL=s3://test-bucket/test-prefix cargo test --test live_s3 -- -
 python3 tests/rolling_upgrade.py /path/to/old/bin /path/to/new/bin
 python3 tests/rolling_upgrade.py /path/to/old/bin /path/to/new/bin --encrypted
 ```
+
+两个发布版本使用相同的 Worker 协议时，为滚动测试加上 `--same-protocol`。用 `--encrypted` 重跑可验证加密工作区。两种模式均检查迁移后文件、SQLite 和 Keychain 的回读。
 
 ### Dynamic Lifecycle Control via `rsandboxd ctl`
 
