@@ -43,14 +43,23 @@ rsandbox --json exec hello --timeout-ms 10000 -- /bin/sh -c 'printf "hello rsand
 
 ## 启动单机工作台
 
-设置 `RSANDBOXD_API_TOKEN` 为自行生成的管理令牌，然后运行以下命令。将 `demo_dir` 换成固定路径可在重启后继续使用原数据。
+导出自行生成的管理令牌 `RSANDBOXD_API_TOKEN`。先为单机 Worker 准备基础镜像，再启动服务。将 `demo_dir` 换成固定路径可在重启后继续使用原数据。
 
 ```sh
 demo_dir="$(mktemp -d)"
+rsandbox --home "$demo_dir/worker" image bootstrap default
 rsandboxd standalone --listen 127.0.0.1:8080 --data-dir "$demo_dir"
 ```
 
-打开 `http://127.0.0.1:8080/ui/` 并使用管理令牌登录。也可在另一终端运行 `rsandboxd ctl --url http://127.0.0.1:8080 ready` 检查服务是否就绪。
+在另一终端导出同一个 `RSANDBOXD_API_TOKEN`，检查服务就绪并创建工作台和 SDK 示例使用的 `default` 配置。
+
+```sh
+export RSANDBOXD_URL=http://127.0.0.1:8080
+rsandboxd ctl ready
+rsandboxd ctl profile apply --name default --image default
+```
+
+打开 `http://127.0.0.1:8080/ui/` 并使用管理令牌登录。创建沙箱时选择 `default` 配置。
 
 ## 安装 SDK
 
