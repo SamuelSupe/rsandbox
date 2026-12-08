@@ -997,7 +997,7 @@ mod tests {
                 env: BTreeMap::new(), stdin: None, timeout_ms: Some(timeout_ms),
                 max_output_bytes: None, auto_wake: false, extra_mounts: Vec::new(), keychain_keys: None,
             },
-            kek_b64: None, display_command: None,
+            kek_b64: None, display_command: None, resolved_keychain_values: None,
         }
     }
 

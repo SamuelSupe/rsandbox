@@ -1,9 +1,9 @@
 import { readNdjsonStream } from './stream.ts';
 import type {
-  ActiveExecInfo, AuditListResponse, CreateSandboxRequest, DbExecOutput, DbQueryOutput,
+  ActiveExecInfo, AuditListResponse, AuditOutcome, CreateSandboxRequest, DbExecOutput, DbQueryOutput,
   DbSchemaOutput, ExecRequest, ExecStreamEvent, ForkSandboxRequest, FsEntryInfo, FsGlobOutput,
   FsGrepOutput, FsPatchOutput, FsPatchRequest, FsReadOutput, FsWriteOutput, ImageManifest,
-  ImagePullStreamEvent, KeychainEntry, KeychainMeta, LeaseTicketResponse, McpRpcOutcome,
+  ImagePullStreamEvent, KeychainEntry, KeychainMeta, KeychainSetPayload, LeaseTicketResponse, McpRpcOutcome,
   MetricsSnapshot, NodeRecord, PtyTicketResponse, PullImageRequest, ReadinessResponse,
   SandboxInstance, SandboxNetEventRecord, SandboxProfile, SandboxType, SandboxTypePreset,
   ServiceInfo, ServiceLogsResponse, SessionExecResponse, SessionInfo, SessionKind,
@@ -52,8 +52,8 @@ export const qs = (params: Record<string, string | number | boolean | undefined 
 
 export const sbx = (id: string, p = ''): string => `/v1/sandboxes/${encodeURIComponent(id)}${p}`;
 
-export const keychainPath = (id: string, key: string, db_path?: string): string =>
-  sbx(id, `/keychain/${encodeKeychainKey(key)}${qs({ db_path })}`);
+export const keychainPath = (id: string, key: string, db_path?: string, raw_ref?: boolean): string =>
+  sbx(id, `/keychain/${encodeKeychainKey(key)}${qs({ db_path, raw_ref: raw_ref ? 'true' : undefined })}`);
 
 async function parseErrorResponse(resp: Response): Promise<ApiError> {
   const reqId = resp.headers.get('x-request-id') ?? undefined;
@@ -176,7 +176,7 @@ export const api = {
   // Metrics & Audit
   metrics: (overrideToken?: string, signal?: AbortSignal) => requestJson<MetricsSnapshot>('/v1/metrics', { overrideToken, signal }),
   prometheusText: (signal?: AbortSignal) => requestText('/metrics', { signal }),
-  listAudit: (p: { limit?: number; sandbox_id?: string; node_id?: string; kind?: string; before_ts?: string }, signal?: AbortSignal) =>
+  listAudit: (p: { limit?: number; sandbox_id?: string; node_id?: string; kind?: string; action?: string; outcome?: AuditOutcome; since_ts?: string; before_ts?: string }, signal?: AbortSignal) =>
     requestJson<AuditListResponse>(`/v1/audit${qs({ ...p, limit: p.limit || undefined })}`, { signal }),
 
   // Nodes
@@ -328,10 +328,19 @@ export const api = {
   // Keychain (Admin-only, strips leading slashes to prevent double-slash URLs)
   keychainList: (id: string, db_path?: string) =>
     requestJson<{ keys: KeychainMeta[] }>(sbx(id, `/keychain${qs({ db_path })}`)),
-  keychainGet: (id: string, key: string, db_path?: string) =>
-    requestJson<KeychainEntry>(keychainPath(id, key, db_path)),
-  keychainSet: (id: string, key: string, value: string, db_path?: string) =>
-    requestJson<KeychainMeta>(keychainPath(id, key), { method: 'PUT', body: { value, ...(db_path ? { db_path } : {}), auto_wake: true } }),
+  keychainGet: (id: string, key: string, db_path?: string, raw_ref?: boolean) =>
+    requestJson<KeychainEntry>(keychainPath(id, key, db_path, raw_ref)),
+  keychainSet: (id: string, key: string, valueOrPayload: KeychainSetPayload, db_path?: string) => {
+    const body = typeof valueOrPayload === 'string'
+      ? { value: valueOrPayload, ...(db_path ? { db_path } : {}), auto_wake: true }
+      : {
+          ...(valueOrPayload.value !== undefined ? { value: valueOrPayload.value } : {}),
+          ...(valueOrPayload.vault_ref !== undefined ? { vault_ref: valueOrPayload.vault_ref } : {}),
+          ...(db_path ? { db_path } : {}),
+          auto_wake: true,
+        };
+    return requestJson<KeychainMeta>(keychainPath(id, key), { method: 'PUT', body });
+  },
   keychainDelete: (id: string, key: string, db_path?: string) =>
     del<{ key: string; deleted: boolean }>(keychainPath(id, key, db_path)),
 };

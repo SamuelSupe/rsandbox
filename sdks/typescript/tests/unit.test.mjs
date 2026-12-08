@@ -213,7 +213,11 @@ test("NDJSON execStream, AbortSignal killExec, CJS build, and framework adapters
   const openai = createOpenAiTools(sbx);
   assert.ok(openai.tools.some((t) => t.function.name === "fs_patch"));
   const vercel = createVercelAiTools(sbx);
-  assert.ok("fs_grep" in vercel);
+  const schema = vercel.fs_grep.inputSchema;
+  assert.equal(schema[Symbol.for("vercel.ai.schema")], true);
+  assert.ok("validate" in schema && schema.jsonSchema.type === "object");
+  const native = createVercelAiTools(sbx, { jsonSchema: (jsonSchema) => ({ native: jsonSchema }) });
+  assert.deepEqual(native.fs_grep.inputSchema.native, schema.jsonSchema);
   assert.equal(killed.length, 0);
 
   // Verify CJS bundle loads cleanly too
@@ -503,4 +507,48 @@ test("Property: non-idempotent & stream fallback only on strict pre-connect erro
       assert.equal(ctrlHits, 0, `case ${i} (${op}, ${code}, ${shape}): MUST NOT fall back to controller`);
     }
   }
+});
+
+test("Vault keychainSet routes vault_ref via controller and keychainGet resolves vault fallback & raw_ref", async () => {
+  const seen = [];
+  const mockFetch = async (input, init) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+    seen.push({ method: init?.method ?? "GET", url, body });
+    if (url.endsWith("/lease-ticket")) {
+      return new Response(
+        JSON.stringify({
+          sandbox_id: "sbx-v", node_id: "n1", lease_epoch: 1,
+          worker_direct_url: "http://worker.local:9100", ticket: "tk-v",
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+        }),
+        { status: 200 }
+      );
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-v/keychain/app/secret" && init?.method === "PUT") {
+      return new Response(JSON.stringify({ key: "app/secret", source: "vault", updated_at: "2026-01-01T00:00:00Z" }), { status: 200 });
+    }
+    if (url === "http://worker.local:9100/worker/v1/sandboxes/sbx-v/keychain/app/secret") {
+      // Worker cannot resolve Vault references directly
+      return new Response(JSON.stringify({ key: "app/secret", value: "", source: "vault", vault_ref: "vault://secret/app#k" }), { status: 200 });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-v/keychain/app/secret") {
+      return new Response(JSON.stringify({ key: "app/secret", value: "resolved-secret", source: "vault", vault_ref: "vault://secret/app#k" }), { status: 200 });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-v/keychain/app/secret?raw_ref=true") {
+      return new Response(JSON.stringify({ key: "app/secret", value: "", source: "vault", vault_ref: "vault://secret/app#k" }), { status: 200 });
+    }
+    throw new Error(`Unexpected request: ${init?.method ?? "GET"} ${url}`);
+  };
+
+  const client = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: true, fetch: mockFetch });
+  await client.keychainSet("sbx-v", "app/secret", { vault_ref: "vault://secret/app#k" });
+  const resolved = await client.keychainGet("sbx-v", "app/secret");
+  assert.equal(resolved.value, "resolved-secret");
+  const raw = await client.keychainGet("sbx-v", "app/secret", { raw_ref: true });
+  assert.equal(raw.vault_ref, "vault://secret/app#k");
+  assert.equal(raw.value, "");
+  assert.equal(seen[0].url, "http://ctrl.local:8080/v1/sandboxes/sbx-v/keychain/app/secret");
+  assert.deepEqual(seen[0].body, { vault_ref: "vault://secret/app#k" });
+  assert.throws(() => client.keychainSet("sbx-v", "app/secret", { value: "a", vault_ref: "vault://secret/a#b" }));
 });

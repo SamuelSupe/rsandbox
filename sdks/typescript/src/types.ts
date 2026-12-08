@@ -101,3 +101,5 @@ export interface ServiceInfo {
 export interface ServiceLogEntry { seq: number; timestamp: string; stream: string; line: string }
 export interface ServiceLogsResponse { name: string; sandbox_id: string; status: string; next_seq: number; entries: ServiceLogEntry[]; truncated: boolean }
 export interface SandboxTypePreset { id: string; title: string; summary: string; template: Record<string, unknown> }
+export interface KeychainGetOptions { raw_ref?: boolean }
+export type KeychainSetInput = string | { value?: string; vault_ref?: string };

@@ -15,6 +15,7 @@ use rsandbox::config::{
     CgroupMode, MountAccessMode, NetworkPolicy, ResourceLimits, StorageDriverKind,
     cpu_cores_to_quota_us,
 };
+use rsandbox::secret::{SecretResolver, is_vault_ref_str};
 use rsandbox::telemetry::{
     HEADER_REQUEST_ID, inject_current_trace_headers, sanitize_or_generate_request_id,
 };
@@ -86,6 +87,7 @@ pub struct CtlProfileApplyArgs {
     #[arg(long)] pub name: Option<String>,
     #[arg(long, default_value = "default")] pub image: String,
     #[arg(long)] pub encrypted: bool,
+    #[arg(long)] pub key_ref: Option<String>,
     #[arg(long)] pub writable_rootfs: bool,
     #[arg(long, value_delimiter = ',')] pub allow_cmds: Option<Vec<String>>,
     #[arg(long = "bind-cli-net")] pub bind_cli_net: Vec<String>,
@@ -220,12 +222,16 @@ pub enum CtlSandboxCmd {
         key: String,
         #[arg(long)] value: Option<String>,
         #[arg(long)] value_stdin: bool,
+        /// Store a dynamic Vault reference (e.g. vault://secret/app#api_key) instead of a literal value
+        #[arg(long)] vault_ref: Option<String>,
         #[arg(long, default_value = "/workspace/data.db")] db: String,
     },
     KeychainGet {
         sandbox: String,
         key: String,
         #[arg(long)] raw: bool,
+        /// Return the raw vault:// reference URI instead of resolving it from Vault
+        #[arg(long)] raw_ref: bool,
         #[arg(long, default_value = "/workspace/data.db")] db: String,
     },
     KeychainLs { sandbox: String, #[arg(long, default_value = "/workspace/data.db")] db: String },
@@ -373,8 +379,15 @@ fn decode_ctl_ureq_err(err: ureq::Error) -> OrchError {
 }
 
 fn emit_pretty(v: &Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
-    Ok(())
+    emit_stdout(format_args!("{}\n", serde_json::to_string_pretty(v)?))
+}
+
+fn emit_stdout(value: std::fmt::Arguments<'_>) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    match stdout.write_fmt(value).and_then(|()| stdout.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
 }
 
 fn sbx_path(sandbox: &str, suffix: &str) -> String {
@@ -396,8 +409,24 @@ fn read_bounded_stdin_utf8(limit: u64, label: &str) -> Result<Zeroizing<String>>
     Ok(Zeroizing::new(s))
 }
 
+fn resolve_ctl_oci_field(raw: Option<String>, resolver: &SecretResolver) -> Result<Option<String>> {
+    let Some(val) = raw else { return Ok(None); };
+    // If ctl itself is not configured with Vault, pass vault:// references through so the Controller resolves them.
+    if is_vault_ref_str(&val) && !resolver.is_vault_configured() {
+        return Ok(Some(val));
+    }
+    Ok(Some(resolver.resolve_str(&val)?.to_string()))
+}
+
 pub fn run_ctl(args: CtlArgs) -> Result<()> {
-    let client = CtlClient::new(&args.url, args.token)?;
+    run_ctl_with_resolver(args, &SecretResolver::empty())
+}
+
+pub fn run_ctl_with_resolver(args: CtlArgs, resolver: &SecretResolver) -> Result<()> {
+    let resolved_token = resolver
+        .resolve_optional(args.token.as_deref(), "api_token")?
+        .map(|z| z.to_string());
+    let client = CtlClient::new(&args.url, resolved_token)?;
     let out = match args.command {
         CtlCommand::Metrics => client.get("/v1/metrics")?,
         CtlCommand::Ready => client.get("/v1/readyz")?,
@@ -409,14 +438,17 @@ pub fn run_ctl(args: CtlArgs) -> Result<()> {
                 if password_stdin && password.is_some() {
                     return Err(OrchError::bad_request("cannot specify both --password and --password-stdin"));
                 }
+                let resolved_username = resolve_ctl_oci_field(username, resolver)?;
                 let resolved_password = if password_stdin {
                     let s = read_bounded_stdin_utf8(4096, "registry password stdin")?;
                     Some(s.trim_end_matches(['\r', '\n']).to_string())
                 } else {
-                    password
+                    resolve_ctl_oci_field(password, resolver)?
                 };
+                let resolved_registry_token = resolve_ctl_oci_field(registry_token, resolver)?;
                 let req = PullImageRequest {
-                    reference, name, platform, username, password: resolved_password, registry_token,
+                    reference, name, platform, username: resolved_username, password: resolved_password,
+                    registry_token: resolved_registry_token,
                     insecure_http, max_unpacked_mb, use_blob_cache: !no_cache, force,
                 };
                 client.post_mut_timeout("/v1/images/pull", &req, timeout_secs.max(10))?
@@ -449,7 +481,7 @@ pub fn run_ctl(args: CtlArgs) -> Result<()> {
                         storage_driver: StorageDriverKind::Auto, allow_cmds: a.allow_cmds,
                         network_policy: if a.bind_cli_net.is_empty() { NetworkPolicy::Isolated } else { NetworkPolicy::CliBound },
                         bind_cli_net: a.bind_cli_net, max_net_mb: 64, allow_private_net: false, limits,
-                        encrypted: a.encrypted, key_ref: None, sync_strategy: a.sync_strategy.into(),
+                        encrypted: a.encrypted, key_ref: a.key_ref, sync_strategy: a.sync_strategy.into(),
                         checkpoint_interval_secs: a.checkpoint_interval_secs,
                         idle_ttl_secs: a.idle_ttl_secs.unwrap_or(300), min_warm_pool: a.min_warm_pool,
                         env: BTreeMap::new(), default_mounts: Vec::new(), node_selector: BTreeMap::new(),
@@ -551,24 +583,34 @@ pub fn run_ctl(args: CtlArgs) -> Result<()> {
             CtlSandboxCmd::DbSchema { sandbox, db } => {
                 client.post_idemp(&sbx_path(&sandbox, "/db/schema"), &DbSchemaRequest { db_path: db, auto_wake: true })?
             }
-            CtlSandboxCmd::KeychainSet { sandbox, key, value, value_stdin, db } => {
-                if value.is_some() && value_stdin {
-                    return Err(OrchError::bad_request("keychain-set accepts either --value or --value-stdin, not both"));
+            CtlSandboxCmd::KeychainSet { sandbox, key, value, value_stdin, vault_ref, db } => {
+                let modes = usize::from(value.is_some()) + usize::from(value_stdin) + usize::from(vault_ref.is_some());
+                if modes != 1 {
+                    return Err(OrchError::bad_request("keychain-set requires exactly one of --value, --value-stdin, or --vault-ref"));
                 }
-                let secret = if value_stdin {
-                    read_bounded_stdin_utf8(MAX_KEYCHAIN_STDIN_BYTES, "keychain secret from stdin")?
+                let req = if let Some(vref) = vault_ref {
+                    KeychainSetRequest { value: None, vault_ref: Some(vref), db_path: db, auto_wake: true }
                 } else {
-                    Zeroizing::new(value.ok_or_else(|| OrchError::bad_request("keychain-set requires --value or --value-stdin"))?)
+                    let secret = if value_stdin {
+                        read_bounded_stdin_utf8(MAX_KEYCHAIN_STDIN_BYTES, "keychain secret from stdin")?
+                    } else {
+                        Zeroizing::new(value.unwrap())
+                    };
+                    KeychainSetRequest { value: Some(secret.to_string()), vault_ref: None, db_path: db, auto_wake: true }
                 };
-                client.put(&sbx_path(&sandbox, &format!("/keychain/{}", encode_keychain_key_path(&key))), &KeychainSetRequest {
-                    value: secret.to_string(), db_path: db, auto_wake: true,
-                })?
+                client.put(&sbx_path(&sandbox, &format!("/keychain/{}", encode_keychain_key_path(&key))), &req)?
             }
-            CtlSandboxCmd::KeychainGet { sandbox, key, raw, db } => {
-                let v = client.get(&sbx_path(&sandbox, &format!("/keychain/{}{}", encode_keychain_key_path(&key), db_query_suffix(&db))))?;
-                if raw && let Some(s) = v.get("value").and_then(Value::as_str) {
-                    print!("{s}");
-                    return Ok(());
+            CtlSandboxCmd::KeychainGet { sandbox, key, raw, raw_ref, db } => {
+                let v = client.get(&sbx_path(&sandbox, &format!("/keychain/{}{}", encode_keychain_key_path(&key), keychain_get_query_suffix(&db, raw_ref))))?;
+                if raw {
+                    let out_str = if raw_ref {
+                        v.get("vault_ref").and_then(Value::as_str).or_else(|| v.get("value").and_then(Value::as_str))
+                    } else {
+                        v.get("value").and_then(Value::as_str)
+                    };
+                    if let Some(s) = out_str {
+                        return emit_stdout(format_args!("{s}"));
+                    }
                 }
                 v
             }
@@ -614,6 +656,21 @@ fn db_query_suffix(db: &str) -> String {
         String::new()
     } else {
         format!("?db_path={}", percent_encode(db, true, false))
+    }
+}
+
+fn keychain_get_query_suffix(db: &str, raw_ref: bool) -> String {
+    let mut params = Vec::new();
+    if db != rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH {
+        params.push(format!("db_path={}", percent_encode(db, true, false)));
+    }
+    if raw_ref {
+        params.push("raw_ref=true".to_string());
+    }
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", params.join("&"))
     }
 }
 

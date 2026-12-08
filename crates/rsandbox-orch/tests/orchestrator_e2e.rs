@@ -1,3 +1,6 @@
+mod common;
+
+use common::bin_path;
 use rsandbox::config::{NetworkPolicy, ResourceLimits, StorageDriverKind};
 use rsandbox::storage::object_store::ObjectStore;
 use rsandbox::storage::object_store::local_bucket::LocalBucketStore;
@@ -25,19 +28,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-
-fn rsandbox_bin() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    // target/debug/deps/<test> -> target/debug/rsandbox
-    let target_dir = exe.parent().unwrap().parent().unwrap();
-    let candidate = target_dir.join("rsandbox");
-    assert!(
-        candidate.is_file(),
-        "expected rsandbox binary at {} (run `cargo build --workspace` or `cargo test --workspace`)",
-        candidate.display()
-    );
-    candidate
-}
 
 fn prepare_test_image(worker_home: &Path, store_url: &str, image_name: &str, scratch: &Path) {
     let rootfs = scratch.join(format!("img_{image_name}"));
@@ -68,7 +58,7 @@ fn prepare_test_image(worker_home: &Path, store_url: &str, image_name: &str, scr
         fs::write(rootfs.join("bin/sh"), "#!/bin/sh\n").unwrap();
     }
 
-    let out = Command::new(rsandbox_bin())
+    let out = Command::new(bin_path("rsandbox"))
         .args([
             "--home",
             worker_home.to_str().unwrap(),
@@ -230,7 +220,7 @@ async fn standalone_restart_restores_running_sandbox_before_serving_requests() {
                 .args(["standalone", "--listen", &addr.to_string(), "--data-dir"])
                 .arg(tmp.path())
                 .args(["--rsandbox-bin"])
-                .arg(rsandbox_bin())
+                .arg(bin_path("rsandbox"))
                 .env_remove("RSANDBOX_STORE_URL")
                 .env_remove("RSANDBOXD_DATABASE_URL")
                 .env("RSANDBOX_MASTER_KEY", "standalone-restart-test-key");
@@ -365,7 +355,7 @@ async fn test_standalone_warm_pool_singleflight_idle_ttl_streaming_and_encrypted
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: "standalone-node".to_string(),
-            rsandbox_bin: rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir: worker_home.clone(),
             store: Some(WorkerStoreConfig {
                 store_url: store_url.clone(),
@@ -894,7 +884,7 @@ async fn test_cluster_multi_node_drain_migration_direct_ticket_and_lease_fencing
         Arc::new(
             WorkerEngine::new(WorkerConfig {
                 node_id: name.to_string(),
-                rsandbox_bin: rsandbox_bin(),
+                rsandbox_bin: bin_path("rsandbox"),
                 home_dir: home,
                 store: Some(WorkerStoreConfig {
                     store_url: store_url.clone(),
@@ -1236,7 +1226,7 @@ async fn test_stability_concurrent_shutdown_direct_activity_and_graceful_drain()
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: "stab-node".to_string(),
-            rsandbox_bin: rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir: worker_home.clone(),
             store: Some(WorkerStoreConfig {
                 store_url: store_url.clone(),
@@ -1494,7 +1484,7 @@ async fn test_controller_max_running_sandboxes_returns_429_and_excludes_hibernat
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: "cap-node".to_string(),
-            rsandbox_bin: rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir: worker_home.clone(),
             store: Some(WorkerStoreConfig {
                 store_url: store_url.clone(),
@@ -1765,7 +1755,7 @@ async fn test_pass2_auth_before_body_fs_max_bytes_cap_and_direct_list_execs_fenc
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: "sec-node".to_string(),
-            rsandbox_bin: rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir: worker_home.clone(),
             store: Some(WorkerStoreConfig {
                 store_url: store_url.clone(),
@@ -1981,7 +1971,7 @@ async fn test_pass3_controller_fail_closed_key_ref_and_ro_prefix_validation() {
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: "p3-node".to_string(),
-            rsandbox_bin: rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir: worker_home.clone(),
             store: Some(WorkerStoreConfig {
                 store_url: store_url.clone(),
@@ -2163,7 +2153,7 @@ async fn test_pass5_worker_router_ndjson_stream_silent_disconnect_and_delete_war
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: "wk-p5".to_string(),
-            rsandbox_bin: rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir: worker_home,
             store: Some(WorkerStoreConfig {
                 store_url: store_url.clone(),
@@ -2445,7 +2435,7 @@ async fn test_cgroups_v2_profile_validation_capabilities_and_worker_lifecycle() 
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: "cg-e2e-node".to_string(),
-            rsandbox_bin: rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir: home.clone(),
             store: Some(WorkerStoreConfig {
                 store_url: store_url.clone(),
@@ -2789,7 +2779,7 @@ async fn test_orchestrator_oci_image_pull_list_profile_and_mcp_isolation() {
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: "oci-e2e-node".to_string(),
-            rsandbox_bin: rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir: home.clone(),
             store: Some(WorkerStoreConfig {
                 store_url: store_url.clone(),

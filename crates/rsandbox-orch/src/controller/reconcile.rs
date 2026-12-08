@@ -46,7 +46,7 @@ impl ControllerEngine {
         })).for_each_concurrent(8, |sbx| async move {
             let res = async {
                 let profile = self.get_profile(&sbx.profile).await?;
-                let kek_b64 = self.resolve_kek_from_profile(&profile)?;
+                let kek_b64 = self.resolve_kek_from_profile(&profile).await?;
                 worker.restore_slot(WorkerWakeRequest {
                     sandbox_id: sbx.id.clone(), rsandbox_id: sbx.rsandbox_id, profile,
                     lease_epoch: sbx.lease_epoch, mounts: sbx.mounts, env: sbx.env, kek_b64,

@@ -442,6 +442,32 @@ fn run_s3_cli(
 }
 
 #[test]
+fn conditional_file_upload_refreshes_denied_signing_credentials() {
+    use rsandbox::config::{S3ConnectionConfig, S3Credentials};
+    use rsandbox::storage::object_store::{ObjectStore, s3::S3ObjectStore};
+
+    let server = MockSigV4S3Server::start();
+    let config = S3ConnectionConfig {
+        bucket: "bucket".into(), prefix: String::new(), endpoint: Some(server.addr.clone()),
+        region: TEST_REGION.into(), access_key: TEST_ACCESS_KEY.into(),
+        secret_key: "retired signing key".into(), session_token: None, path_style: true,
+    };
+    let store = S3ObjectStore::new_with_credentials_provider(config, Some(Arc::new(|| {
+        Ok(S3Credentials {
+            access_key: TEST_ACCESS_KEY.into(), secret_key: TEST_SECRET_KEY.into(), session_token: None,
+        })
+    }))).unwrap();
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(b"rotated upload").unwrap();
+    store.put_file_conditional("report", file.path(), None).unwrap();
+    assert_eq!(server.get_raw_object("bucket/report").unwrap(), b"rotated upload");
+    assert_eq!(
+        store.put_file_conditional("report", file.path(), None).unwrap_err().code,
+        rsandbox::error::ErrorCode::SyncConflict
+    );
+}
+
+#[test]
 fn test_s3_sigv4_1_to_1_plain_mapping_evict_and_cross_node_hydration() {
     let s3 = MockSigV4S3Server::start();
     let node_a = TempDir::new().unwrap();

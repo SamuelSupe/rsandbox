@@ -2,7 +2,7 @@ use crate::controller::ControllerEngine;
 use crate::error::{OrchError, Result};
 use crate::mcp;
 use crate::model::{
-    AuditListQuery, CreateSandboxRequest, CreateSessionRequest, DbExecRequest, DbQueryRequest,
+    AuditListQuery, AuditOutcome, CreateSandboxRequest, CreateSessionRequest, DbExecRequest, DbQueryRequest,
     DbSchemaRequest, ExecRequest, ForkSandboxRequest, FsGlobRequest, FsGrepRequest, FsMkdirRequest,
     FsPatchRequest, FsPathRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
     LeaseTicketRequest, MigrateSandboxRequest, NetEventsQuery, PtyTicketRequest, PtyWsQuery,
@@ -190,6 +190,7 @@ pub fn build_controller_router_with_options(ctrl: Arc<ControllerEngine>, opts: C
     if opts.ui_enabled { router = router.merge(ui::build_ui_router(opts.ui_dir)); }
 
     router
+        .route_layer(middleware::from_fn_with_state(ctrl, audit_access_denial))
         .route_layer(middleware::from_fn(capture_matched_route))
         .layer(middleware::from_fn(|req, next| observe_http_inner("controller", req, next)))
         .layer(middleware::from_fn(apply_request_body_timeout))
@@ -278,6 +279,19 @@ fn build_direct_worker_data_routes(st: WorkerAppState) -> Router {
 
 #[derive(Clone)]
 struct MatchedRoute(Arc<str>);
+
+async fn audit_access_denial(State(ctrl): State<Arc<ControllerEngine>>, req: Request, next: Next) -> Response {
+    let route = req.extensions().get::<MatchedPath>().cloned();
+    let method = crate::telemetry::normalize_http_method(req.method().as_str());
+    let response = next.run(req).await;
+    if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        // A template omits untrusted path parameters, query strings and credentials.
+        let path = route.as_ref().map(MatchedPath::as_str).unwrap_or("unmatched");
+        ctrl.audit_result("auth.denied", AuditOutcome::Failure, None, None,
+            format!("{method} {path} status={}", response.status().as_u16()));
+    }
+    response
+}
 
 async fn capture_matched_route(req: Request, next: Next) -> Response {
     let matched: Option<Arc<str>> = req.extensions().get::<MatchedPath>().map(|m| Arc::from(m.as_str()));
@@ -438,14 +452,17 @@ pub fn check_origin_and_dns_rebinding(headers: &HeaderMap, enforce_origin: bool,
 }
 
 async fn require_api_auth(State(ctrl): State<Arc<ControllerEngine>>, req: Request, next: Next) -> Result<Response> {
-    let expected = ctrl.cfg.api_token.as_deref();
+    let auth = ctrl.live_auth.snapshot();
+    let expected = auth.api_token.as_deref().map(String::as_str);
     check_origin_and_dns_rebinding(req.headers(), false, expected.is_none())?;
     check_bearer(expected, req.headers())?;
     Ok(next.run(req).await)
 }
 
 async fn require_mcp_auth(State(ctrl): State<Arc<ControllerEngine>>, req: Request, next: Next) -> Result<Response> {
-    let expected = ctrl.cfg.mcp_token.as_deref().or(ctrl.cfg.api_token.as_deref());
+    let auth = ctrl.live_auth.snapshot();
+    let expected = auth.mcp_token.as_deref().map(String::as_str)
+        .or_else(|| auth.api_token.as_deref().map(String::as_str));
     check_origin_and_dns_rebinding(req.headers(), true, expected.is_none())?;
     check_bearer(expected, req.headers())?;
     if *req.method() == Method::POST {
@@ -668,10 +685,11 @@ ctrl_handlers!(path2_bool:
 async fn ctrl_healthz() -> impl IntoResponse { Json(json!({ "ok": true, "status": "healthy" })) }
 
 async fn ctrl_ui_bootstrap(State(st): State<UiBootstrapState>, headers: HeaderMap) -> Result<impl IntoResponse> {
-    check_origin_and_dns_rebinding(&headers, false, st.ctrl.cfg.api_token.is_none())?;
+    let auth_required = st.ctrl.live_auth.snapshot().api_token.is_some();
+    check_origin_and_dns_rebinding(&headers, false, !auth_required)?;
     Ok(Json(UiBootstrapResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        auth_required: st.ctrl.cfg.api_token.is_some(),
+        auth_required,
         ha_mode: st.ctrl.ha_mode_str().to_string(),
         store_configured: st.ctrl.store_configured(),
         metrics_enabled: st.ctrl.metrics_enabled(),
@@ -701,7 +719,11 @@ struct TypePresetsQuery { #[serde(default)] profile: Option<String> }
 #[derive(Debug, Default, Deserialize)]
 struct DeleteQuery { #[serde(default)] keep_remote: bool }
 #[derive(Debug, Deserialize)]
-struct KeychainQuery { #[serde(default)] db_path: Option<String>, #[serde(default = "default_kc_auto_wake")] auto_wake: bool }
+struct KeychainQuery {
+    #[serde(default)] db_path: Option<String>,
+    #[serde(default = "default_kc_auto_wake")] auto_wake: bool,
+    #[serde(default)] raw_ref: bool,
+}
 fn default_kc_auto_wake() -> bool { true }
 
 async fn ctrl_delete_image(State(ctrl): State<Arc<ControllerEngine>>, AxumPath(name): AxumPath<String>, Query(q): Query<ForceQuery>) -> Result<impl IntoResponse> {
@@ -811,7 +833,7 @@ async fn ctrl_keychain_set(State(ctrl): State<Arc<ControllerEngine>>, AxumPath((
     Ok(Json(ctrl.keychain_set(&id, &validate_keychain_path_key(&key)?, req).await?))
 }
 async fn ctrl_keychain_get(State(ctrl): State<Arc<ControllerEngine>>, AxumPath((id, key)): AxumPath<(String, String)>, Query(q): Query<KeychainQuery>) -> Result<impl IntoResponse> {
-    Ok(Json(ctrl.keychain_get(&id, &validate_keychain_path_key(&key)?, q.db_path, q.auto_wake).await?))
+    Ok(Json(ctrl.keychain_get_with_options(&id, &validate_keychain_path_key(&key)?, q.db_path, q.auto_wake, q.raw_ref).await?))
 }
 async fn ctrl_keychain_delete(State(ctrl): State<Arc<ControllerEngine>>, AxumPath((id, key)): AxumPath<(String, String)>, Query(q): Query<KeychainQuery>) -> Result<impl IntoResponse> {
     Ok(Json(ctrl.keychain_delete(&id, &validate_keychain_path_key(&key)?, q.db_path, q.auto_wake).await?))
@@ -848,7 +870,7 @@ async fn ctrl_pty_ws(
     let lw = ctrl.local_worker().ok_or_else(|| OrchError::bad_request(
         "controller-hosted PTY requires standalone mode; connect via direct_ws_url on multi-node clusters",
     ))?;
-    upgrade_pty_ws(&headers, ctrl.cfg.api_token.is_none(), &ctrl.ticket_signer, Arc::clone(lw), ctrl.subscribe_shutdown(), &id, q, ws)
+    upgrade_pty_ws(&headers, ctrl.live_auth.snapshot().api_token.is_none(), &ctrl.ticket_signer, Arc::clone(lw), ctrl.subscribe_shutdown(), &id, q, ws)
 }
 
 // ---------------- Worker Internal RPC Handlers ----------------
@@ -952,20 +974,22 @@ async fn direct_db(st: &WorkerAppState, c: LeaseTicketClaims, op: &str, payload:
 }
 
 async fn direct_keychain(st: &WorkerAppState, c: LeaseTicketClaims, op: &str, db_path: String, key: Option<String>, value: Option<String>) -> Result<Json<Value>> {
-    Ok(Json(st.worker.keychain_op(WorkerKeychainRpcRequest {
+    let mut out = st.worker.keychain_op(WorkerKeychainRpcRequest {
         sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch,
-        op: op.to_string(), db_path, key, keys: Vec::new(), value, kek_b64: None,
-    }).await?))
+        op: op.to_string(), db_path, key, keys: Vec::new(), value, vault_ref: None, raw_ref: false, kek_b64: None,
+    }).await?;
+    if let Some(obj) = out.as_object_mut() { obj.remove("_has_vault_refs"); }
+    Ok(Json(out))
 }
 
 async fn wk_direct_exec(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(exec): Json<ExecRequest>) -> Result<impl IntoResponse> {
     crate::controller::validate_env_map(&exec.env)?;
-    Ok(Json(st.worker.exec(WorkerExecRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, exec, kek_b64: None, display_command: None }).await?))
+    Ok(Json(st.worker.exec(WorkerExecRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, exec, kek_b64: None, display_command: None, resolved_keychain_values: None }).await?))
 }
 
 async fn wk_direct_exec_stream(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(exec): Json<ExecRequest>) -> Result<Response> {
     crate::controller::validate_env_map(&exec.env)?;
-    let rx = st.worker.exec_stream(WorkerExecRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, exec, kek_b64: None, display_command: None }).await?;
+    let rx = st.worker.exec_stream(WorkerExecRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, exec, kek_b64: None, display_command: None, resolved_keychain_values: None }).await?;
     Ok(ndjson_stream_response(rx, st.shutdown_rx.clone(), "exec_ndjson"))
 }
 
@@ -1014,7 +1038,7 @@ async fn wk_direct_fs_grep(State(st): State<WorkerAppState>, DirectTicket(c): Di
 
 async fn wk_direct_session_create(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(req): Json<CreateSessionRequest>) -> Result<impl IntoResponse> {
     crate::controller::validate_env_map(&req.env)?;
-    Ok((StatusCode::CREATED, Json(st.worker.session_create(WorkerSessionCreateRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, req, kek_b64: None }).await?)))
+    Ok((StatusCode::CREATED, Json(st.worker.session_create(WorkerSessionCreateRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, req, kek_b64: None, resolved_keychain_values: None }).await?)))
 }
 async fn wk_direct_session_list(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket) -> Result<impl IntoResponse> {
     Ok(Json(json!({ "sessions": st.worker.session_list(WorkerSessionListRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch }).await? })))
@@ -1037,7 +1061,7 @@ async fn wk_direct_session_close(State(st): State<WorkerAppState>, DirectTicket(
 
 async fn wk_direct_service_start(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(req): Json<StartServiceRequest>) -> Result<impl IntoResponse> {
     crate::controller::validate_env_map(&req.env)?;
-    Ok((StatusCode::CREATED, Json(st.worker.service_start(WorkerServiceStartRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, req, kek_b64: None }).await?)))
+    Ok((StatusCode::CREATED, Json(st.worker.service_start(WorkerServiceStartRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, req, kek_b64: None, resolved_keychain_values: None }).await?)))
 }
 async fn wk_direct_service_list(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket) -> Result<impl IntoResponse> {
     Ok(Json(json!({ "services": st.worker.service_list(WorkerServiceListRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch }).await? })))
@@ -1074,7 +1098,11 @@ async fn wk_direct_keychain_list(State(st): State<WorkerAppState>, DirectTicket(
     direct_keychain(&st, c, "list", q.resolved_db_path(), None, None).await
 }
 async fn wk_direct_keychain_set(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, key)): AxumPath<(String, String)>, Json(r): Json<KeychainSetRequest>) -> Result<impl IntoResponse> {
-    direct_keychain(&st, c, "set", r.db_path, Some(validate_keychain_path_key(&key)?), Some(r.value)).await
+    if r.vault_ref.is_some() {
+        return Err(OrchError::forbidden("setting Vault keychain references requires the Controller API so Vault path allowlists are enforced"));
+    }
+    let val = r.value.ok_or_else(|| OrchError::bad_request("keychain set requires 'value'"))?;
+    direct_keychain(&st, c, "set", r.db_path, Some(validate_keychain_path_key(&key)?), Some(val)).await
 }
 async fn wk_direct_keychain_get(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, key)): AxumPath<(String, String)>, Query(q): Query<DirectKeychainQuery>) -> Result<impl IntoResponse> {
     direct_keychain(&st, c, "get", q.resolved_db_path(), Some(validate_keychain_path_key(&key)?), None).await

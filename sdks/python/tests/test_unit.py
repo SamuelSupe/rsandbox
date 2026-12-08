@@ -472,3 +472,48 @@ async def test_models_from_dict_and_async_sandbox_handle_delegation() -> None:
             async with await sbx.sessions.create(kind="shell") as sess:
                 assert sess.session_id == "sess-a"
     assert closed == ["sess-a", "sbx-a"]
+
+
+@pytest.mark.asyncio
+async def test_vault_keychain_set_and_get_routing() -> None:
+    calls: list[tuple[str, str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode()) if request.content else None
+        calls.append((request.method, url, body))
+        if url.endswith("/lease-ticket"):
+            return httpx.Response(200, json={
+                "sandbox_id": "sbx-v", "node_id": "n1", "lease_epoch": 1,
+                "worker_direct_url": "http://worker.local:9100", "ticket": "tk-v",
+                "expires_at": "2099-01-01T00:00:00Z",
+            })
+        if request.method == "PUT" and url == "http://ctrl.local:8080/v1/sandboxes/sbx-v/keychain/app/tok":
+            return httpx.Response(200, json={"key": "app/tok", "source": "vault"})
+        if request.method == "GET" and url == "http://worker.local:9100/worker/v1/sandboxes/sbx-v/keychain/app/tok":
+            return httpx.Response(200, json={"key": "app/tok", "value": "", "source": "vault", "vault_ref": "vault://secret/app#tok"})
+        if request.method == "GET" and url == "http://ctrl.local:8080/v1/sandboxes/sbx-v/keychain/app/tok":
+            return httpx.Response(200, json={"key": "app/tok", "value": "live-val", "source": "vault", "vault_ref": "vault://secret/app#tok"})
+        if request.method == "GET" and url == "http://ctrl.local:8080/v1/sandboxes/sbx-v/keychain/app/tok?raw_ref=true":
+            return httpx.Response(200, json={"key": "app/tok", "value": "", "source": "vault", "vault_ref": "vault://secret/app#tok"})
+        raise AssertionError(f"unexpected: {request.method} {url}")
+
+    with RSandboxClient(
+        "http://ctrl.local:8080", direct_worker=True, http_client=httpx.Client(transport=httpx.MockTransport(handler))
+    ) as client:
+        client.keychain_set("sbx-v", "app/tok", vault_ref="vault://secret/app#tok")
+        res = client.keychain_get("sbx-v", "app/tok")
+        assert res["value"] == "live-val"
+        raw = client.keychain_get("sbx-v", "app/tok", raw_ref=True)
+        assert raw["vault_ref"] == "vault://secret/app#tok"
+        with pytest.raises(ValueError):
+            client.keychain_set("sbx-v", "app/tok", "lit", vault_ref="vault://secret/app#tok")
+
+    assert calls[0] == ("PUT", "http://ctrl.local:8080/v1/sandboxes/sbx-v/keychain/app/tok", {"vault_ref": "vault://secret/app#tok"})
+
+    async with AsyncRSandboxClient(
+        "http://ctrl.local:8080", direct_worker=True, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ) as aclient:
+        await aclient.keychain_set("sbx-v", "app/tok", vault_ref="vault://secret/app#tok")
+        assert (await aclient.keychain_get("sbx-v", "app/tok"))["value"] == "live-val"
+        assert (await aclient.keychain_get("sbx-v", "app/tok", raw_ref=True))["vault_ref"] == "vault://secret/app#tok"

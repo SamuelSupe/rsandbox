@@ -3,7 +3,7 @@ use super::{ControllerEngine, McpCallContext, McpCancelTarget, McpProgressEvent,
 use crate::error::{OrchError, OrchErrorCode, Result};
 use crate::mcp_schema::{self, MaterializedAction, ServiceControlAction};
 use crate::model::{
-    AttachedImage, CreateSandboxRequest, CreateSessionRequest, ExecStreamEvent, NodeRecord,
+    AttachedImage, AuditOutcome, CreateSandboxRequest, CreateSessionRequest, ExecStreamEvent, NodeRecord,
     SandboxInstance, SandboxProfile, SandboxState, SandboxToolSpec, SandboxType,
     SessionExecRequest, SessionStatus, SessionStreamEvent, ToolContentBlock, ToolExecutionOutcome,
     ToolOutputFormat, TypeSessionMode, WorkerFsRpcRequest,
@@ -205,7 +205,7 @@ impl ControllerEngine {
         }
         let action = mcp_schema::validate_and_materialize(tool_spec, &Value::Object(args_obj))?;
         let outcome = self.execute_materialized_action(&sbx.id, Some(triple), &tool_spec.name, action, mcp_ctx).await?;
-        self.audit("mcp.tool_call", Some(&sbx.id), outcome.node_id.as_deref(), format!("type={}, tool={}, mode={mode_label}, ok={}", stype.name, tool_spec.name, !outcome.is_error));
+        self.audit_result("mcp.tool_call", AuditOutcome::from_succeeded(Some(!outcome.is_error)), Some(&sbx.id), outcome.node_id.as_deref(), format!("type={}, tool={}, mode={mode_label}, ok={}", stype.name, tool_spec.name, !outcome.is_error));
         Ok(outcome)
     }
 
@@ -267,7 +267,7 @@ impl ControllerEngine {
                 }
 
                 let outcome = exec_res?;
-                self.audit("mcp.tool_call", Some(&ephemeral.id), ephemeral.assigned_node.as_deref(), format!("type={}, tool={}, mode=ephemeral, ok={}", stype.name, tool_spec.name, !outcome.is_error));
+                self.audit_result("mcp.tool_call", AuditOutcome::from_succeeded(Some(!outcome.is_error)), Some(&ephemeral.id), ephemeral.assigned_node.as_deref(), format!("type={}, tool={}, mode=ephemeral, ok={}", stype.name, tool_spec.name, !outcome.is_error));
                 Ok(outcome)
             }
         }

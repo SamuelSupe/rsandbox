@@ -15,6 +15,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub const ENCRYPTION_ALGORITHM_V1: &str = "aes-256-gcm-v1";
 pub const CIPHER_MAGIC: &[u8; 8] = b"RSBXENC1";
 pub const KEYCHAIN_MAGIC: &[u8; 6] = b"RSBKC1";
+pub const KEYCHAIN_VAULT_MAGIC: &[u8; 6] = b"RSBKV1";
 pub const CHUNK_SIZE: usize = 64 * 1024;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
@@ -181,6 +182,30 @@ impl Kek {
         Ok(None)
     }
 
+    pub fn load_from_all_sources_with_resolver(
+        key_fd: Option<i32>,
+        key_file: Option<&Path>,
+        key_ref: Option<&str>,
+        env_key: Option<&str>,
+        resolver: &crate::secret::SecretResolver,
+    ) -> Result<Option<Self>> {
+        if key_fd.is_some() || key_file.is_some() {
+            return Self::load_from_all_sources(key_fd, key_file, None);
+        }
+        if let Some(kref) = key_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            let raw = resolver.resolve_bytes(kref)?;
+            return Self::from_raw_material(&raw).map(Some);
+        }
+        if let Some(raw_env) = env_key.filter(|s| !s.trim_end_matches(['\r', '\n']).is_empty()) {
+            let raw = resolver.resolve_bytes(raw_env)?;
+            return Self::from_raw_material(&raw).map(Some);
+        }
+        if let Some(bundle_raw) = resolver.resolve_bundle_key_bytes_with_grace("master_key", std::time::Duration::ZERO)? {
+            return Self::from_raw_material(&bundle_raw).map(Some);
+        }
+        Ok(None)
+    }
+
     pub fn load_from_fd(fd: i32) -> Result<Self> {
         use std::os::fd::FromRawFd;
         if fd <= 2 { return Err(SandboxError::invalid_arg("--key-fd must be > 2 (cannot reuse stdin/stdout/stderr)")); }
@@ -299,27 +324,102 @@ impl std::fmt::Debug for KeychainCipher {
 }
 impl Drop for KeychainCipher { fn drop(&mut self) { self.zeroize_now(); } }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeychainValueSource {
+    Literal,
+    Vault,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum KeychainStoredValue {
+    Literal(Zeroizing<String>),
+    VaultRef(String),
+}
+
+impl std::fmt::Debug for KeychainStoredValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Literal(_) => f.write_str("KeychainStoredValue::Literal([REDACTED])"),
+            Self::VaultRef(uri) => f.debug_tuple("KeychainStoredValue::VaultRef").field(uri).finish(),
+        }
+    }
+}
+
+pub fn detect_keychain_source(blob: &[u8]) -> Option<KeychainValueSource> {
+    if blob.len() >= KEYCHAIN_MAGIC.len() {
+        if &blob[..KEYCHAIN_MAGIC.len()] == KEYCHAIN_MAGIC {
+            return Some(KeychainValueSource::Literal);
+        }
+        if &blob[..KEYCHAIN_VAULT_MAGIC.len()] == KEYCHAIN_VAULT_MAGIC {
+            return Some(KeychainValueSource::Vault);
+        }
+    }
+    None
+}
+
 impl KeychainCipher {
     pub fn zeroize_now(&mut self) { self.aead = None; self.key.zeroize_now(); }
     fn aead_key(&self) -> Result<&LessSafeKey> { self.aead.as_ref().ok_or_else(|| SandboxError::crypto_auth("keychain cipher has been zeroized")) }
     fn domain_aad(sandbox_id: &str, key_name: &str) -> Vec<u8> { format!("rsandbox-keychain-v1\0{sandbox_id}\0{key_name}").into_bytes() }
+    fn vault_ref_domain_aad(sandbox_id: &str, key_name: &str) -> Vec<u8> {
+        format!("rsandbox-keychain-v1\0{sandbox_id}\0{key_name}\0vault_ref").into_bytes()
+    }
 
     pub fn encrypt_value(&self, sandbox_id: &str, key_name: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
         aead_seal_blob(self.aead_key()?, KEYCHAIN_MAGIC, &Self::domain_aad(sandbox_id, key_name), plaintext, format!("failed to encrypt keychain entry '{key_name}'"))
     }
 
-    pub fn decrypt_value(&self, sandbox_id: &str, key_name: &str, blob: &[u8]) -> Result<String> {
-        if blob.len() < KEYCHAIN_MAGIC.len() + NONCE_LEN + TAG_LEN || &blob[..KEYCHAIN_MAGIC.len()] != KEYCHAIN_MAGIC {
+    pub fn encrypt_vault_ref(&self, sandbox_id: &str, key_name: &str, vault_uri: &str) -> Result<Vec<u8>> {
+        aead_seal_blob(
+            self.aead_key()?,
+            KEYCHAIN_VAULT_MAGIC,
+            &Self::vault_ref_domain_aad(sandbox_id, key_name),
+            vault_uri.as_bytes(),
+            format!("failed to encrypt keychain Vault reference '{key_name}'"),
+        )
+    }
+
+    pub fn encrypt_stored(&self, sandbox_id: &str, key_name: &str, stored: &KeychainStoredValue) -> Result<Vec<u8>> {
+        match stored {
+            KeychainStoredValue::Literal(val) => self.encrypt_value(sandbox_id, key_name, val.as_bytes()),
+            KeychainStoredValue::VaultRef(uri) => self.encrypt_vault_ref(sandbox_id, key_name, uri),
+        }
+    }
+
+    pub fn decrypt_stored(&self, sandbox_id: &str, key_name: &str, blob: &[u8]) -> Result<KeychainStoredValue> {
+        if blob.len() < KEYCHAIN_MAGIC.len() + NONCE_LEN + TAG_LEN {
             return Err(SandboxError::crypto_auth(format!("corrupted keychain ciphertext header for '{key_name}'")));
         }
-        let plain = aead_open_blob(self.aead_key()?, &blob[KEYCHAIN_MAGIC.len()..], &Self::domain_aad(sandbox_id, key_name), || {
+        let (is_vault, aad) = if &blob[..KEYCHAIN_MAGIC.len()] == KEYCHAIN_MAGIC {
+            (false, Self::domain_aad(sandbox_id, key_name))
+        } else if &blob[..KEYCHAIN_VAULT_MAGIC.len()] == KEYCHAIN_VAULT_MAGIC {
+            (true, Self::vault_ref_domain_aad(sandbox_id, key_name))
+        } else {
+            return Err(SandboxError::crypto_auth(format!("corrupted keychain ciphertext header for '{key_name}'")));
+        };
+        let plain = aead_open_blob(self.aead_key()?, &blob[KEYCHAIN_MAGIC.len()..], &aad, || {
             format!("keychain AEAD authentication failed for '{sandbox_id}/{key_name}' (wrong key or tampered ciphertext)")
         })?;
-        String::from_utf8(plain.to_vec()).map_err(|e| {
+        let text = String::from_utf8(plain.to_vec()).map_err(|e| {
             let mut bytes = e.into_bytes();
             bytes.zeroize();
             SandboxError::crypto_auth(format!("keychain entry '{key_name}' decrypted to invalid UTF-8"))
+        })?;
+        Ok(if is_vault {
+            KeychainStoredValue::VaultRef(text)
+        } else {
+            KeychainStoredValue::Literal(Zeroizing::new(text))
         })
+    }
+
+    pub fn decrypt_value(&self, sandbox_id: &str, key_name: &str, blob: &[u8]) -> Result<String> {
+        match self.decrypt_stored(sandbox_id, key_name, blob)? {
+            KeychainStoredValue::Literal(s) => Ok(s.to_string()),
+            KeychainStoredValue::VaultRef(_) => Err(SandboxError::crypto_auth(format!(
+                "keychain entry '{key_name}' is a Vault reference and cannot be decrypted as a literal value"
+            ))),
+        }
     }
 }
 

@@ -1,3 +1,6 @@
+mod common;
+
+use common::bin_path;
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::StatusCode;
@@ -17,24 +20,12 @@ use rsandbox_orch::worker::{WorkerConfig, WorkerEngine, WorkerStoreConfig};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-
-fn bin_path(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let target_dir = exe.parent().unwrap().parent().unwrap();
-    let candidate = target_dir.join(name);
-    assert!(
-        candidate.is_file(),
-        "expected binary at {} (run `cargo build --workspace` first)",
-        candidate.display()
-    );
-    candidate
-}
 
 fn prepare_minimal_image(worker_home: &Path, store_url: &str, image_name: &str, scratch: &Path) {
     let rootfs = scratch.join(format!("img_{image_name}"));

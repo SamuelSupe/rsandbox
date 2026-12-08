@@ -30,8 +30,9 @@ export interface MetricsSnapshot {
   max_running_sandboxes?: number; rate_limited_rejections_total: number;
   controller_id?: string; ha_mode: string; is_reconcile_leader: boolean; active_controllers: number;
 }
+export type AuditOutcome = "success" | "failure" | "unknown";
 export interface AuditEventView {
-  id?: number; timestamp: string; controller?: string; kind: string;
+  id?: number; timestamp: string; controller?: string; kind: string; outcome?: AuditOutcome;
   sandbox_id?: string; node_id?: string; detail: string;
 }
 export interface AuditListResponse { events: AuditEventView[]; has_more: boolean; }
@@ -193,8 +194,10 @@ export interface DbTableInfo { name: string; kind: string; sql: string; columns:
 export interface DbSchemaOutput { db_path: string; exists: boolean; tables: DbTableInfo[]; }
 export interface DbQueryOutput { db_path: string; columns: string[]; rows: Record<string, unknown>[]; row_count: number; truncated: boolean; }
 export interface DbExecOutput { db_path: string; changes: number; last_insert_rowid: number; statements_executed: number; db_size_bytes: number; }
-export interface KeychainMeta { key: string; updated_at: string; }
-export interface KeychainEntry { key: string; value: string; updated_at: string; }
+export type KeychainValueSource = 'literal' | 'vault';
+export interface KeychainMeta { key: string; updated_at: string; source?: KeychainValueSource; }
+export interface KeychainEntry { key: string; value: string; updated_at: string; source?: KeychainValueSource; vault_ref?: string | null; }
+export type KeychainSetPayload = string | { value?: string; vault_ref?: string };
 export interface LeaseTicketResponse {
   sandbox_id: string; node_id: string; lease_epoch: number; worker_direct_url: string; ticket: string; expires_at: string;
 }

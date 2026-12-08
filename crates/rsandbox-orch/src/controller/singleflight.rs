@@ -203,7 +203,7 @@ impl ControllerEngine {
                 PgWakeDecision::Leader(plan) => {
                     let PgWakeLeaderPlan { sbx, profile, chosen_node, new_epoch, mounts } = *plan;
                     let rpc_res = async {
-                        let kek_b64 = self.resolve_kek_from_profile(&profile)?;
+                        let kek_b64 = self.resolve_kek_from_profile(&profile).await?;
                         if let (Some(store), Some(rsbx_id)) = (&self.store_backend, &sbx.rsandbox_id) {
                             let (st_c, rid, nid) = (Arc::clone(store), rsbx_id.clone(), chosen_node.node_id.clone());
                             tokio::task::spawn_blocking(move || SyncEngine::write_fence(&rid, &nid, new_epoch, st_c.as_ref()))
@@ -220,7 +220,7 @@ impl ControllerEngine {
                             let hydrated = resp.hydrated_from_remote;
                             let out = self.backend_complete_wake(
                                 sbx_id, new_epoch, &chosen_node.node_id, profile.updated_at,
-                                Ok((resp.rsandbox_id, resp.sync_revision, resp.image_digest)), target_warm_pool,
+                                Ok((resp.rsandbox_id, resp.sync_revision, resp.image_digest, resp.has_vault_keychain)), target_warm_pool,
                             ).await?;
                             self.audit("sandbox.running", Some(sbx_id), Some(&chosen_node.node_id), format!("epoch={new_epoch}, profile={}, hydrated={hydrated}", profile.name));
                             return Ok((out, Some(chosen_node)));

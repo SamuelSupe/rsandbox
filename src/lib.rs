@@ -6,6 +6,7 @@ pub mod image;
 pub mod output;
 pub mod runtime;
 pub mod schema;
+pub mod secret;
 pub mod storage;
 pub mod telemetry;
 pub(crate) mod util;

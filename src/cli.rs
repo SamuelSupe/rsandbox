@@ -13,10 +13,13 @@ pub struct Cli {
     #[arg(long, global = true, env = "RSANDBOX_S3_REGION", default_value = "us-east-1")] pub s3_region: String,
     #[arg(long, global = true, env = "RSANDBOX_S3_ACCESS_KEY")] pub s3_access_key: Option<String>,
     #[arg(long, global = true, env = "RSANDBOX_S3_SECRET_KEY")] pub s3_secret_key: Option<String>,
+    #[arg(long, global = true, env = "RSANDBOX_S3_SESSION_TOKEN")] pub s3_session_token: Option<String>,
     #[arg(long, global = true, env = "RSANDBOX_S3_PATH_STYLE", default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
     pub s3_path_style: bool,
     #[arg(long, global = true, env = "RSANDBOX_KEY_FILE")] pub key_file: Option<PathBuf>,
+    #[arg(long, global = true, env = "RSANDBOX_KEY_REF")] pub key_ref: Option<String>,
     #[arg(long, global = true)] pub key_fd: Option<i32>,
+    #[command(flatten)] pub vault: crate::secret::VaultCliArgs,
     #[arg(long, global = true)] pub json: bool,
     #[arg(long, global = true, env = "RSANDBOX_LOG_ENABLED", num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
     pub log_enabled: Option<bool>,
@@ -55,7 +58,11 @@ pub enum Commands {
     Sync { #[command(subcommand)] sub: SyncSubcommand },
     Snapshot { #[command(subcommand)] sub: SnapshotSubcommand },
     Reset { sandbox: String },
-    KeyRotate { sandbox: String, #[arg(long)] new_key_file: PathBuf },
+    KeyRotate {
+        sandbox: String,
+        #[arg(long)] new_key_file: Option<PathBuf>,
+        #[arg(long)] new_key_ref: Option<String>,
+    },
     ToolSchema {
         #[arg(long, value_enum, default_value_t = SchemaFormat::Openai)] format: SchemaFormat,
         #[arg(long, default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
@@ -156,6 +163,7 @@ pub struct ExecArgs {
     #[arg(long)] pub tty: bool,
     #[arg(long, hide = true)] pub interactive: bool,
     #[arg(long, hide = true)] pub sync_ctrl_fd: Option<i32>,
+    #[arg(long, hide = true)] pub keychain_fd: Option<i32>,
     #[arg(long, env = "RSANDBOX_CGROUP_ROOT")] pub cgroup_root: Option<PathBuf>,
     #[arg(long, env = "RSANDBOX_CGROUP_LEAF", hide = true)] pub cgroup_leaf: Option<PathBuf>,
     #[arg(long, value_enum)] pub cgroup_mode: Option<CgroupMode>,
@@ -214,11 +222,29 @@ pub enum DbSubcommand {
 
 #[derive(Debug, Subcommand)]
 pub enum KeychainSubcommand {
-    Set { sandbox: String, key: String, #[arg(long)] value: Option<String>, #[arg(long)] value_stdin: bool, #[arg(long, default_value = "/workspace/data.db")] db: String },
-    Get { sandbox: String, key: String, #[arg(long)] raw: bool, #[arg(long, default_value = "/workspace/data.db")] db: String },
+    Set {
+        sandbox: String,
+        key: String,
+        #[arg(long)] value: Option<String>,
+        #[arg(long)] value_stdin: bool,
+        #[arg(long)] vault_ref: Option<String>,
+        #[arg(long, default_value = "/workspace/data.db")] db: String,
+    },
+    Get {
+        sandbox: String,
+        key: String,
+        #[arg(long)] raw: bool,
+        #[arg(long)] raw_ref: bool,
+        #[arg(long, default_value = "/workspace/data.db")] db: String,
+    },
     List { sandbox: String, #[arg(long, default_value = "/workspace/data.db")] db: String },
     Rm { sandbox: String, key: String, #[arg(long, default_value = "/workspace/data.db")] db: String },
-    GetMany { sandbox: String, #[arg(required = true)] keys: Vec<String>, #[arg(long, default_value = "/workspace/data.db")] db: String },
+    GetMany {
+        sandbox: String,
+        #[arg(required = true)] keys: Vec<String>,
+        #[arg(long)] raw_ref: bool,
+        #[arg(long, default_value = "/workspace/data.db")] db: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

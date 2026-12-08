@@ -431,8 +431,19 @@ class RSandboxClient(_BaseClient):
     def snapshot_restore(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]: return self._ctrl_request("POST", _sbx_path(sandbox_id, f"snapshots/{_q(name)}/restore"), params={"auto_wake": str(auto_wake).lower()})
     def snapshot_delete(self, sandbox_id: str, name: str) -> dict[str, Any]: return self._ctrl_request("DELETE", _sbx_path(sandbox_id, f"snapshots/{_q(name)}"))
     def keychain_list(self, sandbox_id: str) -> dict[str, Any]: return self._data_request(sandbox_id, "GET", "keychain", idempotent=True)
-    def keychain_get(self, sandbox_id: str, key: str) -> dict[str, Any]: return self._data_request(sandbox_id, "GET", _keychain_path(key), idempotent=True)
-    def keychain_set(self, sandbox_id: str, key: str, value: str) -> dict[str, Any]: return self._data_request(sandbox_id, "PUT", _keychain_path(key), json_body={"value": value}, idempotent=True)
+    def keychain_get(self, sandbox_id: str, key: str, *, raw_ref: bool = False) -> dict[str, Any]:
+        if raw_ref:
+            return self._ctrl_request("GET", _sbx_path(sandbox_id, _keychain_path(key)), params={"raw_ref": "true"})
+        res = self._data_request(sandbox_id, "GET", _keychain_path(key), idempotent=True)
+        if isinstance(res, dict) and res.get("source") == "vault" and not res.get("value"):
+            return self._ctrl_request("GET", _sbx_path(sandbox_id, _keychain_path(key)))
+        return res
+    def keychain_set(self, sandbox_id: str, key: str, value: str | None = None, *, vault_ref: str | None = None) -> dict[str, Any]:
+        if (value is None) == (vault_ref is None):
+            raise ValueError("keychain_set requires exactly one of value or vault_ref")
+        if vault_ref is not None:
+            return self._ctrl_request("PUT", _sbx_path(sandbox_id, _keychain_path(key)), json_body={"vault_ref": vault_ref})
+        return self._data_request(sandbox_id, "PUT", _keychain_path(key), json_body={"value": value}, idempotent=True)
     def keychain_delete(self, sandbox_id: str, key: str) -> dict[str, Any]: return self._data_request(sandbox_id, "DELETE", _keychain_path(key), idempotent=True)
 
 
@@ -701,6 +712,17 @@ class AsyncRSandboxClient(_BaseClient):
     async def snapshot_restore(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]: return await self._ctrl_request("POST", _sbx_path(sandbox_id, f"snapshots/{_q(name)}/restore"), params={"auto_wake": str(auto_wake).lower()})
     async def snapshot_delete(self, sandbox_id: str, name: str) -> dict[str, Any]: return await self._ctrl_request("DELETE", _sbx_path(sandbox_id, f"snapshots/{_q(name)}"))
     async def keychain_list(self, sandbox_id: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "GET", "keychain", idempotent=True)
-    async def keychain_get(self, sandbox_id: str, key: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "GET", _keychain_path(key), idempotent=True)
-    async def keychain_set(self, sandbox_id: str, key: str, value: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "PUT", _keychain_path(key), json_body={"value": value}, idempotent=True)
+    async def keychain_get(self, sandbox_id: str, key: str, *, raw_ref: bool = False) -> dict[str, Any]:
+        if raw_ref:
+            return await self._ctrl_request("GET", _sbx_path(sandbox_id, _keychain_path(key)), params={"raw_ref": "true"})
+        res = await self._data_request(sandbox_id, "GET", _keychain_path(key), idempotent=True)
+        if isinstance(res, dict) and res.get("source") == "vault" and not res.get("value"):
+            return await self._ctrl_request("GET", _sbx_path(sandbox_id, _keychain_path(key)))
+        return res
+    async def keychain_set(self, sandbox_id: str, key: str, value: str | None = None, *, vault_ref: str | None = None) -> dict[str, Any]:
+        if (value is None) == (vault_ref is None):
+            raise ValueError("keychain_set requires exactly one of value or vault_ref")
+        if vault_ref is not None:
+            return await self._ctrl_request("PUT", _sbx_path(sandbox_id, _keychain_path(key)), json_body={"vault_ref": vault_ref})
+        return await self._data_request(sandbox_id, "PUT", _keychain_path(key), json_body={"value": value}, idempotent=True)
     async def keychain_delete(self, sandbox_id: str, key: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "DELETE", _keychain_path(key), idempotent=True)

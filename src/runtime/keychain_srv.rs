@@ -155,7 +155,11 @@ pub fn handle_http_request(raw_req: &str, ctx: &KeychainServerContext) -> HttpRe
 
     let (path, query) = target.split_once('?').map_or((target, None), |(p, q)| (p, Some(q)));
     if path == "/v1/keychain" || path == "/v1/keychain/" {
-        let metas: Vec<KeychainMeta> = ctx.entries.values().map(|e| KeychainMeta { key: e.key.clone(), updated_at: e.updated_at.clone() }).collect();
+        let metas: Vec<KeychainMeta> = ctx.entries.values().map(|e| KeychainMeta {
+            key: e.key.clone(),
+            updated_at: e.updated_at.clone(),
+            source: e.source,
+        }).collect();
         return json_resp(200, "OK", json!({ "keys": metas }));
     }
     if let Some(encoded_key) = path.strip_prefix("/v1/keychain/") {
@@ -183,7 +187,13 @@ mod tests {
     fn sample_ctx() -> KeychainServerContext {
         let entries = [("gitlab.password", "abc_secret_123"), ("aws/prod/key", "AKIA_TEST")]
             .into_iter()
-            .map(|(k, v)| (k.to_string(), KeychainEntry { key: k.to_string(), value: v.to_string(), updated_at: "2026-12-04T00:00:00Z".into() }))
+            .map(|(k, v)| (k.to_string(), KeychainEntry {
+                key: k.to_string(),
+                value: v.to_string(),
+                updated_at: "2026-12-04T00:00:00Z".into(),
+                source: Some(crate::crypto::KeychainValueSource::Literal),
+                vault_ref: None,
+            }))
             .collect();
         KeychainServerContext { entries, token: "tok_test_999".into() }
     }

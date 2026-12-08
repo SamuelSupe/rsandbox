@@ -515,6 +515,7 @@ pub struct SandboxInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub forked_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub forked_from_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")] pub has_vault_keychain: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -772,11 +773,12 @@ impl DbSchemaRequest {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct KeychainSetRequest {
-    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub vault_ref: Option<String>,
     #[serde(default = "default_sqlite_db_path")] pub db_path: String,
     #[serde(default = "default_true")] pub auto_wake: bool,
 }
-redacted_debug!(KeychainSetRequest; fields: [db_path, auto_wake]; redact_str: [value]; redact_opt: []);
+redacted_debug!(KeychainSetRequest; fields: [vault_ref, db_path, auto_wake]; redact_str: []; redact_opt: [value]);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseTicketRequest { #[serde(default = "default_u64::<60>")] pub ttl_secs: u64 }
@@ -833,6 +835,7 @@ redacted_debug!(WorkerWakeRequest; fields: [sandbox_id, rsandbox_id, lease_epoch
 pub struct WorkerWakeResponse {
     #[serde(default)] pub image_digest: Option<String>,
     pub rsandbox_id: String, pub sync_revision: Option<u64>, pub hydrated_from_remote: bool,
+    #[serde(default)] pub has_vault_keychain: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -847,9 +850,10 @@ pub struct WorkerForkRpcRequest {
 }
 redacted_debug!(WorkerForkRpcRequest; fields: [sandbox_id, lease_epoch, source_sandbox_id, source_rsandbox_id, from_snapshot, copy_keychain]; redact_str: []; redact_opt: [kek_b64]);
 
-worker_kek_rpc!(WorkerExecRpcRequest; debug: []; redact_opt: []; {
+worker_kek_rpc!(WorkerExecRpcRequest; debug: []; redact_opt: [resolved_keychain_values]; {
     exec: ExecRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")] display_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] resolved_keychain_values: Option<BTreeMap<String, String>>,
 });
 
 worker_kek_rpc!(WorkerFsRpcRequest; debug: [op, path]; redact_opt: []; {
@@ -885,12 +889,14 @@ worker_kek_rpc!(WorkerDbRpcRequest; debug: [op]; redact_opt: []; {
     op: String, payload: rsandbox::storage::sqlite::SqlitePayload,
 });
 
-worker_kek_rpc!(WorkerKeychainRpcRequest; debug: [op, db_path, key, keys]; redact_opt: [value]; {
+worker_kek_rpc!(WorkerKeychainRpcRequest; debug: [op, db_path, key, keys, vault_ref, raw_ref]; redact_opt: [value]; {
     op: String,
     #[serde(default = "default_sqlite_db_path")] db_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] vault_ref: Option<String>,
+    #[serde(default)] raw_ref: bool,
 });
 
 worker_kek_rpc!(WorkerShutdownRpcRequest; debug: [mode, keep_remote]; redact_opt: []; {
@@ -921,12 +927,27 @@ pub struct UiBootstrapResponse {
     pub store_configured: bool, pub metrics_enabled: bool, pub mcp_exposed: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome { Success, Failure, #[default] Unknown }
+
+impl AuditOutcome {
+    pub(crate) fn succeeded(self) -> Option<bool> {
+        match self { Self::Success => Some(true), Self::Failure => Some(false), Self::Unknown => None }
+    }
+    pub(crate) fn from_succeeded(value: Option<bool>) -> Self {
+        match value { Some(true) => Self::Success, Some(false) => Self::Failure, None => Self::Unknown }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuditListQuery {
     #[serde(default)] pub limit: Option<usize>,
     #[serde(default)] pub sandbox_id: Option<String>,
     #[serde(default)] pub node_id: Option<String>,
-    #[serde(default)] pub kind: Option<String>,
+    #[serde(default, alias = "action")] pub kind: Option<String>,
+    #[serde(default)] pub outcome: Option<AuditOutcome>,
+    #[serde(default)] pub since_ts: Option<DateTime<Utc>>,
     #[serde(default)] pub before_ts: Option<DateTime<Utc>>,
 }
 impl AuditListQuery { pub fn clamped_limit(&self) -> usize { self.limit.unwrap_or(100).clamp(1, 500) } }
@@ -937,6 +958,7 @@ pub struct AuditEventView {
     pub timestamp: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub controller: Option<String>,
     pub kind: String,
+    #[serde(default)] pub outcome: AuditOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub sandbox_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub node_id: Option<String>,
     pub detail: String,
@@ -1098,9 +1120,15 @@ pub struct ServiceLogsResponse {
     pub next_seq: u64, pub entries: Vec<ServiceLogEntry>, pub truncated: bool,
 }
 
-worker_kek_rpc!(WorkerSessionCreateRpcRequest; debug: []; redact_opt: []; { req: CreateSessionRequest });
+worker_kek_rpc!(WorkerSessionCreateRpcRequest; debug: []; redact_opt: [resolved_keychain_values]; {
+    req: CreateSessionRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")] resolved_keychain_values: Option<BTreeMap<String, String>>,
+});
 worker_kek_rpc!(WorkerSessionExecRpcRequest; debug: [session_id]; redact_opt: []; { session_id: String, req: SessionExecRequest });
-worker_kek_rpc!(WorkerServiceStartRpcRequest; debug: []; redact_opt: []; { req: StartServiceRequest });
+worker_kek_rpc!(WorkerServiceStartRpcRequest; debug: []; redact_opt: [resolved_keychain_values]; {
+    req: StartServiceRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")] resolved_keychain_values: Option<BTreeMap<String, String>>,
+});
 worker_kek_rpc!(WorkerSnapshotRpcRequest; debug: [op, name]; redact_opt: []; {
     op: String, #[serde(default, skip_serializing_if = "Option::is_none")] name: Option<String>,
 });

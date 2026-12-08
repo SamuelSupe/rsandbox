@@ -250,3 +250,27 @@ test('UI-BUG-3: mcpRpc sends Accept: application/json and handles both JSON and 
     globalThis.fetch = origFetch;
   }
 });
+
+test('Vault keychain API client supports vault_ref payload and raw_ref query param', async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : null });
+    return new Response(JSON.stringify({ key: 'gh/token', value: '', source: 'vault', vault_ref: 'vault://secret/app#tok', updated_at: '' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  try {
+    await api.keychainSet('sbx-v', '/gh/token', { vault_ref: 'vault://secret/app#tok' });
+    await api.keychainGet('sbx-v', '/gh/token', undefined, true);
+    await api.keychainGet('sbx-v', '/gh/token', '/workspace/custom.db', true);
+    assert.deepEqual(calls, [
+      { url: '/v1/sandboxes/sbx-v/keychain/gh/token', method: 'PUT', body: { vault_ref: 'vault://secret/app#tok', auto_wake: true } },
+      { url: '/v1/sandboxes/sbx-v/keychain/gh/token?raw_ref=true', method: 'GET', body: null },
+      { url: '/v1/sandboxes/sbx-v/keychain/gh/token?db_path=%2Fworkspace%2Fcustom.db&raw_ref=true', method: 'GET', body: null },
+    ]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

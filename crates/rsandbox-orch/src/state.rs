@@ -1,6 +1,6 @@
 use crate::error::{OrchError, Result};
 use crate::model::{
-    AuditEventView, AuditListQuery, AuditListResponse, NodeRecord, SandboxInstance, SandboxProfile,
+    AuditEventView, AuditListQuery, AuditListResponse, AuditOutcome, NodeRecord, SandboxInstance, SandboxProfile,
     SandboxState, SandboxType,
 };
 use chrono::{DateTime, Utc};
@@ -24,6 +24,7 @@ type SandboxIndex = Arc<HashMap<String, Vec<(u32, u32)>>>;
 pub struct AuditEvent {
     pub timestamp: DateTime<Utc>,
     pub kind: String,
+    #[serde(default)] pub outcome: AuditOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub sandbox_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub node_id: Option<String>,
     pub detail: String,
@@ -286,6 +287,8 @@ impl StateStore {
                 return false;
             };
             if before_ts.is_some_and(|ts| ev.timestamp >= ts)
+                || query.since_ts.is_some_and(|ts| ev.timestamp < ts)
+                || query.outcome.is_some_and(|o| ev.outcome != o)
                 || filter_sbx.is_some_and(|s| ev.sandbox_id.as_deref() != Some(s))
                 || filter_node.is_some_and(|n| ev.node_id.as_deref() != Some(n))
                 || filter_kind.is_some_and(|k| ev.kind != k)
@@ -301,6 +304,7 @@ impl StateStore {
                 timestamp: ev.timestamp,
                 controller: Some(controller_id.to_string()),
                 kind: ev.kind,
+                outcome: ev.outcome,
                 sandbox_id: ev.sandbox_id,
                 node_id: ev.node_id,
                 detail: ev.detail,
@@ -419,7 +423,7 @@ mod tests {
                 encrypted: false, sync_strategy: SyncStrategy::WriteBack, idle_ttl_secs: 60,
                 mounts: Vec::new(), env: BTreeMap::new(), node_selector: BTreeMap::new(),
                 created_at: now, updated_at: now, last_active_at: now, last_error: None,
-                forked_from: None, forked_from_snapshot: None,
+                forked_from: None, forked_from_snapshot: None, has_vault_keychain: false,
             },
         );
         store.save(&st).unwrap();

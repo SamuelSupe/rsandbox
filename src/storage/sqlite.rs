@@ -1,5 +1,5 @@
 use crate::config::validate_keychain_key;
-use crate::crypto::{Dek, KeychainCipher};
+use crate::crypto::{Dek, KeychainCipher, KeychainStoredValue, KeychainValueSource, detect_keychain_source};
 use crate::error::{ErrorCode, Result, SandboxError};
 use crate::storage::SandboxLayout;
 use crate::storage::encrypted_ws::{
@@ -150,6 +150,8 @@ pub struct DbSchemaOutput {
 pub struct KeychainMeta {
     pub key: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<KeychainValueSource>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -157,11 +159,21 @@ pub struct KeychainEntry {
     pub key: String,
     pub value: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<KeychainValueSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_ref: Option<String>,
 }
 
 impl std::fmt::Debug for KeychainEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KeychainEntry").field("key", &self.key).field("value", &"[REDACTED]").field("updated_at", &self.updated_at).finish()
+        f.debug_struct("KeychainEntry")
+            .field("key", &self.key)
+            .field("value", &"[REDACTED]")
+            .field("updated_at", &self.updated_at)
+            .field("source", &self.source)
+            .field("vault_ref", &self.vault_ref)
+            .finish()
     }
 }
 
@@ -893,16 +905,48 @@ pub fn keychain_set(layout: &SandboxLayout, ws_dek: Option<&Dek>, cipher: &Keych
         .ok_or_else(|| SandboxError::io_err("keychain_set_many returned empty result"))
 }
 
+pub fn keychain_set_vault_ref(layout: &SandboxLayout, ws_dek: Option<&Dek>, cipher: &KeychainCipher, db_path: &str, key: &str, vault_uri: &str, quota_bytes: u64) -> Result<KeychainMeta> {
+    keychain_set_stored_many(
+        layout,
+        ws_dek,
+        cipher,
+        db_path,
+        &[(key, KeychainStoredValue::VaultRef(vault_uri.to_string()))],
+        quota_bytes,
+    )?
+    .pop()
+    .ok_or_else(|| SandboxError::io_err("keychain_set_stored_many returned empty result"))
+}
+
 pub fn keychain_set_many(layout: &SandboxLayout, ws_dek: Option<&Dek>, cipher: &KeychainCipher, db_path: &str, entries: &[(&str, &str)], quota_bytes: u64) -> Result<Vec<KeychainMeta>> {
+    let typed: Vec<(&str, KeychainStoredValue)> = entries
+        .iter()
+        .map(|&(k, v)| (k, KeychainStoredValue::Literal(Zeroizing::new(v.to_string()))))
+        .collect();
+    keychain_set_stored_many(layout, ws_dek, cipher, db_path, &typed, quota_bytes)
+}
+
+pub fn keychain_set_stored_many(
+    layout: &SandboxLayout,
+    ws_dek: Option<&Dek>,
+    cipher: &KeychainCipher,
+    db_path: &str,
+    entries: &[(&str, KeychainStoredValue)],
+    quota_bytes: u64,
+) -> Result<Vec<KeychainMeta>> {
     if entries.is_empty() { return Ok(Vec::new()); }
     let updated_at = Utc::now().to_rfc3339();
     let mut prepared = Vec::with_capacity(entries.len());
-    for &(key, value) in entries {
+    for (key, stored) in entries {
         validate_keychain_key(key)?;
-        if value.len() > 256 * 1024 {
+        let (byte_len, source) = match stored {
+            KeychainStoredValue::Literal(v) => (v.len(), KeychainValueSource::Literal),
+            KeychainStoredValue::VaultRef(uri) => (uri.len(), KeychainValueSource::Vault),
+        };
+        if byte_len > 256 * 1024 {
             return Err(SandboxError::invalid_arg("keychain value exceeds 256 KiB maximum length"));
         }
-        prepared.push((key, cipher.encrypt_value(&layout.id, key, value.as_bytes())?));
+        prepared.push((*key, source, cipher.encrypt_stored(&layout.id, key, stored)?));
     }
     with_privileged_rw_conn(layout, ws_dek, db_path, quota_bytes, |conn| {
         verify_keychain_table_integrity(conn)?;
@@ -914,9 +958,13 @@ pub fn keychain_set_many(layout: &SandboxLayout, ws_dek: Option<&Dek>, cipher: &
                 "INSERT INTO __rsandbox_keychain (key, value_enc, updated_at) VALUES (?1, ?2, ?3) \
                  ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = excluded.updated_at",
             ).map_err(map_sqlite_err)?;
-            for (key, encrypted) in &prepared {
+            for (key, source, encrypted) in &prepared {
                 stmt.execute(rusqlite::params![key, encrypted, &updated_at]).map_err(map_sqlite_err)?;
-                metas.push(KeychainMeta { key: (*key).to_string(), updated_at: updated_at.clone() });
+                metas.push(KeychainMeta {
+                    key: (*key).to_string(),
+                    updated_at: updated_at.clone(),
+                    source: Some(*source),
+                });
             }
         }
         tx.commit().map_err(map_sqlite_err)?;
@@ -953,8 +1001,33 @@ pub fn keychain_get_many(layout: &SandboxLayout, ws_dek: Option<&Dek>, cipher: &
 pub fn keychain_list(layout: &SandboxLayout, ws_dek: Option<&Dek>, db_path: &str) -> Result<Vec<KeychainMeta>> {
     Ok(with_privileged_ro_conn(layout, ws_dek, db_path, |conn| {
         if !keychain_table_exists(conn)? { return Ok(Vec::new()); }
-        query_collect(conn, "SELECT key, updated_at FROM __rsandbox_keychain ORDER BY key ASC", |r| Ok(KeychainMeta { key: r.get(0)?, updated_at: r.get(1)? }))
+        query_collect(
+            conn,
+            "SELECT key, updated_at, substr(value_enc, 1, 6) FROM __rsandbox_keychain ORDER BY key ASC",
+            |r| {
+                let magic: Vec<u8> = r.get(2)?;
+                Ok(KeychainMeta {
+                    key: r.get(0)?,
+                    updated_at: r.get(1)?,
+                    source: detect_keychain_source(&magic),
+                })
+            },
+        )
     })?.unwrap_or_default())
+}
+
+pub fn keychain_has_vault_refs(layout: &SandboxLayout, ws_dek: Option<&Dek>, db_path: &str) -> Result<bool> {
+    Ok(with_privileged_ro_conn(layout, ws_dek, db_path, |conn| {
+        if !keychain_table_exists(conn)? { return Ok(false); }
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM __rsandbox_keychain WHERE substr(value_enc, 1, 6) = ?1 LIMIT 1",
+                [crate::crypto::KEYCHAIN_VAULT_MAGIC.as_slice()],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(found.is_some())
+    })?.unwrap_or(false))
 }
 
 pub fn keychain_delete(layout: &SandboxLayout, ws_dek: Option<&Dek>, db_path: &str, key: &str, quota_bytes: u64) -> Result<bool> {
@@ -972,8 +1045,23 @@ pub fn keychain_delete(layout: &SandboxLayout, ws_dek: Option<&Dek>, db_path: &s
 pub fn decrypt_raw_keychain_rows(sandbox_id: &str, cipher: &KeychainCipher, raw_rows: &[RawKeychainRow]) -> Result<BTreeMap<String, KeychainEntry>> {
     let mut map = BTreeMap::new();
     for row in raw_rows {
-        let value = cipher.decrypt_value(sandbox_id, &row.key, &row.value_enc)?;
-        map.insert(row.key.clone(), KeychainEntry { key: row.key.clone(), value, updated_at: row.updated_at.clone() });
+        let entry = match cipher.decrypt_stored(sandbox_id, &row.key, &row.value_enc)? {
+            KeychainStoredValue::Literal(val) => KeychainEntry {
+                key: row.key.clone(),
+                value: val.to_string(),
+                updated_at: row.updated_at.clone(),
+                source: Some(KeychainValueSource::Literal),
+                vault_ref: None,
+            },
+            KeychainStoredValue::VaultRef(uri) => KeychainEntry {
+                key: row.key.clone(),
+                value: String::new(),
+                updated_at: row.updated_at.clone(),
+                source: Some(KeychainValueSource::Vault),
+                vault_ref: Some(uri),
+            },
+        };
+        map.insert(row.key.clone(), entry);
     }
     Ok(map)
 }

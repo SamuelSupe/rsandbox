@@ -15,7 +15,7 @@ Official lightweight Python SDK for **rsandbox** AI Agent Sandboxes.
 With Python 3.10 or later, download the wheel for your release and install it locally.
 
 ```bash
-python -m pip install ./rsandbox-0.3.3-py3-none-any.whl
+python -m pip install ./rsandbox-0.4.0-py3-none-any.whl
 ```
 
 ```python
@@ -36,6 +36,13 @@ with RSandboxClient("http://127.0.0.1:8080", api_token="...") as client:
 
         toolkit = build_anthropic_tools(sbx, include_shell=True, include_sqlite=True)
         print([t["name"] for t in toolkit.tools])
+```
+
+For Vault-backed sandbox Keychain entries, store a dynamic `vault://` reference via the Controller and optionally inspect the raw reference URI without resolving the secret:
+
+```python
+sbx.keychain.set("github/token", vault_ref="vault://secret/rsandbox/sandboxes/app#github_token")
+ref_info = sbx.keychain.get("github/token", raw_ref=True)
 ```
 
 ## Build and test

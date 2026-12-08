@@ -2,6 +2,8 @@ use clap::{Args, Parser, Subcommand};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use rsandbox::config::{S3Credentials, S3CredentialsProvider};
+use rsandbox::secret::{SecretResolver, VaultCliArgs, is_file_ref_str, is_vault_ref_str};
 use rsandbox::telemetry::{
     DEFAULT_LOG_LEVEL, HEADER_REQUEST_ID, LogFormat, ObservabilityConfig, OtlpProtocol,
     init_tracing, inject_current_trace_headers, parse_otlp_headers,
@@ -10,14 +12,20 @@ use rsandbox::telemetry::{
 use rsandbox_orch::api::{
     ControllerRouterOptions, build_controller_router_with_options, build_worker_router_with_shutdown,
 };
-use rsandbox_orch::controller::{ControllerConfig, ControllerEngine};
-use rsandbox_orch::ctl::{CtlArgs, run_ctl};
+use rsandbox_orch::controller::{
+    ControllerConfig, ControllerEngine, ControllerVaultOptions, LiveAuthTokens,
+};
+use rsandbox_orch::ctl::{CtlArgs, run_ctl_with_resolver};
 use rsandbox_orch::endpoint_pool::{EndpointPool, MAX_HTTP_BODY_BYTES, read_ureq_body_bounded};
 use rsandbox_orch::error::{OrchError, OrchErrorCode, Result};
-use rsandbox_orch::kms::{KeyProvider, LocalKeyProvider, read_keychain_kek_b64_if_exists};
-use rsandbox_orch::mcp_stdio::{McpStdioArgs, run_mcp_stdio};
+use rsandbox_orch::kms::{
+    CompositeKeyProvider, DEFAULT_VAULT_KMS_FIELD, DEFAULT_VAULT_KMS_STALE_GRACE_SECS, KeyProvider,
+    LocalKeyProvider, VaultKeyProvider, VaultKmsConfig, read_keychain_kek_b64_if_exists,
+    resolve_external_keychain_kek_b64,
+};
+use rsandbox_orch::mcp_stdio::{McpStdioArgs, run_mcp_stdio_with_resolver};
 use rsandbox_orch::model::{WorkerHeartbeatResponse, WorkerRegisterRequest};
-use rsandbox_orch::pg_store::{MAX_IDLE_TTL_SECS, PgStore};
+use rsandbox_orch::pg_store::{MAX_IDLE_TTL_SECS, PgDsnProvider, PgStore};
 use rsandbox_orch::state::StateStore;
 use rsandbox_orch::ticket::TicketSigner;
 use rsandbox_orch::worker::{
@@ -37,6 +45,8 @@ const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(25);
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 const BG_TASK_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const OTLP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const VAULT_MAINTAIN_INTERVAL: Duration = Duration::from_secs(15);
+const DEFAULT_CLUSTER_TOKEN: &str = "rsandbox-cluster-secret";
 
 #[derive(Debug, Clone, Args)]
 struct ObservabilityArgs {
@@ -63,9 +73,23 @@ struct ObservabilityArgs {
 }
 
 impl ObservabilityArgs {
-    fn to_config(&self, default_service: &str, default_log_level: &str, async_runtime: bool) -> Result<ObservabilityConfig> {
-        let env_headers = ObservabilityConfig::resolve_env_otlp_headers("RSANDBOXD_OTLP_HEADERS");
-        let otlp_headers = parse_otlp_headers(&self.otlp_headers, env_headers.as_deref()).map_err(OrchError::from)?;
+    fn to_config(
+        &self,
+        default_service: &str,
+        default_log_level: &str,
+        async_runtime: bool,
+        resolver: &SecretResolver,
+    ) -> Result<ObservabilityConfig> {
+        let env_headers = match ObservabilityConfig::resolve_env_otlp_headers("RSANDBOXD_OTLP_HEADERS") {
+            Some(h) => Some(h),
+            None if resolver.has_bundle_source() => resolver
+                .resolve_bundle_str("otlp_headers")
+                .map_err(OrchError::from)?
+                .map(|z| z.to_string()),
+            None => None,
+        };
+        let mut otlp_headers = parse_otlp_headers(&self.otlp_headers, env_headers.as_deref()).map_err(OrchError::from)?;
+        resolver.resolve_otlp_headers_map(&mut otlp_headers).map_err(OrchError::from)?;
         Ok(ObservabilityConfig {
             service_name: ObservabilityConfig::resolve_service_name(self.otlp_service_name.as_deref(), default_service),
             log_enabled: self.log_enabled,
@@ -88,6 +112,8 @@ impl ObservabilityArgs {
 struct Cli {
     #[command(flatten)]
     obs: ObservabilityArgs,
+    #[command(flatten)]
+    vault: VaultCliArgs,
     #[command(subcommand)]
     command: DaemonCommand,
 }
@@ -102,13 +128,14 @@ enum DaemonCommand {
     MigrateState(MigrateStateArgs),
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 struct CommonStoreArgs {
     #[arg(long, env = "RSANDBOX_STORE_URL")] store_url: Option<String>,
     #[arg(long, env = "RSANDBOX_S3_ENDPOINT")] s3_endpoint: Option<String>,
     #[arg(long, env = "RSANDBOX_S3_REGION", default_value = "us-east-1")] s3_region: String,
     #[arg(long, env = "RSANDBOX_S3_ACCESS_KEY")] s3_access_key: Option<String>,
     #[arg(long, env = "RSANDBOX_S3_SECRET_KEY")] s3_secret_key: Option<String>,
+    #[arg(long, env = "RSANDBOX_S3_SESSION_TOKEN")] s3_session_token: Option<String>,
     #[arg(long, env = "RSANDBOX_S3_PATH_STYLE", default_value_t = true)] s3_path_style: bool,
 }
 
@@ -118,10 +145,21 @@ struct CommonControllerArgs {
     #[arg(long, env = "RSANDBOXD_API_TOKEN")] api_token: Option<String>,
     #[arg(long, env = "RSANDBOXD_MCP_TOKEN")] mcp_token: Option<String>,
     #[arg(long, env = "RSANDBOX_KEY_FILE")] key_file: Option<PathBuf>,
+    #[arg(long, env = "RSANDBOX_VAULT_DEFAULT_KEY_REF")] vault_default_key_ref: Option<String>,
+    #[arg(long, env = "RSANDBOX_VAULT_DEFAULT_KEYCHAIN_KEY_REF")] vault_default_keychain_key_ref: Option<String>,
+    #[arg(long, env = "RSANDBOX_VAULT_KMS_PREFIX")] vault_kms_prefix: Option<String>,
+    #[arg(long, env = "RSANDBOX_VAULT_KMS_FIELD", default_value = DEFAULT_VAULT_KMS_FIELD)] vault_kms_field: String,
+    #[arg(long = "vault-kms-allowed-prefix", env = "RSANDBOX_VAULT_KMS_ALLOWED_PREFIXES", value_delimiter = ',')]
+    vault_kms_allowed_prefixes: Vec<String>,
+    #[arg(long, env = "RSANDBOX_VAULT_KMS_STALE_GRACE_SECS", default_value_t = DEFAULT_VAULT_KMS_STALE_GRACE_SECS)]
+    vault_kms_stale_grace_secs: u64,
+    #[arg(long = "vault-oci-allowed-prefix", env = "RSANDBOX_VAULT_OCI_ALLOWED_PREFIXES", value_delimiter = ',')]
+    vault_oci_allowed_prefixes: Vec<String>,
     #[arg(long, default_value_t = 2)] reconcile_interval_secs: u64,
     #[arg(long, env = "RSANDBOXD_MAX_RUNNING_SANDBOXES")] max_running_sandboxes: Option<usize>,
     #[arg(long, env = "RSANDBOXD_DEFAULT_IDLE_TTL_SECS")] default_idle_ttl_secs: Option<u64>,
     #[arg(long, env = "RSANDBOXD_DATABASE_URL")] database_url: Option<String>,
+    #[arg(long, env = "RSANDBOXD_DATABASE_PASSWORD")] database_password: Option<String>,
     #[arg(long, env = "RSANDBOXD_DB_MAX_CONNECTIONS", default_value_t = 16)] db_max_connections: usize,
     #[arg(long, env = "RSANDBOXD_CONTROLLER_ID")] controller_id: Option<String>,
     #[arg(long, default_value_t = 6)] controller_lease_ttl_secs: u64,
@@ -186,7 +224,7 @@ struct StandaloneArgs {
 struct ControllerArgs {
     #[command(flatten)] common: CommonControllerArgs,
     #[arg(long, env = "RSANDBOXD_STATE_DIR")] state_dir: Option<PathBuf>,
-    #[arg(long, env = "RSANDBOXD_CLUSTER_TOKEN", default_value = "rsandbox-cluster-secret")] cluster_token: String,
+    #[arg(long, env = "RSANDBOXD_CLUSTER_TOKEN")] cluster_token: Option<String>,
     #[arg(long, default_value_t = 30)] node_timeout_secs: u64,
 }
 
@@ -196,7 +234,7 @@ struct WorkerArgs {
     #[arg(long, default_value = "127.0.0.1:8081")] listen: SocketAddr,
     #[arg(long)] advertise_url: Option<String>,
     #[arg(long, env = "RSANDBOXD_CONTROLLER_URL")] controller_url: String,
-    #[arg(long, env = "RSANDBOXD_CLUSTER_TOKEN", default_value = "rsandbox-cluster-secret")] cluster_token: String,
+    #[arg(long, env = "RSANDBOXD_CLUSTER_TOKEN")] cluster_token: Option<String>,
     #[arg(long, env = "RSANDBOX_HOME")] home_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 4096)] max_cache_mb: u64,
     #[arg(long, default_value_t = 5)] heartbeat_interval_secs: u64,
@@ -208,19 +246,29 @@ struct WorkerArgs {
 #[derive(Debug, Args)]
 struct MigrateStateArgs {
     #[arg(long)] from_state_dir: PathBuf,
-    #[arg(long, env = "RSANDBOXD_DATABASE_URL")] database_url: String,
-    #[arg(long, env = "RSANDBOXD_CLUSTER_TOKEN", default_value = "rsandbox-cluster-secret")] cluster_token: String,
+    #[arg(long, env = "RSANDBOXD_DATABASE_URL")] database_url: Option<String>,
+    #[arg(long, env = "RSANDBOXD_DATABASE_PASSWORD")] database_password: Option<String>,
+    #[arg(long, env = "RSANDBOXD_CLUSTER_TOKEN")] cluster_token: Option<String>,
     #[arg(long, env = "RSANDBOX_KEY_FILE")] key_file: Option<PathBuf>,
+    #[arg(long, env = "RSANDBOX_VAULT_DEFAULT_KEY_REF")] vault_default_key_ref: Option<String>,
+    #[arg(long, env = "RSANDBOX_VAULT_DEFAULT_KEYCHAIN_KEY_REF")] vault_default_keychain_key_ref: Option<String>,
 }
 
 fn main() {
     let cli = Cli::parse();
+    let resolver = match SecretResolver::from_cli_args(&cli.vault) {
+        Ok(r) => Arc::new(r),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
     let res = match cli.command {
-        DaemonCommand::Ctl(args) => run_sync_with_obs(&cli.obs, "rsandboxd-ctl", || run_ctl(args)),
-        DaemonCommand::McpStdio(args) => run_sync_with_obs(&cli.obs, "rsandboxd-mcp-stdio", || run_mcp_stdio(args)),
+        DaemonCommand::Ctl(args) => run_sync_with_obs(&cli.obs, &resolver, "rsandboxd-ctl", || run_ctl_with_resolver(args, &resolver)),
+        DaemonCommand::McpStdio(args) => run_sync_with_obs(&cli.obs, &resolver, "rsandboxd-mcp-stdio", || run_mcp_stdio_with_resolver(args, &resolver)),
         async_cmd => match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
             Ok(rt) => {
-                let out = rt.block_on(dispatch_async(cli.obs, async_cmd));
+                let out = rt.block_on(dispatch_async(cli.obs, resolver, async_cmd));
                 rt.shutdown_timeout(OTLP_SHUTDOWN_TIMEOUT);
                 out
             }
@@ -233,14 +281,14 @@ fn main() {
     }
 }
 
-fn run_sync_with_obs(obs: &ObservabilityArgs, service: &str, f: impl FnOnce() -> Result<()>) -> Result<()> {
-    let guard = init_tracing(&obs.to_config(service, "warn", false)?).map_err(OrchError::from)?;
+fn run_sync_with_obs(obs: &ObservabilityArgs, resolver: &SecretResolver, service: &str, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    let guard = init_tracing(&obs.to_config(service, "warn", false, resolver)?).map_err(OrchError::from)?;
     let res = f();
     guard.shutdown();
     res
 }
 
-async fn dispatch_async(obs: ObservabilityArgs, cmd: DaemonCommand) -> Result<()> {
+async fn dispatch_async(obs: ObservabilityArgs, resolver: Arc<SecretResolver>, cmd: DaemonCommand) -> Result<()> {
     let default_service = match &cmd {
         DaemonCommand::Standalone(_) => "rsandboxd-standalone",
         DaemonCommand::Controller(_) => "rsandboxd-controller",
@@ -248,15 +296,15 @@ async fn dispatch_async(obs: ObservabilityArgs, cmd: DaemonCommand) -> Result<()
         DaemonCommand::MigrateState(_) => "rsandboxd-migrate",
         DaemonCommand::Ctl(_) | DaemonCommand::McpStdio(_) => unreachable!(),
     };
-    let obs_cfg = obs.to_config(default_service, DEFAULT_LOG_LEVEL, true)?;
+    let obs_cfg = obs.to_config(default_service, DEFAULT_LOG_LEVEL, true, &resolver)?;
     let _ = rsandbox_orch::telemetry::init_prometheus_recorder(obs_cfg.metrics_enabled);
     let telemetry_guard = init_tracing(&obs_cfg).map_err(OrchError::from)?;
 
     let res = match cmd {
-        DaemonCommand::Standalone(args) => run_standalone(args).await,
-        DaemonCommand::Controller(args) => run_controller(args).await,
-        DaemonCommand::Worker(args) => run_worker(args).await,
-        DaemonCommand::MigrateState(args) => run_migrate_state(args).await,
+        DaemonCommand::Standalone(args) => run_standalone(args, resolver).await,
+        DaemonCommand::Controller(args) => run_controller(args, resolver).await,
+        DaemonCommand::Worker(args) => run_worker(args, resolver).await,
+        DaemonCommand::MigrateState(args) => run_migrate_state(args, resolver).await,
         DaemonCommand::Ctl(_) | DaemonCommand::McpStdio(_) => unreachable!(),
     };
     if tokio::time::timeout(OTLP_SHUTDOWN_TIMEOUT, tokio::task::spawn_blocking(move || telemetry_guard.shutdown())).await.is_err() {
@@ -265,8 +313,128 @@ async fn dispatch_async(obs: ObservabilityArgs, cmd: DaemonCommand) -> Result<()
     res
 }
 
-fn build_local_kms(key_file: Option<&std::path::Path>) -> Result<Arc<LocalKeyProvider>> {
-    Ok(Arc::new(LocalKeyProvider::from_sources(key_file, std::env::var("RSANDBOX_MASTER_KEY").ok().as_deref())?))
+async fn run_blocking<T: Send + 'static>(label: &'static str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| OrchError::internal(format!("{label} join error: {e}")))?
+}
+
+async fn resolve_cluster_token_opt(resolver: &Arc<SecretResolver>, raw: Option<String>) -> Result<Option<String>> {
+    let r = Arc::clone(resolver);
+    run_blocking("cluster_token resolve", move || {
+        Ok(r.resolve_optional(raw.as_deref(), "cluster_token").map_err(OrchError::from)?.map(|z| z.to_string()))
+    }).await
+}
+
+async fn resolve_store_async(store: &CommonStoreArgs, resolver: &Arc<SecretResolver>) -> Result<ResolvedStoreMaterial> {
+    let (st, r) = (store.clone(), Arc::clone(resolver));
+    run_blocking("store resolve", move || resolve_store_material(&st, &r)).await
+}
+
+async fn has_database_url_async(explicit: Option<&str>, resolver: &Arc<SecretResolver>) -> Result<bool> {
+    if explicit.is_some_and(|s| !s.trim().is_empty()) { return Ok(true); }
+    let r = Arc::clone(resolver);
+    Ok(run_blocking("database_url bundle check", move || r.resolve_bundle_str("database_url").map_err(OrchError::from)).await?.is_some())
+}
+
+fn is_dynamic_secret_spec(raw: Option<&str>, resolver: &SecretResolver) -> bool {
+    raw.is_some_and(|s| is_vault_ref_str(s) || is_file_ref_str(s))
+        || (raw.is_none_or(|s| s.trim().is_empty()) && resolver.has_bundle_source())
+}
+
+fn build_controller_kms(
+    key_file: Option<&std::path::Path>,
+    vault_default_key_ref: Option<&str>,
+    vault_kms_prefix: Option<&str>,
+    vault_kms_field: &str,
+    vault_kms_allowed_prefixes: &[String],
+    vault_kms_stale_grace_secs: u64,
+    resolver: &Arc<SecretResolver>,
+) -> Result<Arc<dyn KeyProvider>> {
+    let env_master = std::env::var("RSANDBOX_MASTER_KEY").ok().filter(|s| !s.trim_end_matches(['\r', '\n']).is_empty());
+    let env_is_external = env_master.as_deref().is_some_and(|s| is_vault_ref_str(s) || is_file_ref_str(s));
+    let local_env_key = (!env_is_external).then_some(env_master.as_deref()).flatten();
+    let local = LocalKeyProvider::from_sources(key_file, local_env_key)?;
+
+    let effective_default_ref = vault_default_key_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| env_is_external.then(|| env_master.clone()).flatten());
+
+    let needs_vault_kms = effective_default_ref.is_some()
+        || vault_kms_prefix.is_some_and(|s| !s.trim().is_empty())
+        || !vault_kms_allowed_prefixes.is_empty()
+        || resolver.has_bundle_source();
+
+    let vault_kms = if needs_vault_kms {
+        Some(VaultKeyProvider::new(
+            Arc::clone(resolver),
+            VaultKmsConfig {
+                default_key_ref: effective_default_ref,
+                kms_prefix: vault_kms_prefix.map(str::to_string),
+                kms_field: vault_kms_field.to_string(),
+                kms_allowed_prefixes: vault_kms_allowed_prefixes.to_vec(),
+                stale_grace: Duration::from_secs(vault_kms_stale_grace_secs),
+            },
+        )?)
+    } else {
+        None
+    };
+
+    Ok(Arc::new(CompositeKeyProvider::new(local, vault_kms)))
+}
+
+struct ResolvedStoreMaterial {
+    resolved_store: CommonStoreArgs,
+    s3_session_token: Option<String>,
+    s3_creds_provider: Option<S3CredentialsProvider>,
+}
+
+fn resolve_s3_creds_once(store: &CommonStoreArgs, resolver: &SecretResolver) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    if !store.store_url.as_deref().is_some_and(|u| u.trim().starts_with("s3://")) {
+        return Ok((store.s3_access_key.clone(), store.s3_secret_key.clone(), store.s3_session_token.clone()));
+    }
+    let resolve_or_aws = |explicit: Option<&str>, bundle_key: &str, aws_env: &str| -> Result<Option<String>> {
+        if let Some(v) = resolver.resolve_optional(explicit, bundle_key).map_err(OrchError::from)? {
+            return Ok(Some(v.to_string()));
+        }
+        if let Ok(raw) = std::env::var(aws_env) && !raw.trim().is_empty() {
+            return Ok(Some(resolver.resolve_str(&raw).map_err(OrchError::from)?.to_string()));
+        }
+        Ok(None)
+    };
+    let ak = resolve_or_aws(store.s3_access_key.as_deref(), "s3_access_key", "AWS_ACCESS_KEY_ID")?;
+    let sk = resolve_or_aws(store.s3_secret_key.as_deref(), "s3_secret_key", "AWS_SECRET_ACCESS_KEY")?;
+    let st = resolve_or_aws(store.s3_session_token.as_deref(), "s3_session_token", "AWS_SESSION_TOKEN")?;
+    Ok((ak, sk, st))
+}
+
+fn resolve_store_material(store: &CommonStoreArgs, resolver: &Arc<SecretResolver>) -> Result<ResolvedStoreMaterial> {
+    let (ak, sk, st) = resolve_s3_creds_once(store, resolver)?;
+    let mut resolved_store = store.clone();
+    resolved_store.s3_access_key = ak;
+    resolved_store.s3_secret_key = sk;
+    resolved_store.s3_session_token = st.clone();
+
+    let is_s3 = store.store_url.as_deref().is_some_and(|u| u.trim().starts_with("s3://"));
+    let has_dynamic = is_s3
+        && (is_dynamic_secret_spec(store.s3_access_key.as_deref(), resolver)
+            || is_dynamic_secret_spec(store.s3_secret_key.as_deref(), resolver)
+            || is_dynamic_secret_spec(store.s3_session_token.as_deref(), resolver));
+    let s3_creds_provider = has_dynamic.then(|| {
+        let store_spec = store.clone();
+        let res = Arc::clone(resolver);
+        let provider: S3CredentialsProvider = Arc::new(move || {
+            let (ak, sk, st) = resolve_s3_creds_once(&store_spec, &res)
+                .map_err(|e| rsandbox::error::SandboxError::vault(e.message))?;
+            Ok(S3Credentials {
+                access_key: ak.unwrap_or_default(),
+                secret_key: sk.unwrap_or_default(),
+                session_token: st,
+            })
+        });
+        provider
+    });
+    Ok(ResolvedStoreMaterial { resolved_store, s3_session_token: st, s3_creds_provider })
 }
 
 fn validate_listener(listen: SocketAddr, cluster_token: &str, management: Option<(Option<&str>, Option<&str>)>) -> Result<()> {
@@ -366,17 +534,100 @@ async fn join_handles_bounded(handles: Vec<tokio::task::JoinHandle<()>>) {
     let _ = tokio::time::timeout(BG_TASK_JOIN_TIMEOUT, async { for h in handles { let _ = h.await; } }).await;
 }
 
+struct AuthRefreshCtx {
+    resolver: Arc<SecretResolver>,
+    live_auth: Arc<LiveAuthTokens>,
+    listen: SocketAddr,
+    cluster_token: String,
+    raw_api_token: Option<String>,
+    raw_mcp_token: Option<String>,
+    refresh_tokens: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn boot_and_serve_controller(
-    common: CommonControllerArgs,
+    mut common: CommonControllerArgs,
     state_dir: PathBuf,
     cluster_token: String,
     node_timeout_secs: u64,
     embedded_worker: Option<Arc<WorkerEngine>>,
     advertise_url: Option<String>,
+    resolver: Arc<SecretResolver>,
+    store_mat: ResolvedStoreMaterial,
 ) -> Result<()> {
     validate_controller_timings(node_timeout_secs, common.default_idle_ttl_secs, common.controller_lease_ttl_secs, common.db_max_connections)?;
+
+    // Fail-fast Vault startup authentication when any Vault feature is explicitly active on the controller.
+    let vault_features_active = resolver.has_bundle_source()
+        || !resolver.keychain_allowed_prefixes().is_empty()
+        || common.vault_kms_prefix.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || !common.vault_kms_allowed_prefixes.is_empty()
+        || !common.vault_oci_allowed_prefixes.is_empty()
+        || common.vault_default_key_ref.as_deref().is_some_and(|s| is_vault_ref_str(s))
+        || common.vault_default_keychain_key_ref.as_deref().is_some_and(|s| is_vault_ref_str(s))
+        || common.api_token.as_deref().is_some_and(is_vault_ref_str)
+        || common.mcp_token.as_deref().is_some_and(is_vault_ref_str)
+        || common.database_url.as_deref().is_some_and(is_vault_ref_str)
+        || common.database_password.as_deref().is_some_and(is_vault_ref_str);
+    if vault_features_active && resolver.is_vault_configured() {
+        let r = Arc::clone(&resolver);
+        run_blocking("Vault warm auth", move || r.warm_auth().map_err(OrchError::from)).await?;
+    }
+
+    let (raw_api_token, raw_mcp_token) = (common.api_token.clone(), common.mcp_token.clone());
+    let refresh_tokens = is_dynamic_secret_spec(raw_api_token.as_deref(), &resolver)
+        || is_dynamic_secret_spec(raw_mcp_token.as_deref(), &resolver);
+
+    let (resolved_api, resolved_mcp) = {
+        let (r, a, m) = (Arc::clone(&resolver), raw_api_token.clone(), raw_mcp_token.clone());
+        run_blocking("auth token resolve", move || {
+            let api = r.resolve_optional(a.as_deref(), "api_token").map_err(OrchError::from)?.map(|z| z.to_string());
+            let mcp = r.resolve_optional(m.as_deref(), "mcp_token").map_err(OrchError::from)?.map(|z| z.to_string());
+            Ok((api, mcp))
+        }).await?
+    };
+    common.api_token = resolved_api.clone();
+    common.mcp_token = resolved_mcp.clone();
+    common.store = store_mat.resolved_store;
+
     validate_listener(common.listen, &cluster_token, Some((common.api_token.as_deref(), common.mcp_token.as_deref())))?;
-    let kms = build_local_kms(common.key_file.as_deref())?;
+
+    let kms = build_controller_kms(
+        common.key_file.as_deref(),
+        common.vault_default_key_ref.as_deref(),
+        common.vault_kms_prefix.as_deref(),
+        &common.vault_kms_field,
+        &common.vault_kms_allowed_prefixes,
+        common.vault_kms_stale_grace_secs,
+        &resolver,
+    )?;
+
+    let ext_kc_kek = {
+        let (r, kref, grace) = (
+            Arc::clone(&resolver),
+            common.vault_default_keychain_key_ref.clone(),
+            Duration::from_secs(common.vault_kms_stale_grace_secs),
+        );
+        run_blocking("default keychain KEK resolve", move || resolve_external_keychain_kek_b64(kref.as_deref(), &r, grace)).await?
+    };
+
+    let has_pg_dsn = has_database_url_async(common.database_url.as_deref(), &resolver).await?;
+    let pg_dsn_provider = has_pg_dsn.then(|| {
+        Arc::new(PgDsnProvider::from_resolver(
+            common.database_url.clone(),
+            common.database_password.clone(),
+            Arc::clone(&resolver),
+        ))
+    });
+
+    let live_auth = Arc::new(LiveAuthTokens::new(resolved_api, resolved_mcp));
+    let oci_allowed_prefixes: Vec<String> = common
+        .vault_oci_allowed_prefixes
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let listen = common.listen;
     // Bind BEFORE initializing PG HA leases so EADDRINUSE never leaks an HA lease.
     let listener = TcpListener::bind(listen).await?;
@@ -393,10 +644,20 @@ async fn boot_and_serve_controller(
         Some(url) => format!("rsandboxd standalone listening on {url}"),
         None => format!("rsandboxd controller listening on http://{local_addr}"),
     };
-    let ctrl = ControllerEngine::new_async(
-        common.into_config(state_dir, cluster_token, node_timeout_secs, direct_url),
+    let vault_opts = ControllerVaultOptions {
+        secret_resolver: Some(Arc::clone(&resolver)),
+        oci_allowed_prefixes,
+        s3_session_token: store_mat.s3_session_token,
+        s3_creds_provider: store_mat.s3_creds_provider,
+        pg_dsn_provider,
+        external_default_keychain_kek_b64: ext_kc_kek,
+        live_auth: Some(Arc::clone(&live_auth)),
+    };
+    let ctrl = ControllerEngine::new_async_with_options(
+        common.into_config(state_dir, cluster_token.clone(), node_timeout_secs, direct_url),
         kms,
         embedded_worker.as_ref().map(Arc::clone),
+        vault_opts,
     ).await?;
     if is_standalone { ctrl.restore_standalone_slots().await?; }
 
@@ -409,6 +670,44 @@ async fn boot_and_serve_controller(
         spawn_periodic_loop(bg_sd_rx.clone(), ha_hb, Arc::clone(&ctrl), |c| async move { let _ = c.run_ha_heartbeat_tick().await; }),
         spawn_periodic_loop(reconcile_sd_rx, interval, Arc::clone(&ctrl), |c| async move { c.run_reconcile_tick().await; }),
     ];
+    if resolver.is_vault_configured() || refresh_tokens {
+        let auth_ctx = Arc::new(AuthRefreshCtx {
+            resolver: Arc::clone(&resolver),
+            live_auth: Arc::clone(&live_auth),
+            listen,
+            cluster_token,
+            raw_api_token,
+            raw_mcp_token,
+            refresh_tokens,
+        });
+        bg_handles.push(spawn_periodic_loop(bg_sd_rx.clone(), VAULT_MAINTAIN_INTERVAL, auth_ctx, |ctx| async move {
+            let res = tokio::task::spawn_blocking(move || {
+                if let Err(e) = ctx.resolver.maintain_auth() {
+                    tracing::warn!(error = %e, "Vault token maintenance tick failed");
+                }
+                if ctx.refresh_tokens {
+                    let api_res = ctx.resolver.resolve_optional(ctx.raw_api_token.as_deref(), "api_token");
+                    let mcp_res = ctx.resolver.resolve_optional(ctx.raw_mcp_token.as_deref(), "mcp_token");
+                    match (api_res, mcp_res) {
+                        (Ok(api_opt), Ok(mcp_opt)) => {
+                            let api_s = api_opt.map(|z| z.to_string());
+                            let mcp_s = mcp_opt.map(|z| z.to_string());
+                            match validate_listener(ctx.listen, &ctx.cluster_token, Some((api_s.as_deref(), mcp_s.as_deref()))) {
+                                Ok(()) => ctx.live_auth.update(api_s, mcp_s),
+                                Err(e) => tracing::error!(error = %e, "refreshed Vault api_token/mcp_token failed listener validation; preserving previous tokens"),
+                            }
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            tracing::warn!(error = %e, "failed refreshing api_token/mcp_token from Vault/file; preserving previous tokens");
+                        }
+                    }
+                }
+            }).await;
+            if let Err(e) = res {
+                tracing::warn!(error = %e, "Vault maintenance task join error");
+            }
+        }));
+    }
     if let Some(ref w) = embedded_worker {
         bg_handles.push(spawn_periodic_loop(bg_sd_rx, interval, Arc::clone(w), |w| async move { w.run_checkpoint_tick().await; }));
     }
@@ -416,7 +715,7 @@ async fn boot_and_serve_controller(
     let ui_url = ui_enabled.then(|| format!("http://{listen}/ui/"));
     tracing::info!(listen = %listen, metrics_enabled = ctrl.metrics_enabled(), ui_enabled, ui_url = ui_url.as_deref().unwrap_or("disabled"), "{banner}");
     let app = build_controller_router_with_options(Arc::clone(&ctrl), ControllerRouterOptions {
-        expose_mcp: listen.ip().is_loopback() || ctrl.cfg.mcp_token.is_some(), ui_enabled, ui_dir,
+        expose_mcp: listen.ip().is_loopback() || ctrl.live_auth.snapshot().mcp_token.is_some(), ui_enabled, ui_dir,
     });
     let (ctrl_sd, rec_sd_srv) = (Arc::clone(&ctrl), reconcile_sd_tx.clone());
     serve_http_with_limits(listener, app, async move {
@@ -437,26 +736,36 @@ async fn boot_and_serve_controller(
     drain_res
 }
 
-async fn run_standalone(args: StandaloneArgs) -> Result<()> {
-    let cluster_token = match args.cluster_token {
+async fn run_standalone(args: StandaloneArgs, resolver: Arc<SecretResolver>) -> Result<()> {
+    let resolved_cluster_tok = resolve_cluster_token_opt(&resolver, args.cluster_token).await?;
+    let has_db = has_database_url_async(args.common.database_url.as_deref(), &resolver).await?;
+    let cluster_token = match resolved_cluster_tok {
         Some(t) => t,
-        None if args.common.database_url.is_some() => {
+        None if has_db => {
             return Err(OrchError::bad_request("standalone with --database-url requires an explicit shared --cluster-token"));
         }
         None => rsandbox::crypto::random_token_hex(32)
             .map_err(|e| OrchError::internal(format!("failed generating random standalone cluster token: {e}")))?,
     };
+    let store_mat = resolve_store_async(&args.common.store, &resolver).await?;
     let base_dir = args.data_dir.unwrap_or_else(|| rsandbox::config::default_home_dir().join("orch-standalone"));
     let worker_cfg = args.worker_runtime.into_worker_config(
-        args.node_id, base_dir.join("worker"), &args.common.store, args.max_cache_mb, 0,
+        args.node_id, base_dir.join("worker"), &store_mat.resolved_store, args.max_cache_mb, 0,
     )?;
-    let worker = Arc::new(WorkerEngine::new(worker_cfg)?);
-    boot_and_serve_controller(args.common, base_dir.join("controller"), cluster_token, 30, Some(worker), args.advertise_url).await
+    let worker = Arc::new(WorkerEngine::new_with_s3_options(
+        worker_cfg,
+        store_mat.s3_session_token.clone(),
+        store_mat.s3_creds_provider.clone(),
+    )?);
+    boot_and_serve_controller(args.common, base_dir.join("controller"), cluster_token, 30, Some(worker), args.advertise_url, resolver, store_mat).await
 }
 
-async fn run_controller(args: ControllerArgs) -> Result<()> {
+async fn run_controller(args: ControllerArgs, resolver: Arc<SecretResolver>) -> Result<()> {
+    let cluster_token = resolve_cluster_token_opt(&resolver, args.cluster_token).await?
+        .unwrap_or_else(|| DEFAULT_CLUSTER_TOKEN.to_string());
+    let store_mat = resolve_store_async(&args.common.store, &resolver).await?;
     let state_dir = args.state_dir.unwrap_or_else(|| rsandbox::config::default_home_dir().join("orch-controller"));
-    boot_and_serve_controller(args.common, state_dir, args.cluster_token, args.node_timeout_secs, None, None).await
+    boot_and_serve_controller(args.common, state_dir, cluster_token, args.node_timeout_secs, None, None, resolver, store_mat).await
 }
 
 struct WorkerHeartbeatLoopCtx {
@@ -466,19 +775,36 @@ struct WorkerHeartbeatLoopCtx {
     reg_template: WorkerRegisterRequest,
 }
 
-async fn run_worker(args: WorkerArgs) -> Result<()> {
-    validate_listener(args.listen, &args.cluster_token, None)?;
+async fn run_worker(args: WorkerArgs, resolver: Arc<SecretResolver>) -> Result<()> {
+    let worker_vault_active = resolver.has_bundle_source()
+        || args.cluster_token.as_deref().is_some_and(is_vault_ref_str)
+        || args.store.s3_access_key.as_deref().is_some_and(is_vault_ref_str)
+        || args.store.s3_secret_key.as_deref().is_some_and(is_vault_ref_str)
+        || args.store.s3_session_token.as_deref().is_some_and(is_vault_ref_str);
+    if worker_vault_active && resolver.is_vault_configured() {
+        let r = Arc::clone(&resolver);
+        run_blocking("Vault warm auth", move || r.warm_auth().map_err(OrchError::from)).await?;
+    }
+
+    let cluster_token = resolve_cluster_token_opt(&resolver, args.cluster_token).await?
+        .unwrap_or_else(|| DEFAULT_CLUSTER_TOKEN.to_string());
+    validate_listener(args.listen, &cluster_token, None)?;
     if args.heartbeat_interval_secs < 1 || args.heartbeat_interval_secs >= args.lease_ttl_secs {
         return Err(OrchError::bad_request(format!(
             "--heartbeat-interval-secs ({}) must be >= 1 and strictly less than --lease-ttl-secs ({})",
             args.heartbeat_interval_secs, args.lease_ttl_secs
         )));
     }
+    let store_mat = resolve_store_async(&args.store, &resolver).await?;
     let home_dir = args.home_dir.unwrap_or_else(|| rsandbox::config::default_home_dir().join(format!("worker-{}", args.node_id)));
     let worker_cfg = args.worker_runtime.into_worker_config(
-        args.node_id.clone(), home_dir, &args.store, args.max_cache_mb, args.lease_ttl_secs,
+        args.node_id.clone(), home_dir, &store_mat.resolved_store, args.max_cache_mb, args.lease_ttl_secs,
     )?;
-    let worker = Arc::new(WorkerEngine::new(worker_cfg)?);
+    let worker = Arc::new(WorkerEngine::new_with_s3_options(
+        worker_cfg,
+        store_mat.s3_session_token,
+        store_mat.s3_creds_provider,
+    )?);
 
     let listener = TcpListener::bind(args.listen).await?;
     let local_addr = listener.local_addr()?;
@@ -497,14 +823,14 @@ async fn run_worker(args: WorkerArgs) -> Result<()> {
         cache_budget_bytes: worker.cfg.cache_budget_bytes, labels: worker.cfg.labels.clone(),
         images: local_images, image_digests: local_digests,
     };
-    register_with_retry(&ctrl_pool, &args.cluster_token, &reg_req).await?;
+    register_with_retry(&ctrl_pool, &cluster_token, &reg_req).await?;
 
     let (http_sd_tx, http_sd_rx) = tokio::sync::watch::channel(false);
     let (bg_sd_tx, bg_sd_rx) = tokio::sync::watch::channel(false);
     let hb_interval = Duration::from_secs(args.heartbeat_interval_secs.max(1));
     let hb_ctx = Arc::new(WorkerHeartbeatLoopCtx {
         worker: Arc::clone(&worker), ctrl_pool: Arc::clone(&ctrl_pool),
-        cluster_token: args.cluster_token.clone(), reg_template: reg_req,
+        cluster_token: cluster_token.clone(), reg_template: reg_req,
     });
     let hb_handle = spawn_periodic_loop(bg_sd_rx.clone(), hb_interval, hb_ctx, |ctx| async move {
         let hb = ctx.worker.snapshot_heartbeat_request().await;
@@ -528,18 +854,28 @@ async fn run_worker(args: WorkerArgs) -> Result<()> {
         }
     });
     let watchdog_handle = spawn_periodic_loop(bg_sd_rx.clone(), Duration::from_secs(1), Arc::clone(&worker), |w| async move { let _ = w.check_self_fence().await; });
-    let checkpoint_handle = spawn_periodic_loop(bg_sd_rx, hb_interval, Arc::clone(&worker), |w| async move { w.run_checkpoint_tick().await; });
+    let checkpoint_handle = spawn_periodic_loop(bg_sd_rx.clone(), hb_interval, Arc::clone(&worker), |w| async move { w.run_checkpoint_tick().await; });
+    let mut bg_handles = vec![hb_handle, watchdog_handle, checkpoint_handle];
+    if worker_vault_active && resolver.is_vault_configured() {
+        bg_handles.push(spawn_periodic_loop(bg_sd_rx, VAULT_MAINTAIN_INTERVAL, Arc::clone(&resolver), |r| async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = r.maintain_auth() {
+                    tracing::warn!(error = %e, "worker Vault token maintenance tick failed");
+                }
+            }).await;
+        }));
+    }
 
     tracing::info!(node_id = %args.node_id, advertise_url = %advertise, controller_url = %args.controller_url, metrics_enabled = worker.metrics_enabled(), "rsandboxd worker listening");
-    let signer = TicketSigner::new(&args.cluster_token);
-    let app = build_worker_router_with_shutdown(Arc::clone(&worker), args.cluster_token, signer, http_sd_rx);
+    let signer = TicketSigner::new(&cluster_token);
+    let app = build_worker_router_with_shutdown(Arc::clone(&worker), cluster_token, signer, http_sd_rx);
     serve_http_with_limits(listener, app, async move { shutdown_signal().await; let _ = http_sd_tx.send(true); }).await?;
     let _ = bg_sd_tx.send(true);
-    join_handles_bounded(vec![hb_handle, watchdog_handle, checkpoint_handle]).await;
+    join_handles_bounded(bg_handles).await;
     worker.graceful_drain_all().await
 }
 
-async fn run_migrate_state(args: MigrateStateArgs) -> Result<()> {
+async fn run_migrate_state(args: MigrateStateArgs, resolver: Arc<SecretResolver>) -> Result<()> {
     let state_file = args.from_state_dir.join("state.json");
     if !state_file.is_file() {
         return Err(OrchError::not_found(format!(
@@ -548,11 +884,35 @@ async fn run_migrate_state(args: MigrateStateArgs) -> Result<()> {
     }
     let loaded = StateStore::new(&args.from_state_dir)?.export_state()?;
     let local_kek = read_keychain_kek_b64_if_exists(&args.from_state_dir.join(".keychain_master.key"))?;
-    let explicit_kek = build_local_kms(args.key_file.as_deref())?.resolve_key_b64(None)?;
+    let kms = build_controller_kms(
+        args.key_file.as_deref(),
+        args.vault_default_key_ref.as_deref(),
+        None,
+        DEFAULT_VAULT_KMS_FIELD,
+        &[],
+        0,
+        &resolver,
+    )?;
+    let explicit_kek = {
+        let k = Arc::clone(&kms);
+        run_blocking("KMS resolve", move || k.resolve_key_b64(None)).await?
+    };
+    let ext_kc_kek = {
+        let (r, kref) = (Arc::clone(&resolver), args.vault_default_keychain_key_ref.clone());
+        run_blocking("keychain KEK resolve", move || resolve_external_keychain_kek_b64(kref.as_deref(), &r, Duration::ZERO)).await?
+    };
+    let cluster_token = resolve_cluster_token_opt(&resolver, args.cluster_token).await?
+        .unwrap_or_else(|| DEFAULT_CLUSTER_TOKEN.to_string());
+    let dsn_provider = Arc::new(PgDsnProvider::from_resolver(
+        args.database_url,
+        args.database_password,
+        Arc::clone(&resolver),
+    ));
     let (mcp_tx, _) = tokio::sync::broadcast::channel(16);
-    let (pg, _) = PgStore::connect_and_init_with_seed_kek(
-        &args.database_url, 4, format!("migrate-{}", std::process::id()), None, 6, &args.cluster_token,
-        explicit_kek.as_deref().map(String::as_str), local_kek.as_deref().map(String::as_str), mcp_tx,
+    let (pg, _) = PgStore::connect_and_init_with_provider(
+        dsn_provider, 4, format!("migrate-{}", std::process::id()), None, 6, &cluster_token,
+        explicit_kek.as_deref().map(String::as_str), local_kek.as_deref().map(String::as_str),
+        ext_kc_kek.as_deref().map(String::as_str), mcp_tx,
     ).await?;
     let import_res = pg.import_cluster_state(&loaded).await;
     pg.shutdown().await;

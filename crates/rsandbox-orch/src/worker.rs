@@ -37,7 +37,9 @@ use rsandbox::crypto::Kek;
 use rsandbox::error::{ErrorCode as CoreErrorCode, SandboxError};
 use rsandbox::runtime::SandboxManager;
 use rsandbox::runtime::linux::cgroup::{WorkerCgroupManager, kill_cgroup_dir};
-use rsandbox::storage::object_store::{ObjectStore, build_object_store, parse_object_store_config};
+use rsandbox::storage::object_store::{
+    ObjectStore, build_object_store_with_s3_provider, parse_object_store_config_with_session,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -74,6 +76,10 @@ pub struct WorkerConfig {
     pub lease_ttl_secs: u64,
     pub cgroup_root: Option<PathBuf>,
     pub cgroup_mode: CgroupMode,
+}
+
+fn should_scrub_child_env_key(k: &str) -> bool {
+    k.starts_with("RSANDBOXD_") || k.starts_with("RSANDBOX_VAULT_") || k.starts_with("VAULT_")
 }
 
 fn effective_cgroup_mode(worker_mode: CgroupMode, profile_mode: CgroupMode) -> CgroupMode {
@@ -406,6 +412,8 @@ pub struct WorkerEngine {
     pub capabilities: NodeCapabilities,
     cgroup_mgr: Option<WorkerCgroupManager>,
     store: Option<Arc<dyn ObjectStore>>,
+    s3_session_token: Option<Zeroizing<String>>,
+    s3_creds_provider: Option<rsandbox::config::S3CredentialsProvider>,
     pub volumes: Arc<VolumeManager>,
     transitions: Arc<TransitionMap>,
     slots: Arc<SlotMap>,
@@ -418,6 +426,14 @@ pub struct WorkerEngine {
 
 impl WorkerEngine {
     pub fn new(cfg: WorkerConfig) -> Result<Self> {
+        Self::new_with_s3_options(cfg, None, None)
+    }
+
+    pub fn new_with_s3_options(
+        cfg: WorkerConfig,
+        s3_session_token: Option<String>,
+        s3_creds_provider: Option<rsandbox::config::S3CredentialsProvider>,
+    ) -> Result<Self> {
         fs::create_dir_all(&cfg.home_dir)?;
         let cgroup_mgr = WorkerCgroupManager::init(&cfg.node_id, cfg.cgroup_root.as_deref(), cfg.cgroup_mode)?;
         let mut capabilities = NodeCapabilities::detect_local_with_cgroup_root(cfg.cgroup_root.as_deref());
@@ -429,15 +445,31 @@ impl WorkerEngine {
             capabilities.cgroup_controllers.clear();
         }
         let store = cfg.store.as_ref().map(|sc| -> Result<Arc<dyn ObjectStore>> {
-            let parsed = parse_object_store_config(
+            let (mut ak, mut sk, mut st) = (
+                sc.s3_access_key.clone(),
+                sc.s3_secret_key.clone(),
+                s3_session_token.clone(),
+            );
+            if (ak.is_none() || sk.is_none())
+                && let Some(ref prov) = s3_creds_provider
+            {
+                let live = prov()?;
+                if ak.is_none() { ak = Some(live.access_key.clone()); }
+                if sk.is_none() { sk = Some(live.secret_key.clone()); }
+                if st.is_none() { st = live.session_token.clone(); }
+            }
+            let parsed = parse_object_store_config_with_session(
                 &sc.store_url, sc.s3_endpoint.clone(), sc.s3_region.clone(),
-                sc.s3_access_key.clone(), sc.s3_secret_key.clone(), sc.s3_path_style,
+                ak, sk, st, sc.s3_path_style,
             )?;
-            Ok(Arc::from(build_object_store(&parsed)?))
+            Ok(Arc::from(build_object_store_with_s3_provider(&parsed, s3_creds_provider.clone())?))
         }).transpose()?;
         let volumes = Arc::new(VolumeManager::new(&cfg.home_dir, cfg.allowed_host_mount_roots.clone(), cfg.cache_budget_bytes)?);
         Ok(Self {
-            cfg, capabilities, cgroup_mgr, store, volumes,
+            cfg, capabilities, cgroup_mgr, store,
+            s3_session_token: s3_session_token.map(Zeroizing::new),
+            s3_creds_provider,
+            volumes,
             transitions: Arc::new(Mutex::new(HashMap::new())), slots: Arc::new(RwLock::new(HashMap::new())),
             fenced: AtomicBool::new(false), last_controller_ack: Mutex::new(Instant::now()),
             exec_seq: AtomicU64::new(1), wake_seq: AtomicU64::new(1),
@@ -785,7 +817,14 @@ impl WorkerEngine {
                 let image_digest = tokio::task::spawn_blocking(move || {
                     fs::read(&cfg_path).ok().and_then(|r| serde_json::from_slice::<rsandbox::config::SandboxConfig>(&r).ok()).and_then(|c| c.image_digest)
                 }).await.unwrap_or(None);
-                return Ok(WorkerWakeResponse { image_digest, rsandbox_id, sync_revision: None, hydrated_from_remote: false });
+                let id_for_kc = rsandbox_id.clone();
+                let has_vault_keychain = self
+                    .run_in_process(SyncMode::Manual, req.kek_b64.as_deref(), Some(req.lease_epoch), move |mgr| {
+                        mgr.keychain_has_vault_refs(&id_for_kc, rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH)
+                    })
+                    .await
+                    .unwrap_or(false);
+                return Ok(WorkerWakeResponse { image_digest, rsandbox_id, sync_revision: None, hydrated_from_remote: false, has_vault_keychain });
             }
             drop(slot);
             supersede_slot = Some(existing);
@@ -845,14 +884,21 @@ impl WorkerEngine {
                 Ok(serde_json::from_slice(&fs::read(&cfg_path)?)?)
             }).await.map_err(|e| OrchError::internal(format!("read config join error: {e}")))??;
 
+            let id_for_kc = rsandbox_id.clone();
+            let has_vault_keychain = self
+                .run_in_process(SyncMode::Manual, req.kek_b64.as_deref(), Some(req.lease_epoch), move |mgr| {
+                    mgr.keychain_has_vault_refs(&id_for_kc, rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH)
+                })
+                .await
+                .unwrap_or(false);
             let dirty = self.store.is_some() && (restore_existing_lease || (initialized_db && req.profile.sync_strategy == SyncStrategy::WriteBack));
             let sbx_id = req.sandbox_id.clone();
             self.install_woken_slot(
                 sbx_id.clone(), rsandbox_id.clone(), req.lease_epoch, holder, req.profile, req.mounts,
                 resolved_mounts, dirty, req.kek_b64, &mut fresh_sbx_guard, &mut wake_mounts_guard, &mut sbx_cg_guard,
             ).await?;
-            tracing::info!(sandbox_id = %sbx_id, node_id = %self.cfg.node_id, lease_epoch = req.lease_epoch, rsandbox_id = %rsandbox_id, hydrated, "worker woke sandbox slot");
-            Ok(WorkerWakeResponse { image_digest: config.image_digest, rsandbox_id, sync_revision: sync_rev, hydrated_from_remote: hydrated })
+            tracing::info!(sandbox_id = %sbx_id, node_id = %self.cfg.node_id, lease_epoch = req.lease_epoch, rsandbox_id = %rsandbox_id, hydrated, has_vault_keychain, "worker woke sandbox slot");
+            Ok(WorkerWakeResponse { image_digest: config.image_digest, rsandbox_id, sync_revision: sync_rev, hydrated_from_remote: hydrated, has_vault_keychain })
         }.await;
 
         if wake_res.is_err() { sbx_cg_guard.remove_sync().await; }
@@ -948,12 +994,19 @@ impl WorkerEngine {
             let sync_rev = self.write_fence_and_push(&child_rsbx_id, req.lease_epoch, req.kek_b64.as_deref()).await?;
 
             let sbx_id = req.sandbox_id.clone();
+            let cid_kc = child_rsbx_id.clone();
+            let has_vault_keychain = self
+                .run_in_process(SyncMode::Manual, req.kek_b64.as_deref(), Some(req.lease_epoch), move |mgr| {
+                    mgr.keychain_has_vault_refs(&cid_kc, rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH)
+                })
+                .await
+                .unwrap_or(false);
             self.install_woken_slot(
                 sbx_id.clone(), child_rsbx_id.clone(), req.lease_epoch, holder, req.profile, req.mounts,
                 resolved_mounts, false, req.kek_b64, &mut fresh_guard, &mut wake_mounts_guard, &mut sbx_cg_guard,
             ).await?;
             tracing::info!(sandbox_id = %sbx_id, source_sandbox_id = %req.source_sandbox_id, rsandbox_id = %child_rsbx_id, node_id = %self.cfg.node_id, lease_epoch = req.lease_epoch, "worker forked sandbox slot");
-            Ok(WorkerWakeResponse { image_digest: child_cfg.image_digest, rsandbox_id: child_rsbx_id, sync_revision: sync_rev, hydrated_from_remote })
+            Ok(WorkerWakeResponse { image_digest: child_cfg.image_digest, rsandbox_id: child_rsbx_id, sync_revision: sync_rev, hydrated_from_remote, has_vault_keychain })
         }.await;
 
         if fork_res.is_err() { sbx_cg_guard.remove_sync().await; }
@@ -1035,8 +1088,9 @@ impl WorkerEngine {
         &self, rsandbox_id: &str, lease_epoch: u64, sync_mode: SyncMode, mode: ExecCmdMode, workdir: &str,
         timeout_ms: Option<u64>, max_output_bytes: Option<usize>, keychain_keys: Option<&[String]>,
         pass_stdin: bool, env: &BTreeMap<String, String>, mounts: &[DataMountSpec], command: &[String],
-        kek_b64: Option<&str>, cgroup_leaf: Option<&Path>, cgroup_mode: CgroupMode, include_trace_env: bool,
-    ) -> Result<(Command, Option<std::os::fd::OwnedFd>)> {
+        kek_b64: Option<&str>, resolved_keychain_values: Option<&BTreeMap<String, String>>,
+        cgroup_leaf: Option<&Path>, cgroup_mode: CgroupMode, include_trace_env: bool,
+    ) -> Result<(Command, Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)> {
         let mut cmd = self.base_rsandbox_cmd(sync_mode);
         cmd.env("RSANDBOX_OWNER_EPOCH", lease_epoch.to_string());
         if let Some(req_id) = crate::telemetry::current_request_id() { cmd.env("RSANDBOX_REQUEST_ID", req_id); }
@@ -1051,6 +1105,10 @@ impl WorkerEngine {
             ExecCmdMode::StreamStdio | ExecCmdMode::Tty | ExecCmdMode::Interactive => { cmd.arg("--log-enabled=false"); }
         }
         let key_pipe_r = kek_b64.map(|kb64| { cmd.arg("--key-fd").arg("3"); prepare_key_pipe(kb64) }).transpose()?;
+        let keychain_fd_r = resolved_keychain_values
+            .filter(|m| !m.is_empty())
+            .map(prepare_keychain_fd)
+            .transpose()?;
         cmd.arg("exec").arg(rsandbox_id);
         match mode {
             ExecCmdMode::UnaryJson => {}
@@ -1058,6 +1116,7 @@ impl WorkerEngine {
             ExecCmdMode::Tty => { cmd.arg("--tty"); }
             ExecCmdMode::Interactive => { cmd.arg("--interactive").arg("--sync-ctrl-fd").arg("4"); }
         }
+        if keychain_fd_r.is_some() { cmd.arg("--keychain-fd").arg("5"); }
         if let Some(leaf) = cgroup_leaf { cmd.arg("--cgroup-leaf").arg(leaf); }
         else if let Some(ref root) = self.cfg.cgroup_root { cmd.arg("--cgroup-root").arg(root); }
         cmd.arg("--cgroup-mode").arg(cgroup_mode_cli_arg(cgroup_mode)).arg("--workdir").arg(workdir);
@@ -1068,7 +1127,7 @@ impl WorkerEngine {
         for (k, v) in env { cmd.arg("--env").arg(format!("{k}={v}")); }
         for m in mounts { cmd.arg("--mount").arg(m.to_cli_arg()); }
         cmd.arg("--").args(command);
-        Ok((cmd, key_pipe_r))
+        Ok((cmd, key_pipe_r, keychain_fd_r))
     }
 
     pub async fn exec(&self, req: WorkerExecRpcRequest) -> Result<ExecResponse> {
@@ -1083,6 +1142,7 @@ impl WorkerEngine {
         let res = self.spawn_and_collect_exec(
             &req.sandbox_id, &req.rsandbox_id, &exec_id, req.lease_epoch, &req.exec, req.display_command.as_deref(),
             &prep.all_mounts, sync_mode, prep.kek_owned.as_deref().map(String::as_str),
+            req.resolved_keychain_values.as_ref(),
             Arc::clone(&prep.active_execs), &prep.slot_closing, &prep.slot_mtx, &mut extra_guard, leaf_guard, eff_cg_mode,
         ).await;
 
@@ -1146,6 +1206,7 @@ impl WorkerEngine {
             let (mut child, mut active_guard) = match worker.spawn_tracked_exec(
                 &req.sandbox_id, &req.rsandbox_id, &exec_id, req.lease_epoch, &req.exec, req.display_command.as_deref(),
                 &prep.all_mounts, sync_mode, prep.kek_owned.as_deref().map(String::as_str),
+                req.resolved_keychain_values.as_ref(),
                 Arc::clone(&prep.active_execs), &prep.slot_closing, true, leaf_guard.leaf_path(), eff_cg_mode,
             ).await {
                 Ok(pair) => pair,
@@ -1328,7 +1389,9 @@ impl WorkerEngine {
         let is_write = match req.op.as_str() {
             "set" => {
                 if req.key.is_none() { return Err(OrchError::bad_request("keychain set requires 'key'")); }
-                if req.value.is_none() { return Err(OrchError::bad_request("keychain set requires 'value'")); }
+                if req.value.is_some() == req.vault_ref.is_some() {
+                    return Err(OrchError::bad_request("keychain set requires exactly one of 'value' or 'vault_ref'"));
+                }
                 true
             }
             "get" => { if req.key.is_none() { return Err(OrchError::bad_request("keychain get requires 'key'")); } false }
@@ -1339,23 +1402,62 @@ impl WorkerEngine {
                 }
                 false
             }
-            "list" => false,
+            "list" | "list_vault_refs" => false,
             "delete" => { if req.key.is_none() { return Err(OrchError::bad_request("keychain delete requires 'key'")); } true }
             other => return Err(OrchError::bad_request(format!("unsupported keychain op '{other}'"))),
         };
-        let WorkerKeychainRpcRequest { sandbox_id, rsandbox_id, lease_epoch, op, db_path, key, keys, value, kek_b64 } = req;
+        let WorkerKeychainRpcRequest { sandbox_id, rsandbox_id, lease_epoch, op, db_path, key, keys, value, vault_ref, raw_ref, kek_b64 } = req;
         let (value, rid) = (value.map(Zeroizing::new), rsandbox_id.clone());
         self.run_slot_in_process_op(&sandbox_id, &rid, lease_epoch, kek_b64.as_deref(), is_write, move |mgr| match op.as_str() {
-            "set" => Ok(serde_json::to_value(mgr.keychain_set(&rsandbox_id, &db_path, key.as_deref().unwrap_or_default(), value.as_deref().map(String::as_str).unwrap_or_default())?.1)?),
+            "set" => {
+                let k = key.as_deref().unwrap_or_default();
+                let mut val = if let Some(ref vref) = vault_ref {
+                    serde_json::to_value(mgr.keychain_set_vault_ref(&rsandbox_id, &db_path, k, vref)?.1)?
+                } else {
+                    serde_json::to_value(mgr.keychain_set(&rsandbox_id, &db_path, k, value.as_deref().map(String::as_str).unwrap_or_default())?.1)?
+                };
+                if db_path == rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    let has_v = mgr.keychain_has_vault_refs(&rsandbox_id, &db_path).unwrap_or(vault_ref.is_some());
+                    obj.insert("_has_vault_refs".to_string(), Value::Bool(has_v));
+                }
+                Ok(val)
+            }
             "get" => {
                 let k = key.as_deref().unwrap_or_default();
-                let entry = mgr.keychain_get(&rsandbox_id, &db_path, k)?.1
+                let entry = mgr.keychain_get_with_options(&rsandbox_id, &db_path, k, raw_ref)?.1
                     .ok_or_else(|| SandboxError::new(CoreErrorCode::FileNotFound, format!("keychain key '{k}' not found")))?;
                 Ok(serde_json::to_value(entry)?)
             }
-            "get_many" => Ok(serde_json::json!({ "entries": mgr.keychain_get_many(&rsandbox_id, &db_path, &keys)?.1 })),
+            "get_many" => Ok(serde_json::json!({ "entries": mgr.keychain_get_many_with_options(&rsandbox_id, &db_path, &keys, raw_ref)?.1 })),
             "list" => Ok(serde_json::json!({ "keys": mgr.keychain_list(&rsandbox_id, &db_path)?.1 })),
-            "delete" => { let k = key.as_deref().unwrap_or_default(); Ok(serde_json::json!({ "key": k, "deleted": mgr.keychain_delete(&rsandbox_id, &db_path, k)?.1 })) }
+            "list_vault_refs" => {
+                let all_keys: Vec<String> = mgr.keychain_list(&rsandbox_id, &db_path)?.1
+                    .into_iter()
+                    .filter(|m| m.source == Some(rsandbox::crypto::KeychainValueSource::Vault))
+                    .map(|m| m.key)
+                    .filter(|k| keys.is_empty() || keys.contains(k))
+                    .collect();
+                let entries = if all_keys.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    mgr.keychain_get_many_with_options(&rsandbox_id, &db_path, &all_keys, true)?.1
+                };
+                Ok(serde_json::json!({ "entries": entries }))
+            }
+            "delete" => {
+                let k = key.as_deref().unwrap_or_default();
+                let deleted = mgr.keychain_delete(&rsandbox_id, &db_path, k)?.1;
+                let mut val = serde_json::json!({ "key": k, "deleted": deleted });
+                if db_path == rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    let has_v = mgr.keychain_has_vault_refs(&rsandbox_id, &db_path).unwrap_or(false);
+                    obj.insert("_has_vault_refs".to_string(), Value::Bool(has_v));
+                }
+                Ok(val)
+            }
             _ => unreachable!(),
         }).await
     }
@@ -1403,10 +1505,10 @@ impl WorkerEngine {
         let eff_cg_mode = effective_cgroup_mode(self.cfg.cgroup_mode, locked.profile.limits.cgroup_mode);
         let leaf_guard = self.prepare_exec_cgroup_leaf(sandbox_id, &exec_id, &locked.profile.limits, eff_cg_mode).await?;
         let (empty_env, shell_cmd) = (BTreeMap::new(), [shell.to_string()]);
-        let (mut cmd, key_pipe_r) = self.build_rsandbox_exec_cmd(
+        let (mut cmd, key_pipe_r, _) = self.build_rsandbox_exec_cmd(
             rsandbox_id, lease_epoch, sync_mode_for(locked.profile.sync_strategy), ExecCmdMode::Tty, workdir,
             Some(3_600_000), None, None, false, &empty_env, &locked.resolved_mounts, &shell_cmd,
-            locked.slot_kek.as_deref().map(String::as_str), leaf_guard.leaf_path(), eff_cg_mode, false,
+            locked.slot_kek.as_deref().map(String::as_str), None, leaf_guard.leaf_path(), eff_cg_mode, false,
         )?;
         let dup_fd = |fd: i32| -> Result<OwnedFd> {
             let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -1455,25 +1557,25 @@ impl WorkerEngine {
     #[allow(clippy::too_many_arguments)]
     async fn spawn_interactive_child(
         &self, sandbox_id: &str, rsandbox_id: &str, lease_epoch: u64, leaf_id: &str, workdir_raw: &str,
-        env: &BTreeMap<String, String>, keychain_keys: Option<&[String]>, argv: &[String],
-        kek_override: Option<&str>, pipe_stdin: bool, label: &str, prep: &LockedSlot,
+        env: &BTreeMap<String, String>, keychain_keys: Option<&[String]>, resolved_keychain_values: Option<&BTreeMap<String, String>>,
+        argv: &[String], kek_override: Option<&str>, pipe_stdin: bool, label: &str, prep: &LockedSlot,
     ) -> Result<(tokio::process::Child, Stage1SyncCtrl, ExecLeafGuard, String)> {
         let workdir = rsandbox::config::normalize_sandbox_abs_path(workdir_raw).map_err(|e| OrchError::bad_request(e.message))?;
         let eff_cg_mode = effective_cgroup_mode(self.cfg.cgroup_mode, prep.profile.limits.cgroup_mode);
         let leaf_guard = self.prepare_exec_cgroup_leaf(sandbox_id, leaf_id, &prep.profile.limits, eff_cg_mode).await?;
         let (sync_ctrl, ctrl_child_fd) = crate::session_mgr::create_sync_ctrl_socketpair()?;
         let eff_kek = kek_override.or_else(|| prep.slot_kek.as_deref().map(String::as_str));
-        let (mut cmd, key_pipe_r) = self.build_rsandbox_exec_cmd(
+        let (mut cmd, key_pipe_r, keychain_fd_r) = self.build_rsandbox_exec_cmd(
             rsandbox_id, lease_epoch, SyncMode::Manual, ExecCmdMode::Interactive, &workdir, Some(0), None,
-            keychain_keys, false, env, &prep.resolved_mounts, argv, eff_kek, leaf_guard.leaf_path(), eff_cg_mode, false,
+            keychain_keys, false, env, &prep.resolved_mounts, argv, eff_kek, resolved_keychain_values, leaf_guard.leaf_path(), eff_cg_mode, false,
         )?;
         cmd.stdin(if pipe_stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-        apply_unix_pre_exec_with_ctrl(&mut cmd, key_pipe_r.as_ref(), Some(&ctrl_child_fd));
+        apply_unix_pre_exec_with_fds(&mut cmd, key_pipe_r.as_ref(), Some(&ctrl_child_fd), keychain_fd_r.as_ref());
         if prep.closing.load(Ordering::Acquire) || self.is_fenced() {
             return Err(OrchError::conflict(format!("sandbox '{sandbox_id}' is shutting down or worker fenced")));
         }
         let child = cmd.spawn().map_err(|e| OrchError::internal(format!("failed to spawn {label}: {e}")))?;
-        drop((key_pipe_r, ctrl_child_fd));
+        drop((key_pipe_r, ctrl_child_fd, keychain_fd_r));
         Ok((child, sync_ctrl, leaf_guard, workdir))
     }
 
@@ -1504,7 +1606,7 @@ impl WorkerEngine {
             };
             let (mut child, sync_ctrl, leaf_guard, _) = self.spawn_interactive_child(
                 &req.sandbox_id, &req.rsandbox_id, req.lease_epoch, &session_id, &req.req.workdir,
-                &req.req.env, req.req.keychain_keys.as_deref(), &argv, req.kek_b64.as_deref(),
+                &req.req.env, req.req.keychain_keys.as_deref(), req.resolved_keychain_values.as_ref(), &argv, req.kek_b64.as_deref(),
                 true, "persistent session", &prep,
             ).await?;
 
@@ -1688,7 +1790,7 @@ impl WorkerEngine {
             let leaf_id = format!("svc_{}_{}", req.req.name, rsandbox::crypto::random_token_hex(4).map_err(|e| OrchError::internal(format!("svc id gen: {e}")))?);
             let (child, sync_ctrl, leaf_guard, workdir) = self.spawn_interactive_child(
                 &req.sandbox_id, &req.rsandbox_id, req.lease_epoch, &leaf_id, &req.req.workdir,
-                &req.req.env, req.req.keychain_keys.as_deref(), &req.req.command, req.kek_b64.as_deref(),
+                &req.req.env, req.req.keychain_keys.as_deref(), req.resolved_keychain_values.as_ref(), &req.req.command, req.kek_b64.as_deref(),
                 false, "background service", &prep,
             ).await?;
 
@@ -2022,10 +2124,23 @@ impl WorkerEngine {
 
     fn base_rsandbox_cmd(&self, sync_mode: SyncMode) -> Command {
         let mut cmd = Command::new(&self.cfg.rsandbox_bin);
-        cmd.kill_on_drop(true).env_remove("RSANDBOX_MASTER_KEY").env_remove("RSANDBOX_KEY_FILE");
-        static SCRUB: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
-        for k in SCRUB.get_or_init(|| std::env::vars_os().filter_map(|(k, _)| k.to_str().is_some_and(|s| s.starts_with("RSANDBOXD_")).then_some(k)).collect()) {
-            cmd.env_remove(k);
+        cmd.kill_on_drop(true)
+            .env_remove("RSANDBOX_MASTER_KEY")
+            .env_remove("RSANDBOX_KEY_FILE")
+            .env_remove("RSANDBOX_KEY_REF")
+            .env_remove("RSANDBOX_S3_SESSION_TOKEN")
+            .env_remove("VAULT_TOKEN")
+            .env_remove("VAULT_ADDR")
+            .env_remove("VAULT_NAMESPACE")
+            .env_remove("RSANDBOX_VAULT_ADDR")
+            .env_remove("RSANDBOX_VAULT_K8S_ROLE")
+            .env_remove("RSANDBOX_VAULT_TOKEN");
+        // Strictly scrub ALL RSANDBOXD_*, RSANDBOX_VAULT_*, and VAULT_* environment variables
+        // so worker Vault credentials / tokens are NEVER leaked to spawned `rsandbox` child processes.
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(should_scrub_child_env_key) {
+                cmd.env_remove(k);
+            }
         }
         cmd.arg("--home").arg(&self.cfg.home_dir).arg("--sync-mode").arg(match sync_mode {
             SyncMode::Auto => "auto", SyncMode::Manual => "manual", SyncMode::Off => "off",
@@ -2034,8 +2149,21 @@ impl WorkerEngine {
             cmd.arg("--store-url").arg(&sc.store_url);
             if let Some(ref ep) = sc.s3_endpoint { cmd.arg("--s3-endpoint").arg(ep); }
             cmd.arg("--s3-region").arg(&sc.s3_region);
-            if let Some(ref ak) = sc.s3_access_key { cmd.env("RSANDBOX_S3_ACCESS_KEY", ak); }
-            if let Some(ref sk) = sc.s3_secret_key { cmd.env("RSANDBOX_S3_SECRET_KEY", sk); }
+            if let Some(ref provider) = self.s3_creds_provider
+                && let Ok(fresh) = provider()
+                && !fresh.access_key.is_empty()
+                && !fresh.secret_key.is_empty()
+            {
+                cmd.env("RSANDBOX_S3_ACCESS_KEY", &fresh.access_key);
+                cmd.env("RSANDBOX_S3_SECRET_KEY", &fresh.secret_key);
+                if let Some(ref st) = fresh.session_token {
+                    cmd.env("RSANDBOX_S3_SESSION_TOKEN", st);
+                }
+            } else {
+                if let Some(ref ak) = sc.s3_access_key { cmd.env("RSANDBOX_S3_ACCESS_KEY", ak); }
+                if let Some(ref sk) = sc.s3_secret_key { cmd.env("RSANDBOX_S3_SECRET_KEY", sk); }
+                if let Some(ref st) = self.s3_session_token { cmd.env("RSANDBOX_S3_SESSION_TOKEN", st.as_str()); }
+            }
             cmd.env("RSANDBOX_S3_PATH_STYLE", if sc.s3_path_style { "true" } else { "false" });
         }
         cmd
@@ -2078,6 +2206,7 @@ impl WorkerEngine {
     async fn spawn_tracked_exec(
         &self, sandbox_id: &str, rsandbox_id: &str, exec_id: &str, lease_epoch: u64, req: &ExecRequest,
         display_command: Option<&[String]>, mounts: &[DataMountSpec], sync_mode: SyncMode, kek_b64: Option<&str>,
+        resolved_keychain_values: Option<&BTreeMap<String, String>>,
         active_execs: Arc<Mutex<HashMap<String, RunningExec>>>, slot_closing: &AtomicBool,
         stream_stdio: bool, cgroup_leaf: Option<&Path>, cgroup_mode: CgroupMode,
     ) -> Result<(tokio::process::Child, ActiveExecGuard)> {
@@ -2086,16 +2215,17 @@ impl WorkerEngine {
             return Err(OrchError::conflict(format!("sandbox '{sandbox_id}' is shutting down on worker '{}'", self.cfg.node_id)));
         }
         let mode = if stream_stdio { ExecCmdMode::StreamStdio } else { ExecCmdMode::UnaryJson };
-        let (mut cmd, key_pipe_r) = self.build_rsandbox_exec_cmd(
+        let (mut cmd, key_pipe_r, keychain_fd_r) = self.build_rsandbox_exec_cmd(
             rsandbox_id, lease_epoch, sync_mode, mode, &req.workdir, req.timeout_ms, req.max_output_bytes,
             req.keychain_keys.as_deref(), req.stdin.is_some(), &req.env, mounts, &req.command, kek_b64,
-            cgroup_leaf, cgroup_mode, true,
+            resolved_keychain_values, cgroup_leaf, cgroup_mode, true,
         )?;
         cmd.stdin(if req.stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-        apply_unix_pre_exec(&mut cmd, key_pipe_r.as_ref());
+        apply_unix_pre_exec_with_fds(&mut cmd, key_pipe_r.as_ref(), None, keychain_fd_r.as_ref());
 
         let mut child = cmd.spawn().map_err(|e| OrchError::internal(format!("failed to spawn rsandbox exec: {e}")))?;
         drop(key_pipe_r);
+        drop(keychain_fd_r);
 
         let (child_pid, leaf_owned) = (child.id(), cgroup_leaf.map(Path::to_path_buf));
         let active_guard = ActiveExecGuard {
@@ -2136,13 +2266,14 @@ impl WorkerEngine {
     async fn spawn_and_collect_exec(
         &self, sandbox_id: &str, rsandbox_id: &str, exec_id: &str, lease_epoch: u64, req: &ExecRequest,
         display_command: Option<&[String]>, mounts: &[DataMountSpec], sync_mode: SyncMode, kek_b64: Option<&str>,
+        resolved_keychain_values: Option<&BTreeMap<String, String>>,
         active_execs: Arc<Mutex<HashMap<String, RunningExec>>>, slot_closing: &AtomicBool,
         slot_mtx: &Arc<Mutex<LocalSandboxSlot>>, extra_guard: &mut Option<MountsRollbackGuard>,
         leaf_guard: ExecLeafGuard, cgroup_mode: CgroupMode,
     ) -> Result<ExecResponse> {
         let (mut child, mut active_guard) = self.spawn_tracked_exec(
             sandbox_id, rsandbox_id, exec_id, lease_epoch, req, display_command, mounts, sync_mode,
-            kek_b64, Arc::clone(&active_execs), slot_closing, false, leaf_guard.leaf_path(), cgroup_mode,
+            kek_b64, resolved_keychain_values, Arc::clone(&active_execs), slot_closing, false, leaf_guard.leaf_path(), cgroup_mode,
         ).await?;
         slot_mtx.lock().await.dirty = true;
         if let Some(g) = extra_guard.as_mut() { g.mark_spawned(Arc::clone(slot_mtx)); }
@@ -2386,36 +2517,75 @@ fn prepare_key_pipe(kek_b64: &str) -> Result<std::os::fd::OwnedFd> {
 }
 
 #[cfg(unix)]
+fn prepare_keychain_fd(overrides: &BTreeMap<String, String>) -> Result<std::os::fd::OwnedFd> {
+    use std::io::{Seek, SeekFrom, Write};
+    #[cfg(not(target_os = "linux"))]
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::FromRawFd;
+    use std::os::fd::OwnedFd;
+    const MAX_KEYCHAIN_FD_BYTES: usize = 4 * 1024 * 1024;
+    let mut payload = Zeroizing::new(serde_json::to_vec(overrides)?);
+    if payload.len() > MAX_KEYCHAIN_FD_BYTES {
+        return Err(OrchError::bad_request("resolved Vault keychain payload exceeds 4 MiB limit"));
+    }
+    #[cfg(target_os = "linux")]
+    let mut file = {
+        let raw_fd = unsafe { libc::memfd_create(c"rsbx-kc".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return Err(OrchError::internal(format!(
+                "memfd_create() for --keychain-fd failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        unsafe { fs::File::from_raw_fd(raw_fd) }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut file = {
+        let f = tempfile::tempfile().map_err(|e| OrchError::internal(format!("tempfile() for --keychain-fd failed: {e}")))?;
+        unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC); }
+        f
+    };
+    file.write_all(&payload).map_err(|e| OrchError::internal(format!("failed writing --keychain-fd payload: {e}")))?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| OrchError::internal(format!("failed rewinding --keychain-fd: {e}")))?;
+    payload.zeroize();
+    Ok(OwnedFd::from(file))
+}
+
+#[cfg(target_os = "linux")]
 fn apply_unix_pre_exec(cmd: &mut Command, key_pipe_r: Option<&std::os::fd::OwnedFd>) {
-    apply_unix_pre_exec_with_ctrl(cmd, key_pipe_r, None);
+    apply_unix_pre_exec_with_fds(cmd, key_pipe_r, None, None);
 }
 
 #[cfg(unix)]
-fn apply_unix_pre_exec_with_ctrl(cmd: &mut Command, key_pipe_r: Option<&std::os::fd::OwnedFd>, sync_ctrl_r: Option<&std::os::fd::OwnedFd>) {
+fn apply_unix_pre_exec_with_fds(
+    cmd: &mut Command,
+    key_pipe_r: Option<&std::os::fd::OwnedFd>,
+    sync_ctrl_r: Option<&std::os::fd::OwnedFd>,
+    keychain_fd_r: Option<&std::os::fd::OwnedFd>,
+) {
     use std::os::fd::AsRawFd;
-    let (raw_key_fd, raw_ctrl_fd) = (key_pipe_r.map(|f| f.as_raw_fd()), sync_ctrl_r.map(|f| f.as_raw_fd()));
+    let raw_fds = [
+        key_pipe_r.map(|f| f.as_raw_fd()),
+        sync_ctrl_r.map(|f| f.as_raw_fd()),
+        keychain_fd_r.map(|f| f.as_raw_fd()),
+    ];
     unsafe {
         cmd.pre_exec(move || {
             let _ = libc::setpgid(0, 0);
-            let (mut key_src, mut ctrl_src) = (raw_key_fd, raw_ctrl_fd);
-            if key_src == Some(4) {
-                let m = libc::fcntl(4, libc::F_DUPFD_CLOEXEC, 5);
-                if m < 0 { return Err(std::io::Error::last_os_error()); }
-                key_src = Some(m);
+            let mut srcs = raw_fds;
+            // Phase 1: move any source FD that collides with target range 3..=5 to >= 6.
+            for slot in &mut srcs {
+                if let Some(fd) = *slot && (3..=5).contains(&fd) {
+                    let moved = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 6);
+                    if moved < 0 { return Err(std::io::Error::last_os_error()); }
+                    *slot = Some(moved);
+                }
             }
-            if ctrl_src == Some(3) {
-                let m = libc::fcntl(3, libc::F_DUPFD_CLOEXEC, 5);
-                if m < 0 { return Err(std::io::Error::last_os_error()); }
-                ctrl_src = Some(m);
-            }
-            for (src_opt, dst) in [(key_src, 3), (ctrl_src, 4)] {
-                if let Some(src) = src_opt {
-                    if src == dst {
-                        let fl = libc::fcntl(dst, libc::F_GETFD);
-                        if fl >= 0 { libc::fcntl(dst, libc::F_SETFD, fl & !libc::FD_CLOEXEC); }
-                    } else if libc::dup2(src, dst) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
+            // Phase 2: collision-free dup2 onto exact targets 3, 4, 5 (clears FD_CLOEXEC).
+            for (src_opt, dst) in srcs.into_iter().zip([3i32, 4, 5]) {
+                if let Some(src) = src_opt && libc::dup2(src, dst) < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
             }
             Ok(())
@@ -2607,5 +2777,70 @@ mod lease_tests {
         assert_eq!(wake_err.code, OrchErrorCode::BadRequest);
         assert!(!slot.lock().await.closing.load(Ordering::Acquire), "invalid higher-epoch wake must not strand existing slot in closing=true");
         assert!(worker.get_fenced_slot("sbx_p6", 3).await.is_ok());
+    }
+
+    #[test]
+    fn test_base_rsandbox_cmd_scrubs_vault_env_and_injects_live_s3_creds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("dump_env.sh");
+        fs::write(&script, "#!/bin/sh\nenv\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let s3_provider: rsandbox::config::S3CredentialsProvider = Arc::new(|| {
+            Ok(rsandbox::config::S3Credentials {
+                access_key: "AKIA_LIVE_V1".to_string(),
+                secret_key: "SECRET_LIVE_V1".to_string(),
+                session_token: Some("SESS_LIVE_V1".to_string()),
+            })
+        });
+        let worker = WorkerEngine::new_with_s3_options(
+            WorkerConfig {
+                node_id: "node-scrub".into(),
+                rsandbox_bin: script.clone(),
+                home_dir: tmp.path().join("home"),
+                store: Some(WorkerStoreConfig {
+                    store_url: "s3://test-bucket/pfx".into(),
+                    s3_endpoint: Some("http://127.0.0.1:9000".into()),
+                    s3_region: "us-east-1".into(),
+                    s3_access_key: None,
+                    s3_secret_key: None,
+                    s3_path_style: true,
+                }),
+                max_sandboxes: 4,
+                cache_budget_bytes: 128 * 1024 * 1024,
+                allowed_host_mount_roots: Vec::new(),
+                labels: BTreeMap::new(),
+                lease_ttl_secs: 60,
+                cgroup_root: None,
+                cgroup_mode: CgroupMode::Off,
+            },
+            None,
+            Some(s3_provider),
+        )
+        .unwrap();
+
+        let cmd = worker.base_rsandbox_cmd(SyncMode::Manual);
+        // Inspect the std::process::Command env map directly via spawn output while checking scrubbed keys:
+        // Explicitly verify that base_rsandbox_cmd injects live S3 creds and removes Vault vars:
+        let std_cmd = cmd.as_std();
+        let envs: BTreeMap<String, Option<String>> = std_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|x| x.to_string_lossy().to_string())))
+            .collect();
+        assert_eq!(envs.get("RSANDBOX_S3_ACCESS_KEY"), Some(&Some("AKIA_LIVE_V1".to_string())));
+        assert_eq!(envs.get("RSANDBOX_S3_SECRET_KEY"), Some(&Some("SECRET_LIVE_V1".to_string())));
+        assert_eq!(envs.get("RSANDBOX_S3_SESSION_TOKEN"), Some(&Some("SESS_LIVE_V1".to_string())));
+        assert_eq!(envs.get("VAULT_TOKEN"), Some(&None));
+        assert_eq!(envs.get("VAULT_ADDR"), Some(&None));
+        assert_eq!(envs.get("RSANDBOX_VAULT_K8S_ROLE"), Some(&None));
+        assert_eq!(envs.get("RSANDBOX_KEY_REF"), Some(&None));
+        assert_eq!(envs.get("RSANDBOX_MASTER_KEY"), Some(&None));
+        assert!(should_scrub_child_env_key("VAULT_CLIENT_KEY"));
+        assert!(should_scrub_child_env_key("RSANDBOX_VAULT_SECRET_ID"));
+        assert!(should_scrub_child_env_key("RSANDBOXD_API_TOKEN"));
+        assert!(!should_scrub_child_env_key("PATH"));
     }
 }

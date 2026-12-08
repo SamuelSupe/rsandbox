@@ -38,9 +38,25 @@ fn write_rpc_err<W: Write>(out: &mut W, code: i64, message: String) -> Result<()
     Ok(())
 }
 
-pub fn run_mcp_stdio(mut args: McpStdioArgs) -> Result<()> {
-    args.token = args.token.filter(|t| !t.trim().is_empty())
-        .or_else(|| std::env::var("RSANDBOXD_API_TOKEN").ok().filter(|t| !t.trim().is_empty()));
+pub fn run_mcp_stdio(args: McpStdioArgs) -> Result<()> {
+    run_mcp_stdio_with_resolver(args, &rsandbox::secret::SecretResolver::empty())
+}
+
+pub fn run_mcp_stdio_with_resolver(mut args: McpStdioArgs, resolver: &rsandbox::secret::SecretResolver) -> Result<()> {
+    let resolved_mcp = resolver
+        .resolve_optional(args.token.as_deref(), "mcp_token")
+        .map_err(crate::error::OrchError::from)?;
+    args.token = match resolved_mcp {
+        Some(t) if !t.trim().is_empty() => Some(t.to_string()),
+        _ => {
+            let api_env = std::env::var("RSANDBOXD_API_TOKEN").ok();
+            resolver
+                .resolve_optional(api_env.as_deref(), "api_token")
+                .map_err(crate::error::OrchError::from)?
+                .filter(|t| !t.trim().is_empty())
+                .map(|z| z.to_string())
+        }
+    };
     let pool = EndpointPool::parse(&args.url)?;
     let path_suffix = match args.sandbox.as_deref().map(str::trim) {
         Some(sbx) if !sbx.is_empty() => format!("/mcp/sandboxes/{}", encode_path_segment(sbx)),

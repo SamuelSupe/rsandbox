@@ -75,6 +75,20 @@ pub fn parse_object_store_config(
     s3_secret_key: Option<String>,
     s3_path_style: bool,
 ) -> Result<ObjectStoreBackendConfig> {
+    parse_object_store_config_with_session(
+        store_url, s3_endpoint, s3_region, s3_access_key, s3_secret_key, None, s3_path_style,
+    )
+}
+
+pub fn parse_object_store_config_with_session(
+    store_url: &str,
+    s3_endpoint: Option<String>,
+    s3_region: String,
+    s3_access_key: Option<String>,
+    s3_secret_key: Option<String>,
+    s3_session_token: Option<String>,
+    s3_path_style: bool,
+) -> Result<ObjectStoreBackendConfig> {
     let trimmed = store_url.trim();
     if let Some(rest) = trimmed.strip_prefix("file://") {
         if rest.is_empty() || !rest.starts_with('/') {
@@ -93,7 +107,9 @@ pub fn parse_object_store_config(
         if access_key.is_empty() || secret_key.is_empty() {
             return Err(SandboxError::invalid_arg("S3 credentials missing: set RSANDBOX_S3_ACCESS_KEY / RSANDBOX_S3_SECRET_KEY (or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)"));
         }
-        let session_token = std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
+        let session_token = s3_session_token
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty()));
         return Ok(ObjectStoreBackendConfig::S3(S3ConnectionConfig {
             bucket, prefix, endpoint: s3_endpoint, region: s3_region, access_key, secret_key, session_token, path_style: s3_path_style,
         }));
@@ -102,9 +118,16 @@ pub fn parse_object_store_config(
 }
 
 pub fn build_object_store(cfg: &ObjectStoreBackendConfig) -> Result<Box<dyn ObjectStore>> {
+    build_object_store_with_s3_provider(cfg, None)
+}
+
+pub fn build_object_store_with_s3_provider(
+    cfg: &ObjectStoreBackendConfig,
+    s3_creds_provider: Option<crate::config::S3CredentialsProvider>,
+) -> Result<Box<dyn ObjectStore>> {
     match cfg {
         ObjectStoreBackendConfig::LocalBucket { root, prefix } => Ok(Box::new(local_bucket::LocalBucketStore::new(root.clone(), prefix.clone())?)),
-        ObjectStoreBackendConfig::S3(s3_cfg) => Ok(Box::new(s3::S3ObjectStore::new(s3_cfg.clone())?)),
+        ObjectStoreBackendConfig::S3(s3_cfg) => Ok(Box::new(s3::S3ObjectStore::new_with_credentials_provider(s3_cfg.clone(), s3_creds_provider)?)),
     }
 }
 

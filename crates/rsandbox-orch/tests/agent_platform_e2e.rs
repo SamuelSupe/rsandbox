@@ -1,3 +1,6 @@
+mod common;
+
+use common::bin_path;
 use base64::Engine;
 use rsandbox::config::{CgroupMode, ResourceLimits};
 use rsandbox::image::import::import_image;
@@ -18,7 +21,6 @@ use rsandbox_orch::model::{
 use rsandbox_orch::worker::{WorkerConfig, WorkerEngine, WorkerStoreConfig};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -82,15 +84,6 @@ fn build_minimal_linux_rootfs(dir: &std::path::Path) {
     }
 }
 
-fn locate_rsandbox_bin() -> PathBuf {
-    let cur = std::env::current_exe().unwrap();
-    let target_dir = cur.parent().unwrap().parent().unwrap();
-    let candidate = target_dir.join("rsandbox");
-    if candidate.is_file() {
-        return candidate;
-    }
-    PathBuf::from("rsandbox")
-}
 
 async fn spawn_standalone_test_server(
     tmp: &TempDir,
@@ -125,7 +118,7 @@ async fn spawn_standalone_test_server(
 
     let worker = WorkerEngine::new(WorkerConfig {
         node_id: "node-test-1".to_string(),
-        rsandbox_bin: locate_rsandbox_bin(),
+        rsandbox_bin: bin_path("rsandbox"),
         home_dir: home,
         store: Some(WorkerStoreConfig {
             store_url: store_url.clone(),

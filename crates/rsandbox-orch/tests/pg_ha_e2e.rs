@@ -1,3 +1,6 @@
+mod common;
+
+use common::bin_path;
 use rsandbox::config::{NetworkPolicy, ResourceLimits, StorageDriverKind};
 use rsandbox_orch::api::{build_controller_router, build_worker_router};
 use rsandbox_orch::controller::{ControllerConfig, ControllerEngine};
@@ -176,16 +179,6 @@ impl Drop for TestPostgresInstance {
     }
 }
 
-fn rsandbox_bin() -> PathBuf {
-    let cur = std::env::current_exe().unwrap();
-    let target_dir = cur.parent().unwrap().parent().unwrap();
-    let candidate = target_dir.join("rsandbox");
-    if candidate.is_file() {
-        return candidate;
-    }
-    PathBuf::from("rsandbox")
-}
-
 fn prepare_test_image(worker_homes: &[&Path], store_url: &str, image_name: &str, tmp_root: &Path) {
     let rootfs_src = tmp_root.join(format!("rootfs-{image_name}"));
     fs::create_dir_all(rootfs_src.join("bin")).unwrap();
@@ -193,7 +186,7 @@ fn prepare_test_image(worker_homes: &[&Path], store_url: &str, image_name: &str,
     fs::write(rootfs_src.join("hello.txt"), "pg-ha-rootfs\n").unwrap();
 
     for (idx, wh) in worker_homes.iter().enumerate() {
-        let out = Command::new(rsandbox_bin())
+        let out = Command::new(bin_path("rsandbox"))
             .args([
                 "--home",
                 wh.to_str().unwrap(),
@@ -356,7 +349,7 @@ async fn spawn_cluster_worker(
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: node_id.to_string(),
-            rsandbox_bin: rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir,
             store: Some(WorkerStoreConfig {
                 store_url: store_url.to_string(),
@@ -1086,6 +1079,7 @@ async fn test_pg_ha_state_json_migration_roundtrip() {
             last_error: None,
             forked_from: None,
             forked_from_snapshot: None,
+            has_vault_keychain: false,
         },
     );
     st.idempotency.insert(
@@ -1184,7 +1178,7 @@ async fn test_pg_ha_ungraceful_crash_lease_expiry_orphan_recovery_and_cli_migrat
     legacy.types.insert(stype.name.clone(), stype);
     local_store.import_state(&legacy).unwrap();
 
-    let rsandboxd_bin = rsandbox_bin().with_file_name("rsandboxd");
+    let rsandboxd_bin = bin_path("rsandboxd");
     let mig_out = Command::new(&rsandboxd_bin)
         .args([
             "migrate-state",
@@ -1453,6 +1447,17 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
         rsandbox_orch::kms::load_or_init_keychain_kek_b64(&local_dir.join(".keychain_master.key"))
             .unwrap();
 
+    let wrong_key = tmp.path().join("different-key");
+    std::fs::write(&wrong_key, b"different fixture key").unwrap();
+    let migrate_external = |key_path: &std::path::Path| {
+        Command::new(rsandboxd_bin).args(["migrate-state", "--from-state-dir", local_dir.to_str().unwrap(),
+            "--database-url", &pg.url, "--cluster-token", "p5-mig-tok", "--vault-default-keychain-key-ref"])
+            .arg(format!("file://{}", key_path.display())).output().unwrap()
+    };
+    let mismatch = migrate_external(&wrong_key);
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("local Keychain KEK does not match"));
+
     let out_ok = Command::new(rsandboxd_bin)
         .args([
             "migrate-state",
@@ -1476,6 +1481,9 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
 
     // Connecting a PG Store replica MUST load the exact migrated `default_keychain_kek_b64`!
     let (mcp_tx, _) = tokio::sync::broadcast::channel(16);
+    let mixed_mode = migrate_external(&local_dir.join(".keychain_master.key"));
+    assert!(!mixed_mode.status.success());
+    assert!(String::from_utf8_lossy(&mixed_mode.stderr).contains("management mode differs"));
     let (pg_store, loaded_kek) = PgStore::connect_and_init(
         &pg.url,
         8,
@@ -1538,6 +1546,7 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
         pending_shutdown: None,
         forked_from: None,
         forked_from_snapshot: None,
+        has_vault_keychain: false,
     };
     pg_store
         .create_or_claim_sandbox_tx(cand, true, false, false, None, &prof, None, "", None)
@@ -1584,7 +1593,7 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
             new_epoch,
             "node-off",
             prof.updated_at,
-            Ok(("rsbx_123456".to_string(), Some(1), None)),
+            Ok(("rsbx_123456".to_string(), Some(1), None, false)),
             false,
         )
         .await

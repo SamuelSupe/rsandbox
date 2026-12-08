@@ -1,0 +1,263 @@
+# `rsandbox` 全功能端到端（E2E）测试清单
+
+> **适用范围**：覆盖 `rsandbox` CLI/核心引擎、`rsandboxd` 编排控制面与 Worker、HashiCorp Vault / OpenBao 密钥托管、Linux 内核隔离与 Cgroups v2、零明文 AEAD 加密与 S3 同步、SQLite & Keychain、持久化会话/服务/PTY、原生 MCP 网关、PostgreSQL Active-Active HA、滚动升级、可观测性、Web UI、以及 TypeScript / Python SDK 与 Agent 框架适配器。
+>
+> **状态标签说明**：
+> - `AUTO-ALL`：跨平台（macOS / Linux）全自动通过 `cargo test` / `npm test` / `pytest` 验证。
+> - `AUTO-LINUX`：自动化用例已完备，需在启用 UserNS / Seccomp / Cgroups v2 的 **Linux** 宿主机执行。
+> - `LIVE-INFRA`：需连接真实外部基础设施（真实 Kubernetes 集群 + Vault/OpenBao + S3/MinIO + PostgreSQL 15+ + 浏览器）的集成/预发验收项。
+
+---
+
+## 0. 测试环境矩阵与一键回归命令
+
+### 0.1 环境分层
+
+| 层级 | 目标环境 | 覆盖能力 |
+| --- | --- | --- |
+| **L1 本地/CI 跨平台全自动** | macOS / Linux（无特权） | CLI 契约、文件系统、AEAD 加密、OCI 拉取、Mock S3、Mock Vault + 真实 `rustls` HTTPS/mTLS、SQLite/Keychain、Controller+Worker、MCP、UI API、属性测试、TS/Py SDK、Web UI |
+| **L2 Linux 内核隔离** | Linux（Kernel >= 5.15，开启 `unprivileged_userns_clone`、Cgroups v2 delegation） | User/Mount/PID/Net/IPC/UTS/Cgroup NS、只读根与 Landlock、Seccomp-BPF、Per-CLI L4/L7 网关、Stage 1 tmpfs、`--keychain-fd 5` (`memfd_create`)、持久化 Session/Service、WebSocket PTY、滚动升级 |
+| **L3 预发/生产全栈实机** | K8s Pod（ServiceAccount JWT 挂载）+ Vault/OpenBao + S3/MinIO + PostgreSQL 15+ + Chrome/Playwright | 真实 K8s Projected SA JWT 续期/轮换、真实 S3 条件写/删、多副本 PG HA 断网/杀进程容灾、浏览器 Web UI 全交互、SDK 实机流式与框架集成 |
+
+### 0.2 一键执行入口
+
+```bash
+# L1。先构建 UI，再编译嵌入静态资源的 daemon。
+(cd ui && npm ci && npm test && npm run build)
+(cd sdks/typescript && npm ci && npm run build && node --test tests/unit.test.mjs)
+(cd sdks/python && uv run --extra dev python -m pytest tests/test_unit.py)
+cargo build --workspace --locked
+cargo test --workspace --locked --no-fail-fast -- --nocapture
+
+# L2。同 Worker 协议使用 --same-protocol；跨 v1/v2 时省略此参数。
+python3 tests/rolling_upgrade.py "$OLD_BIN_DIR" "$NEW_BIN_DIR" --same-protocol
+python3 tests/rolling_upgrade.py "$OLD_BIN_DIR" "$NEW_BIN_DIR" --same-protocol --encrypted
+
+# L3。使用可丢弃的独立前缀、AWS 测试凭据和实际 S3 端点。
+# 对已知忽略条件 DELETE 的后端设置 RSANDBOX_TEST_UNSUPPORTED_DELETE=1；
+# 对支持条件 DELETE 的后端取消设置，验证 stale ETag 被拒、当前 ETag 能删除。
+RSANDBOX_TEST_S3_URL=s3://test-bucket/test-prefix cargo test --test live_s3 -- --ignored --nocapture
+export RSANDBOX_E2E_URL=http://127.0.0.1:8080
+export RSANDBOX_E2E_PROFILE=default
+# Controller 中须已有上述 Profile 及可启动 /bin/sh 的镜像。需要鉴权时设置 RSANDBOX_E2E_TOKEN。
+node --test sdks/typescript/tests/e2e.test.mjs
+(cd sdks/python && uv run --extra dev python -m pytest tests/test_e2e.py)
+
+# release 性能用例应依次运行
+cargo test --release --test vault_perf_benchmark -- --ignored --nocapture
+cargo test --release --test perf_benchmark -- --ignored --nocapture
+cargo test --release -p rsandbox-orch --test perf_benchmark -- --ignored --nocapture
+cargo test --release -p rsandbox-orch --lib bench_secret_redactor -- --ignored --nocapture
+```
+
+PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权限的测试实例。审计分页另需 `RSANDBOXD_TEST_DATABASE_URL` 指向独立的空测试数据库。内核硬限额测试要求当前进程位于实际委派的 cgroup 子树，并可在其下创建含 cpu、memory、pids 控制器的子组。检查测试输出中的 `skipping` / `SKIP`，以及 SDK 报告的跳过数。
+
+---
+
+本轮第一列记录 2026-12-08 的结果。「回归通过」指该行映射的仓库套件在本轮通过，「实机通过」还包括第 14 节记录的实际环境验证。复合用例的证据以实际执行的断言为准。
+
+## 1. 镜像管理与 OCI Registry（`E2E-IMG`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-IMG-01** | 本地镜像引导与导入：`rsandbox image bootstrap default`、`rsandbox image import custom --from <dir>`、`image list`、`image rm` | 成功生成 `manifest.json` 与 `rootfs/`；`--force` 可覆盖；删除不存在镜像返回结构化 `IMAGE_NOT_FOUND` 错误。 | `AUTO-ALL` · `tests/storage_and_fs.rs` |
+| 回归通过 | **E2E-IMG-02** | 无 Docker Daemon 拉取 OCI 镜像：`rsandbox image pull oci://... --as <name> --platform linux/amd64`（多架构 manifest list + gzip / zstd / multi-gzip 层） | 正确解析多架构镜像、处理 `usrmerge`、正确应用 OCI whiteout (`.wh.*` / `.wh..wh..opq`)、支持本地层缓存与 `--no-cache`。 | `AUTO-ALL` · `tests/oci_image_pull.rs` |
+| 回归通过 | **E2E-IMG-03** | OCI 私有仓库鉴权与重定向凭据隔离：Basic / Bearer Token Challenge / `--auth-file` / `--password-stdin` / 跨域 302 Blob 下载 | 跨域重定向下载 Blob 时 **绝不泄露** `Authorization` 头；拒绝反斜杠/userinfo 畸形 authority（不变量 **I-11**）。 | `AUTO-ALL` · `tests/oci_image_pull.rs` · `tests/property_tests.rs` |
+| 回归通过 | **E2E-IMG-04** | OCI 安全 Fail-Closed：校验 Digest 篡改、默认拒绝明文 `http://`（除非显式 `--insecure-http`）、错误平台匹配、软链逃逸、解压炸弹 (`--max-unpacked-mb`)、自硬链 tar 项 | 任一恶意包均 fail-closed 终止且不污染本地镜像库；自硬链不误删目标文件（不变量 **I-15**）。 | `AUTO-ALL` · `tests/oci_image_pull.rs` · `tests/property_tests.rs` |
+| 实机通过 | **E2E-IMG-05** | 编排层镜像拉取与对象存储分发：`POST /v1/images/pull`、`POST /v1/images/pull/stream`（NDJSON 进度）、`DELETE /v1/images/{name}`、S3 分发到远端 Worker | Controller 拉取后自动上传对象存储；流式接口持续推送阶段进度；Worker 节点按需从 S3 拉取镜像并校验摘要。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/orchestrator_e2e.rs` · `ui_api_e2e.rs` |
+| 实机通过 | **E2E-IMG-06** | 真实公网/私网 OCI Registry（Docker Hub / GHCR / Harbor）端到端拉取并启动沙箱执行命令 | 拉取 `alpine:3.20` 或 `python:3.12-slim` 后创建沙箱运行 `/bin/sh -c 'uname -a && python3 --version'` 成功。 | `LIVE-INFRA` |
+
+---
+
+## 2. 沙箱生命周期、文件系统、快照与 Fork（`E2E-FS`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-FS-01** | 沙箱基础生命周期：`create` / `inspect` / `list`（含 `--remote`） / `reset` / `destroy`（默认清理远端 vs `--keep-remote`） | JSON 输出契约稳定；`reset` 清空工作区但保留元数据；`destroy --keep-remote` 仅删本地缓存保留对象存储。 | `AUTO-ALL` · `tests/storage_and_fs.rs` · `cli_contract.rs` |
+| 回归通过 | **E2E-FS-02** | 全套文件系统操作：`ls` / `stat` / `mkdir` / `read`（`--start-line`/`--end-line`/`--max-bytes` 上限）/ `write`（文本、`--base64`、`--append`、`--mode`、`--mkdirs`）/ `rm -r` / `cp-in` / `cp-out` | 二进制文件正确识别 MIME 并以 base64 往返无损；超过 `MAX_FS_READ_BYTES` 被截断或拒绝。 | `AUTO-ALL` · `tests/fs_and_fork.rs` · `agent_platform_e2e.rs` |
+| 回归通过 | **E2E-FS-03** | 精准补丁与代码检索：`fs patch`（`--old`/`--new`/`--replace-all`、统一 diff `--diff`、EOF 换行保持、`--dry-run`）、`fs glob`、`fs grep`（`-F`/`-i`/`-A`/`-B`/`--glob`/大文件与二进制跳过） | `patch` 冲突返回结构化错误不破坏原文件；`dry-run` 无副作用；SIMD `grep` 与朴素匹配 100% 等价（不变量 **I-14**）。 | `AUTO-ALL` · `tests/fs_and_fork.rs` · `tests/property_tests.rs` |
+| 回归通过 | **E2E-FS-04** | 路径穿越、链式软链逃逸与沙箱内软链保留：构造 `../../etc/passwd`、多级软链指向宿主机、`cp-in` 含软链目录、对沙箱内合法软链执行 `fs write`/`patch` | 所有逃逸宿主机尝试均返回 `PATH_ESCAPE_DENIED`；沙箱内合法相对软链在 `write`/`patch` 后不被破坏覆盖（不变量 **I-12, I-13**）。 | `AUTO-ALL` · `tests/storage_and_fs.rs` · `tests/property_tests.rs` |
+| 回归通过 | **E2E-FS-05** | 磁盘配额强制限制：创建 `--quota-mb 1` 沙箱并尝试写入超出配额的大文件 | 写操作被拒绝且不会导致已有文件损坏。 | `AUTO-ALL` · `tests/storage_and_fs.rs` |
+| 回归通过 | **E2E-FS-06** | 快照与点时恢复：`snapshot create s1` -> 修改/删除文件 -> `snapshot list` -> `snapshot restore s1` -> `snapshot delete s1` | 工作区精确回滚到 `s1` 时刻状态；控制面 REST `/v1/sandboxes/{id}/snapshots/*` 同步生效。 | `AUTO-ALL` · `tests/storage_and_fs.rs` · `ui_api_e2e.rs` |
+| 回归通过 | **E2E-FS-07** | 沙箱 Fork 全场景：`fork` 明文/加密沙箱、`--from-snapshot s1`（验证不泄露快照之后的 `vfs_rootfs` 改动）、`--copy-keychain=false/true`、控制面 Fork 继承 Profile 与并发单飞 | Fork 副本与源沙箱完全写时隔离；快照 Fork 不泄露快照后写入（不变量 **I-17**）；默认不拷贝 Keychain。 | `AUTO-ALL` · `tests/fs_and_fork.rs` · `tests/property_tests.rs` · `agent_platform_e2e.rs` |
+
+---
+
+## 3. 零明文加密存储与密钥轮换（`E2E-ENC`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-ENC-01** | 零明文落盘验证：创建 `--encrypted` 沙箱，写入含唯一哨兵字符串的源码、二进制、`.rsbx_special` 文件及 SQLite 数据，全盘扫描宿主机沙箱目录与对象存储桶 | 宿主机磁盘与对象存储中 **0 字节明文哨兵**；`.rsbx_*` 前缀文件同步与恢复不丢失（不变量 **I-06**）。 | `AUTO-ALL` · `tests/encrypted_storage.rs` · `tests/property_tests.rs` |
+| 回归通过 | **E2E-ENC-02** | AEAD 完整性与防移植攻击：对加密文件进行截断、追加尾字节、调换分块顺序、跨文件互换密文、跨沙箱移植密文、试图以非加密模式降级打开加密沙箱 | 所有篡改与降级均 100% 鉴权失败（不变量 **I-01, I-02, I-05**）。 | `AUTO-ALL` · `tests/encrypted_storage.rs` · `tests/property_tests.rs` |
+| 回归通过 | **E2E-ENC-03** | 增量 Delta Flush 与崩溃恢复：在加密工作区进行多轮增删改并模拟在 `.encrypted_index.json.pending` 重命名前/后崩溃 | 恢复后文件树、权限与软链与全量加密结果逐字节一致，无数据丢失或孤儿索引损坏（不变量 **I-04**）。 | `AUTO-ALL` · `tests/property_tests.rs` |
+| 回归通过 | **E2E-ENC-04** | 主密钥 KEK 轮换与跨节点 Hydration：`rsandbox key-rotate <sbx> --new-key-file` / `--new-key-ref vault://...` -> 清理本地缓存 -> 用新密钥在另一节点恢复 | 旧 KEK 立即无法解密；新 KEK 完整恢复所有工作区文件、快照与 Keychain，无需全量重新加密工作区 DEK。 | `AUTO-ALL` · `tests/encrypted_storage.rs` · `tests/vault_integration.rs` |
+| 部分 | **E2E-ENC-05** | Linux Stage 1 内存 tmpfs 与零密钥泄露：在加密沙箱内运行进程读取 `/proc/self/environ`、`mount`、`/workspace`，并并发尝试在 `SYNC_IN`/`FLUSH_NOW` 时进行目录软链替换 | 沙箱进程不可见 KEK/DEK；工作区挂载为纯内存 `tmpfs`；并发软链替换无法逃逸出 `tmpfs`（不变量 **I-03**）。 | `AUTO-LINUX` · `tests/linux_isolation.rs` |
+
+---
+
+## 4. Linux 内核隔离、资源限制与网络策略（`E2E-LIN`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-LIN-01** | 命名空间与只读根隔离：执行 `exec` 验证 PID=1 隔离、无法写入 `/etc`、只读根不可篡改、`--writable-rootfs` 下 Landlock 约束、超时强杀 (`--timeout-ms`) | 宿主机进程与文件系统不可见；超时后子进程组彻底清理无残留孤儿。 | `AUTO-LINUX` · `tests/linux_isolation.rs` |
+| 回归通过 | **E2E-LIN-02** | 命令白名单与 Seccomp-BPF 防绕过：配置 `--allow-cmds`, 尝试通过绝对路径/符号链接/相对路径绕过；尝试调用被禁系统调用及 `prctl(PR_SET_DUMPABLE, 1)` 64-bit 高位绕过 | 白名单外命令全部拒绝；`prctl` 高 32 位非零与非合法参数被 Seccomp 拦截（不变量 **I-07**）。 | `AUTO-LINUX` · `tests/linux_isolation.rs` · `tests/property_tests.rs` |
+| 回归通过 | **E2E-LIN-03** | Per-CLI 网络绑定（`CliBound`）与反劫持：`rsandbox cli install` / `bind-net` / `revoke-net`；验证绑定 CLI 可访问白名单目标，未绑定 CLI 拒绝，并尝试 `LD_PRELOAD`、`OPENSSL_CONF`、替换可执行映射劫持 | 仅 SHA-256 校验通过的封存可执行文件可获放行；`LD_PRELOAD`/可写映射/`OPENSSL_CONF` 注入全部被阻断（不变量 **I-08**）。 | `AUTO-LINUX` · `tests/linux_isolation.rs` · `tests/property_tests.rs` |
+| 回归通过 | **E2E-LIN-04** | L7 HTTP/HTTPS 域名白名单与反走私/SSRF 攻击：测试允许域名、分片 TLS ClientHello、HTTP Host 走私、重复 SNI、ECH/ESNI、私网 IP & `169.254.169.254` 元数据地址、超出 `--max-net-mb` 限额 | 合法请求放行并在 `/net-events` 记录审计事件；走私/ECH/SSRF/超额全部实时阻断（不变量 **I-10**）。 | `AUTO-LINUX` · `tests/linux_isolation.rs` · `tests/cli_contract.rs` · `ui_api_e2e.rs` |
+| 实机通过 | **E2E-LIN-05** | Cgroups v2 硬资源配额：`--memory-mb` 触发 OOM Kill、`--cpu-cores` 限速、`--pids-max` 阻断 fork bomb、CgroupNS 隔离、`--cgroup-mode required` 无委派时 Fail-Closed vs `auto` 优雅降级 | 内存/CPU/PID 硬限额在内核侧真实生效；`required` 模式无 cgroup 权限时拒绝启动不静默降级。 | `AUTO-LINUX` · `tests/linux_isolation.rs` · `orchestrator_e2e.rs` |
+| 回归通过 | **E2E-LIN-06** | 数据卷挂载安全：RO 只读卷、`noexec` 卷、加密数据卷（经 `--key-fd` 传递密钥）、`HostPath` 受控根目录白名单校验、严格 `enc=` 前缀解析 | RO 卷写失败；`noexec` 卷执行二进制返回 `EACCES`；越权 HostPath 被拒（不变量 **I-20**）。 | `AUTO-LINUX` · `tests/lease_fencing_and_mounts.rs` · `tests/property_tests.rs` |
+
+---
+
+## 5. 内置 SQLite 与 Keychain 密钥库（`E2E-DB`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-DB-01** | SQLite CRUD 与 Schema 查询（明文 & 加密沙箱）：`db exec` 建表/插入（带 JSON 参数绑定）-> `db query`（验证 `--max-rows`、超时）-> `db schema` | 加密沙箱下 SQLite DB 在宿主机仍为零明文；参数绑定安全防注入。 | `AUTO-ALL` · `src/storage/sqlite.rs` (unit) · `mcp_e2e.rs` |
+| 回归通过 | **E2E-DB-02** | SQLite 沙箱安全 Authorizer：在 SQL 中尝试 `ATTACH DATABASE`、危险 `PRAGMA`（含 `trusted_schema`）、`VACUUM INTO`、创建表视图/触发器窥探隐藏 `_rsandbox_keychain` 表、读 FIFO、耗尽 `TEMP` 配额 | 全部越权 SQL 在 SQLite Authorizer 层拒绝；隐藏 Keychain 表对普通 SQL 100% 不可见（不变量 **I-18**）。 | `AUTO-ALL` · `src/storage/sqlite.rs` · `tests/property_tests.rs` |
+| 回归通过 | **E2E-DB-03** | Keychain 本地密钥 (`RSBKC1`) 与动态 Vault 引用 (`RSBKV1`) 域分离：写入本地值与 `--vault-ref`，篡改密文魔数字节 `RSBKC1 <-> RSBKV1` 或跨沙箱移植 SQLite 行 | 魔数或跨沙箱/跨键移植 100% 触发 AES-256-GCM 鉴权失败（不变量 **I-37**）；`keychain list` 不泄露明文值。 | `AUTO-ALL` · `tests/vault_integration.rs` |
+| 实机通过 | **E2E-DB-04** | Keychain 沙箱内只读 HTTP 服务与 Linux `memfd_create` 无落盘注入：启用 `keychain_srv` 验证 Bearer 鉴权与只读限制；在 Linux `rsandbox exec` 中验证通过 `--keychain-fd 5` 读取动态 Vault Keychain | 未授权访问返回 `401`；写请求拒绝；`--keychain-fd 5` 仅存在于匿名内存 FD，不落盘、不出现在 `/proc/<pid>/cmdline` argv 中。 | `AUTO-ALL` + `AUTO-LINUX` · `src/runtime/keychain_srv.rs` · `mcp_e2e.rs` |
+
+---
+
+## 6. 对象存储 1:1 同步与 S3 分布式一致性（`E2E-SYNC`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 实机通过 | **E2E-SYNC-01** | 1:1 对象映射与跨节点恢复：`sync push` -> 删除本地目录 -> 节点 B `sync pull`（明文、加密、含 Keychain） | 工作区文件、SQLite、Keychain 完整还原；默认仅同步 workspace + sqlite（除非显式 `--sync-rootfs-upper`/`--sync-sealed-bins`）。 | `AUTO-ALL` · `tests/object_store_sync.rs` |
+| 回归通过 | **E2E-SYNC-02** | 租约纪元（`lease_epoch`）Fencing 与删除防复活：旧纪元节点在租约易主或沙箱销毁后尝试 `sync push` / 覆盖写入 / 过期删除 | 旧纪元写操作被 Fencing 拦截；过期删除绝不误删新对象；已销毁沙箱不会因旧节点回刷而“复活”（不变量 **I-21**）。 | `AUTO-ALL` · `tests/lease_fencing_and_mounts.rs` · `tests/object_store_sync.rs` · `tests/property_tests.rs` |
+| 实机通过 | **E2E-SYNC-03** | 跨沙箱 `ObjectStoreRw` 卷前缀互斥：同时启动两个挂载重叠前缀（如 `s3://b/app` 与 `s3://b/app/sub`）的 RW 卷沙箱 | 第二个沙箱在 Local 与 PG 后端均被 `409 Conflict` 拒绝，防止双写损坏（不变量 **I-22**）。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/property_tests.rs` |
+| 回归通过 | **E2E-SYNC-04** | S3 兼容性与动态凭据缓存：直接条件删除的能力探测与拒绝，以及卷发布在持有 manifest 预约时的普通删除回退；S3 XML 带命名空间前缀解析；动态 Vault S3 凭据 30s 缓存、首次 HTTP 403 重新调用签名凭据提供方并重试一次（Vault KV 缓存适用 C7）、Vault 故障 15s 退避保活 | 兼容非 AWS 私有 S3 网关；单次 S3 签名零冗余 Vault 调用；Vault 宕机不拖垮千文件同步（不变量 **I-38**）。 | `AUTO-ALL` · `tests/object_store_sync.rs` · `tests/vault_property_tests.rs` |
+| 实机通过 | **E2E-SYNC-05** | 真实 S3 / MinIO 条件写与条件删端到端验证：`cargo test --test live_s3 -- --ignored` | 在真实对象存储上验证 `If-None-Match` / `If-Match` 原子 CAS 与大文件并发同步。 | `LIVE-INFRA` · `tests/live_s3.rs` |
+
+---
+
+## 7. 持久化会话（Session）、后台服务（Service）与 WebSocket PTY（`E2E-SESS`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 实机通过 | **E2E-SESS-01** | 持久化 Shell / Python 会话：`POST /sessions` -> 多次 `sessions/{sid}/exec`（验证环境变量、工作目录、内存状态跨调用保持）-> 流式 `exec/stream` -> `interrupt` (SIGINT) -> `DELETE /sessions/{sid}` | 上下文持续保留；加密沙箱自动在每次 eval 前后执行 `SYNC_IN`/`FLUSH_NOW`；中断长时间命令后会话可恢复。 | `AUTO-LINUX` · `crates/rsandbox-orch/tests/agent_platform_e2e.rs` |
+| 回归通过 | **E2E-SESS-02** | 会话取消防卡死（`Busy -> Failed`）：在持久化会话 `eval` 执行中途取消请求 Future / 断开客户端 | `BusyCancelGuard` 确保会话状态从 `Busy` 恢复为 `Failed`，永不永久锁死（不变量 **I-28**）。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/property_tests.rs` |
+| 实机通过 | **E2E-SESS-03** | 后台托管服务：`POST /services` 启动长驻进程 -> `GET /services` -> `GET /services/{name}/logs?since_seq=&tail=`（环形日志缓冲游标分页）-> `DELETE /services/{name}` | 日志游标不重不漏（与朴素过滤等价）；停服后进程彻底退出；沙箱休眠/销毁时自动收敛后台服务。 | `AUTO-LINUX` + `AUTO-ALL` · `agent_platform_e2e.rs` · `property_tests.rs` |
+| 实机通过 | **E2E-SESS-04** | WebSocket PTY 交互终端：`POST /pty/ticket` 签发短期票据 -> 连接 `GET /v1/sandboxes/{id}/pty?ticket=...` -> 交互输入命令、发送窗口 resize 控制帧、校验回显与断开清理 | `PtyTicket` 与 `LeaseTicket` 严格 HMAC 域分离不可混用（不变量 **I-24**）；非法/过期/篡改票据拒绝升级。 | `AUTO-LINUX` + `AUTO-ALL` · `ui_api_e2e.rs` · `property_tests.rs` |
+
+---
+
+## 8. HashiCorp Vault / OpenBao 全栈密钥托管（`E2E-VAULT`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-VAULT-01** | Kubernetes 原生 ServiceAccount JWT 直连认证（无 Agent Injector）：读取投影 SA JWT -> 登录自定义/嵌套 auth mount (`auth/k8s/prod/login`) -> 自动续期 `renew-self`（含响应省略 `client_token`）-> `max_ttl` 衰减主动重登 -> 并发 `403` 单飞重登 | Token 仅驻留内存 `Arc<Zeroizing<String>>`，绝不落盘；所有并发 403 仅触发 1 次重登；过期静态 Token 显式报错不伪装永久有效（不变量 **I-33, I-34**）。 | `AUTO-ALL` · `tests/vault_integration.rs` · `tests/vault_property_tests.rs` |
+| 回归通过 | **E2E-VAULT-02** | AppRole 与 TokenFile 认证及凭证轮换：从文件读取 `role_id`/`secret_id` 或 `token_file`，轮换文件内容后在过期/403 时自动加载新凭据；瞬时 503 后自动重试恢复 | 无需重启进程完成轮换；TokenFile 瞬时故障不会永久禁用后续续期。 | `AUTO-ALL` · `tests/vault_integration.rs` · `tests/vault_property_tests.rs` |
+| 实机通过 | **E2E-VAULT-03** | 多站点网络与 TLS 传输兼容：测试站明文 HTTP + 生产站 HTTPS（`VAULT_CACERT`、`VAULT_CAPATH` 目录、mTLS `CLIENT_CERT`+`CLIENT_KEY`、SNI 覆盖 `VAULT_TLS_SERVER_NAME`、`VAULT_SKIP_VERIFY`、`VAULT_NAMESPACE`、Base Path、环境变量代理） | 拒绝 HTTP 3xx 重定向（`.redirects(0)`）；拒绝 `VAULT_ADDR` 中 `@` userinfo、`\`、空 host、端口 `0`、`..` 穿越，正确支持 IPv6 `[::1]:8200`（不变量 **I-31**）。 | `AUTO-ALL` · `tests/vault_integration.rs` · `tests/vault_property_tests.rs` |
+| 回归通过 | **E2E-VAULT-04** | KV v2 / v1 / `auto` 读取、缓存单飞与非悬崖淘汰：读取 `?version=N`、`?encoding=base64`、JSON Pointer `#/a/b`；验证 `secret/a` 与 `secret/data/a` 命中同一缓存；64/128 并发冷查询仅 1 次 HTTP；写满 512+ 条目保留热 KEK | KV v1 不与 KV v2 混用缓存；512 上限仅淘汰最旧 25%，不触发全清悬崖（不变量 **I-35**）。 | `AUTO-ALL` · `tests/vault_integration.rs` · `tests/vault_property_tests.rs` |
+| 回归通过 | **E2E-VAULT-05** | Fail-Closed 前缀白名单与 KV v1 防绕过：校验 Keychain / KMS / OCI 三个独立白名单；测试 `vault+kv1://secret/data/admin` 对抗 `["secret/admin"]`、末尾带 `/data/` 前缀、兄弟路径 `secret/app2`、`file://` 拒绝 | KV v1 绝不剥离 `/data/`；空允许列表默认拒绝一切；`CompiledVaultAllowlist` 与原始匹配 100% 等价（不变量 **I-32**）。 | `AUTO-ALL` · `tests/vault_property_tests.rs` · `vault_orch_e2e.rs` |
+| 回归通过 | **E2E-VAULT-06** | 本地文件单 FD 防 TOCTOU 与 K8s 软链原子轮换：`file:///path#field` 与 `--vault-secret-file`（JSON & Dotenv 含单双引号/转义/内部 `#`/CRLF）；连续原子 `rename` 切换软链目标 | 0ms 立即感知软链切换无脏读；拒绝超过 64 KiB 文件；单 FD `open -> fstat -> read` 消除 TOCTOU（不变量 **I-36**）。 | `AUTO-ALL` · `tests/vault_property_tests.rs` |
+| 回归通过 | **E2E-VAULT-07** | 编排层 Vault 全链路集成：`VaultKeyProvider` + `CompositeKeyProvider`（含 `stale_grace` 宕机兜底）、`PgDsnProvider` 动态密码注入与错误脱敏、`LiveAuthTokens` `api_token`/`mcp_token` 无重启热轮换（含 listener 安全校验回滚）、Keychain `has_vault_keychain` 增改删/自定义 DB 精确状态机、直连 Worker 拒写 `vault_ref` (403)、Worker 子进程环境变量全清洗 | 旧 `api_token` 轮换后立即 401、新 Token 立即 200；删光 Vault Keychain 或明文覆写后 `has_vault_keychain` 精确归 `false` 且不泄露内部字段；子进程环境无任何 `VAULT_*`/`RSANDBOX_VAULT_*`（不变量 **I-33, I-37**）。 | `AUTO-ALL` · `vault_orch_e2e.rs` · `crates/rsandbox-orch/tests/property_tests.rs` · `worker.rs` |
+| 实机通过 | **E2E-VAULT-08** | 真实 Kubernetes 集群 + 真实 Vault/OpenBao 集成验收：部署 Pod 挂载 projected ServiceAccount Token（`expirationSeconds: 3600`），直连真实 Vault 执行 KEK 加解密、Keychain 动态注入 Linux `rsandbox exec`、触发 Vault 短租约续期与 `max_ttl` 自动重登、测试站 HTTP 与预发 HTTPS mTLS 切换 | 全程无 Vault Agent Sidecar，Pod 文件系统无任何持久化 Vault Token；租约跨 `max_ttl` 连续运行 >15 分钟零报错。 | `LIVE-INFRA` |
+
+---
+
+## 9. 编排控制面、多节点集群、PostgreSQL HA 与滚动升级（`E2E-ORCH`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-ORCH-01** | Standalone 与分布式 Cluster（1 Controller + 2 Worker）：节点注册 `/internal/v2/nodes/register`、心跳、Warm Pool 预热与镜像摘要变化自动淘汰、标签 `node_selector` 调度、并发创建/唤醒 Singleflight、`Idempotency-Key` 重试幂等 | 并发创建同一幂等键仅建 1 个沙箱；镜像更新后不分配旧摘要 Warm Slot（不变量 **I-23**）。 | `AUTO-ALL` · `orchestrator_e2e.rs` · `crates/rsandbox-orch/tests/property_tests.rs` |
+| 回归通过 | **E2E-ORCH-02** | 1-Hop Worker 直连数据面与 Fencing：签发 `/lease-ticket` -> 直连 `/worker/v1/sandboxes/{id}/exec`、`/fs/*`、`/exec/stream` -> 迁移或休眠导致租约变更 -> 旧票据访问直连端点 | 正常直连绕过 Controller 转发；租约变更后直连立返 `409 LEASE_FENCED`；非法/伪造票据返回 `401`。 | `AUTO-ALL` · `orchestrator_e2e.rs` |
+| 回归通过 | **E2E-ORCH-03** | 运维调度与容灾：节点 `drain` -> 沙箱优雅迁移 `migrate --to-node` -> `uncordon`（验证离线节点 uncordon 不误标在线）；`max_running_sandboxes` 限流返回 `429`（不计已休眠沙箱）；空闲自动休眠 `idle_ttl_secs` 与按需自动唤醒；Worker 心跳失联自隔离（Self-Fence）与优雅退出摘流 | 迁移后工作区与状态完整延续；`Terminating` 状态不误续租约；优雅关闭前完成在途 Checkpoint（不变量 **I-23**）。 | `AUTO-ALL` · `orchestrator_e2e.rs` · `crates/rsandbox-orch/tests/property_tests.rs` |
+| 实机通过 | **E2E-ORCH-04** | PostgreSQL Active-Active HA 多副本：双 Controller 并发冷启动、Active-Active 跨副本 429 计数与单飞互斥、故障转移、主副本非正常崩溃 (`SIGKILL`) 后租约过期与孤儿沙箱自动回收 | 并发启动不死锁、不损坏 Schema；任意副本宕机后剩余副本无缝接管全部读写与 MCP SSE；`orch_cluster_kv` 在 Vault 托管模式下仅持久化 `default_keychain_kek_sha256` 指纹且拒绝不一致副本。 | `AUTO-ALL`（内置 Mock/本地 PG）+ `LIVE-INFRA`（真实 PG 15+）· `pg_ha_e2e.rs` |
+| 实机通过 | **E2E-ORCH-05** | 状态迁移 `rsandboxd migrate-state`：将本地 `state.json` + `.keychain_master.key` 迁移至 PostgreSQL（含本地与 Vault KEK 模式）并反向验证所有 Profile/Type/Sandbox/Keychain 完整性 | 迁移幂等且完整保留 Keychain KEK；对未初始化目录拒迁不覆盖（不变量 **I-23**）。 | `AUTO-ALL` · `pg_ha_e2e.rs` |
+| 实机通过 | **E2E-ORCH-06** | 进程级零停机滚动升级：运行 `tests/rolling_upgrade.py`（分别测试明文与加密沙箱），先升级 Controller 再逐台 Drain/升级 Worker | 升级前后运行中与休眠中沙箱数据无损、协议向后兼容、旧版本 Worker 升级提示清晰。 | `AUTO-LINUX` · `tests/rolling_upgrade.py` |
+
+---
+
+## 10. 原生 MCP 协议与 AI Agent 安全网关（`E2E-MCP`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-MCP-01** | 传输层与预设目录：连接全局 `/mcp`、沙箱绑定 `/mcp/sandboxes/{id}`（HTTP POST + SSE 推送）以及 `rsandboxd mcp-stdio` 桥接；通过 `ctl type init-standard` / `init-sqlite` 生成业务工具集 | `initialize`、`tools/list`、`tools/call`、`resources/list`、`resources/read` 严格遵循 MCP JSON-RPC 2.0 协议；`Ephemeral` 与 `Stateful` 模式正确管理生命周期，休眠沙箱自动唤醒。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/mcp_e2e.rs` |
+| 回归通过 | **E2E-MCP-02** | MCP 凭据隔离、Keychain 注入与多形态脱敏：业务工具通过 `ArgSpec::Keychain` / `keychain_env` 注入本地或 Vault Keychain 密钥，刻意在命令 stdout/stderr 中以原文、JSON 转义、URL 编码、标准/URL-safe Base64、偏移 Base64 (`Basic user:<secret>`) 形式回显密钥 | 响应与 `display_command` 中全部密钥变体均被 `SecretRedactor` 脱敏且无 `[REDACTED:[REDACTED:` 自破坏；`keychain_isolated` 沙箱禁止任意 shell 读取 Keychain，大小写不敏感封禁危险 env 键（不变量 **I-25, I-26**）。 | `AUTO-ALL` · `mcp_e2e.rs` · `vault_orch_e2e.rs` · `crates/rsandbox-orch/tests/property_tests.rs` |
+| 回归通过 | **E2E-MCP-03** | MCP 协议安全与并发控制：畸形 JSON-RPC、Notification 带 `id`、跨源 `Origin` / DNS-Rebinding（HTTP/1.0 无 `Host` 与非 loopback `Host`）、错误 `Content-Type`、大请求体认证前置、并发工具调用取消 | 非法 Origin / DNS-Rebinding 返回 `403`；未认证请求在读取大 Body 前即返回 `401`；`FsRead` 资源严格受限于子路径白名单与 `max_bytes`（不变量 **I-26, I-27**）。 | `AUTO-ALL` · `mcp_e2e.rs` · `orchestrator_e2e.rs` · `crates/rsandbox-orch/tests/property_tests.rs` |
+| 回归通过 | **E2E-MCP-04** | CLI Agent-Safe Tool Schema：`rsandbox tool-schema --format openai` / `--format mcp`（默认 `--agent-safe=true` vs `--include-admin`） | 默认模式屏蔽管理员高危命令，Schema 可被 OpenAI / MCP 客户端无错误加载。 | `AUTO-ALL` · `tests/cli_contract.rs` |
+
+---
+
+## 11. 可观测性、审计日志与安全头（`E2E-OBS`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-OBS-01** | 健康检查与指标导出：请求 `/v1/healthz`、`/v1/readyz`、`/v1/metrics` (JSON) 与 `/metrics` (Prometheus，验证开关关闭时 404，开启时含 Vault/HTTP 参数化路由指标) | 未鉴权访问 `/v1/metrics` 或 `/metrics` 返回 `401`（非 loopback）；Prometheus 指标标签格式合法无非法转义。 | `AUTO-ALL` · `observability_e2e.rs` |
+| 实机通过 | **E2E-OBS-02** | 链路追踪与 OTLP 导出：携带 `X-Request-Id` 与 W3C `traceparent` 调用 Controller -> Worker，开启 `--otlp-enabled`（Header 含 `Bearer vault://...` 动态解析）导出到本地 Collector | 全链路日志与响应头保留 `request_id` 与同一 `trace_id`；OTLP Collector 真实收到 span 与已解析的认证 Header。 | `AUTO-ALL` · `observability_e2e.rs` · `src/telemetry.rs` |
+| 实机通过 | **E2E-OBS-03** | 审计日志查询与索引过滤：在 Local 与 PG HA 模式下执行增删改/鉴权失败操作，调用 `GET /v1/audit` 按 `action`（兼容 `kind`）、`sandbox_id`、`outcome`、`since_ts`（含）、`before_ts`（不含）和 `limit` 过滤 | BMH/索引快路径与全量朴素过滤结果 100% 一致（不变量 **I-29**）；审计记录永不包含明文密码/Token。 | `AUTO-ALL` · `ui_api_e2e.rs` · `crates/rsandbox-orch/tests/property_tests.rs` |
+
+---
+
+## 12. Web UI、运维 CLI（`rsandboxd ctl`）与多语言 SDK（`E2E-CLIENT`）
+
+| 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
+| :---: | --- | --- | --- | --- |
+| 实机通过 | **E2E-CLI-01** | `rsandboxd ctl` 全指令集与高可用切换：配置逗号分隔双 Controller URL (`--url u1,u2`)，模拟 `u1` 不可达；执行 `ready`、`metrics`、`image`、`profile apply --key-ref`、`type`、`sandbox up/start/exec(--stream)/fs/db/keychain-set(--vault-ref)/keychain-get(--raw-ref)/checkpoint/lease-ticket/shutdown/migrate/rm`、`node ls/drain/uncordon` | 幂等/带 `Idempotency-Key` 请求自动故障转移至 `u2`；非幂等写请求仅在预连接错误时安全重试；CLI 凭证可从 Vault 解析。 | `AUTO-ALL` · `orchestrator_e2e.rs` · `pg_ha_e2e.rs` |
+| 回归通过 | **E2E-UI-01** | Web UI 静态托管与安全头：请求 `/ui/`、SPA 子路由回退、ETag 304 缓存、检查 CSP / `X-Frame-Options` / `X-Content-Type-Options`、验证 `--ui-enabled=false` 时关闭 UI；运行 `ui/tests/unit.test.mjs` | 参数化路由 Prometheus 文本正确解析（不变量 **I-30**）；Keychain 键名前导 `/` 自动归一化；UI Keychain 客户端支持 `vault_ref` 与 `raw_ref=true`。 | `AUTO-ALL` · `ui_api_e2e.rs` · `ui/tests/unit.test.mjs` |
+| 实机通过 | **E2E-UI-02** | 浏览器实机 Web UI 全页面验收：依次操作 **Overview**、**Nodes**（Drain/Uncordon）、**Images**（流式拉取/删除）、**Profiles**（含 KMS `key_ref`）、**Types**、**Sandboxes** 列表与详情全 9 Tab（Overview / Exec Console 流式+Kill 与交互 PTY / Files 读写+Patch+Grep / Sessions & Services / Snapshots / SQLite / Keychain Local+Vault 创建与轮换回填 / Network / Access & MCP）以及 **Audit & Metrics** | 所有页面零控制台报错、鉴权弹窗正确切换 Token、Keychain Tab 区分 `Local`/`Vault` 徽章且轮换时自动回填 `raw_ref`、PTY 终端可交互输入输出。 | `LIVE-INFRA`（浏览器/Playwright） |
+| 实机通过 | **E2E-SDK-TS** | TypeScript SDK（ESM + CJS）：验证 1-Hop Worker 直连与 `409 LEASE_FENCED` 自动回退、非幂等操作仅限 6 种预连接错误回退、NDJSON `execStream` + `AbortSignal` 触发 `killExec`、`keychainSet(vault_ref)` 强制经 Controller、`keychainGet` 遇未解析 Vault 自动回退 Controller、以及 **OpenAI / Anthropic / Vercel AI** 适配器 | `npm run build`（ESM & CJS）及单测 + 实机 `e2e.test.mjs` 全通过（不变量 **I-30**）。 | `AUTO-ALL` + `LIVE-INFRA` · `sdks/typescript/tests/unit.test.mjs` · `e2e.test.mjs` |
+| 实机通过 | **E2E-SDK-PY** | Python SDK（Sync + Async）：验证 1-Hop 直连与自动续票、Keychain 路径归一化与 `vault_ref`/`raw_ref`、文件/SQLite/Session/Service/Snapshot API、以及 **OpenAI Agents / Anthropic / LangGraph** 适配器 | `pytest tests/test_unit.py` 及实机 `tests/test_e2e.py` 全通过（不变量 **I-30**）。 | `AUTO-ALL` + `LIVE-INFRA` · `sdks/python/tests/test_unit.py` · `test_e2e.py` |
+
+---
+
+## 13. 属性回归、形式化不变量与性能门禁（`E2E-GATE`）
+
+| 勾选 | 用例 ID | 门禁项 | 放行标准 | 对应命令 / 资产 |
+| :---: | --- | --- | --- | --- |
+| 回归通过 | **E2E-GATE-01** | 确定性属性测试集全绿（覆盖 **I-01 .. I-38** 与 **V-BUG-1 .. V-BUG-8**） | 0 失败，所有种子化随机用例全部通过。 | `cargo test --test property_tests --test vault_property_tests && cargo test -p rsandbox-orch --test property_tests` |
+| 实机通过 | **E2E-GATE-02** | Vault 热路径性能不退化（`--release`） | `resolve_str_arc` < `50 ns/op`；`CompiledVaultAllowlist` < `100 ns/op`；128 线程冷风暴 Vault HTTP 命中 `= 1`；`S3ObjectStore::snapshot_auth_for_date` < `60 ns/op`。 | `cargo test --release --test vault_perf_benchmark -- --ignored --nocapture` |
+| 实机通过 | **E2E-GATE-03** | 核心存储与编排性能基准不退化（`--release`） | Delta Flush、SIMD Grep、Wu-Manber Redactor、Audit 索引过滤无数量级回退。 | `cargo test --release --test perf_benchmark -- --ignored --nocapture` · `cargo test --release -p rsandbox-orch --test perf_benchmark -- --ignored --nocapture` |
+| 未签核 | **E2E-GATE-04** | 已知架构边界（**C1 .. C7**）发布前合规确认 | 确认生产部署已按 [INVARIANTS_AND_PROOFS.md](./INVARIANTS_AND_PROOFS.md) 配置：`PR_SET_DUMPABLE=0` / 禁 swap（C6）、合理的 `--vault-cache-ttl-secs` 与 `stale_grace`（C7）、非 loopback 强制配置独立强 `cluster_token` / `api_token` / `mcp_token`、PG HA 启用 Vault 托管 `default_keychain_kek_sha256`。 | 人工运维核验 |
+
+---
+
+## 14. 发布签核记录（Release Sign-off）
+
+2026-12-08，基准提交 `3a20866` 加当前工作区改动。项目构建、测试和运行在 OrbStack Linux ARM64 完成，浏览器使用 macOS 上的 Chrome。67 项中，65 项通过对应套件或实机验证，1 项部分验证，1 项待生产运维签核。
+
+| 层级 | 本轮结果 | 证据 |
+| --- | --- | --- |
+| L1 工作区回归 | Linux 通过 | Rust workspace 180 通过，0 失败。默认忽略的 5 个用例已分别执行。UI 6 个单测和生产构建通过。TypeScript 的 ESM/CJS 构建、7 个单测和 1 个 live 用例通过。Python 8 个单测和 2 个 live 用例通过。两个 SDK 的 live 用例均零跳过。 |
+| L2 内核与升级 | 内核回归和 v0.3.3 升级通过 | 在委派的 cgroup v2 子树执行内存、CPU、PID 和 CgroupNS 断言。在真实 RustFS 上分别升级明文和加密工作区，读回运行中与升级前已休眠沙箱的数据。双控制器滚动过程中持续读同一工作区，58 次逻辑读取成功，旧、新控制器分别返回 22 和 36 次。 |
+| L3 外部设施 | 测试环境实机通过 | PostgreSQL 17 多副本并发启动、故障接管及迁移。Vault 1.21.2、Kubernetes 投影 JWT、HTTP 代理、HTTPS 双向 TLS、真实 S3 协议、Docker Hub 和 Chrome 均已执行。 |
+| 属性与性能 | 测试门禁通过 | 确定性属性集通过。Vault 三次 release 测量及 v0.3.3 对照见下表。生产签核单列于 GATE-04。 |
+
+### 实机证据与范围
+
+- Kubernetes 中的控制器使用 3600 秒投影 JWT 登录 Vault。Vault 角色 TTL 为 60 秒，最大 TTL 为 140 秒。连续 905.5 秒的 182 次业务读取全部成功。另一个 Pod 的 600 秒投影在观测第 450 秒实际更换，继续到第 605 秒，累计 122 次鉴权请求成功。Vault 审计中可见续租和重新登录，也有一次被拒的续租请求；业务探针没有失败。
+- 普通 Pod 可以执行加密文件读写，但其内核策略拒绝嵌套挂载 `/proc`。Pod 内 Controller 与独立 OrbStack Linux Worker 的组合跑通了远端镜像分发、加密工作区和沙箱内 Vault Keychain 注入。受测产品状态目录的 191 个普通文件未发现 Vault 服务 Token 标记。OTLP 接收端收到携带预期 trace ID 的 span，并验证了从 Vault 解析的 Bearer Header。
+- RustFS 的 8 个并发条件写仅有一个成功，过期 ETag 的删除被拒，当前 ETag 的删除成功。受测 MinIO 版本忽略 DELETE 的 `If-Match`，直接条件删除的探测与拒绝分支保住了业务对象。两条独立同步链路并发上传各 16 MiB，另一工作目录拉取后的 SHA-256 全部相符。Local 和 PostgreSQL 两种模式均拒绝重叠 RW 前缀，并允许不重叠前缀。
+- Chrome 走完 7 个主页面和沙箱的 9 个标签页，实际验证 PTY 输入回显、流式 exec 终止、文件修改与检索、会话与服务、快照、SQLite、两种 Keychain 来源、KMS Profile 保存与重新登录。正常流程未出现控制台错误，故意输入错误凭据时得到预期 401，随后能在 PostgreSQL 审计中查到 `auth.denied`。Python REPL 实际跨两次调用保留变量、环境和工作目录。
+- SDK 通过真实沙箱回读验证了 Anthropic、OpenAI、Vercel AI 工具接口、OpenAI Agents 的 `FunctionTool` 以及 LangGraph 适配器返回的 LangChain `StructuredTool`。Vercel AI SDK 6.0.343 的 TypeScript 调用签名通过严格类型检查。这些用例在工具边界执行，没有调用计费模型。
+- **ENC-05 部分验证**。内核实测覆盖 tmpfs、密钥隔离和加密根层。现有映射用例没有在 `SYNC_IN` / `FLUSH_NOW` 两个时点强制调度目录替换，无法据此签署该竞争条件。
+- **ORCH-06 版本范围**。真实旧版本为 v0.3.3，与工作区同为 Worker 协议 2。另用保存为协议 1 能力的节点记录启动当前控制器，通过真实 HTTP 调用验证 scoped exec 和直连票据均返回 409，并提示升级 Worker。此兼容分支使用测试状态；没有运行协议 1 的历史 Worker 二进制。
+- **GATE-04 待生产签核**。受测虚拟机启用了 zram 和磁盘 swap。生产机器的 swap、三种 Token、Vault 缓存和 KMS 宽限期配置未提供。本轮没有更改共享主机策略。
+
+### 修复与复测
+
+| 问题 | 修复后的验证 |
+| --- | --- |
+| MinIO 在 412 后关闭连接，后继合法条件 PUT 偶发连接重置 | 条件 PUT 改用独立连接，避免重放结果不明的写入。真实 MinIO 同一场景连续通过 50 次。 |
+| 流式文件 PUT 等操作收到 403 后没有刷新动态签名凭据 | 回归用例在修复前返回 403。修复后重新取凭据、从文件开头上传，验证实际字节并继续拒绝冲突写。Vault KV 缓存遵循 C7。 |
+| PostgreSQL 接受与源目录不同的 Keychain KEK，也允许副本混用密钥管理模式 | 实际 Vault 测试验证错误源密钥和混用模式均被拒绝，匹配密钥重复迁移成功。PG 中只保存托管 KEK 指纹，新控制器读回原加密文件和原 Keychain。 |
+| 审计缺少结果、时间下界和鉴权失败事件 | Local 与 PG 均实测 `action`、`outcome` 和时间边界。旧记录为 `unknown`。401/403 记录方法、路由模板及状态码，回归验证不保存测试密码、路径实参或查询串。 |
+| Vercel AI 拒绝适配器生成的 Schema | 修复前真实 `asSchema` 抛出 TypeError。修复后框架识别内置 Schema，类型化入口也支持框架的原生工厂；实机工具读回文件。 |
+| `rsandboxd ctl` 输出管道被提前关闭时 panic | 使用关闭读端的真实进程管道复测，CLI 成功退出。 |
+| 六个编排套件按旧 Cargo 目录结构定位二进制，文档命令也可能静默跳过 SDK 实机用例 | 改用 Cargo 提供的二进制路径，补齐休眠升级断言，纠正 SDK、滚动脚本与 Vault 部署示例。最终 workspace 及 SDK 回归通过。 |
+
+### 性能门禁
+
+同机、同一 release 工作负载各测三次，下表为中位数。数值仅适用于本次 OrbStack ARM64 环境。
+
+| 工作负载 | v0.3.3 | 当前工作区 |
+| --- | ---: | ---: |
+| 2000 个文件中修改 1 个，Delta Flush | 6.798 ms/op | 7.652 ms/op |
+| 明文 10 MB Grep | 1.516 ms/op | 1.666 ms/op |
+| 加密 5 MB Grep | 0.901 ms/op | 0.981 ms/op |
+| 200 个密钥的约 2 MiB 输出脱敏 | 0.557 ms/scan | 0.424 ms/scan |
+| 1.5 万条审计记录过滤 | 0.111 ms/op | 0.130 ms/op |
+
+Vault 单独三轮中，缓存读取为 16.7–20.4 ns/op，编译后的前缀匹配为 59.2–64.5 ns/op，SigV4 签名键快照为 26.3–32.1 ns/op。每轮 128 个线程同时冷读均仅发起 1 次 Vault HTTP 请求。

@@ -1,3 +1,6 @@
+mod common;
+
+use common::bin_path;
 use rsandbox::config::{NetworkPolicy, ResourceLimits, StorageDriverKind};
 use rsandbox::storage::object_store::ObjectStore;
 use rsandbox::storage::object_store::local_bucket::LocalBucketStore;
@@ -15,24 +18,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-
-fn bin_path(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let target_dir = exe.parent().unwrap().parent().unwrap();
-    let candidate = target_dir.join(name);
-    assert!(
-        candidate.is_file(),
-        "expected binary '{name}' at {} (run `cargo build --workspace`)",
-        candidate.display()
-    );
-    candidate
-}
 
 fn prepare_test_image(worker_home: &Path, store_url: &str, image_name: &str, scratch: &Path) {
     let rootfs = scratch.join(format!("img_{image_name}"));

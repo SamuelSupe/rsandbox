@@ -2,7 +2,7 @@
 
 `rsandbox` 是面向 AI Agent 的 Linux 原生执行沙箱。`rsandbox` CLI 以非特权用户运行，无需守护进程。`rsandboxd` 提供单机和集群控制面、Web 工作台、REST API 和 MCP 服务。
 
-[文档站](https://samuelsupe.github.io/rsandbox/) · [安装与快速上手](https://samuelsupe.github.io/rsandbox/getting-started.html) · [项目架构图](https://samuelsupe.github.io/rsandbox/architecture.html) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
+[文档站](https://samuelsupe.github.io/rsandbox/) · [安装与快速上手](https://samuelsupe.github.io/rsandbox/getting-started.html) · [项目架构图](https://samuelsupe.github.io/rsandbox/architecture.html) · [E2E 测试清单](docs/E2E_TEST_CHECKLIST.md) · [不变量与形式化证明](docs/INVARIANTS_AND_PROOFS.md) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
 
 它聚焦于解决 AI Agent 代码/命令执行场景中的四大核心诉求：
 
@@ -256,7 +256,7 @@ Controller 和 Worker 默认只监听回环地址。对外提供服务时须设�
 
 从旧节点逐个迁移实例，或执行节点 drain 并确认成功后再替换该节点的一对 `rsandboxd` 和 `rsandbox`，然后 uncordon。旧节点失联期间需恢复其连接，完成休眠确认后才能交接。升级期间运行中的 Controller 必须唯一。此流程支持从旧版向新版迁移；回滚控制面应使用升级前一致的状态与存储备份。
 
-S3 验收需要测试前缀的读、写和删除权限。客户端首次执行条件删除时，在配置前缀的 `_rsandbox_checks/` 下创建随机对象，校验过期 ETag 不能删除它，并清理测试对象。若服务忽略条件，客户端会拒绝业务对象的条件删除，涉及该删除的同步会报错。启用桶版本控制时，测试对象的历史版本遵循桶的生命周期规则。
+S3 验收需要测试前缀的读、写和删除权限。客户端首次执行条件删除时，在配置前缀的 `_rsandbox_checks/` 下创建随机对象，校验过期 ETag 不能删除它，并清理测试对象。若服务忽略条件，直接条件删除会报错并保留业务对象。可写卷发布和工作区镜像清理支持在各自的预约或版本检查下回退到普通删除；这些前缀应由 rsandbox 独占写入。启用桶版本控制时，测试对象的历史版本遵循桶的生命周期规则。条件 PUT 使用独立连接，避免部分 MinIO 版本在 412 后关闭连接影响下一次提交。动态签名凭据首次收到 403 时会重新调用凭据提供方并重试一次；Vault KV 的可见性仍受 `--vault-cache-ttl-secs` 控制。
 
 在 Linux 中可通过以下命令复验。S3 测试从 AWS 环境变量读取凭据，可通过 `RSANDBOX_S3_ENDPOINT` 指定兼容服务。滚动测试默认使用独立临时文件桶；设置 `RSANDBOX_ROLL_STORE_URL` 可切换到专用、可丢弃的测试桶，它会输出本次使用的唯一前缀。
 
@@ -266,7 +266,7 @@ python3 tests/rolling_upgrade.py /path/to/old/bin /path/to/new/bin
 python3 tests/rolling_upgrade.py /path/to/old/bin /path/to/new/bin --encrypted
 ```
 
-两个发布版本使用相同的 Worker 协议时，为滚动测试加上 `--same-protocol`。用 `--encrypted` 重跑可验证加密工作区。两种模式均检查迁移后文件、SQLite 和 Keychain 的回读。
+两个发布版本使用相同的 Worker 协议时，为滚动测试加上 `--same-protocol`。用 `--encrypted` 重跑可验证加密工作区。两种模式均检查迁移后文件、SQLite 和 Keychain 的回读，并在全部进程升级后唤醒升级前已休眠的沙箱核对文件。
 
 ### Dynamic Lifecycle Control via `rsandboxd ctl`
 
@@ -391,6 +391,8 @@ By default `rsandboxd` stores cluster state in a local `state.json` file (zero e
 - **Strong Atomic Scheduling & Global `429` Cap**: Warm Pool claims, `lease_epoch` fencing, and `--max-running-sandboxes` (`RSANDBOXD_MAX_RUNNING_SANDBOXES`, counting only `Running`/`Provisioning`/`Migrating` and excluding `Hibernated`/`Stopped`) are serialized in sub-millisecond PostgreSQL advisory-lock transactions (external S3/Worker RPCs never hold DB locks).
 - **Cross-Replica Singleflight & MCP SSE Broadcast**: PostgreSQL `LISTEN / NOTIFY` (`rsandbox_events`) synchronizes cross-replica concurrent wake coalescing and real-time MCP `notifications/tools/listChanged` broadcasts across all replicas.
 - **Singleton Reconciler Leader Lease**: Only the replica holding the `'reconciler'` row lease in `orch_leader_leases` executes dead-node sweeps, orphan transition recovery, Idle-TTL auto-hibernation, and Warm Pool replenishment; failover happens automatically on graceful shutdown or lease expiry.
+- **Keychain migration**. When importing a local `.keychain_master.key` into a Vault-managed PostgreSQL cluster, the configured Vault secret must contain the same key bytes. PostgreSQL stores only the Keychain KEK fingerprint in this mode. Replicas must use the cluster’s established key-management mode. Startup rejects databases containing both KEK records and leaves them intact for reconciliation.
+- **Audit log**. `GET /v1/audit` accepts `action` (alias of `kind`), `sandbox_id`, `node_id`, `outcome=success|failure|unknown`, inclusive `since_ts`, exclusive `before_ts` (RFC 3339) and `limit` (1–500). Local storage queries the trailing 4 MiB of its event log. PostgreSQL queries the retained audit table. Events written before outcome tracking report `unknown`. Controller HTTP 401 and 403 responses produce `auth.denied` with the normalized method, route template and status. Event delivery uses the existing bounded asynchronous audit queue.
 - **Health & Readiness Probes**: `GET /v1/healthz` (liveness) and `GET /v1/readyz` (PostgreSQL connectivity + `ha_mode`, `controller_id`, `is_reconcile_leader`, `active_controllers`).
 - **One-Command Migration & Multi-URL Failover**:
   ```bash
@@ -441,3 +443,91 @@ rsandbox cli bind-net my-box /usr/bin/curl \
   --allow www.google.com \
   --allow https://*.github.com
 ```
+
+---
+
+## HashiCorp Vault / OpenBao 密钥配置管理（Kubernetes 原生直连）
+
+`rsandbox` CLI 与 `rsandboxd`（`standalone` / `controller` / `worker` / `ctl` / `mcp-stdio` / `migrate-state`）原生内置 Vault / OpenBao 密钥解析与认证库（`src/secret/`），在完全兼容原有明文参数、环境变量和密钥文件的前提下，支持全部三类敏感凭据的统一托管：
+
+1. **基础设施与启动凭据**：`api_token`、`mcp_token`、`cluster_token`、PostgreSQL `database_url` / `--database-password`、S3 `access_key` / `secret_key` / `session_token`、OCI Registry `username` / `password` / `registry_token`、OTLP `Authorization` Header。
+2. **主加密密钥（KEK）与 Profile KMS**：`RSANDBOX_MASTER_KEY`、`--key-ref`、`rsandbox key-rotate --new-key-ref`、`SandboxProfile.key_ref` 以及 PG HA 集群可选的 Vault 托管 `default_keychain_kek`（数据库仅落盘 SHA-256 指纹校验值 `default_keychain_kek_sha256`）。
+3. **沙箱 Keychain 动态引用（`RSBKV1`）**：在沙箱隐藏 SQLite 表中仅加密存放 `vault://...` 引用（绝不落盘真实密钥），由控制面或 CLI 按需向 Vault 解析，经 Linux `memfd_create`（`--keychain-fd 5`）传入沙箱并在 MCP 输出中自动脱敏。
+
+### 1. Kubernetes 原生 ServiceAccount JWT 直连认证（不依赖 Vault Agent Injector）
+
+在 Kubernetes 生产环境中，业务 Pod 直接使用原生挂载的 Projected ServiceAccount JWT（默认 `/var/run/secrets/kubernetes.io/serviceaccount/token`，可通过 `--vault-k8s-jwt-path` 覆盖），由进程内接入库直接调用 Vault Kubernetes Auth（`POST /v1/auth/<mount>/login`）：
+
+- **Vault Token 仅存进程内存**：`client_token` 使用 `Zeroizing<String>` 驻留内存，绝不写入本地磁盘、PostgreSQL、日志或子进程环境变量。
+- **自动续期与重登**：后台按 `2/3 lease_duration` 周期自动调用 `POST /v1/auth/token/renew-self` 续期；触及 `max_ttl` 租约衰减时自动重读最新轮换的 SA JWT 重新登录；遇到 `403` 令牌失效时单飞（Single-Flight）触发重登并重试 1 次。
+- **无痛热轮换**：Controller 后台维护协程定时刷新内存中的 `api_token` / `mcp_token`（通过安全校验后原子替换）与动态 S3/PG 凭据，无需重启服务。
+
+### 2. 多站点 SRE 地址与传输层配置矩阵
+
+接入库原生兼容测试环境明文 **HTTP** 与各生产站点 SRE 下发的 **HTTPS / 私有 CA / mTLS / SNI / Namespace / 代理**配置，业务代码零改动，仅通过环境变量或 CLI 参数切换（且始终禁用 HTTP 3xx 自动重定向以防止 `X-Vault-Token` 泄露）：
+
+| 配置项 | CLI 参数 | 环境变量（兼容标准 Vault Env） | 说明 |
+| --- | --- | --- | --- |
+| Vault 地址 | `--vault-addr` | `RSANDBOX_VAULT_ADDR` / `VAULT_ADDR` | 支持 `http://`（测试站）与 `https://`（生产站），保留路径前缀 |
+| Namespace | `--vault-namespace` | `RSANDBOX_VAULT_NAMESPACE` / `VAULT_NAMESPACE` | 透传 `X-Vault-Namespace` 请求头 |
+| 认证模式 | `--vault-auth-method` | `RSANDBOX_VAULT_AUTH_METHOD` | `auto`（默认）/ `kubernetes` / `token` / `approle`，从文件取 Token 使用 `--vault-token-file` |
+| K8s Auth 角色 / 挂载 | `--vault-k8s-role`, `--vault-k8s-mount` | `RSANDBOX_VAULT_K8S_ROLE`, `RSANDBOX_VAULT_K8S_MOUNT` | 默认挂载 `kubernetes`，支持嵌套路径如 `k8s/site-a` |
+| K8s JWT 路径 | `--vault-k8s-jwt-path` | `RSANDBOX_VAULT_K8S_JWT_PATH` | 默认 `/var/run/secrets/kubernetes.io/serviceaccount/token` |
+| 自定义 CA / 目录 | `--vault-cacert`, `--vault-capath` | `RSANDBOX_VAULT_CACERT` / `VAULT_CACERT`, `VAULT_CAPATH` | 企业私有 CA 证书或证书目录 |
+| 双向 TLS (mTLS) | `--vault-client-cert`, `--vault-client-key` | `VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY` | 站点要求客户端证书认证时配置 |
+| SNI 覆盖 | `--vault-tls-server-name` | `VAULT_TLS_SERVER_NAME` | 经内网 VIP/IP 访问时覆盖 TLS SNI |
+| 跳过校验（仅排障） | `--vault-tls-skip-verify` | `VAULT_SKIP_VERIFY` | 默认 `false`，仅用于受控调试 |
+| 集中密钥包 | `--vault-secret-path` | `RSANDBOX_VAULT_SECRET_PATH` | 一次拉取同路径下 `api_token`、`s3_secret_key` 等字段 |
+| 凭据前缀白名单 | `--vault-keychain-allowed-prefix` / `--vault-kms-allowed-prefix` / `--vault-oci-allowed-prefix` | `RSANDBOX_VAULT_*_ALLOWED_PREFIXES` | **默认 Fail-Closed**：按路径段前缀限制 Keychain / KMS / OCI 可访问范围 |
+
+### 3. `vault://` 引用语法与部署示例
+
+所有密码/Token 参数与环境变量均支持无主机名 URI（强制锚定 SRE 下发的 `VAULT_ADDR`，防止 SSRF）：
+
+- `vault://<mount>/<path>#<field>`（自动探测 KV v2/v1；支持 `?version=3`、`?encoding=base64` 以及 RFC 6901 JSON Pointer 如 `#/nested/password`）
+- `vault+kv2://<mount>/<path>#<field>` / `vault+kv1://<mount>/<path>#<field>`（显式指定 KV 版本）
+- `file:///path/to/secret[#field]`（仅限宿主机 CLI 与启动配置；HTTP API 与沙箱 Keychain 严格禁止）
+
+```bash
+# Controller Pod（测试站 HTTP 示例；生产站仅需将 VAULT_ADDR 换为 https:// 并下发 VAULT_CACERT 等变量）
+export VAULT_ADDR="http://vault-test.internal:8200"
+export RSANDBOX_VAULT_AUTH_METHOD="kubernetes"
+export RSANDBOX_VAULT_K8S_ROLE="rsandbox-controller"
+export RSANDBOX_VAULT_SECRET_PATH="secret/rsandbox/controller"
+export RSANDBOX_VAULT_KEYCHAIN_ALLOWED_PREFIXES="secret/rsandbox/sandboxes/"
+export RSANDBOX_VAULT_KMS_ALLOWED_PREFIXES="secret/rsandbox/kms/"
+export RSANDBOX_VAULT_OCI_ALLOWED_PREFIXES="secret/rsandbox/oci/"
+
+rsandboxd controller \
+  --listen 0.0.0.0:8080 \
+  --cluster-token "vault://secret/rsandbox/cluster#token" \
+  --api-token "vault://secret/rsandbox/controller#api_token" \
+  --database-url "postgres://rsandbox@pg-primary:5432/rsandbox" \
+  --database-password "vault://secret/rsandbox/pg#password" \
+  --store-url "s3://my-bucket/rsandbox" \
+  --s3-access-key "vault://secret/rsandbox/s3#access_key" \
+  --s3-secret-key "vault://secret/rsandbox/s3#secret_key" \
+  --vault-default-key-ref "vault://secret/rsandbox/kms/default#kek?encoding=base64"
+
+# Worker Pod（最小权限：Vault 角色仅读取 Worker 的集群与 S3 凭据；S3 账户需要对 Checkpoint 前缀有读写权限；子进程自动清洗全部 VAULT_* 变量）
+export VAULT_ADDR="http://vault-test.internal:8200"
+export RSANDBOX_VAULT_AUTH_METHOD="kubernetes"
+export RSANDBOX_VAULT_K8S_ROLE="rsandbox-worker"
+
+rsandboxd worker \
+  --node-id worker-1 \
+  --listen 0.0.0.0:8081 \
+  --controller-url "http://rsandbox-ctrl:8080" \
+  --cluster-token "vault://secret/rsandbox/cluster#token" \
+  --store-url "s3://my-bucket/rsandbox" \
+  --s3-access-key "vault://secret/rsandbox/s3#access_key" \
+  --s3-secret-key "vault://secret/rsandbox/s3#secret_key"
+
+# 为沙箱写入动态 Vault Keychain 引用（SQLite 仅保存 RSBKV1 加密引用，不落盘真实密钥）
+rsandboxd ctl sandbox keychain-set agent-01 github/token \
+  --vault-ref "vault://secret/rsandbox/sandboxes/agent-01#github_token"
+# 查看原始引用 URI（不触发 Vault 解密）
+rsandboxd ctl sandbox keychain-get agent-01 github/token --raw-ref
+```
+
+完整安全不变量证明（`I-01 .. I-38`）与架构边界说明请参阅 [docs/INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)，全功能端到端验收清单与实机证据请参阅 [docs/E2E_TEST_CHECKLIST.md](docs/E2E_TEST_CHECKLIST.md)。

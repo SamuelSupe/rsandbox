@@ -1,13 +1,18 @@
 use crate::error::{OrchError, Result};
 use base64::Engine;
+use rsandbox::secret::{SecretResolver, VaultSecretRef, is_file_ref_str, is_vault_ref_str};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 const GENERATED_KEK_HEX_LEN: usize = 64;
+pub const DEFAULT_VAULT_KMS_FIELD: &str = "key";
+pub const DEFAULT_VAULT_KMS_STALE_GRACE_SECS: u64 = 300;
 
 /// Pluggable Master KEK provider for `--encrypted` sandboxes managed by the orchestrator.
 pub trait KeyProvider: Send + Sync {
@@ -15,6 +20,12 @@ pub trait KeyProvider: Send + Sync {
 
     fn resolve_key_b64(&self, key_ref: Option<&str>) -> Result<Option<Zeroizing<String>>> {
         Ok(self.resolve_raw_key(key_ref)?.map(|b| encode_b64_zeroizing(b.as_slice())))
+    }
+
+    /// Validates that `key_ref` is syntactically valid and permitted by controller KMS policy
+    /// (called early during `upsert_profile`).
+    fn validate_key_ref(&self, _key_ref: &str) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -83,6 +94,105 @@ impl KeyProvider for LocalKeyProvider {
         }
         Ok(self.default_key.clone())
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultKmsConfig {
+    pub default_key_ref: Option<String>,
+    pub kms_prefix: Option<String>,
+    pub kms_field: String,
+    pub kms_allowed_prefixes: Vec<String>,
+    pub stale_grace: Duration,
+}
+
+impl Default for VaultKmsConfig {
+    fn default() -> Self {
+        Self { default_key_ref: None, kms_prefix: None, kms_field: DEFAULT_VAULT_KMS_FIELD.into(), kms_allowed_prefixes: Vec::new(), stale_grace: Duration::from_secs(DEFAULT_VAULT_KMS_STALE_GRACE_SECS) }
+    }
+}
+
+pub struct VaultKeyProvider {
+    resolver: Arc<SecretResolver>,
+    cfg: VaultKmsConfig,
+    allowed_prefixes: Vec<String>,
+}
+
+impl VaultKeyProvider {
+    pub fn new(resolver: Arc<SecretResolver>, mut cfg: VaultKmsConfig) -> Result<Self> {
+        cfg.kms_prefix = cfg.kms_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .map(rsandbox::secret::validate_vault_secret_path).transpose().map_err(OrchError::from)?;
+        cfg.kms_field = cfg.kms_field.trim().to_string();
+        if cfg.kms_field.is_empty() { cfg.kms_field = DEFAULT_VAULT_KMS_FIELD.into(); }
+        cfg.kms_allowed_prefixes = cfg.kms_allowed_prefixes.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let mut allowed_prefixes = cfg.kms_allowed_prefixes.clone();
+        if let Some(ref p) = cfg.kms_prefix { allowed_prefixes.push(p.clone()); }
+        Ok(Self { resolver, cfg, allowed_prefixes })
+    }
+
+    fn resolve_target_vref(&self, raw_kref: &str) -> Result<VaultSecretRef> {
+        let kref = raw_kref.trim();
+        if kref.is_empty() { return Err(OrchError::bad_request("key_ref cannot be empty")); }
+        if is_file_ref_str(kref) { return Err(OrchError::forbidden("file:// references are forbidden in SandboxProfile.key_ref")); }
+        if is_vault_ref_str(kref) {
+            return self.resolver.validate_vault_ref_allowed(kref, &self.allowed_prefixes, "controller KMS key_ref").map_err(OrchError::from);
+        }
+        let Some(ref prefix) = self.cfg.kms_prefix else {
+            return Err(OrchError::forbidden(format!("encryption key reference '{kref}' is not configured in controller KMS")));
+        };
+        if kref.len() > 64 || !kref.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return Err(OrchError::bad_request(format!("invalid logical KMS key_ref '{kref}'")));
+        }
+        VaultSecretRef::parse(&format!("vault://{prefix}/{kref}#{}", self.cfg.kms_field)).map_err(OrchError::from)
+    }
+}
+
+impl KeyProvider for VaultKeyProvider {
+    fn validate_key_ref(&self, key_ref: &str) -> Result<()> { self.resolve_target_vref(key_ref).map(|_| ()) }
+
+    fn resolve_raw_key(&self, key_ref: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        if let Some(kref) = key_ref {
+            let vref = self.resolve_target_vref(kref)?;
+            let raw = self.resolver.resolve_vault_ref_bytes_with_grace(&vref, self.cfg.stale_grace).map_err(OrchError::from)?;
+            if raw.is_empty() { return Err(OrchError::forbidden(format!("KMS key_ref '{kref}' resolved to empty key"))); }
+            return Ok(Some(raw));
+        }
+        if let Some(ref def) = self.cfg.default_key_ref {
+            let raw = self.resolver.resolve_bytes_with_grace(def, self.cfg.stale_grace).map_err(OrchError::from)?;
+            if raw.is_empty() { return Err(OrchError::bad_request("default master key resolved to empty key")); }
+            return Ok(Some(raw));
+        }
+        self.resolver.resolve_bundle_key_bytes_with_grace("master_key", self.cfg.stale_grace).map_err(OrchError::from)
+    }
+}
+
+pub struct CompositeKeyProvider { local: LocalKeyProvider, vault: Option<VaultKeyProvider> }
+impl CompositeKeyProvider { pub fn new(local: LocalKeyProvider, vault: Option<VaultKeyProvider>) -> Self { Self { local, vault } } }
+
+impl KeyProvider for CompositeKeyProvider {
+    fn validate_key_ref(&self, key_ref: &str) -> Result<()> {
+        if self.local.named_keys.contains_key(key_ref) { return Ok(()); }
+        self.vault.as_ref().map_or_else(|| Err(OrchError::forbidden(format!("encryption key reference '{key_ref}' is not configured in controller KMS"))), |v| v.validate_key_ref(key_ref))
+    }
+
+    fn resolve_raw_key(&self, key_ref: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        if let Some(kref) = key_ref {
+            if let Some(k) = self.local.named_keys.get(kref) { return Ok(Some(k.clone())); }
+            return self.vault.as_ref().map_or_else(|| Err(OrchError::forbidden(format!("encryption key reference '{kref}' is not configured in controller KMS"))), |v| v.resolve_raw_key(Some(kref)));
+        }
+        if let Some(d) = self.local.resolve_raw_key(None)? { return Ok(Some(d)); }
+        self.vault.as_ref().map_or(Ok(None), |v| v.resolve_raw_key(None))
+    }
+}
+
+pub fn resolve_external_keychain_kek_b64(explicit_ref: Option<&str>, resolver: &SecretResolver, stale_grace: Duration) -> Result<Option<Zeroizing<String>>> {
+    let raw = if let Some(r) = explicit_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        let b = resolver.resolve_bytes_with_grace(r, stale_grace).map_err(OrchError::from)?;
+        if b.is_empty() { return Err(OrchError::bad_request("--vault-default-keychain-key-ref resolved to empty key")); }
+        Some(b)
+    } else {
+        resolver.resolve_bundle_key_bytes_with_grace("default_keychain_kek", stale_grace).map_err(OrchError::from)?
+    };
+    Ok(raw.map(|b| encode_b64_zeroizing(b.as_slice())))
 }
 
 fn sync_parent_dir(dir: &Path) {

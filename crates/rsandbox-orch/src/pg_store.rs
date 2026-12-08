@@ -6,7 +6,7 @@ use crate::controller::transitions::{
 };
 use crate::error::{OrchError, OrchErrorCode, Result};
 use crate::model::{
-    AuditEventView, AuditListQuery, AuditListResponse, NodeRecord, NodeState, SandboxInstance,
+    AuditEventView, AuditListQuery, AuditListResponse, AuditOutcome, NodeRecord, NodeState, SandboxInstance,
     SandboxProfile, SandboxState, SandboxType, ShutdownMode, ShutdownSandboxRequest,
     StartSandboxRequest, VolumeMountRequest, WorkerHeartbeatRequest, WorkerHeartbeatResponse,
     WorkerRegisterRequest,
@@ -26,6 +26,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::{AsyncMessage, Client, Config as PgConfig, NoTls, Row, Statement, ToStatement};
 use tokio_postgres_rustls::MakeRustlsConnect;
+use zeroize::Zeroizing;
 
 const MIGRATION_ADVISORY_LOCK: i64 = 72_819_000;
 const SCHEDULER_ADVISORY_LOCK: i64 = 72_819_001;
@@ -153,8 +154,83 @@ fn build_rustls_connector() -> Result<MakeRustlsConnect> {
     cfg.as_ref().map(|c| MakeRustlsConnect::new(c.clone())).map_err(|m| OrchError::internal(m.clone()))
 }
 
+type DsnResolveFn = Arc<dyn Fn() -> Result<Zeroizing<String>> + Send + Sync>;
+type PasswordResolveFn = Arc<dyn Fn() -> Result<Option<Zeroizing<String>>> + Send + Sync>;
+
+/// Dynamic PostgreSQL DSN + password provider supporting Vault / file rotation on every
+/// newly opened pool connection and LISTEN reconnect, without leaking raw DSNs in logs/errors.
+#[derive(Clone)]
+pub struct PgDsnProvider {
+    dsn_fn: DsnResolveFn,
+    password_fn: Option<PasswordResolveFn>,
+}
+
+impl std::fmt::Debug for PgDsnProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgDsnProvider")
+            .field("has_password_override", &self.password_fn.is_some())
+            .finish()
+    }
+}
+
+impl PgDsnProvider {
+    pub fn static_url(database_url: impl Into<String>) -> Self {
+        let url = Arc::new(Zeroizing::new(database_url.into()));
+        Self {
+            dsn_fn: Arc::new(move || Ok((*url).clone())),
+            password_fn: None,
+        }
+    }
+
+    pub fn from_resolver(
+        raw_dsn: Option<String>,
+        raw_password: Option<String>,
+        resolver: Arc<rsandbox::secret::SecretResolver>,
+    ) -> Self {
+        let res_dsn = Arc::clone(&resolver);
+        let dsn_fn: DsnResolveFn = Arc::new(move || {
+            res_dsn
+                .resolve_optional(raw_dsn.as_deref(), "database_url")
+                .map_err(OrchError::from)?
+                .ok_or_else(|| OrchError::bad_request("PostgreSQL database URL is missing"))
+        });
+        let has_pw_source = raw_password.as_deref().is_some_and(|s| !s.trim().is_empty()) || resolver.has_bundle_source();
+        let password_fn = has_pw_source.then(|| {
+            let res_pw = Arc::clone(&resolver);
+            let f: PasswordResolveFn = Arc::new(move || {
+                res_pw
+                    .resolve_optional(raw_password.as_deref(), "database_password")
+                    .map_err(OrchError::from)
+            });
+            f
+        });
+        Self { dsn_fn, password_fn }
+    }
+
+    pub fn build_pg_config(&self) -> Result<PgConfig> {
+        let dsn = (self.dsn_fn)()?;
+        let mut cfg = parse_pg_config(&dsn)?;
+        if let Some(ref pw_fn) = self.password_fn
+            && let Some(pw) = pw_fn()?
+            && !pw.is_empty()
+        {
+            cfg.password(pw.as_bytes());
+        }
+        Ok(cfg)
+    }
+
+    pub async fn build_pg_config_async(self: &Arc<Self>) -> Result<PgConfig> {
+        let p = Arc::clone(self);
+        tokio::task::spawn_blocking(move || p.build_pg_config())
+            .await
+            .map_err(|e| OrchError::internal(format!("PostgreSQL DSN resolution task failed: {e}")))?
+    }
+}
+
 fn parse_pg_config(database_url: &str) -> Result<PgConfig> {
-    let mut cfg: PgConfig = database_url.parse().map_err(|e| OrchError::bad_request(format!("invalid PostgreSQL URL: {e}")))?;
+    let mut cfg: PgConfig = database_url.parse().map_err(|_| {
+        OrchError::bad_request("invalid PostgreSQL connection URL (check --database-url / RSANDBOXD_DATABASE_URL syntax)")
+    })?;
     cfg.connect_timeout(Duration::from_secs(10)).keepalives(true)
         .keepalives_idle(Duration::from_secs(30)).keepalives_interval(Duration::from_secs(5)).keepalives_retries(3);
     if cfg.get_options().is_none() {
@@ -168,8 +244,8 @@ enum PgConnection {
     Plain(Box<tokio_postgres::Connection<tokio_postgres::Socket, tokio_postgres::tls::NoTlsStream>>),
 }
 
-async fn connect_pg_parts(database_url: &str) -> Result<(Client, PgConnection)> {
-    let cfg = parse_pg_config(database_url)?;
+async fn connect_pg_parts_from_provider(dsn_provider: &Arc<PgDsnProvider>) -> Result<(Client, PgConnection)> {
+    let cfg = dsn_provider.build_pg_config_async().await?;
     match cfg.get_ssl_mode() {
         SslMode::Disable => {
             let (client, conn) = cfg.connect(NoTls).await.map_err(|e| OrchError::internal(format!("failed connecting to PostgreSQL: {e}")))?;
@@ -182,8 +258,8 @@ async fn connect_pg_parts(database_url: &str) -> Result<(Client, PgConnection)> 
     }
 }
 
-async fn connect_raw_pg(database_url: &str) -> Result<Client> {
-    let (client, conn) = connect_pg_parts(database_url).await?;
+async fn connect_raw_pg(dsn_provider: &Arc<PgDsnProvider>) -> Result<Client> {
+    let (client, conn) = connect_pg_parts_from_provider(dsn_provider).await?;
     match conn {
         PgConnection::Tls(c) => { tokio::spawn(async move { let _ = c.await; }); }
         PgConnection::Plain(c) => { tokio::spawn(async move { let _ = c.await; }); }
@@ -194,7 +270,7 @@ async fn connect_raw_pg(database_url: &str) -> Result<Client> {
 struct PooledEntry { client: Client, stmts: HashMap<&'static str, Statement>, returned_at: Instant }
 
 pub struct PgPool {
-    database_url: String, max_connections: usize, acquire_timeout: Duration,
+    dsn_provider: Arc<PgDsnProvider>, max_connections: usize, acquire_timeout: Duration,
     sem: Arc<Semaphore>, idle: Arc<std::sync::Mutex<Vec<PooledEntry>>>,
 }
 
@@ -334,13 +410,17 @@ impl Drop for PooledPgClient {
 
 impl PgPool {
     pub fn new(database_url: impl Into<String>, max_connections: usize) -> Self {
-        Self::new_with_timeout(database_url, max_connections, Duration::from_secs(10))
+        Self::new_with_provider(Arc::new(PgDsnProvider::static_url(database_url)), max_connections, Duration::from_secs(10))
     }
 
     pub fn new_with_timeout(database_url: impl Into<String>, max_connections: usize, acquire_timeout: Duration) -> Self {
+        Self::new_with_provider(Arc::new(PgDsnProvider::static_url(database_url)), max_connections, acquire_timeout)
+    }
+
+    pub fn new_with_provider(dsn_provider: Arc<PgDsnProvider>, max_connections: usize, acquire_timeout: Duration) -> Self {
         let cap = max_connections.clamp(2, 256);
         Self {
-            database_url: database_url.into(), max_connections: cap, acquire_timeout,
+            dsn_provider, max_connections: cap, acquire_timeout,
             sem: Arc::new(Semaphore::new(cap)), idle: Arc::new(std::sync::Mutex::new(Vec::with_capacity(cap))),
         }
     }
@@ -365,7 +445,7 @@ impl PgPool {
         };
         let (client, stmts) = match reused {
             Some(entry) => (entry.client, entry.stmts),
-            None => (connect_raw_pg(&self.database_url).await?, HashMap::new()),
+            None => (connect_raw_pg(&self.dsn_provider).await?, HashMap::new()),
         };
         Ok(PooledPgClient { client: Some(client), stmts, idle: Arc::clone(&self.idle), permit: Some(permit), tainted: false })
     }
@@ -401,7 +481,7 @@ pub struct PgStore {
     pub controller_id: String,
     pub advertise_url: Option<String>,
     pub lease_ttl_secs: i64,
-    database_url: String,
+    dsn_provider: Arc<PgDsnProvider>,
     pool: PgPool,
     ha_pool: PgPool,
     bus_tx: broadcast::Sender<PgBusEvent>,
@@ -432,21 +512,42 @@ impl PgStore {
         lease_ttl_secs: u64, cluster_token: &str, explicit_kek_b64: Option<&str>,
         seed_default_keychain_kek_b64: Option<&str>, mcp_notify_tx: broadcast::Sender<String>,
     ) -> Result<(Arc<Self>, String)> {
+        Self::connect_and_init_with_provider(
+            Arc::new(PgDsnProvider::static_url(database_url)),
+            max_connections, controller_id, advertise_url, lease_ttl_secs,
+            cluster_token, explicit_kek_b64, seed_default_keychain_kek_b64, None, mcp_notify_tx,
+        ).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_and_init_with_provider(
+        dsn_provider: Arc<PgDsnProvider>, max_connections: usize, controller_id: String, advertise_url: Option<String>,
+        lease_ttl_secs: u64, cluster_token: &str, explicit_kek_b64: Option<&str>,
+        seed_default_keychain_kek_b64: Option<&str>, external_default_keychain_kek_b64: Option<&str>,
+        mcp_notify_tx: broadcast::Sender<String>,
+    ) -> Result<(Arc<Self>, String)> {
         let (bus_tx, _) = broadcast::channel(256);
         let (audit_tx, audit_rx) = mpsc::channel(PG_AUDIT_QUEUE_CAP);
         let (shutdown_tx, _) = watch::channel(false);
         let store = Arc::new(Self {
             controller_id, advertise_url, lease_ttl_secs: to_pg_i64(lease_ttl_secs.max(2)),
-            database_url: database_url.to_string(),
-            pool: PgPool::new(database_url, max_connections),
-            ha_pool: PgPool::new_with_timeout(database_url, 2, Duration::from_secs(2)),
+            pool: PgPool::new_with_provider(Arc::clone(&dsn_provider), max_connections, Duration::from_secs(10)),
+            ha_pool: PgPool::new_with_provider(Arc::clone(&dsn_provider), 2, Duration::from_secs(2)),
+            dsn_provider,
             bus_tx, is_reconcile_leader: AtomicBool::new(false),
             leader_valid_until: std::sync::Mutex::new(None),
             pending_touches: Mutex::new(HashMap::new()), flush_lock: Mutex::new(()),
             audit_tx, audit_task: Mutex::new(None), shutdown_tx,
         });
         store.run_migrations().await?;
-        let shared_default_kek_b64 = store.init_or_verify_cluster_secrets(cluster_token, explicit_kek_b64, seed_default_keychain_kek_b64).await?;
+        let shared_default_kek_b64 = store
+            .init_or_verify_cluster_secrets(
+                cluster_token,
+                explicit_kek_b64,
+                seed_default_keychain_kek_b64,
+                external_default_keychain_kek_b64,
+            )
+            .await?;
         store.recover_own_crashed_transitions().await?;
         store.heartbeat_controller().await?;
         let _ = store.try_acquire_or_renew_leader("reconciler", store.lease_ttl_secs).await;
@@ -489,14 +590,33 @@ impl PgStore {
             tx.lock_advisory(MIGRATION_ADVISORY_LOCK).await?;
             tx.batch_execute(SCHEMA_V1_SQL).await.map_err(map_pg_err)?;
             tx.exec("INSERT INTO orch_schema_migrations (version) VALUES (1) ON CONFLICT (version) DO NOTHING", &[]).await?;
+            if tx.exec("INSERT INTO orch_schema_migrations (version) VALUES (2) ON CONFLICT DO NOTHING", &[]).await? == 1 {
+                tx.batch_execute("ALTER TABLE orch_audit_events ADD COLUMN succeeded BOOLEAN").await.map_err(map_pg_err)?;
+            }
+            if tx.exec("INSERT INTO orch_schema_migrations (version) VALUES (3) ON CONFLICT DO NOTHING", &[]).await? == 1 {
+                const MODES: &str = "('default_keychain_kek_b64', 'default_keychain_kek_sha256')";
+                let count: i64 = tx.q1(&format!("SELECT count(*) FROM orch_cluster_kv WHERE k IN {MODES}"), &[]).await?.get(0);
+                if count > 1 {
+                    return Err(OrchError::conflict("database contains both local and Vault Keychain KEK records; reconcile the keys before startup"));
+                }
+                // Older controllers also write this table. The index protects against a
+                // mixed-version replica introducing a second mode after this transaction.
+                tx.batch_execute(&format!("CREATE UNIQUE INDEX orch_cluster_one_keychain_kek ON orch_cluster_kv ((1)) WHERE k IN {MODES}"))
+                    .await.map_err(map_pg_err)?;
+            }
         })
     }
 
     async fn init_or_verify_cluster_secrets(
-        &self, cluster_token: &str, explicit_kek_b64: Option<&str>, seed_default_keychain_kek_b64: Option<&str>,
+        &self,
+        cluster_token: &str,
+        explicit_kek_b64: Option<&str>,
+        seed_default_keychain_kek_b64: Option<&str>,
+        external_default_keychain_kek_b64: Option<&str>,
     ) -> Result<String> {
         let tok_fp = hex::encode(Sha256::digest(cluster_token.as_bytes()));
         let kek_fp = explicit_kek_b64.map(|k| hex::encode(Sha256::digest(k.as_bytes())));
+        let ext_kc_fp = external_default_keychain_kek_b64.map(|k| hex::encode(Sha256::digest(k.as_bytes())));
         let initial_default_kek_b64 = match seed_default_keychain_kek_b64 {
             Some(seed) => seed.to_string(),
             None => {
@@ -512,13 +632,33 @@ impl PgStore {
                 return Err(OrchError::forbidden("PostgreSQL cluster_token fingerprint mismatch: all Controller replicas MUST share the exact same --cluster-token"));
             }
             if upsert_or_get_kv(&tx, "master_kek_sha256", recorded_kek_fp).await? != recorded_kek_fp {
-                return Err(OrchError::forbidden("PostgreSQL master_kek fingerprint mismatch: all Controller replicas MUST share the exact same RSANDBOX_MASTER_KEY / --key-file configuration"));
+                return Err(OrchError::forbidden("PostgreSQL master_kek fingerprint mismatch: all Controller replicas MUST share the exact same RSANDBOX_MASTER_KEY / --key-file / Vault KMS configuration"));
             }
-            let shared_kek = upsert_or_get_kv(&tx, "default_keychain_kek_b64", &initial_default_kek_b64).await?;
-            if let Some(seed) = seed_default_keychain_kek_b64 && shared_kek != seed {
-                return Err(OrchError::conflict("PostgreSQL already has a different default_keychain_kek_b64; refusing to overwrite or orphan existing local keychain secrets"));
+            let other_mode = if external_default_keychain_kek_b64.is_some() {
+                "default_keychain_kek_b64"
+            } else {
+                "default_keychain_kek_sha256"
+            };
+            if tx.qopt("SELECT 1 FROM orch_cluster_kv WHERE k = $1", &[&other_mode]).await?.is_some() {
+                return Err(OrchError::conflict("PostgreSQL Keychain KEK management mode differs from the existing cluster"));
             }
-            shared_kek
+            if let (Some(ext_kek), Some(ext_fp)) = (external_default_keychain_kek_b64, ext_kc_fp.as_deref()) {
+                if seed_default_keychain_kek_b64.is_some_and(|local| local != ext_kek) {
+                    return Err(OrchError::conflict("local Keychain KEK does not match the Vault Keychain KEK; refusing to orphan existing secrets"));
+                }
+                // Vault-managed default keychain KEK: store and verify ONLY its SHA-256 fingerprint,
+                // never persisting plaintext KEK into PostgreSQL orch_cluster_kv.
+                if upsert_or_get_kv(&tx, "default_keychain_kek_sha256", ext_fp).await? != ext_fp {
+                    return Err(OrchError::forbidden("PostgreSQL default_keychain_kek fingerprint mismatch: all Controller replicas MUST share the exact same Vault default_keychain_kek"));
+                }
+                ext_kek.to_string()
+            } else {
+                let shared_kek = upsert_or_get_kv(&tx, "default_keychain_kek_b64", &initial_default_kek_b64).await?;
+                if let Some(seed) = seed_default_keychain_kek_b64 && shared_kek != seed {
+                    return Err(OrchError::conflict("PostgreSQL already has a different default_keychain_kek_b64; refusing to overwrite or orphan existing local keychain secrets"));
+                }
+                shared_kek
+            }
         })
     }
 
@@ -552,7 +692,7 @@ impl PgStore {
         tokio::spawn(async move {
             let (mut backoff_ms, mut is_reconnect) = (200u64, false);
             while !*shutdown_rx.borrow() {
-                match connect_pg_parts(&store.database_url).await {
+                match connect_pg_parts_from_provider(&store.dsn_provider).await {
                     Ok((client, conn)) => {
                         let started = Instant::now();
                         let (listen_ok, session_res) = match conn {
@@ -629,8 +769,8 @@ impl PgStore {
         if batch.is_empty() { return; }
         let Ok(mut client) = self.pool.get().await else { return };
         let Ok(stmt) = client.prepare_cached(
-            "INSERT INTO orch_audit_events (ts, controller, kind, sandbox_id, node_id, detail) \
-             SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])",
+            "INSERT INTO orch_audit_events (ts, controller, kind, sandbox_id, node_id, detail, succeeded) \
+             SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[])",
         ).await else { return };
         let ts: Vec<DateTime<Utc>> = batch.iter().map(|e| e.timestamp).collect();
         let ctrls: Vec<&str> = vec![self.controller_id.as_str(); batch.len()];
@@ -638,7 +778,8 @@ impl PgStore {
         let sbxs: Vec<Option<&str>> = batch.iter().map(|e| e.sandbox_id.as_deref()).collect();
         let nodes: Vec<Option<&str>> = batch.iter().map(|e| e.node_id.as_deref()).collect();
         let details: Vec<&str> = batch.iter().map(|e| e.detail.as_str()).collect();
-        let _ = client.execute(&stmt, &[&ts, &ctrls, &kinds, &sbxs, &nodes, &details]).await;
+        let results: Vec<Option<bool>> = batch.iter().map(|e| e.outcome.succeeded()).collect();
+        let _ = client.execute(&stmt, &[&ts, &ctrls, &kinds, &sbxs, &nodes, &details, &results]).await;
     }
 
     pub async fn shutdown(&self) {
@@ -1180,7 +1321,7 @@ impl PgStore {
     pub async fn complete_wake_tx(
         &self, sbx_id: &str, expected_epoch: u64, chosen_node_id: &str,
         profile_updated_at: DateTime<Utc>,
-        wake_ok: std::result::Result<(String, Option<u64>, Option<String>), OrchError>,
+        wake_ok: std::result::Result<(String, Option<u64>, Option<String>, bool), OrchError>,
         target_warm_pool: bool,
     ) -> Result<SandboxInstance> {
         let span = tracing::debug_span!("pg.tx", op = "complete_wake", sandbox_id = %sbx_id, node_id = %chosen_node_id, lease_epoch = expected_epoch);
@@ -1200,7 +1341,7 @@ impl PgStore {
                     && owner.as_deref() == Some(self.controller_id.as_str());
 
                 match &wake_ok {
-                    Ok((rsandbox_id, sync_rev, image_digest)) => {
+                    Ok((rsandbox_id, sync_rev, image_digest, has_vault_keychain)) => {
                         if !owns {
                             if sbx.state == SandboxState::Running && sbx.lease_epoch == expected_epoch {
                                 return Ok(TxAction::Rollback((Ok(sbx), None)));
@@ -1213,6 +1354,7 @@ impl PgStore {
                         sbx.sync_revision = (*sync_rev).or(sbx.sync_revision);
                         sbx.profile_updated_at = Some(profile_updated_at);
                         if let Some(d) = image_digest { sbx.image_digest = Some(d.clone()); }
+                        sbx.has_vault_keychain = *has_vault_keychain;
                         sbx.is_warm_provisioning = false;
                         sbx.updated_at = now;
                         let (ev, res) = if node_is_offline {
@@ -1260,6 +1402,23 @@ impl PgStore {
             if let Some(ev) = bus_ev { let _ = self.bus_tx.send(ev); }
             out
         }, "complete_wake_tx failed")).await
+    }
+
+    pub async fn set_sandbox_has_vault_keychain(&self, sbx_id: &str, has_vault_keychain: bool) -> Result<()> {
+        run_tx_commit!(self.pool, tx, {
+            if let Some(row) = tx
+                .qopt("SELECT spec, transition_owner, transition_started_at FROM orch_sandboxes WHERE id = $1 FOR UPDATE", &[&sbx_id])
+                .await?
+            {
+                let mut sbx: SandboxInstance = row.get::<_, Json<SandboxInstance>>(0).0;
+                if sbx.has_vault_keychain != has_vault_keychain {
+                    sbx.has_vault_keychain = has_vault_keychain;
+                    let owner: Option<String> = row.get(1);
+                    let started: Option<DateTime<Utc>> = row.get(2);
+                    upsert_sandbox_in_tx(&tx, &sbx, false, owner.as_deref(), started).await?;
+                }
+            }
+        })
     }
 
     pub async fn await_remote_wake(&self, sbx_id: &str, timeout: Duration) -> Result<SandboxInstance> {
@@ -1626,9 +1785,11 @@ impl PgStore {
         observe_pg_op("list_audit_events", span, async move {
             let mut client = self.pool.get().await?;
             let stmt = client.prepare_cached(
-                "SELECT id, ts, controller, kind, sandbox_id, node_id, detail FROM orch_audit_events \
+                "SELECT id, ts, controller, kind, sandbox_id, node_id, detail, succeeded FROM orch_audit_events \
                  WHERE ($1::TEXT IS NULL OR sandbox_id = $1) AND ($2::TEXT IS NULL OR node_id = $2) \
                    AND ($3::TEXT IS NULL OR kind = $3) AND ($4::TIMESTAMPTZ IS NULL OR ts < $4) \
+                 AND ($6::TIMESTAMPTZ IS NULL OR ts >= $6) \
+                   AND (NOT $7::BOOLEAN OR succeeded IS NOT DISTINCT FROM $8::BOOLEAN) \
                  ORDER BY ts DESC, id DESC LIMIT $5",
             ).await?;
             let fetch_limit = (limit + 1) as i64;
@@ -1637,11 +1798,12 @@ impl PgStore {
                 query.node_id.as_deref().filter(|s| !s.is_empty()),
                 query.kind.as_deref().filter(|s| !s.is_empty()),
             );
-            let rows = client.query(&stmt, &[&sbx, &node, &kind, &query.before_ts, &fetch_limit]).await.map_err(map_pg_err)?;
+            let result = query.outcome.and_then(AuditOutcome::succeeded);
+            let rows = client.query(&stmt, &[&sbx, &node, &kind, &query.before_ts, &fetch_limit, &query.since_ts, &query.outcome.is_some(), &result]).await.map_err(map_pg_err)?;
             let has_more = rows.len() > limit;
             let events = rows.into_iter().take(limit).map(|r| AuditEventView {
                 id: Some(r.get(0)), timestamp: r.get(1), controller: Some(r.get(2)), kind: r.get(3),
-                sandbox_id: r.get(4), node_id: r.get(5), detail: r.get(6),
+                sandbox_id: r.get(4), node_id: r.get(5), detail: r.get(6), outcome: AuditOutcome::from_succeeded(r.get(7)),
             }).collect();
             Ok(AuditListResponse { events, has_more })
         }).await

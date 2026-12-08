@@ -462,6 +462,33 @@ pub fn validate_keychain_key(key: &str) -> Result<String> {
 }
 
 #[derive(Clone)]
+pub struct S3Credentials {
+    pub access_key: String,
+    pub secret_key: String,
+    pub session_token: Option<String>,
+}
+
+impl fmt::Debug for S3Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Credentials")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &"[REDACTED]")
+            .field("session_token", &self.session_token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl Drop for S3Credentials {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.secret_key.zeroize();
+        if let Some(tok) = self.session_token.as_mut() { tok.zeroize(); }
+    }
+}
+
+pub type S3CredentialsProvider = std::sync::Arc<dyn Fn() -> Result<S3Credentials> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct S3ConnectionConfig {
     pub bucket: String,
     pub prefix: String,

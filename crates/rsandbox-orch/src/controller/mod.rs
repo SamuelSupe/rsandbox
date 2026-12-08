@@ -9,7 +9,7 @@ use crate::error::{OrchError, OrchErrorCode, Result};
 use crate::kms::{KeyProvider, load_or_init_keychain_kek_b64};
 use crate::mcp_schema;
 use crate::model::{
-    ActiveExecInfo, AuditListQuery, AuditListResponse, CreateSandboxRequest, CreateSessionRequest,
+    ActiveExecInfo, AuditOutcome, AuditListQuery, AuditListResponse, CreateSandboxRequest, CreateSessionRequest,
     DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest, ExecResponse, ExecStreamEvent,
     ForkSandboxRequest, FsGlobRequest, FsGrepRequest, FsMkdirRequest, FsPatchRequest,
     FsPathRequest, FsReadRequest, FsWriteRequest, ImagePullStreamEvent, KeychainSetRequest,
@@ -37,7 +37,9 @@ use futures_util::stream::{self, StreamExt};
 use rsandbox::config::MountAccessMode;
 use rsandbox::image::ImageManifest;
 use rsandbox::image::oci::{OciPlatform, OciPullOptions, OciPullProgress, OciReference};
-use rsandbox::storage::object_store::{ObjectStore, build_object_store, parse_object_store_config};
+use rsandbox::storage::object_store::{
+    ObjectStore, build_object_store_with_s3_provider, parse_object_store_config_with_session,
+};
 use rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -213,9 +215,57 @@ fn check_profile_refs<'a>(
     Ok(())
 }
 
+#[derive(Clone, Default)]
+pub struct AuthTokenSnapshot {
+    pub api_token: Option<Zeroizing<String>>,
+    pub mcp_token: Option<Zeroizing<String>>,
+}
+
+/// Live-refreshable management & MCP Bearer token store (zeroized on replacement/drop).
+pub struct LiveAuthTokens {
+    inner: std::sync::RwLock<AuthTokenSnapshot>,
+}
+
+impl LiveAuthTokens {
+    pub fn new(api_token: Option<String>, mcp_token: Option<String>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(AuthTokenSnapshot {
+                api_token: api_token.map(Zeroizing::new),
+                mcp_token: mcp_token.map(Zeroizing::new),
+            }),
+        }
+    }
+
+    pub fn snapshot(&self) -> AuthTokenSnapshot {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn update(&self, api_token: Option<String>, mcp_token: Option<String>) {
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = AuthTokenSnapshot {
+            api_token: api_token.map(Zeroizing::new),
+            mcp_token: mcp_token.map(Zeroizing::new),
+        };
+    }
+}
+
+/// Optional Vault & dynamic credential providers attached to `ControllerEngine`.
+#[derive(Default)]
+pub struct ControllerVaultOptions {
+    pub secret_resolver: Option<Arc<rsandbox::secret::SecretResolver>>,
+    pub oci_allowed_prefixes: Vec<String>,
+    pub s3_session_token: Option<String>,
+    pub s3_creds_provider: Option<rsandbox::config::S3CredentialsProvider>,
+    pub pg_dsn_provider: Option<Arc<crate::pg_store::PgDsnProvider>>,
+    pub external_default_keychain_kek_b64: Option<Zeroizing<String>>,
+    pub live_auth: Option<Arc<LiveAuthTokens>>,
+}
+
 /// Central Control Plane orchestrating single-node (`standalone`) and multi-node clusters.
 pub struct ControllerEngine {
     pub cfg: ControllerConfig,
+    pub live_auth: Arc<LiveAuthTokens>,
+    pub secret_resolver: Option<Arc<rsandbox::secret::SecretResolver>>,
+    oci_allowed_prefixes: Vec<String>,
     pub controller_id: String,
     pub(super) pg: Option<Arc<PgStore>>,
     pub(super) store_backend: Option<Arc<dyn ObjectStore>>,
@@ -257,7 +307,9 @@ pub struct ControllerEngine {
 impl ControllerEngine {
     #[allow(clippy::too_many_arguments)]
     fn assemble(
-        cfg: ControllerConfig, controller_id: String, pg: Option<Arc<PgStore>>,
+        cfg: ControllerConfig, live_auth: Arc<LiveAuthTokens>,
+        secret_resolver: Option<Arc<rsandbox::secret::SecretResolver>>, oci_allowed_prefixes: Vec<String>,
+        controller_id: String, pg: Option<Arc<PgStore>>,
         store_backend: Option<Arc<dyn ObjectStore>>, state_store: StateStore, initial_state: ClusterState,
         local_audit: (Option<mpsc::Sender<AuditEvent>>, Option<tokio::task::JoinHandle<()>>),
         kms: Arc<dyn KeyProvider>, default_keychain_kek_b64: Zeroizing<String>,
@@ -267,7 +319,8 @@ impl ControllerEngine {
         let ticket_signer = TicketSigner::new(&cfg.cluster_token);
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
-            cfg, controller_id, pg, store_backend, state_store, state: RwLock::new(initial_state),
+            cfg, live_auth, secret_resolver, oci_allowed_prefixes,
+            controller_id, pg, store_backend, state_store, state: RwLock::new(initial_state),
             persist_lock: AsyncMutex::new(()), persist_epoch: AtomicU64::new(0), persisted_epoch: AtomicU64::new(0),
             local_audit_tx: std::sync::Mutex::new(local_audit.0), local_audit_task: AsyncMutex::new(local_audit.1),
             kms, default_keychain_kek_b64, ticket_signer, local_worker,
@@ -288,8 +341,14 @@ impl ControllerEngine {
     }
 
     pub fn new(cfg: ControllerConfig, kms: Arc<dyn KeyProvider>, local_worker: Option<Arc<WorkerEngine>>) -> Result<Arc<Self>> {
-        ensure_bad!(cfg.database_url.is_none(), "PostgreSQL HA mode requires ControllerEngine::new_async");
-        let store_backend = Self::build_store_backend(&cfg)?;
+        Self::new_with_options(cfg, kms, local_worker, ControllerVaultOptions::default())
+    }
+
+    pub fn new_with_options(
+        cfg: ControllerConfig, kms: Arc<dyn KeyProvider>, local_worker: Option<Arc<WorkerEngine>>, opts: ControllerVaultOptions,
+    ) -> Result<Arc<Self>> {
+        ensure_bad!(cfg.database_url.is_none() && opts.pg_dsn_provider.is_none(), "PostgreSQL HA mode requires ControllerEngine::new_async");
+        let store_backend = Self::build_store_backend(&cfg, opts.s3_session_token.clone(), opts.s3_creds_provider.clone())?;
         let controller_id = Self::resolve_controller_id(&cfg);
         let state_store = StateStore::new(&cfg.state_dir)?;
         let mut loaded = state_store.load()?;
@@ -301,10 +360,15 @@ impl ControllerEngine {
             state_store.save(&loaded)?;
         }
 
-        let default_kek = load_or_init_keychain_kek_b64(&cfg.state_dir.join(".keychain_master.key"))?;
+        let default_kek = match opts.external_default_keychain_kek_b64 {
+            Some(ext) => ext,
+            None => load_or_init_keychain_kek_b64(&cfg.state_dir.join(".keychain_master.key"))?,
+        };
+        let live_auth = opts.live_auth.unwrap_or_else(|| Arc::new(LiveAuthTokens::new(cfg.api_token.clone(), cfg.mcp_token.clone())));
         let local_audit = Self::maybe_spawn_local_audit(&state_store);
         Ok(Self::assemble(
-            cfg, controller_id, None, store_backend, state_store, loaded, local_audit, kms,
+            cfg, live_auth, opts.secret_resolver, opts.oci_allowed_prefixes,
+            controller_id, None, store_backend, state_store, loaded, local_audit, kms,
             default_kek, local_worker, broadcast::channel(64).0, broadcast::channel(256).0,
         ))
     }
@@ -312,18 +376,33 @@ impl ControllerEngine {
     pub fn local_state(&self) -> &RwLock<ClusterState> { &self.state }
 
     pub async fn new_async(cfg: ControllerConfig, kms: Arc<dyn KeyProvider>, local_worker: Option<Arc<WorkerEngine>>) -> Result<Arc<Self>> {
-        let Some(ref db_url) = cfg.database_url else { return Self::new(cfg, kms, local_worker) };
-        let store_backend = Self::build_store_backend(&cfg)?;
+        Self::new_async_with_options(cfg, kms, local_worker, ControllerVaultOptions::default()).await
+    }
+
+    pub async fn new_async_with_options(
+        cfg: ControllerConfig, kms: Arc<dyn KeyProvider>, local_worker: Option<Arc<WorkerEngine>>, opts: ControllerVaultOptions,
+    ) -> Result<Arc<Self>> {
+        let dsn_provider = match (opts.pg_dsn_provider.clone(), cfg.database_url.as_ref()) {
+            (Some(p), _) => p,
+            (None, Some(db_url)) => Arc::new(crate::pg_store::PgDsnProvider::static_url(db_url.clone())),
+            (None, None) => return Self::new_with_options(cfg, kms, local_worker, opts),
+        };
+        let store_backend = Self::build_store_backend(&cfg, opts.s3_session_token.clone(), opts.s3_creds_provider.clone())?;
         let controller_id = Self::resolve_controller_id(&cfg);
         let state_store = StateStore::new(&cfg.state_dir)?;
-        let explicit_kek = kms.resolve_key_b64(None)?;
+        let kms_for_init = Arc::clone(&kms);
+        let explicit_kek = tokio::task::spawn_blocking(move || kms_for_init.resolve_key_b64(None))
+            .await
+            .map_err(|e| OrchError::internal(format!("KMS init task failed: {e}")))??;
         let (mcp_notify_tx, _) = broadcast::channel(64);
         let (mcp_progress_tx, _) = broadcast::channel(256);
 
-        let (pg_store, shared_kek) = PgStore::connect_and_init(
-            db_url, cfg.db_max_connections.max(2), controller_id.clone(), cfg.standalone_direct_url.clone(),
+        let (pg_store, shared_kek) = PgStore::connect_and_init_with_provider(
+            dsn_provider, cfg.db_max_connections.max(2), controller_id.clone(), cfg.standalone_direct_url.clone(),
             cfg.controller_lease_ttl_secs.max(2), &cfg.cluster_token,
-            explicit_kek.as_deref().map(String::as_str), mcp_notify_tx.clone(),
+            explicit_kek.as_deref().map(String::as_str), None,
+            opts.external_default_keychain_kek_b64.as_deref().map(String::as_str),
+            mcp_notify_tx.clone(),
         ).await?;
 
         if let Some(ref lw) = local_worker {
@@ -333,8 +412,10 @@ impl ControllerEngine {
             let _ = pg_store.heartbeat_node(hb, store_backend.is_some()).await;
         }
 
+        let live_auth = opts.live_auth.unwrap_or_else(|| Arc::new(LiveAuthTokens::new(cfg.api_token.clone(), cfg.mcp_token.clone())));
         Ok(Self::assemble(
-            cfg, controller_id, Some(pg_store), store_backend, state_store, ClusterState::default(),
+            cfg, live_auth, opts.secret_resolver, opts.oci_allowed_prefixes,
+            controller_id, Some(pg_store), store_backend, state_store, ClusterState::default(),
             (None, None), kms, Zeroizing::new(shared_kek), local_worker, mcp_notify_tx, mcp_progress_tx,
         ))
     }
@@ -363,13 +444,30 @@ impl ControllerEngine {
         (Some(tx), Some(task))
     }
 
-    fn build_store_backend(cfg: &ControllerConfig) -> Result<Option<Arc<dyn ObjectStore>>> {
+    fn build_store_backend(
+        cfg: &ControllerConfig,
+        s3_session_token: Option<String>,
+        s3_creds_provider: Option<rsandbox::config::S3CredentialsProvider>,
+    ) -> Result<Option<Arc<dyn ObjectStore>>> {
         cfg.store_url.as_ref().map(|url| {
-            let parsed = parse_object_store_config(
+            let (mut ak, mut sk, mut st) = (
+                cfg.s3_access_key.clone(),
+                cfg.s3_secret_key.clone(),
+                s3_session_token,
+            );
+            if (ak.is_none() || sk.is_none())
+                && let Some(ref prov) = s3_creds_provider
+            {
+                let live = prov()?;
+                if ak.is_none() { ak = Some(live.access_key.clone()); }
+                if sk.is_none() { sk = Some(live.secret_key.clone()); }
+                if st.is_none() { st = live.session_token.clone(); }
+            }
+            let parsed = parse_object_store_config_with_session(
                 url, cfg.s3_endpoint.clone(), cfg.s3_region.clone(),
-                cfg.s3_access_key.clone(), cfg.s3_secret_key.clone(), cfg.s3_path_style,
+                ak, sk, st, cfg.s3_path_style,
             )?;
-            Ok(Arc::from(build_object_store(&parsed)?))
+            Ok(Arc::from(build_object_store_with_s3_provider(&parsed, s3_creds_provider)?))
         }).transpose()
     }
 
@@ -394,7 +492,7 @@ impl ControllerEngine {
             rsandbox_id: None, assigned_node: None, last_node: None, lease_epoch: 0, sync_revision: None,
             encrypted: profile.encrypted, sync_strategy: profile.sync_strategy, idle_ttl_secs, mounts, env,
             node_selector, created_at: now, updated_at: now, last_active_at: now, last_error: None,
-            forked_from: None, forked_from_snapshot: None,
+            forked_from: None, forked_from_snapshot: None, has_vault_keychain: false,
         }
     }
 
@@ -556,7 +654,33 @@ impl ControllerEngine {
         fresh
     }
 
-    fn prepare_image_pull(&self, req: PullImageRequest) -> Result<(Option<PathBuf>, String, OciPullOptions)> {
+    async fn resolve_oci_secret_field(&self, raw: Option<String>, field_name: &str) -> Result<Option<Zeroizing<String>>> {
+        let Some(val) = raw else { return Ok(None); };
+        if rsandbox::secret::is_file_ref_str(&val) {
+            return Err(OrchError::forbidden(format!(
+                "file:// secret references are forbidden in PullImageRequest.{field_name}"
+            )));
+        }
+        if rsandbox::secret::is_vault_ref_str(&val) {
+            let resolver = self.secret_resolver.as_ref().cloned().ok_or_else(|| {
+                OrchError::forbidden(format!(
+                    "Vault reference in PullImageRequest.{field_name} denied: Vault resolver is not configured on controller"
+                ))
+            })?;
+            let allowed = self.oci_allowed_prefixes.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                resolver
+                    .resolve_vault_ref_checked(&val, &allowed, "OCI image pull credentials")
+                    .map_err(OrchError::from)
+            })
+            .await
+            .map_err(|e| OrchError::internal(format!("OCI Vault secret task failed: {e}")))??;
+            return Ok(Some(resolved));
+        }
+        Ok(Some(Zeroizing::new(val)))
+    }
+
+    async fn prepare_image_pull(&self, req: PullImageRequest) -> Result<(Option<PathBuf>, String, OciPullOptions)> {
         let local_home = self.local_worker.as_ref().map(|lw| lw.cfg.home_dir.clone());
         ensure_bad!(
             local_home.is_some() || self.store_backend.is_some(),
@@ -571,9 +695,12 @@ impl ControllerEngine {
         let target_name = req.name.clone().unwrap_or_else(|| rsandbox::image::oci::derive_local_image_name(&parsed_ref));
         rsandbox::image::validate_identifier(&target_name, "image name")?;
         if let Some(ref plat) = req.platform { let _ = OciPlatform::parse(plat)?; }
+        let username = self.resolve_oci_secret_field(req.username, "username").await?.map(|z| z.to_string());
+        let password = self.resolve_oci_secret_field(req.password, "password").await?;
+        let registry_token = self.resolve_oci_secret_field(req.registry_token, "registry_token").await?;
         let opts = OciPullOptions {
-            reference: req.reference, name: req.name, platform: req.platform, username: req.username,
-            password: req.password.map(Zeroizing::new), registry_token: req.registry_token.map(Zeroizing::new),
+            reference: req.reference, name: req.name, platform: req.platform, username,
+            password, registry_token,
             auth_file: None, use_docker_config: false, insecure_http: req.insecure_http, max_unpacked_bytes,
             use_blob_cache: req.use_blob_cache, force: req.force,
             shared_blob_cache_dir: local_home.is_none().then(|| self.cfg.state_dir.join("oci-blobs").join("sha256")),
@@ -631,7 +758,7 @@ impl ControllerEngine {
     }
 
     pub async fn pull_image(&self, req: PullImageRequest) -> Result<ImageManifest> {
-        let (local_home, target_name, opts) = self.prepare_image_pull(req)?;
+        let (local_home, target_name, opts) = self.prepare_image_pull(req).await?;
         let guard = self.image_pull_lock_for(&target_name).await.lock_owned().await;
         let permit = self.image_pull_semaphore.clone().acquire_owned().await
             .map_err(|_| OrchError::internal("image pull semaphore closed"))?;
@@ -644,7 +771,7 @@ impl ControllerEngine {
     }
 
     pub async fn pull_image_stream(self: &Arc<Self>, req: PullImageRequest) -> Result<mpsc::Receiver<ImagePullStreamEvent>> {
-        let (local_home, target_name, opts) = self.prepare_image_pull(req)?;
+        let (local_home, target_name, opts) = self.prepare_image_pull(req).await?;
         let (tx, rx) = mpsc::channel::<ImagePullStreamEvent>(64);
         let ctrl = Arc::clone(self);
         crate::telemetry::spawn_traced(async move {
@@ -723,6 +850,9 @@ impl ControllerEngine {
         profile.limits.validate()?;
         ensure_bad!(!profile.allow_cmds.as_ref().is_some_and(Vec::is_empty), "allow_cmds must contain at least one command");
         for spec in &profile.bind_cli_net { let _ = rsandbox::config::parse_inline_cli_net_spec(spec)?; }
+        if let Some(ref kref) = profile.key_ref {
+            self.kms.validate_key_ref(kref)?;
+        }
         profile.updated_at = Utc::now();
         if let Some(ref pg) = self.pg {
             pg.upsert_profile(&profile).await?;
@@ -1201,7 +1331,7 @@ impl ControllerEngine {
                 }
             };
 
-            let fork_rpc_res: Result<(String, Option<u64>, Option<String>)> = async {
+            let fork_rpc_res: Result<(String, Option<u64>, Option<String>, bool)> = async {
                 let same_node = source.assigned_node.as_deref() == Some(plan.chosen_node.node_id.as_str());
                 if source.state == SandboxState::Running && !same_node && req.from_snapshot.is_none() {
                     if ctrl_bg.store_backend.is_none() {
@@ -1209,14 +1339,14 @@ impl ControllerEngine {
                     }
                     let _ = ctrl_bg.checkpoint_sandbox(&source.id).await?;
                 }
-                let kek_b64 = ctrl_bg.resolve_kek_from_profile(&plan.profile)?;
+                let kek_b64 = ctrl_bg.resolve_kek_from_profile(&plan.profile).await?;
                 let resp = ctrl_bg.transport_for_node(&plan.chosen_node).fork(WorkerForkRpcRequest {
                     sandbox_id: ins_id_bg.clone(), lease_epoch: plan.new_epoch, source_sandbox_id: source.id.clone(),
                     source_rsandbox_id: source_rsbx_id, source_lease_epoch: same_node.then_some(source.lease_epoch),
                     from_snapshot: req.from_snapshot.clone(), copy_keychain: req.copy_keychain,
                     profile: plan.profile.clone(), mounts: plan.mounts.clone(), env: merged_env, kek_b64,
                 }).await?;
-                Ok((resp.rsandbox_id, resp.sync_revision, resp.image_digest))
+                Ok((resp.rsandbox_id, resp.sync_revision, resp.image_digest, resp.has_vault_keychain))
             }.await;
 
             let running_child = match ctrl_bg.backend_complete_wake(
@@ -1382,14 +1512,19 @@ impl ControllerEngine {
         req: ExecRequest, display_command: Option<Vec<String>>,
     ) -> Result<ExecResponse> {
         validate_env_map(&req.env)?;
+        let ctrl_kc = Arc::clone(self);
         Ok(self.run_sandbox_rpc_with_recovery(id_or_name, preloaded, req.auto_wake, true, false, move |sbx, node, tr, rsbx, kek| {
-            let (req, display_command) = (req.clone(), display_command.clone());
+            let (req, display_command, ctrl_kc) = (req.clone(), display_command.clone(), Arc::clone(&ctrl_kc));
             async move {
                 if req.keychain_keys.is_some() && !node.capabilities.supports_current_protocol() {
                     return Err(OrchError::conflict("scoped exec requires an upgraded worker"));
                 }
+                let resolved_keychain_values = ctrl_kc
+                    .resolve_exec_vault_keychain_overrides(&sbx, &tr, &rsbx, kek.clone(), req.keychain_keys.as_deref())
+                    .await?;
                 let resp = tr.exec(WorkerExecRpcRequest {
-                    sandbox_id: sbx.id, rsandbox_id: rsbx, lease_epoch: sbx.lease_epoch, exec: req, kek_b64: kek, display_command,
+                    sandbox_id: sbx.id, rsandbox_id: rsbx, lease_epoch: sbx.lease_epoch, exec: req,
+                    kek_b64: kek, display_command, resolved_keychain_values,
                 }).await?;
                 let rev = resp.sync_revision;
                 Ok((resp, rev))
@@ -1417,10 +1552,13 @@ impl ControllerEngine {
             }
             let rsbx_id = sbx.rsandbox_id.clone().ok_or_else(|| OrchError::internal("running sandbox missing rsandbox_id"))?;
             self.touch_sandbox(&sbx.id, None).await;
+            let resolved_keychain_values = self
+                .resolve_exec_vault_keychain_overrides(&sbx, &tr, &rsbx_id, kek_b64.clone(), req.keychain_keys.as_deref())
+                .await?;
 
             match tr.exec_stream(WorkerExecRpcRequest {
                 sandbox_id: sbx.id.clone(), rsandbox_id: rsbx_id, lease_epoch: sbx.lease_epoch,
-                exec: req.clone(), kek_b64, display_command: display_command.clone(),
+                exec: req.clone(), kek_b64, display_command: display_command.clone(), resolved_keychain_values,
             }).await {
                 Ok(mut rx) => {
                     if attempt == 0 && auto_wake {
@@ -1580,7 +1718,16 @@ impl ControllerEngine {
     pub async fn session_create(self: &Arc<Self>, id: &str, req: CreateSessionRequest) -> Result<SessionInfo> {
         validate_env_map(&req.env)?;
         let (sbx, node, info) = sandbox_rpc!(self, id, req.auto_wake, true, false, [req], |sbx, tr, rsbx, kek| {
-            tr.session_create(WorkerSessionCreateRpcRequest { sandbox_id: sbx.id, rsandbox_id: rsbx, lease_epoch: sbx.lease_epoch, req, kek_b64: kek })
+            let ctrl = Arc::clone(self);
+            async move {
+                let resolved_keychain_values = ctrl
+                    .resolve_exec_vault_keychain_overrides(&sbx, &tr, &rsbx, kek.clone(), req.keychain_keys.as_deref())
+                    .await?;
+                tr.session_create(WorkerSessionCreateRpcRequest {
+                    sandbox_id: sbx.id, rsandbox_id: rsbx, lease_epoch: sbx.lease_epoch,
+                    req, kek_b64: kek, resolved_keychain_values,
+                }).await
+            }
         })?;
         self.audit("session.create", Some(&sbx.id), Some(&node.node_id), format!("session_id={}, kind={}", info.session_id, info.kind.as_str()));
         Ok(info)
@@ -1633,7 +1780,16 @@ impl ControllerEngine {
         validate_env_map(&req.env)?;
         ensure_bad!(!req.command.is_empty(), "service start requires a non-empty command");
         let (sbx, node, info) = sandbox_rpc!(self, id, req.auto_wake, true, false, [req], |sbx, tr, rsbx, kek| {
-            tr.service_start(WorkerServiceStartRpcRequest { sandbox_id: sbx.id, rsandbox_id: rsbx, lease_epoch: sbx.lease_epoch, req, kek_b64: kek })
+            let ctrl = Arc::clone(self);
+            async move {
+                let resolved_keychain_values = ctrl
+                    .resolve_exec_vault_keychain_overrides(&sbx, &tr, &rsbx, kek.clone(), req.keychain_keys.as_deref())
+                    .await?;
+                tr.service_start(WorkerServiceStartRpcRequest {
+                    sandbox_id: sbx.id, rsandbox_id: rsbx, lease_epoch: sbx.lease_epoch,
+                    req, kek_b64: kek, resolved_keychain_values,
+                }).await
+            }
         })?;
         self.audit("service.start", Some(&sbx.id), Some(&node.node_id), format!("service={}", info.name));
         Ok(info)
@@ -1691,29 +1847,125 @@ impl ControllerEngine {
         Ok(self.run_db_with_recovery(id, None, req.auto_wake, "schema", req.into_sqlite_payload()).await?.0)
     }
 
+    async fn resolve_vault_keychain_uri(&self, uri: &str) -> Result<Zeroizing<String>> {
+        let resolver = self.secret_resolver.as_ref().cloned().ok_or_else(|| {
+            OrchError::forbidden(format!("keychain entry references Vault ('{uri}'), but Vault resolver is not configured on controller"))
+        })?;
+        let uri_owned = uri.to_string();
+        tokio::task::spawn_blocking(move || resolver.resolve_keychain_vault_ref(&uri_owned).map_err(OrchError::from))
+            .await
+            .map_err(|e| OrchError::internal(format!("Vault keychain resolution task failed: {e}")))?
+    }
+
+    /// V-BUG-7 fix: resolves all Vault keychain URIs for a sandbox in ONE single `spawn_blocking` batch.
+    async fn resolve_vault_keychain_batch(&self, pairs: Vec<(String, String)>) -> Result<BTreeMap<String, String>> {
+        if pairs.is_empty() { return Ok(BTreeMap::new()); }
+        let resolver = self.secret_resolver.as_ref().cloned().ok_or_else(|| {
+            OrchError::forbidden("keychain entries reference Vault, but Vault resolver is not configured on controller")
+        })?;
+        tokio::task::spawn_blocking(move || -> Result<BTreeMap<String, String>> {
+            let mut out = BTreeMap::new();
+            for (k, uri) in pairs {
+                let secret = resolver.resolve_keychain_vault_ref(&uri).map_err(OrchError::from)?;
+                out.insert(k, secret.to_string());
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| OrchError::internal(format!("Vault keychain batch task failed: {e}")))?
+    }
+
+    async fn resolve_exec_vault_keychain_overrides(
+        &self, sbx: &SandboxInstance, tr: &WorkerTransport, rsbx_id: &str,
+        kek_b64: Option<String>, requested_keys: Option<&[String]>,
+    ) -> Result<Option<BTreeMap<String, String>>> {
+        if !sbx.has_vault_keychain || requested_keys.is_some_and(|ks| ks.is_empty()) {
+            return Ok(None);
+        }
+        let out = tr.keychain_op(WorkerKeychainRpcRequest {
+            sandbox_id: sbx.id.clone(), rsandbox_id: rsbx_id.to_string(), lease_epoch: sbx.lease_epoch,
+            op: "list_vault_refs".to_string(), db_path: DEFAULT_SQLITE_DB_PATH.to_string(),
+            key: None, keys: requested_keys.map(|ks| ks.to_vec()).unwrap_or_default(),
+            value: None, vault_ref: None, raw_ref: true, kek_b64,
+        }).await?;
+        let pairs: Vec<(String, String)> = out.get("entries").and_then(Value::as_object)
+            .into_iter().flat_map(|m| m.iter())
+            .filter_map(|(k, v)| v.get("vault_ref").and_then(Value::as_str).map(|u| (k.clone(), u.to_string())))
+            .collect();
+        if pairs.is_empty() { return Ok(None); }
+        let resolved = self.resolve_vault_keychain_batch(pairs).await?;
+        Ok((!resolved.is_empty()).then_some(resolved))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn keychain_key_op(
         self: &Arc<Self>, id: &str, key: &str, db_path: Option<String>, auto_wake: bool,
-        op: &str, audit_kind: &str, value: Option<String>,
-    ) -> Result<Value> {
+        op: &str, audit_kind: &str, value: Option<String>, vault_ref: Option<String>, raw_ref: bool,
+    ) -> Result<(SandboxInstance, Value)> {
         rsandbox::config::validate_keychain_key(key).map_err(|e| OrchError::bad_request(e.message))?;
         let db = db_path.unwrap_or_else(|| DEFAULT_SQLITE_DB_PATH.to_string());
-        let (sbx, node, out) = self.run_keychain_with_recovery(id, None, auto_wake, op, db, Some(key.into()), Vec::new(), value).await?;
+        let (sbx, node, out) = self.run_keychain_with_recovery(
+            id, None, auto_wake, op, db, Some(key.into()), Vec::new(), value, vault_ref, raw_ref,
+        ).await?;
         self.audit(audit_kind, Some(&sbx.id), Some(&node.node_id), format!("key={key}"));
-        Ok(out)
+        Ok((sbx, out))
+    }
+
+    async fn sync_has_vault_flag_from_worker(&self, sbx: &SandboxInstance, out: &mut Value) -> Result<()> {
+        if let Some(has_v) = out.as_object_mut().and_then(|o| o.remove("_has_vault_refs")).and_then(|v| v.as_bool())
+            && has_v != sbx.has_vault_keychain
+        {
+            self.backend_set_has_vault_keychain(&sbx.id, has_v).await?;
+        }
+        Ok(())
     }
 
     pub async fn keychain_set(self: &Arc<Self>, id: &str, key: &str, req: KeychainSetRequest) -> Result<Value> {
-        self.keychain_key_op(id, key, Some(req.db_path), req.auto_wake, "set", "keychain.set", Some(req.value)).await
+        if req.value.is_some() == req.vault_ref.is_some() {
+            return Err(OrchError::bad_request("keychain set requires exactly one of 'value' or 'vault_ref'"));
+        }
+        let validated_vault_ref = if let Some(ref vref) = req.vault_ref {
+            let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
+                OrchError::forbidden("cannot store Vault keychain reference: Vault resolver / allowed prefixes are not configured on controller")
+            })?;
+            Some(resolver.validate_keychain_vault_ref(vref).map_err(OrchError::from)?.canonical_uri())
+        } else {
+            None
+        };
+        let (sbx, mut out) = self.keychain_key_op(
+            id, key, Some(req.db_path), req.auto_wake, "set", "keychain.set", req.value, validated_vault_ref, false,
+        ).await?;
+        self.sync_has_vault_flag_from_worker(&sbx, &mut out).await?;
+        Ok(out)
     }
+
     pub async fn keychain_get(self: &Arc<Self>, id: &str, key: &str, db_path: Option<String>, auto_wake: bool) -> Result<Value> {
-        self.keychain_key_op(id, key, db_path, auto_wake, "get", "keychain.get", None).await
+        self.keychain_get_with_options(id, key, db_path, auto_wake, false).await
     }
+
+    pub async fn keychain_get_with_options(
+        self: &Arc<Self>, id: &str, key: &str, db_path: Option<String>, auto_wake: bool, raw_ref: bool,
+    ) -> Result<Value> {
+        let (_, mut out) = self.keychain_key_op(id, key, db_path, auto_wake, "get", "keychain.get", None, None, raw_ref).await?;
+        if !raw_ref
+            && out.get("source").and_then(Value::as_str) == Some("vault")
+            && let Some(uri) = out.get("vault_ref").and_then(Value::as_str).map(str::to_string)
+        {
+            let resolved = self.resolve_vault_keychain_uri(&uri).await?;
+            if let Some(obj) = out.as_object_mut() { obj.insert("value".to_string(), Value::String(resolved.to_string())); }
+        }
+        Ok(out)
+    }
+
     pub async fn keychain_delete(self: &Arc<Self>, id: &str, key: &str, db_path: Option<String>, auto_wake: bool) -> Result<Value> {
-        self.keychain_key_op(id, key, db_path, auto_wake, "delete", "keychain.delete", None).await
+        let (sbx, mut out) = self.keychain_key_op(id, key, db_path, auto_wake, "delete", "keychain.delete", None, None, false).await?;
+        self.sync_has_vault_flag_from_worker(&sbx, &mut out).await?;
+        Ok(out)
     }
+
     pub async fn keychain_list(self: &Arc<Self>, id: &str, db_path: Option<String>, auto_wake: bool) -> Result<Value> {
         let db = db_path.unwrap_or_else(|| DEFAULT_SQLITE_DB_PATH.to_string());
-        Ok(self.run_keychain_with_recovery(id, None, auto_wake, "list", db, None, Vec::new(), None).await?.2)
+        Ok(self.run_keychain_with_recovery(id, None, auto_wake, "list", db, None, Vec::new(), None, None, false).await?.2)
     }
 
     pub async fn keychain_get_many(self: &Arc<Self>, id: &str, keys: Vec<String>, db_path: Option<String>, auto_wake: bool) -> Result<BTreeMap<String, String>> {
@@ -1727,28 +1979,39 @@ impl ControllerEngine {
         if keys.is_empty() { return Ok((BTreeMap::new(), None)); }
         for k in &keys { rsandbox::config::validate_keychain_key(k).map_err(|e| OrchError::bad_request(e.message))?; }
         let db = db_path.unwrap_or_else(|| DEFAULT_SQLITE_DB_PATH.to_string());
-        let (sbx, node, out) = self.run_keychain_with_recovery(id, preloaded, auto_wake, "get_many", db, None, keys.clone(), None).await?;
+        let (sbx, node, out) = self.run_keychain_with_recovery(
+            id, preloaded, auto_wake, "get_many", db, None, keys.clone(), None, None, false,
+        ).await?;
         self.audit("keychain.get_many", Some(&sbx.id), Some(&node.node_id), format!("keys={}", keys.join(",")));
-        let map = out.get("entries").and_then(Value::as_object).map(|entries| {
-            entries.iter().filter_map(|(k, e)| e.get("value").and_then(Value::as_str).map(|s| (k.clone(), s.to_string()))).collect()
-        }).unwrap_or_default();
+        let (mut map, mut vault_pairs) = (BTreeMap::new(), Vec::new());
+        if let Some(entries) = out.get("entries").and_then(Value::as_object) {
+            for (k, e) in entries {
+                if e.get("source").and_then(Value::as_str) == Some("vault") {
+                    if let Some(uri) = e.get("vault_ref").and_then(Value::as_str) { vault_pairs.push((k.clone(), uri.to_string())); }
+                } else if let Some(s) = e.get("value").and_then(Value::as_str) {
+                    map.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        map.extend(self.resolve_vault_keychain_batch(vault_pairs).await?);
         Ok((map, Some((sbx, node))))
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn run_keychain_with_recovery(
         self: &Arc<Self>, id: &str, preloaded: Option<PreloadedTarget>, auto_wake: bool,
-        op: &str, db_path: String, key: Option<String>, keys: Vec<String>, value: Option<String>,
+        op: &str, db_path: String, key: Option<String>, keys: Vec<String>,
+        value: Option<String>, vault_ref: Option<String>, raw_ref: bool,
     ) -> Result<(SandboxInstance, NodeRecord, Value)> {
-        let (is_ro, op_s, mut val_slot, mut attempt) = (matches!(op, "get" | "get_many" | "list"), op.to_string(), value.map(Zeroizing::new), 0usize);
+        let (is_ro, op_s, mut val_slot, mut attempt) = (matches!(op, "get" | "get_many" | "list" | "list_vault_refs"), op.to_string(), value.map(Zeroizing::new), 0usize);
         self.run_sandbox_rpc_with_recovery(id, preloaded, auto_wake, false, is_ro, move |sbx, _, tr, rsbx, kek| {
-            let (op_s, db_s, key_s, keys_s) = (op_s.clone(), db_path.clone(), key.clone(), keys.clone());
+            let (op_s, db_s, key_s, keys_s, vref_s) = (op_s.clone(), db_path.clone(), key.clone(), keys.clone(), vault_ref.clone());
             let val_s = take_or_clone(&mut val_slot, !auto_wake || attempt > 0).map(|z| z.to_string());
             attempt += 1;
             async move {
                 Ok((tr.keychain_op(WorkerKeychainRpcRequest {
                     sandbox_id: sbx.id, rsandbox_id: rsbx, lease_epoch: sbx.lease_epoch,
-                    op: op_s, db_path: db_s, key: key_s, keys: keys_s, value: val_s, kek_b64: kek,
+                    op: op_s, db_path: db_s, key: key_s, keys: keys_s, value: val_s, vault_ref: vref_s, raw_ref, kek_b64: kek,
                 }).await?, None))
             }
         }).await
@@ -1916,7 +2179,7 @@ impl ControllerEngine {
                 Some(p) if p.name == sbx.profile => p,
                 _ => self.get_profile(&sbx.profile).await?,
             };
-            self.resolve_kek_from_profile(&prof)?
+            self.resolve_kek_from_profile(&prof).await?
         } else {
             None
         };
@@ -1924,19 +2187,23 @@ impl ControllerEngine {
         Ok((node, transport, kek))
     }
 
-    pub(super) fn resolve_kek_from_profile(&self, prof: &SandboxProfile) -> Result<Option<String>> {
-        let resolved = self.kms.resolve_key_b64(prof.key_ref.as_deref())?;
+    pub(super) async fn resolve_kek_from_profile(&self, prof: &SandboxProfile) -> Result<Option<String>> {
+        let kms = Arc::clone(&self.kms);
+        let key_ref = prof.key_ref.clone();
+        let resolved = tokio::task::spawn_blocking(move || kms.resolve_key_b64(key_ref.as_deref()))
+            .await
+            .map_err(|e| OrchError::internal(format!("KMS resolve task failed: {e}")))??;
         if !prof.encrypted {
             return Ok(Some(resolved.map_or_else(|| self.default_keychain_kek_b64.to_string(), |k| k.to_string())));
         }
         let k = resolved.ok_or_else(|| OrchError::forbidden(
-            "encrypted profile requires controller master KEK (--key-file or RSANDBOX_MASTER_KEY)",
+            "encrypted profile requires controller master KEK (--key-file, RSANDBOX_MASTER_KEY, or Vault KMS)",
         ))?;
         Ok(Some(k.to_string()))
     }
 
     pub(super) async fn resolve_kek_for_profile(&self, profile_name: &str) -> Result<Option<String>> {
-        self.resolve_kek_from_profile(&self.get_profile(profile_name).await?)
+        self.resolve_kek_from_profile(&self.get_profile(profile_name).await?).await
     }
 
     pub(super) fn transport_for_node(&self, node: &NodeRecord) -> WorkerTransport {
@@ -1973,8 +2240,12 @@ impl ControllerEngine {
     }
 
     pub(super) fn audit(&self, kind: &str, sandbox_id: Option<&str>, node_id: Option<&str>, detail: String) {
+        self.audit_result(kind, AuditOutcome::Success, sandbox_id, node_id, detail);
+    }
+
+    pub(crate) fn audit_result(&self, kind: &str, outcome: AuditOutcome, sandbox_id: Option<&str>, node_id: Option<&str>, detail: String) {
         let ev = AuditEvent {
-            timestamp: Utc::now(), kind: kind.to_string(),
+            timestamp: Utc::now(), kind: kind.to_string(), outcome,
             sandbox_id: sandbox_id.map(str::to_string), node_id: node_id.map(str::to_string), detail,
         };
         if let Some(ref pg) = self.pg { pg.append_audit_async(ev); return; }

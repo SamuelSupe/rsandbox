@@ -1,9 +1,11 @@
+mod common;
+
+use common::bin_path;
 use chrono::Utc;
 use rsandbox_orch::api::{ControllerRouterOptions, build_controller_router_with_options};
 use rsandbox_orch::controller::{ControllerConfig, ControllerEngine};
 use rsandbox_orch::kms::LocalKeyProvider;
-use rsandbox_orch::model::{AuditListResponse, PtyTicketResponse, UiBootstrapResponse};
-use rsandbox_orch::state::AuditEvent;
+use rsandbox_orch::model::{AuditListResponse, AuditOutcome, PtyTicketResponse, UiBootstrapResponse};
 use rsandbox_orch::ticket::TicketSigner;
 use rsandbox_orch::worker::{WorkerConfig, WorkerEngine, WorkerStoreConfig};
 use serde_json::{Value, json};
@@ -290,6 +292,46 @@ async fn ui_router_security_headers_spa_fallback_etag_and_disable_flag() {
 }
 
 #[tokio::test]
+async fn ctl_ready_exits_cleanly_when_output_consumer_closes() {
+    let base = spawn_router(axum::Router::new().route("/v1/readyz",
+        axum::routing::get(|| async { axum::Json(json!({"ok": true})) }))).await;
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = tokio::process::Command::new(bin_path("rsandboxd"))
+        .args(["ctl", "--url", &base, "ready"]).stdout(writer)
+        .stderr(std::process::Stdio::piped()).spawn().unwrap().wait_with_output().await.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+async fn assert_access_denial_audited(base: &str, auth: &[(String, String)]) {
+    let query = |suffix: &str| format!("{base}/v1/audit?action=auth.denied&outcome=failure{suffix}");
+    let (status, _, _) = http_call(
+        "GET", format!("{base}/v1/profiles/private-path-sentinel?param=query-sentinel"), None,
+        vec![("Authorization".into(), "Bearer secret-header-sentinel".into())],
+    ).await;
+    assert_eq!(status, 401);
+    for _ in 0..40 {
+        let (status, _, body) = http_call("GET", query(""), None, auth.to_vec()).await;
+        assert_eq!(status, 200);
+        let page: AuditListResponse = serde_json::from_str(&body).unwrap();
+        if let Some(event) = page.events.iter().find(|e| e.detail == "GET /v1/profiles/{name} status=401") {
+            assert_eq!(event.outcome, AuditOutcome::Failure);
+            assert!(!body.contains("sentinel"));
+            let ts = event.timestamp.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+            let (_, _, body) = http_call("GET", query(&format!("&since_ts={ts}")), None, auth.to_vec()).await;
+            let inclusive: AuditListResponse = serde_json::from_str(&body).unwrap();
+            assert!(inclusive.events.iter().any(|e| e.timestamp == event.timestamp));
+            let (_, _, body) = http_call("GET", query(&format!("&before_ts={ts}")), None, auth.to_vec()).await;
+            let exclusive: AuditListResponse = serde_json::from_str(&body).unwrap();
+            assert!(exclusive.events.iter().all(|e| e.timestamp < event.timestamp));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("missing access denial");
+}
+
+#[tokio::test]
 async fn audit_endpoint_auth_filtering_and_pagination_local_mode() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -314,13 +356,11 @@ async fn audit_endpoint_auth_filtering_and_pagination_local_mode() {
     .into_iter()
     .enumerate()
     {
-        store.append_event(&AuditEvent {
-            timestamp: t0 + chrono::Duration::seconds((idx as i64) * 5),
-            kind: kind.to_string(),
-            sandbox_id: sbx.map(str::to_string),
-            node_id: node.map(str::to_string),
-            detail: detail.to_string(),
+        let legacy = json!({
+            "timestamp": t0 + chrono::Duration::seconds((idx as i64) * 5),
+            "kind": kind, "sandbox_id": sbx, "node_id": node, "detail": detail
         });
+        store.append_events_lines(&[legacy.to_string()]);
     }
 
     let base = spawn_router(build_controller_router_with_options(
@@ -338,7 +378,7 @@ async fn audit_endpoint_auth_filtering_and_pagination_local_mode() {
     // 2. Fetch page 1 (limit=2) -> newest first + has_more=true
     let (st_p1, _, body_p1) = http_call(
         "GET",
-        format!("{base}/v1/audit?limit=2"),
+        format!("{base}/v1/audit?limit=2&outcome=unknown"),
         None,
         auth.clone(),
     )
@@ -347,6 +387,7 @@ async fn audit_endpoint_auth_filtering_and_pagination_local_mode() {
     let p1: AuditListResponse = serde_json::from_str(&body_p1).unwrap();
     assert_eq!(p1.events.len(), 2);
     assert!(p1.has_more);
+    assert_eq!(p1.events[0].outcome, AuditOutcome::Unknown);
     assert_eq!(p1.events[0].kind, "node_drain");
     assert_eq!(p1.events[1].kind, "sandbox_create");
     assert_eq!(p1.events[1].sandbox_id.as_deref(), Some("orch_b"));
@@ -407,14 +448,15 @@ async fn audit_endpoint_auth_filtering_and_pagination_local_mode() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     let (st_after, _, body_after) = http_call(
         "GET",
-        format!("{base}/v1/audit?kind=profile.upsert"),
+        format!("{base}/v1/audit?action=profile.upsert&outcome=success"),
         None,
         vec![("Authorization".to_string(), "Bearer audit-token".to_string())],
     )
     .await;
     assert_eq!(st_after, 200);
     let after: AuditListResponse = serde_json::from_str(&body_after).unwrap();
-    assert!(after.events.iter().any(|e| e.detail.contains("ui-check")));
+    assert!(after.events.iter().any(|e| e.detail.contains("ui-check") && e.outcome == AuditOutcome::Success));
+    assert_access_denial_audited(&base, &[("Authorization".into(), "Bearer audit-token".into())]).await;
 }
 
 #[tokio::test]
@@ -457,7 +499,7 @@ async fn pg_ha_audit_events_query_and_pagination() {
     for _ in 0..20 {
         let (st, _, body) = http_call(
             "GET",
-            format!("{base}/v1/audit?kind=profile.upsert&limit=20"),
+            format!("{base}/v1/audit?action=profile.upsert&outcome=success&limit=20"),
             None,
             auth.clone(),
         )
@@ -471,6 +513,7 @@ async fn pg_ha_audit_events_query_and_pagination() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(found, "expected PG audit event for {unique_prof}");
+    assert_access_denial_audited(&base, &auth).await;
 
     // Bootstrap reflects postgres_active_active HA mode
     let (st_b, _, body_b) = http_call("GET", format!("{base}/v1/ui/bootstrap"), None, vec![]).await;
@@ -480,18 +523,6 @@ async fn pg_ha_audit_events_query_and_pagination() {
     assert!(boot.auth_required);
 
     let _ = ctrl.flush_state().await;
-}
-
-fn find_rsandbox_bin() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let target_dir = exe.parent().unwrap().parent().unwrap();
-    let candidate = target_dir.join("rsandbox");
-    assert!(
-        candidate.is_file(),
-        "expected rsandbox binary at {}",
-        candidate.display()
-    );
-    candidate
 }
 
 #[cfg(target_os = "linux")]
@@ -532,7 +563,7 @@ fn import_minimal_image(worker_home: &Path, store_url: &str, name: &str, scratch
     {
         fs::write(rootfs.join("bin/sh"), "#!/bin/sh\n").unwrap();
     }
-    let out = Command::new(find_rsandbox_bin())
+    let out = Command::new(bin_path("rsandbox"))
         .args([
             "--home",
             worker_home.to_str().unwrap(),
@@ -667,7 +698,7 @@ async fn new_control_plane_apis_image_delete_stream_mkdir_snapshots_net_events_a
     let worker = Arc::new(
         WorkerEngine::new(WorkerConfig {
             node_id: "standalone-test".to_string(),
-            rsandbox_bin: find_rsandbox_bin(),
+            rsandbox_bin: bin_path("rsandbox"),
             home_dir: worker_home.clone(),
             store: Some(WorkerStoreConfig {
                 store_url: store_url.clone(),
@@ -758,7 +789,7 @@ async fn new_control_plane_apis_image_delete_stream_mkdir_snapshots_net_events_a
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    let output = std::process::Command::new(find_rsandbox_bin())
+    let output = std::process::Command::new(bin_path("rsandbox"))
         .arg("--home")
         .arg(tmp.path().join("cold-worker"))
         .args(["--store-url", &store_url, "create", "--image", "img-keep"])

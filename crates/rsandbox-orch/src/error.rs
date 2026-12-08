@@ -84,7 +84,7 @@ impl From<rsandbox::error::SandboxError> for OrchError {
             Sc::LeaseFenced => OrchErrorCode::LeaseFenced,
             Sc::PathEscapeDenied | Sc::CliTampered | Sc::CliNetDenied | Sc::CommandNotAllowed | Sc::CryptoKeyRequired | Sc::CryptoAuthFailed | Sc::QuotaExceeded => OrchErrorCode::Forbidden,
             Sc::ExecTimeout => OrchErrorCode::Timeout,
-            Sc::RegistryError | Sc::ObjectStoreError => OrchErrorCode::UpstreamError,
+            Sc::RegistryError | Sc::ObjectStoreError | Sc::VaultError => OrchErrorCode::UpstreamError,
             _ => OrchErrorCode::Internal,
         };
         Self::new(code, e.message)

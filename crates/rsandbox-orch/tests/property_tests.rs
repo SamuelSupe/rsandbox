@@ -16,7 +16,7 @@ use rsandbox_orch::kms::{KeyProvider, LocalKeyProvider};
 use rsandbox_orch::mcp::{max_bytes_for_allowed_resource, type_allowed_fs_read_rules};
 use rsandbox_orch::mcp_schema::is_forbidden_env_key;
 use rsandbox_orch::model::{
-    AuditListQuery, CreateSandboxRequest, ForkSandboxRequest, NodeCapabilities, NodeState,
+    AuditListQuery, AuditOutcome, CreateSandboxRequest, ForkSandboxRequest, NodeCapabilities, NodeState,
     SandboxInstance, SandboxProfile, SandboxState, SandboxToolSpec, SandboxType, SessionKind,
     SessionStatus, StartSandboxRequest, SyncStrategy, ToolBinding, TypeSessionMode, VolumeKind,
     VolumeMountRequest, WorkerHeartbeatRequest, WorkerRegisterRequest,
@@ -102,6 +102,7 @@ fn dummy_sandbox(id: &str, state: SandboxState, mounts: Vec<VolumeMountRequest>)
         last_error: None,
         forked_from: None,
         forked_from_snapshot: None,
+        has_vault_keychain: false,
     }
 }
 
@@ -208,6 +209,7 @@ fn prop_state_store_audit_filter_fast_path_matches_naive() {
     let mut lines = Vec::new();
     for i in 0..400usize {
         let ev = AuditEvent {
+            outcome: *rng.pick(&[AuditOutcome::Success, AuditOutcome::Failure, AuditOutcome::Unknown]),
             timestamp: base_ts + ChronoDuration::seconds(i as i64),
             kind: (*rng.pick(&kinds)).to_string(),
             sandbox_id: if rng.range(5) == 0 {
@@ -251,7 +253,10 @@ fn prop_state_store_audit_filter_fast_path_matches_naive() {
             None
         };
 
+        let since_ts = rng.bool().then(|| base_ts + ChronoDuration::seconds(rng.range(420) as i64));
+        let outcome = rng.bool().then(|| *rng.pick(&[AuditOutcome::Success, AuditOutcome::Failure, AuditOutcome::Unknown]));
         let q = AuditListQuery {
+            since_ts, outcome,
             sandbox_id: filter_sbx.clone(),
             node_id: filter_node.clone(),
             kind: filter_kind.clone(),
@@ -264,6 +269,9 @@ fn prop_state_store_audit_filter_fast_path_matches_naive() {
         let mut exp = Vec::new();
         let mut exp_more = false;
         for ev in all_events.iter().rev() {
+            if since_ts.is_some_and(|ts| ev.timestamp < ts) || outcome.is_some_and(|o| ev.outcome != o) {
+                continue;
+            }
             if let Some(ts) = before_ts
                 && ev.timestamp >= ts
             {
@@ -964,4 +972,229 @@ async fn prop_session_busy_recovers_to_failed_on_cancellation() {
     );
     assert!(info.keychain_isolated);
     let _ = sync_ctrl;
+}
+
+// =========================================================================
+// Property 12 (V-BUG-7): Exact `has_vault_keychain` state-machine invariant
+// across randomized set(literal), set(vault_ref), overwrite, custom --db, delete
+// =========================================================================
+#[tokio::test]
+async fn prop_vbug7_controller_has_vault_keychain_flag_exact_invariant_and_no_wire_leak() {
+    use rsandbox::config::{CgroupMode, NetworkPolicy, ResourceLimits, StorageDriverKind};
+    use rsandbox::secret::{ResolverConfig, SecretResolver};
+    use rsandbox_orch::controller::ControllerVaultOptions;
+    use rsandbox_orch::model::KeychainSetRequest;
+    use rsandbox_orch::worker::{WorkerConfig, WorkerEngine};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let wk_home = tmp.path().join("wk-home");
+    let rootfs_src = tmp.path().join("rootfs-src");
+    fs::create_dir_all(rootfs_src.join("bin")).unwrap();
+    fs::write(rootfs_src.join("bin/sh"), "#!/bin/sh\n").unwrap();
+    let app_ctx = rsandbox::config::AppContext {
+        home_dir: wk_home.clone(),
+        sync_mode: rsandbox::config::SyncMode::Manual,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    rsandbox::image::import::import_image(&app_ctx, "default", &rootfs_src, true, None).unwrap();
+
+    let resolver = Arc::new(
+        SecretResolver::from_config(ResolverConfig {
+            vault_client_cfg: None,
+            vault_config_error: None,
+            secret_path: None,
+            secret_file: None,
+            cache_ttl: Duration::from_secs(60),
+            keychain_allowed_prefixes: vec!["secret/sandboxes/".into()],
+        })
+        .unwrap(),
+    );
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "wk-prop-v7".into(),
+            rsandbox_bin: PathBuf::from("/bin/echo"),
+            home_dir: wk_home,
+            store: None,
+            max_sandboxes: 4,
+            cache_budget_bytes: 64 * 1024 * 1024,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            lease_ttl_secs: 60,
+            cgroup_root: None,
+            cgroup_mode: CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+    let kms: Arc<dyn KeyProvider> = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let ctrl = ControllerEngine::new_with_options(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl-state"),
+            store_url: None,
+            s3_endpoint: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: "cluster-tok-v7".into(),
+            node_timeout_secs: 30,
+            standalone_direct_url: Some("http://127.0.0.1:1".into()),
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-prop-v7".into()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        Some(Arc::clone(&worker)),
+        ControllerVaultOptions {
+            secret_resolver: Some(Arc::clone(&resolver)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    ctrl.upsert_profile(SandboxProfile {
+        name: "plain".into(),
+        image: "default".into(),
+        writable_rootfs: false,
+        storage_driver: StorageDriverKind::Vfs,
+        allow_cmds: None,
+        network_policy: NetworkPolicy::Isolated,
+        bind_cli_net: vec![],
+        max_net_mb: 16,
+        allow_private_net: false,
+        limits: ResourceLimits::default(),
+        encrypted: false,
+        key_ref: None,
+        sync_strategy: SyncStrategy::WriteBack,
+        checkpoint_interval_secs: 30,
+        idle_ttl_secs: 300,
+        min_warm_pool: 0,
+        env: BTreeMap::new(),
+        default_mounts: vec![],
+        node_selector: BTreeMap::new(),
+        updated_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+
+    let sbx = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "plain".into(),
+                sandbox_type: None,
+                name: Some("sbx-v7".into()),
+                mounts: vec![],
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!sbx.has_vault_keychain);
+
+    let mut rng = Rng::new(0x5641_0007);
+    let keys = ["k_alpha", "k_beta", "k_gamma", "k_delta"];
+    // Ground-truth shadow map for DEFAULT keychain DB: key -> is_vault_ref
+    let mut default_shadow: BTreeMap<String, bool> = BTreeMap::new();
+
+    for step in 0..40 {
+        let key = (*rng.pick(&keys)).to_string();
+        let resp = match rng.range(5) {
+            // 0: Set Vault ref in DEFAULT db
+            0 => {
+                let r = ctrl
+                    .keychain_set(
+                        &sbx.id,
+                        &key,
+                        KeychainSetRequest {
+                            value: None,
+                            vault_ref: Some(format!("vault://secret/sandboxes/s{step}#tok")),
+                            db_path: rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH.into(),
+                            auto_wake: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                default_shadow.insert(key.clone(), true);
+                r
+            }
+            // 1: Set literal value in DEFAULT db (can overwrite an existing Vault ref!)
+            1 => {
+                let r = ctrl
+                    .keychain_set(
+                        &sbx.id,
+                        &key,
+                        KeychainSetRequest {
+                            value: Some(format!("lit-val-{step}")),
+                            vault_ref: None,
+                            db_path: rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH.into(),
+                            auto_wake: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                default_shadow.insert(key.clone(), false);
+                r
+            }
+            // 2: Delete from DEFAULT db (may clear the last Vault ref!)
+            2 => {
+                let r = ctrl.keychain_delete(&sbx.id, &key, None, true).await.unwrap();
+                default_shadow.remove(&key);
+                r
+            }
+            // 3: Set Vault ref in CUSTOM db — MUST NOT affect `sbx.has_vault_keychain`!
+            3 => ctrl
+                .keychain_set(
+                    &sbx.id,
+                    &key,
+                    KeychainSetRequest {
+                        value: None,
+                        vault_ref: Some("vault://secret/sandboxes/custom#tok".into()),
+                        db_path: "custom.db".into(),
+                        auto_wake: true,
+                    },
+                )
+                .await
+                .unwrap(),
+            // 4: Delete from CUSTOM db — MUST NOT affect `sbx.has_vault_keychain`!
+            _ => ctrl
+                .keychain_delete(&sbx.id, &key, Some("custom.db".into()), true)
+                .await
+                .unwrap(),
+        };
+
+        // Internal worker wire field MUST be stripped before returning to callers!
+        assert!(
+            resp.get("_has_vault_refs").is_none(),
+            "internal _has_vault_refs leaked in response at step {step}: {resp}"
+        );
+
+        let cur = ctrl.get_sandbox(&sbx.id).await.unwrap();
+        let expected_flag = default_shadow.values().any(|&v| v);
+        assert_eq!(
+            cur.has_vault_keychain, expected_flag,
+            "step {step}: has_vault_keychain mismatch (got {}, expected {}, shadow={default_shadow:?})",
+            cur.has_vault_keychain, expected_flag
+        );
+    }
+
+    // Finally delete every remaining default key and verify flag returns to `false`!
+    for k in keys {
+        let _ = ctrl.keychain_delete(&sbx.id, k, None, true).await.unwrap();
+    }
+    assert!(
+        !ctrl.get_sandbox(&sbx.id).await.unwrap().has_vault_keychain,
+        "after deleting all default keys, has_vault_keychain MUST be false"
+    );
 }

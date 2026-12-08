@@ -24,6 +24,7 @@ fn bench_all_orch() {
             };
             let ev = AuditEvent {
                 timestamp: now,
+                outcome: Default::default(),
                 kind: "sandbox.exec".into(),
                 sandbox_id: Some(sbx),
                 node_id: Some(format!("worker-{}", i % 16)),
@@ -38,7 +39,7 @@ fn bench_all_orch() {
             node_id: None,
             kind: None,
             limit: Some(50),
-            before_ts: None,
+            ..Default::default()
         };
         let t0 = Instant::now();
         for _ in 0..20 {

@@ -238,7 +238,7 @@ export function ProfilesPage() {
                       </Select>
                     </Field>
                     <Field label="Key Reference (KMS)">
-                      <Input mono value={draft.key_ref ?? ''} onChange={(e) => setDraft({ ...draft, key_ref: e.target.value.trim() || null })} placeholder="optional KMS key_ref" />
+                      <Input mono value={draft.key_ref ?? ''} onChange={(e) => setDraft({ ...draft, key_ref: e.target.value.trim() || null })} placeholder="optional KMS key_ref or vault://secret/kms/tenant#kek?encoding=base64" />
                     </Field>
                   </div>
                   <div className="flex flex-wrap gap-5 pt-1">

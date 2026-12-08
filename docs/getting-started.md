@@ -6,10 +6,10 @@ title: 安装与快速上手
 
 ## 安装 Linux 二进制
 
-在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。下面的命令按主机架构下载 `v0.3.3`，核对 SHA-256 后，将两个程序安装到当前用户的 `~/.local/bin`。
+在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。下面的命令按主机架构下载 `v0.4.0`，核对 SHA-256 后，将两个程序安装到当前用户的 `~/.local/bin`。
 
 ```sh
-version=v0.3.3
+version=v0.4.0
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
   aarch64) arch=arm64 ;;
@@ -63,9 +63,29 @@ rsandboxd ctl profile apply --name default --image default
 
 ## 安装 SDK
 
-在 [同一版本的 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.3.3) 下载所需包，并用附带的 `SHA256SUMS` 核对。
+在 [同一版本的 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.4.0) 下载所需包，并用附带的 `SHA256SUMS` 核对。
 
 | SDK | 本地安装 |
 | --- | --- |
-| [Python 3.10+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/python) | `python -m pip install ./rsandbox-0.3.3-py3-none-any.whl` |
-| [Node.js 20+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/typescript) | `npm install ./rsandbox-sdk-0.3.3.tgz` |
+| [Python 3.10+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/python) | `python -m pip install ./rsandbox-0.4.0-py3-none-any.whl` |
+| [Node.js 20+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/typescript) | `npm install ./rsandbox-sdk-0.4.0.tgz` |
+
+## 使用 Vault 管理密码与密钥（Kubernetes 原生直连）
+
+`rsandbox` / `rsandboxd` 支持直接在业务进程内读取 Kubernetes ServiceAccount JWT 并登录 Vault Kubernetes Auth（无需 Vault Agent Injector），Vault Token 仅驻留内存并自动续期与重登。测试站支持 HTTP，生产站按 SRE 下发地址与 TLS 环境变量切换：
+
+```sh
+export VAULT_ADDR="http://vault-test.internal:8200" # 生产站切换为 https:// 并按需配置 VAULT_CACERT / VAULT_CLIENT_CERT 等
+export RSANDBOX_VAULT_AUTH_METHOD="kubernetes"
+export RSANDBOX_VAULT_K8S_ROLE="rsandbox-standalone"
+export RSANDBOX_VAULT_KMS_ALLOWED_PREFIXES="secret/rsandbox/kms/"
+export RSANDBOX_VAULT_KEYCHAIN_ALLOWED_PREFIXES="secret/rsandbox/sandboxes/"
+
+rsandboxd standalone \
+  --listen 127.0.0.1:8080 \
+  --cluster-token "vault://secret/rsandbox/cluster#token" \
+  --api-token "vault://secret/rsandbox/auth#api_token" \
+  --vault-default-key-ref "vault://secret/rsandbox/kms/default#kek?encoding=base64"
+```
+
+更多多站点 TLS 矩阵、Worker 最小权限隔离及 `vault://` Keychain 动态引用用法，请参阅仓库根 [`README.md`](https://github.com/SamuelSupe/rsandbox#hashicorp-vault--openbao-%E5%AF%86%E9%92%A5%E9%85%8D%E7%BD%AE%E7%AE%A1%E7%90%86kubernetes-%E5%8E%9F%E7%94%9F%E7%9B%B4%E8%BF%9E)。

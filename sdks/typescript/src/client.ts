@@ -4,7 +4,7 @@ import { parseNdjsonStream } from "./stream.js";
 import type {
   ActiveExecInfo, CreateSandboxOptions, ExecOptions, ExecResponse, ExecStreamEvent,
   ForkSandboxOptions, FsGlobResponse, FsGrepResponse, FsListEntry, FsPatchOptions,
-  FsPatchResponse, FsReadResponse, LeaseTicket, SandboxInstance, SandboxTypePreset,
+  FsPatchResponse, FsReadResponse, KeychainGetOptions, KeychainSetInput, LeaseTicket, SandboxInstance, SandboxTypePreset,
   ServiceInfo, ServiceLogsResponse, SessionExecResponse, SessionInfo, SessionKind, SessionStreamEvent,
 } from "./types.js";
 
@@ -384,8 +384,22 @@ export class RSandboxClient {
   snapshotRestore(sandboxId: string, name: string, autoWake = true): Promise<Record<string, unknown>> { return this.ctrlRequest("POST", sbxPath(sandboxId, `snapshots/${enc(name)}/restore?auto_wake=${autoWake}`)); }
   snapshotDelete(sandboxId: string, name: string): Promise<Record<string, unknown>> { return this.ctrlRequest("DELETE", sbxPath(sandboxId, `snapshots/${enc(name)}`)); }
   keychainList(sandboxId: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "GET", "keychain"); }
-  keychainGet(sandboxId: string, key: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "GET", `keychain/${encodeKeychainPath(key)}`); }
-  keychainSet(sandboxId: string, key: string, value: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "PUT", `keychain/${encodeKeychainPath(key)}`, { body: { value } }); }
+  async keychainGet(sandboxId: string, key: string, opts?: KeychainGetOptions): Promise<Record<string, unknown>> {
+    const sub = `keychain/${encodeKeychainPath(key)}`;
+    if (opts?.raw_ref) return this.ctrlRequest("GET", sbxPath(sandboxId, `${sub}?raw_ref=true`));
+    const res = await this.dataRequest<Record<string, unknown>>(sandboxId, "GET", sub);
+    if (res && res.source === "vault" && !res.value) return this.ctrlRequest("GET", sbxPath(sandboxId, sub));
+    return res;
+  }
+  keychainSet(sandboxId: string, key: string, valueOrInput: KeychainSetInput): Promise<Record<string, unknown>> {
+    const sub = `keychain/${encodeKeychainPath(key)}`;
+    if (typeof valueOrInput === "string") return this.dataRequest(sandboxId, "PUT", sub, { body: { value: valueOrInput } });
+    const hasVal = valueOrInput.value !== undefined;
+    const hasRef = valueOrInput.vault_ref !== undefined;
+    if (hasVal === hasRef) throw new Error("keychainSet requires exactly one of value or vault_ref");
+    if (hasRef) return this.ctrlRequest("PUT", sbxPath(sandboxId, sub), { body: { vault_ref: valueOrInput.vault_ref } });
+    return this.dataRequest(sandboxId, "PUT", sub, { body: { value: valueOrInput.value } });
+  }
   keychainDelete(sandboxId: string, key: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "DELETE", `keychain/${encodeKeychainPath(key)}`); }
 }
 

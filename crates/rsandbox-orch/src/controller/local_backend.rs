@@ -282,7 +282,7 @@ impl ControllerEngine {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn backend_complete_wake(
         &self, sbx_id: &str, expected_epoch: u64, chosen_node_id: &str, profile_updated_at: DateTime<Utc>,
-        wake_ok: std::result::Result<(String, Option<u64>, Option<String>), OrchError>, target_warm_pool: bool,
+        wake_ok: std::result::Result<(String, Option<u64>, Option<String>, bool), OrchError>, target_warm_pool: bool,
     ) -> Result<SandboxInstance> {
         if let Some(ref pg) = self.pg {
             return pg.complete_wake_tx(sbx_id, expected_epoch, chosen_node_id, profile_updated_at, wake_ok, target_warm_pool).await;
@@ -291,7 +291,7 @@ impl ControllerEngine {
             let mut st = self.state.write().await;
             let now = Utc::now();
             match wake_ok {
-                Ok((rsandbox_id, sync_rev, image_digest)) => {
+                Ok((rsandbox_id, sync_rev, image_digest, has_vault_keychain)) => {
                     let sbx = st.sandboxes.get_mut(sbx_id).ok_or_else(|| OrchError::not_found(format!("sandbox '{sbx_id}' disappeared during wake")))?;
                     if sbx.state != SandboxState::Provisioning || sbx.lease_epoch != expected_epoch {
                         return Err(OrchError::lease_fenced(format!("sandbox '{sbx_id}' wake ownership lost (state={:?}, epoch={} != expected {expected_epoch})", sbx.state, sbx.lease_epoch)));
@@ -299,6 +299,7 @@ impl ControllerEngine {
                     sbx.state = if target_warm_pool { SandboxState::WarmPooled } else { SandboxState::Running };
                     sbx.is_warm_provisioning = false;
                     if image_digest.is_some() { sbx.image_digest = image_digest; }
+                    sbx.has_vault_keychain = has_vault_keychain;
                     sbx.profile_updated_at = Some(profile_updated_at);
                     sbx.rsandbox_id = Some(rsandbox_id);
                     sbx.sync_revision = sync_rev.or(sbx.sync_revision);
@@ -319,6 +320,23 @@ impl ControllerEngine {
             Ok(out) => { self.persist_snapshot().await?; Ok(out) }
             Err(e) => { let _ = self.persist_snapshot().await; Err(e) }
         }
+    }
+
+    pub(super) async fn backend_set_has_vault_keychain(&self, sbx_id: &str, has_vault_keychain: bool) -> Result<()> {
+        if let Some(ref pg) = self.pg {
+            return pg.set_sandbox_has_vault_keychain(sbx_id, has_vault_keychain).await;
+        }
+        let changed = {
+            let mut st = self.state.write().await;
+            if let Some(sbx) = st.sandboxes.get_mut(sbx_id) && sbx.has_vault_keychain != has_vault_keychain {
+                sbx.has_vault_keychain = has_vault_keychain;
+                true
+            } else {
+                false
+            }
+        };
+        if changed { self.persist_snapshot().await?; }
+        Ok(())
     }
 
     pub(super) async fn backend_begin_shutdown(

@@ -156,8 +156,9 @@ class AsyncSandboxSnapshots(_SnapshotsBase): pass
 
 class _KeychainBase(_Handle):
     def list(self) -> Any: return self._client.keychain_list(self._id)
-    def get(self, key: str) -> Any: return self._client.keychain_get(self._id, key)
-    def set(self, key: str, value: str) -> Any: return self._client.keychain_set(self._id, key, value)
+    def get(self, key: str, *, raw_ref: bool = False) -> Any: return self._client.keychain_get(self._id, key, raw_ref=raw_ref)
+    def set(self, key: str, value: str | None = None, *, vault_ref: str | None = None) -> Any:
+        return self._client.keychain_set(self._id, key, value, vault_ref=vault_ref)
     def delete(self, key: str) -> Any: return self._client.keychain_delete(self._id, key)
 
 

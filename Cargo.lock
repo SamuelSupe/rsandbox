@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "rsandbox"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1902,6 +1902,10 @@ dependencies = [
  "regex",
  "ring",
  "rusqlite",
+ "rustls",
+ "rustls-native-certs 0.8.5",
+ "rustls-pemfile",
+ "rustls-pki-types",
  "ruzstd",
  "serde",
  "serde_json",
@@ -1920,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "rsandbox-orch"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

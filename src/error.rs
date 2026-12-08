@@ -42,6 +42,7 @@ define_error_codes! {
     LocalChangesUnsynced => ("LOCAL_CHANGES_UNSYNCED", 5),
     ObjectStoreError => ("OBJECT_STORE_ERROR", 8),
     RegistryError => ("REGISTRY_ERROR", 8),
+    VaultError => ("VAULT_ERROR", 8),
     CryptoKeyRequired => ("CRYPTO_KEY_REQUIRED", 6),
     CryptoAuthFailed => ("CRYPTO_AUTH_FAILED", 6),
     IsolationFailed => ("ISOLATION_FAILED", 9),
@@ -80,6 +81,10 @@ impl SandboxError {
 
     pub fn invalid_arg(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidArgument, msg)
+    }
+
+    pub fn vault(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::VaultError, msg)
     }
 
     pub fn io(context: impl fmt::Display, err: std::io::Error) -> Self {

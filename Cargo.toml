@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "rsandbox"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Daemonless rootless Linux sandbox in Rust with isolated 1:1 object-backed storage, independent command layers, and kernel-verified per-CLI network whitelisting."
@@ -48,6 +48,10 @@ quick-xml = "0.36"
 regex = "1"
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled", "serialize", "hooks"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pemfile = "2.2"
+rustls-pki-types = "1"
 ruzstd = "0.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

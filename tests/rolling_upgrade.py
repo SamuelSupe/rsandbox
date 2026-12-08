@@ -190,6 +190,10 @@ def run(old, new, directory, processes, encrypted, same_protocol):
     api(path + "/keychain/roll.key", {"value": "legacy-secret"}, "PUT")
     api(path + "/db/exec", {"sql": "CREATE TABLE records (v TEXT)"})
     api(path + "/db/exec", {"sql": "INSERT INTO records VALUES ('from-old')"})
+    sleeper = api("/v1/sandboxes", {"profile": "roll", "name": "sleeping", "auto_start": True})
+    sleeping_path = "/v1/sandboxes/" + sleeper["id"]
+    api(sleeping_path + "/fs/write", {"path": file, "content": "before-hibernation"})
+    assert api(sleeping_path + "/shutdown", {"mode": "hibernate"})["state"] == "hibernated"
     stop(ctrl)
     ctrl = controller(new)
     if not same_protocol:
@@ -239,6 +243,9 @@ def run(old, new, directory, processes, encrypted, same_protocol):
     stop(ctrl)
     controller(new)
     read("legacy-mixed-new")
+    assert api(sleeping_path)["state"] == "hibernated"
+    restored = api(sleeping_path + "/fs/read", {"path": file, "auto_wake": True})
+    assert restored["content"] == "before-hibernation", restored
     assert api(path + "/keychain/roll.key")["value"] == "written-by-new"
     assert "from-old" in json.dumps(api(path + "/db/query", {"sql": "SELECT v FROM records"}))
     protocol = "same protocol" if same_protocol else "protocol 1 to 2"

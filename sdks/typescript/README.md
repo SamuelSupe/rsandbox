@@ -14,7 +14,7 @@ Official **zero-dependency** TypeScript / JavaScript SDK for **rsandbox** AI Age
 With Node.js 20 or later, download the SDK tarball for your release and install it locally.
 
 ```bash
-npm install ./rsandbox-sdk-0.3.3.tgz
+npm install ./rsandbox-sdk-0.4.0.tgz
 ```
 
 ```ts
@@ -37,6 +37,22 @@ await sbx.fs.patch("/workspace/main.ts", {
 
 const claude = createAnthropicTools(sbx, { includeShell: true, includeSqlite: true });
 console.log(claude.tools.map((t) => t.name));
+```
+
+For typed Vercel AI SDK calls, pass the framework’s schema factory to preserve its branded schema type. The adapter also supplies a built-in JSON schema when called without a factory.
+
+```ts
+import { jsonSchema } from "ai";
+import { createVercelAiTools } from "@rsandbox/sdk";
+
+const tools = createVercelAiTools(sbx, { jsonSchema });
+```
+
+For Vault-backed sandbox Keychain entries, store a dynamic `vault://` reference via the Controller (never sent to direct Worker endpoints) and optionally inspect the raw URI with `{ raw_ref: true }`:
+
+```ts
+await sbx.keychain.set("github/token", { vault_ref: "vault://secret/rsandbox/sandboxes/app#github_token" });
+const refInfo = await sbx.keychain.get("github/token", { raw_ref: true });
 ```
 
 ## Build and test

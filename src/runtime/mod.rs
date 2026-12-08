@@ -9,7 +9,7 @@ use crate::config::{
     NetworkLimits, NetworkPolicy, ResourceLimits, SandboxConfig, SyncMode, cpu_cores_to_quota_us,
     normalize_sandbox_abs_path, parse_inline_cli_net_spec,
 };
-use crate::crypto::{Dek, Kek, KeychainCipher};
+use crate::crypto::{Dek, Kek, KeychainCipher, KeychainStoredValue, KeychainValueSource};
 use crate::error::{ErrorCode, Result, SandboxError};
 use crate::image::bootstrap::build_filtered_command_rootfs_with_extra_dirs;
 use crate::image::oci::{merge_safe_oci_env, safe_readonly_path_dirs};
@@ -107,6 +107,7 @@ pub struct SandboxManager {
     pub ctx: AppContext,
     pub store: Option<Arc<dyn ObjectStore>>,
     pub owner_epoch: Option<u64>,
+    pub secret_resolver: Option<Arc<crate::secret::SecretResolver>>,
 }
 
 macro_rules! dispatch_fs_read {
@@ -163,10 +164,16 @@ fn parse_data_mounts(raw_mounts: &[String], has_dek: bool) -> Result<Vec<DataMou
 impl SandboxManager {
     pub fn new(ctx: AppContext) -> Result<Self> {
         let store = ctx.object_store_cfg.as_ref().map(build_object_store).transpose()?.map(Arc::from);
-        Ok(Self { ctx, store, owner_epoch: None })
+        Ok(Self { ctx, store, owner_epoch: None, secret_resolver: None })
     }
-    pub fn with_store(ctx: AppContext, store: Option<Arc<dyn ObjectStore>>) -> Self { Self { ctx, store, owner_epoch: None } }
+    pub fn with_store(ctx: AppContext, store: Option<Arc<dyn ObjectStore>>) -> Self {
+        Self { ctx, store, owner_epoch: None, secret_resolver: None }
+    }
     pub fn with_owner_epoch(mut self, epoch: Option<u64>) -> Self { self.owner_epoch = epoch; self }
+    pub fn with_secret_resolver(mut self, resolver: Option<Arc<crate::secret::SecretResolver>>) -> Self {
+        self.secret_resolver = resolver;
+        self
+    }
     pub fn store_ref(&self) -> Option<&dyn ObjectStore> { self.store.as_deref() }
 
     fn check_alias_available(&self, alias: &str) -> Result<()> {
@@ -300,8 +307,17 @@ impl SandboxManager {
             } else { sqlite::keychain_load_all_decrypted(&parent_layout, parent_dek.as_ref(), &parent_cipher, DEFAULT_SQLITE_DB_PATH)? };
             if !entries.is_empty() {
                 let child_cipher = self.resolve_keychain_cipher_rw(&child_layout, &mut child_cfg, child_dek.as_ref())?;
-                let batch: Vec<(&str, &str)> = entries.iter().map(|(k, e)| (k.as_str(), e.value.as_str())).collect();
-                sqlite::keychain_set_many(&child_layout, child_dek.as_ref(), &child_cipher, DEFAULT_SQLITE_DB_PATH, &batch, child_cfg.limits.storage_quota_bytes)?;
+                let batch: Vec<(&str, KeychainStoredValue)> = entries
+                    .iter()
+                    .map(|(k, e)| {
+                        let stored = match (e.source, e.vault_ref.as_ref()) {
+                            (Some(KeychainValueSource::Vault), Some(uri)) => KeychainStoredValue::VaultRef(uri.clone()),
+                            _ => KeychainStoredValue::Literal(zeroize::Zeroizing::new(e.value.clone())),
+                        };
+                        (k.as_str(), stored)
+                    })
+                    .collect();
+                sqlite::keychain_set_stored_many(&child_layout, child_dek.as_ref(), &child_cipher, DEFAULT_SQLITE_DB_PATH, &batch, child_cfg.limits.storage_quota_bytes)?;
                 child_cfg = child_layout.load_config()?;
             }
         }
@@ -315,19 +331,24 @@ impl SandboxManager {
     }
 
     pub fn key_rotate(&self, name_or_id: &str, new_key_file: &Path) -> Result<(String, EncryptionConfig, Option<u64>)> {
+        let new_kek = Kek::load_from_sources(Some(new_key_file), None)?
+            .ok_or_else(|| SandboxError::crypto_key("new master key file is empty"))?;
+        self.key_rotate_with_kek(name_or_id, &new_kek)
+    }
+
+    pub fn key_rotate_with_kek(&self, name_or_id: &str, new_kek: &Kek) -> Result<(String, EncryptionConfig, Option<u64>)> {
         self.with_sandbox_write(name_or_id, |layout, cfg, dek| {
             if cfg.encryption.is_none() && cfg.keychain_encryption.is_none() {
                 return Err(SandboxError::invalid_arg(format!("sandbox '{}' has neither --encrypted storage nor keychain encryption to rotate", cfg.id)));
             }
-            let new_kek = Kek::load_from_sources(Some(new_key_file), None)?.ok_or_else(|| SandboxError::crypto_key("new master key file is empty"))?;
             let mut rotated_cfg = None;
             if let Some(d) = dek {
-                let new_enc = d.wrap(&new_kek, &cfg.id)?;
+                let new_enc = d.wrap(new_kek, &cfg.id)?;
                 cfg.encryption = Some(new_enc.clone());
                 rotated_cfg = Some(new_enc);
             }
             if let Some(ref kc_enc) = cfg.keychain_encryption {
-                let new_kc = Dek::unwrap(kc_enc, &self.resolve_keychain_kek()?, &cfg.id)?.wrap(&new_kek, &cfg.id)?;
+                let new_kc = Dek::unwrap(kc_enc, &self.resolve_keychain_kek()?, &cfg.id)?.wrap(new_kek, &cfg.id)?;
                 cfg.keychain_encryption = Some(new_kc.clone());
                 rotated_cfg.get_or_insert(new_kc);
             }
@@ -516,13 +537,38 @@ impl SandboxManager {
             else { args.stdin.as_ref().map(|s| s.as_bytes().to_vec()) };
             let allowed_kc_keys: Option<BTreeSet<String>> = args.keychain_keys_json.as_deref()
                 .map(|raw| serde_json::from_str(raw).map_err(|e| SandboxError::invalid_arg(format!("invalid keychain keys: {e}")))).transpose()?;
-            let keychain_entries = if cfg.keychain_db.as_deref() != Some("") && allowed_kc_keys.as_ref().is_none_or(|s| !s.is_empty()) {
+            let mut kc_overrides: BTreeMap<String, zeroize::Zeroizing<String>> = match args.keychain_fd {
+                Some(fd) => read_keychain_overrides_from_fd(fd)?,
+                None => BTreeMap::new(),
+            };
+            let mut keychain_entries = if cfg.keychain_db.as_deref() != Some("") && allowed_kc_keys.as_ref().is_none_or(|s| !s.is_empty()) {
                 let mut rows = sqlite::snapshot_raw_keychain_rows(&layout, dek.as_ref(), DEFAULT_SQLITE_DB_PATH)?;
                 if let Some(ref allowed) = allowed_kc_keys { rows.retain(|r| allowed.contains(&r.key)); }
                 if !rows.is_empty() && let Some(cipher) = self.resolve_keychain_cipher_ro(&cfg, dek.as_ref())? {
                     sqlite::decrypt_raw_keychain_rows(&layout.id, &cipher, &rows)?
                 } else { BTreeMap::new() }
             } else { BTreeMap::new() };
+            for entry in keychain_entries.values_mut() {
+                if entry.source == Some(KeychainValueSource::Vault) {
+                    if let Some(val) = kc_overrides.remove(&entry.key) {
+                        entry.value = val.to_string();
+                    } else if let Some(ref uri) = entry.vault_ref {
+                        let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
+                            SandboxError::vault(format!(
+                                "keychain key '{}' references Vault ('{uri}'), but no Vault resolver or --keychain-fd override was supplied",
+                                entry.key
+                            ))
+                        })?;
+                        entry.value = resolver.resolve_keychain_vault_ref(uri)?.to_string();
+                    } else {
+                        return Err(SandboxError::crypto_auth(format!(
+                            "keychain key '{}' is marked as Vault reference without a vault_ref URI",
+                            entry.key
+                        )));
+                    }
+                }
+            }
+            drop(kc_overrides);
             let keychain_enabled = !keychain_entries.is_empty();
             let keychain_token = if keychain_enabled { crate::crypto::random_token_hex(32)? } else { String::new() };
 
@@ -620,20 +666,61 @@ impl SandboxManager {
             sqlite::keychain_set(l, dek, &cipher, db_path, key, value, cfg.limits.storage_quota_bytes)
         })
     }
-    pub fn keychain_get(&self, id: &str, db_path: &str, key: &str) -> Result<(String, Option<KeychainEntry>, Option<u64>)> {
-        self.with_sandbox_read(id, |l, cfg, dek| match self.resolve_keychain_cipher_ro(cfg, dek)? {
-            Some(cipher) => sqlite::keychain_get(l, dek, &cipher, db_path, key),
-            None => { crate::config::validate_keychain_key(key)?; Ok(None) }
+    pub fn keychain_set_vault_ref(&self, id: &str, db_path: &str, key: &str, vault_ref: &str) -> Result<(String, KeychainMeta, Option<u64>)> {
+        let canonical = if let Some(ref resolver) = self.secret_resolver {
+            resolver.validate_keychain_vault_ref(vault_ref)?.canonical_uri()
+        } else {
+            crate::secret::VaultSecretRef::parse(vault_ref)?.canonical_uri()
+        };
+        self.with_sandbox_write(id, |l, cfg, dek| {
+            let cipher = self.resolve_keychain_cipher_rw(l, cfg, dek)?;
+            sqlite::keychain_set_vault_ref(l, dek, &cipher, db_path, key, &canonical, cfg.limits.storage_quota_bytes)
         })
     }
+    pub fn keychain_get(&self, id: &str, db_path: &str, key: &str) -> Result<(String, Option<KeychainEntry>, Option<u64>)> {
+        self.keychain_get_with_options(id, db_path, key, false)
+    }
+    pub fn keychain_get_with_options(&self, id: &str, db_path: &str, key: &str, raw_ref: bool) -> Result<(String, Option<KeychainEntry>, Option<u64>)> {
+        let (sid, mut maybe_entry, rev) = self.with_sandbox_read(id, |l, cfg, dek| match self.resolve_keychain_cipher_ro(cfg, dek)? {
+            Some(cipher) => sqlite::keychain_get(l, dek, &cipher, db_path, key),
+            None => { crate::config::validate_keychain_key(key)?; Ok(None) }
+        })?;
+        if !raw_ref
+            && let Some(ref mut entry) = maybe_entry
+            && entry.source == Some(KeychainValueSource::Vault)
+            && let Some(ref resolver) = self.secret_resolver
+            && let Some(ref uri) = entry.vault_ref
+        {
+            entry.value = resolver.resolve_keychain_vault_ref(uri)?.to_string();
+        }
+        Ok((sid, maybe_entry, rev))
+    }
     pub fn keychain_get_many(&self, id: &str, db_path: &str, keys: &[String]) -> Result<(String, BTreeMap<String, KeychainEntry>, Option<u64>)> {
-        self.with_sandbox_read(id, |l, cfg, dek| {
+        self.keychain_get_many_with_options(id, db_path, keys, false)
+    }
+    pub fn keychain_get_many_with_options(&self, id: &str, db_path: &str, keys: &[String], raw_ref: bool) -> Result<(String, BTreeMap<String, KeychainEntry>, Option<u64>)> {
+        let (sid, mut entries, rev) = self.with_sandbox_read(id, |l, cfg, dek| {
             for k in keys { crate::config::validate_keychain_key(k)?; }
             match self.resolve_keychain_cipher_ro(cfg, dek)? { Some(c) => sqlite::keychain_get_many(l, dek, &c, db_path, keys), None => Ok(BTreeMap::new()) }
-        })
+        })?;
+        if !raw_ref
+            && let Some(ref resolver) = self.secret_resolver
+        {
+            for entry in entries.values_mut() {
+                if entry.source == Some(KeychainValueSource::Vault)
+                    && let Some(ref uri) = entry.vault_ref
+                {
+                    entry.value = resolver.resolve_keychain_vault_ref(uri)?.to_string();
+                }
+            }
+        }
+        Ok((sid, entries, rev))
     }
     pub fn keychain_list(&self, id: &str, db_path: &str) -> Result<(String, Vec<KeychainMeta>, Option<u64>)> {
         self.with_sandbox_read(id, |l, _, dek| sqlite::keychain_list(l, dek, db_path))
+    }
+    pub fn keychain_has_vault_refs(&self, id: &str, db_path: &str) -> Result<bool> {
+        Ok(self.with_sandbox_read(id, |l, _, dek| sqlite::keychain_has_vault_refs(l, dek, db_path))?.1)
     }
     pub fn keychain_delete(&self, id: &str, db_path: &str, key: &str) -> Result<(String, bool, Option<u64>)> {
         let (layout, cfg, _lock) = self.resolve_and_hydrate_locked(id, LockMode::ExclusiveNonblock)?;
@@ -923,6 +1010,32 @@ fn read_bounded_stdin(reader: impl std::io::Read, flag: &str) -> Result<Vec<u8>>
     reader.take((MAX_EXEC_STDIN_BYTES as u64).saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() > MAX_EXEC_STDIN_BYTES { return Err(SandboxError::invalid_arg(format!("{flag} exceeds maximum allowed size ({MAX_EXEC_STDIN_BYTES} bytes)"))); }
     Ok(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn read_keychain_overrides_from_fd(fd: i32) -> Result<BTreeMap<String, zeroize::Zeroizing<String>>> {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    const MAX_KEYCHAIN_FD_BYTES: u64 = 4 * 1024 * 1024;
+    if fd <= 2 {
+        return Err(SandboxError::invalid_arg("--keychain-fd must be > 2 (cannot reuse stdin/stdout/stderr)"));
+    }
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
+    file.take(MAX_KEYCHAIN_FD_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| SandboxError::vault(format!("failed to read --keychain-fd {fd}: {e}")))?;
+    if raw.len() as u64 > MAX_KEYCHAIN_FD_BYTES {
+        return Err(SandboxError::invalid_arg(format!(
+            "--keychain-fd {fd} exceeds maximum allowed size ({MAX_KEYCHAIN_FD_BYTES} bytes)"
+        )));
+    }
+    if raw.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let parsed: BTreeMap<String, String> = serde_json::from_slice(&raw)
+        .map_err(|e| SandboxError::invalid_arg(format!("invalid JSON in --keychain-fd {fd}: {e}")))?;
+    Ok(parsed.into_iter().map(|(k, v)| (k, zeroize::Zeroizing::new(v))).collect())
 }
 
 #[cfg(target_os = "linux")]

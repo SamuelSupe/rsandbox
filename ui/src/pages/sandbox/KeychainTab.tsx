@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Clock, Eye, EyeOff, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { Clock, Eye, EyeOff, KeyRound, Lock, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { api, describeError } from '../../api/client';
-import type { KeychainMeta } from '../../api/types';
+import type { KeychainMeta, KeychainValueSource } from '../../api/types';
 import { useToast } from '../../state/toast';
 import { ConfirmModal, SlideOver } from '../../components/SlideOver';
 import { CopyButton } from '../../components/CopyButton';
@@ -15,12 +15,14 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
   const [keys, setKeys] = useState<KeychainMeta[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [revealed, setRevealed] = useState<Record<string, { value: string; expiresAtMs: number }>>({});
+  const [revealed, setRevealed] = useState<Record<string, { value: string; vaultRef?: string | null; expiresAtMs: number }>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [setOpen, setSetOpen] = useState(false);
   const [keyInput, setKeyInput] = useState('');
+  const [sourceMode, setSourceMode] = useState<KeychainValueSource>('literal');
   const [valueInput, setValueInput] = useState('');
+  const [vaultRefInput, setVaultRefInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -58,20 +60,37 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
       const entry = await api.keychainGet(sandboxId, key);
       const now = Date.now();
       setNowMs(now);
-      setRevealed((prev) => ({ ...prev, [key]: { value: entry.value, expiresAtMs: now + REVEAL_TTL_MS } }));
+      setRevealed((prev) => ({ ...prev, [key]: { value: entry.value, vaultRef: entry.vault_ref, expiresAtMs: now + REVEAL_TTL_MS } }));
     } catch (err) { pushError('Failed to reveal secret', err); }
     finally { setBusyKey(null); }
+  };
+
+  const openRotate = async (item: KeychainMeta) => {
+    setKeyInput(item.key);
+    setValueInput('');
+    setVaultRefInput('');
+    const mode: KeychainValueSource = item.source === 'vault' ? 'vault' : 'literal';
+    setSourceMode(mode);
+    setSetOpen(true);
+    if (mode === 'vault') {
+      try {
+        const metaEntry = await api.keychainGet(sandboxId, item.key, undefined, true);
+        if (metaEntry.vault_ref) setVaultRefInput(metaEntry.vault_ref);
+      } catch { /* non-fatal: user can enter new vault_ref manually */ }
+    }
   };
 
   const handleSet = async (e: React.FormEvent) => {
     e.preventDefault();
     const k = keyInput.trim();
     if (!k) return;
+    if (sourceMode === 'vault' && !vaultRefInput.trim()) return;
     setSaving(true);
     try {
-      await api.keychainSet(sandboxId, k, valueInput);
-      setValueInput(''); setKeyInput(''); setSetOpen(false);
-      pushSuccess('Secret stored in encrypted keychain', k);
+      const payload = sourceMode === 'vault' ? { vault_ref: vaultRefInput.trim() } : { value: valueInput };
+      await api.keychainSet(sandboxId, k, payload);
+      setValueInput(''); setVaultRefInput(''); setKeyInput(''); setSetOpen(false);
+      pushSuccess(sourceMode === 'vault' ? 'Vault reference stored in encrypted keychain' : 'Secret stored in encrypted keychain', k);
       await load();
     } catch (err) { pushError('Failed to store secret', err); }
     finally { setSaving(false); }
@@ -101,7 +120,7 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <Btn onClick={() => void load()} className="border-indigo-500/30 hover:bg-indigo-500/15"><RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh</Btn>
-          <Btn variant="primary" onClick={() => { setKeyInput(''); setValueInput(''); setSetOpen(true); }}><Plus className="h-3.5 w-3.5" /> Add / Rotate Secret</Btn>
+          <Btn variant="primary" onClick={() => { setKeyInput(''); setSourceMode('literal'); setValueInput(''); setVaultRefInput(''); setSetOpen(true); }}><Plus className="h-3.5 w-3.5" /> Add / Rotate Secret</Btn>
         </div>
       </div>
 
@@ -127,14 +146,34 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
                   const secsLeft = secret ? Math.max(1, Math.ceil((secret.expiresAtMs - nowMs) / 1000)) : 0;
                   return (
                     <tr key={item.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                      <td className="py-2.5 pl-4 pr-3 font-mono font-semibold">{item.key}</td>
+                      <td className="py-2.5 pl-4 pr-3 font-mono font-semibold">
+                        <div className="flex items-center gap-2">
+                          <span>{item.key}</span>
+                          {item.source === 'vault' ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/12 px-2 py-0.5 font-sans text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                              <Lock className="h-2.5 w-2.5" /> Vault
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center rounded-full border border-slate-300/60 dark:border-slate-700 bg-slate-100/70 dark:bg-slate-800/60 px-2 py-0.5 font-sans text-[10px] font-medium text-slate-600 dark:text-slate-400">
+                              Local
+                            </span>
+                          )}
+                        </div>
+                      </td>
                       <td className="py-2.5 pr-3 font-mono text-[11px]">
                         {secret ? (
-                          <div className="flex flex-wrap items-center gap-2">
-                            <div className="inline-flex items-center gap-1.5 rounded bg-amber-500/12 border border-amber-500/30 px-2 py-0.5 max-w-md">
-                              <span className="truncate">{secret.value}</span><CopyButton value={secret.value} />
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <div className="inline-flex items-center gap-1.5 rounded bg-amber-500/12 border border-amber-500/30 px-2 py-0.5 max-w-md">
+                                <span className="truncate">{secret.value}</span><CopyButton value={secret.value} />
+                              </div>
+                              <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 dark:text-amber-300"><Clock className="h-3 w-3" /> hides in {secsLeft}s</span>
                             </div>
-                            <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 dark:text-amber-300"><Clock className="h-3 w-3" /> hides in {secsLeft}s</span>
+                            {secret.vaultRef && (
+                              <div className="text-[10px] text-violet-700 dark:text-violet-300 truncate max-w-md" title={secret.vaultRef}>
+                                ref: {secret.vaultRef}
+                              </div>
+                            )}
                           </div>
                         ) : <span className="text-slate-400 tracking-widest">••••••••••••</span>}
                       </td>
@@ -144,7 +183,7 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
                           <Btn size="xs" disabled={busyKey === item.key} onClick={() => void toggleReveal(item.key)}>
                             {secret ? <><EyeOff className="h-3 w-3" /> Hide</> : <><Eye className="h-3 w-3" /> Reveal</>}
                           </Btn>
-                          <Btn size="xs" onClick={() => { setKeyInput(item.key); setValueInput(''); setSetOpen(true); }}>Rotate</Btn>
+                          <Btn size="xs" onClick={() => void openRotate(item)}>Rotate</Btn>
                           <button type="button" onClick={() => setDeleteTarget(item.key)} className="rounded-lg border border-hairline p-1 text-slate-400 hover:text-rose-500 hover:border-rose-500/30 cursor-pointer" title="Delete secret" aria-label={`Delete secret ${item.key}`}>
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -159,13 +198,39 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
         )}
       </Card>
 
-      <SlideOver open={setOpen} onClose={() => { setValueInput(''); setSetOpen(false); }} title="Store / Rotate Keychain Secret" subtitle="Encrypted in-sandbox using per-sandbox KEK-wrapped subkeys" widthClass="max-w-lg">
+      <SlideOver open={setOpen} onClose={() => { setValueInput(''); setVaultRefInput(''); setSetOpen(false); }} title="Store / Rotate Keychain Secret" subtitle="Encrypted in-sandbox using per-sandbox KEK-wrapped subkeys" widthClass="max-w-lg">
         <form onSubmit={(e) => void handleSet(e)} className="space-y-4 text-xs">
           <Field label="Secret Key Name" required htmlFor="kc-key-name"><Input id="kc-key-name" mono required autoComplete="off" value={keyInput} onChange={(e) => setKeyInput(e.target.value)} placeholder="e.g. github/token or OPENAI_API_KEY" className="py-2" /></Field>
-          <Field label="Secret Value" required htmlFor="kc-key-val"><Textarea id="kc-key-val" mono rows={4} required autoComplete="off" value={valueInput} onChange={(e) => setValueInput(e.target.value)} placeholder="Paste secret material (never logged or saved in browser storage)" className="p-2.5" /></Field>
+          <Field label="Secret Source">
+            <div className="inline-flex rounded-lg border border-hairline p-0.5 bg-slate-100/70 dark:bg-slate-900/70">
+              <button
+                type="button"
+                onClick={() => setSourceMode('literal')}
+                className={`px-3 py-1 rounded-md text-xs font-medium cursor-pointer transition ${sourceMode === 'literal' ? 'bg-white dark:bg-slate-800 shadow-sm text-slate-900 dark:text-slate-100' : 'text-slate-600 dark:text-slate-400'}`}
+              >
+                Local Secret
+              </button>
+              <button
+                type="button"
+                onClick={() => setSourceMode('vault')}
+                className={`inline-flex items-center gap-1 px-3 py-1 rounded-md text-xs font-medium cursor-pointer transition ${sourceMode === 'vault' ? 'bg-violet-600 text-white shadow-sm' : 'text-slate-600 dark:text-slate-400'}`}
+              >
+                <Lock className="h-3 w-3" /> Vault Reference
+              </button>
+            </div>
+          </Field>
+          {sourceMode === 'literal' ? (
+            <Field label="Secret Value" required htmlFor="kc-key-val"><Textarea id="kc-key-val" mono rows={4} required autoComplete="off" value={valueInput} onChange={(e) => setValueInput(e.target.value)} placeholder="Paste secret material (never logged or saved in browser storage)" className="p-2.5" /></Field>
+          ) : (
+            <Field label="Vault Reference URI" required htmlFor="kc-vault-ref" hint="Only the encrypted URI is stored in sandbox SQLite. Controller resolves it on demand from Vault (subject to allowed Vault prefixes).">
+              <Input id="kc-vault-ref" mono required autoComplete="off" value={vaultRefInput} onChange={(e) => setVaultRefInput(e.target.value)} placeholder="vault://secret/sandbox/app#api_key" className="py-2" />
+            </Field>
+          )}
           <div className="flex justify-end gap-2 pt-2 border-t border-hairline">
-            <Btn onClick={() => { setValueInput(''); setSetOpen(false); }}>Cancel</Btn>
-            <Btn type="submit" variant="primary" size="md" disabled={saving || !keyInput.trim()}>{saving ? 'Encrypting…' : 'Save Secret'}</Btn>
+            <Btn onClick={() => { setValueInput(''); setVaultRefInput(''); setSetOpen(false); }}>Cancel</Btn>
+            <Btn type="submit" variant="primary" size="md" disabled={saving || !keyInput.trim() || (sourceMode === 'vault' && !vaultRefInput.trim())}>
+              {saving ? 'Encrypting…' : sourceMode === 'vault' ? 'Save Vault Reference' : 'Save Secret'}
+            </Btn>
           </div>
         </form>
       </SlideOver>

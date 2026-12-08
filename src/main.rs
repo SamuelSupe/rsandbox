@@ -11,8 +11,9 @@ use rsandbox::image::{ImageManager, bootstrap::bootstrap_image, import::import_i
 use rsandbox::output::{emit_error, emit_success};
 use rsandbox::runtime::SandboxManager;
 use rsandbox::schema::generate_tool_schema;
+use rsandbox::secret::SecretResolver;
 use rsandbox::storage::fork::ForkOptions;
-use rsandbox::storage::object_store::parse_object_store_config;
+use rsandbox::storage::object_store::parse_object_store_config_with_session;
 use rsandbox::storage::patch::{FsGlobOptions, FsGrepOptions, FsPatchSpec, SearchReplaceEdit};
 use rsandbox::storage::sqlite::SqlitePayload;
 use rsandbox::telemetry::{
@@ -22,6 +23,7 @@ use rsandbox::telemetry::{
 use serde::Serialize;
 use serde_json::json;
 use std::io::{Read, Write};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const MAX_FS_WRITE_STDIN_BYTES: usize = 64 * 1024 * 1024;
@@ -52,9 +54,21 @@ fn main() {
     let emit = Emitter { json: cli.json, cmd: command_label(&cli.command) };
     let is_stream = matches!(&cli.command, Commands::Exec(a) if a.stream_stdio || a.tty || a.interactive);
     let log_enabled = cli.log_enabled.unwrap_or(!is_stream || cli.log_level.is_some());
-    let env_hdrs = ObservabilityConfig::resolve_env_otlp_headers("RSANDBOX_OTLP_HEADERS");
+    let resolver = match SecretResolver::from_cli_args(&cli.vault) {
+        Ok(r) => Arc::new(r),
+        Err(err) => exit_err(emit, &err),
+    };
+    let env_hdrs = match ObservabilityConfig::resolve_env_otlp_headers("RSANDBOX_OTLP_HEADERS") {
+        Some(h) => Some(h),
+        None if resolver.has_bundle_source() => match resolver.resolve_bundle_str("otlp_headers") {
+            Ok(opt) => opt.map(|z| z.to_string()),
+            Err(err) => exit_err(emit, &err),
+        },
+        None => None,
+    };
 
-    let telemetry_guard = match parse_otlp_headers(&cli.otlp_headers, env_hdrs.as_deref()).and_then(|otlp_headers| {
+    let telemetry_guard = match parse_otlp_headers(&cli.otlp_headers, env_hdrs.as_deref()).and_then(|mut otlp_headers| {
+        resolver.resolve_otlp_headers_map(&mut otlp_headers)?;
         init_tracing(&ObservabilityConfig {
             service_name: ObservabilityConfig::resolve_service_name(cli.otlp_service_name.as_deref(), "rsandbox"),
             log_enabled, log_level: cli.log_level.clone(), default_log_level: DEFAULT_LOG_LEVEL.to_string(),
@@ -76,7 +90,7 @@ fn main() {
     set_span_parent_from_env(&root_span);
     let _enter = root_span.enter();
 
-    let exit_code = match dispatch(&cli, emit, owner_epoch) {
+    let exit_code = match dispatch(&cli, &resolver, emit, owner_epoch) {
         Ok(code) => code,
         Err(err) => {
             tracing::warn!(error_code = %err.code.as_str(), error = %err.message, "rsandbox command failed");
@@ -91,14 +105,35 @@ fn main() {
     if exit_code != 0 { std::process::exit(exit_code); }
 }
 
-fn build_context(cli: &Cli) -> Result<AppContext> {
+fn build_context(cli: &Cli, resolver: &SecretResolver) -> Result<AppContext> {
     let home_dir = cli.home.clone().unwrap_or_else(default_home_dir);
     let object_store_cfg = cli.store_url.as_deref().filter(|u| !u.trim().is_empty()).map(|url| {
-        parse_object_store_config(url, cli.s3_endpoint.clone(), cli.s3_region.clone(), cli.s3_access_key.clone(), cli.s3_secret_key.clone(), cli.s3_path_style)
+        let is_s3 = url.trim().starts_with("s3://");
+        let (ak, sk, st) = if is_s3 {
+            let ak = resolver.resolve_optional(cli.s3_access_key.as_deref(), "s3_access_key")?
+                .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok().filter(|s| !s.trim().is_empty()).and_then(|v| resolver.resolve_str(&v).ok()))
+                .map(|z| z.to_string());
+            let sk = resolver.resolve_optional(cli.s3_secret_key.as_deref(), "s3_secret_key")?
+                .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok().filter(|s| !s.trim().is_empty()).and_then(|v| resolver.resolve_str(&v).ok()))
+                .map(|z| z.to_string());
+            let st = resolver.resolve_optional(cli.s3_session_token.as_deref(), "s3_session_token")?
+                .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.trim().is_empty()).and_then(|v| resolver.resolve_str(&v).ok()))
+                .map(|z| z.to_string());
+            (ak, sk, st)
+        } else {
+            (cli.s3_access_key.clone(), cli.s3_secret_key.clone(), cli.s3_session_token.clone())
+        };
+        parse_object_store_config_with_session(url, cli.s3_endpoint.clone(), cli.s3_region.clone(), ak, sk, st, cli.s3_path_style)
     }).transpose()?;
     let sync_mode = cli.sync_mode.unwrap_or(if object_store_cfg.is_some() { SyncMode::Auto } else { SyncMode::Off });
     let env_key = std::env::var("RSANDBOX_MASTER_KEY").ok().map(Zeroizing::new);
-    let master_kek = Kek::load_from_all_sources(cli.key_fd, cli.key_file.as_deref(), env_key.as_deref().map(String::as_str))?;
+    let master_kek = Kek::load_from_all_sources_with_resolver(
+        cli.key_fd,
+        cli.key_file.as_deref(),
+        cli.key_ref.as_deref(),
+        env_key.as_deref().map(String::as_str),
+        resolver,
+    )?;
     Ok(AppContext { home_dir, sync_mode, object_store_cfg, master_kek })
 }
 
@@ -130,14 +165,16 @@ fn parse_db_cli_or_stdin(payload_stdin: bool, db: &str, sql: Option<&str>, param
     }
 }
 
-fn dispatch(cli: &Cli, emit: Emitter<'_>, owner_epoch: Option<u64>) -> Result<i32> {
+fn dispatch(cli: &Cli, resolver: &Arc<SecretResolver>, emit: Emitter<'_>, owner_epoch: Option<u64>) -> Result<i32> {
     if let Commands::ToolSchema { format, agent_safe, include_admin } = &cli.command {
         emit.pretty(None, None, generate_tool_schema(*format, *include_admin || !*agent_safe));
         return Ok(0);
     }
-    let mgr = SandboxManager::new(build_context(cli)?)?.with_owner_epoch(owner_epoch);
+    let mgr = SandboxManager::new(build_context(cli, resolver)?)?
+        .with_owner_epoch(owner_epoch)
+        .with_secret_resolver(Some(Arc::clone(resolver)));
     match &cli.command {
-        Commands::Image { sub } => handle_image(&mgr, sub, emit)?,
+        Commands::Image { sub } => handle_image(&mgr, resolver, sub, emit)?,
         Commands::Create(args) => {
             let (cfg, rev) = mgr.create(args)?;
             let id = cfg.id.clone();
@@ -186,8 +223,21 @@ fn dispatch(cli: &Cli, emit: Emitter<'_>, owner_epoch: Option<u64>) -> Result<i3
             let (id, rev) = mgr.reset(sandbox)?;
             emit.ok(Some(id.clone()), rev, json!({ "reset": true }), |_| format!("reset storage for sandbox {id}"));
         }
-        Commands::KeyRotate { sandbox, new_key_file } => {
-            let (id, enc, rev) = mgr.key_rotate(sandbox, new_key_file)?;
+        Commands::KeyRotate { sandbox, new_key_file, new_key_ref } => {
+            let (id, enc, rev) = match (new_key_file.as_deref(), new_key_ref.as_deref()) {
+                (Some(_), Some(_)) => {
+                    return Err(SandboxError::invalid_arg("key-rotate accepts either --new-key-file or --new-key-ref, not both"));
+                }
+                (Some(path), None) => mgr.key_rotate(sandbox, path)?,
+                (None, Some(kref)) => {
+                    let raw = resolver.resolve_bytes(kref)?;
+                    let new_kek = Kek::from_raw_material(&raw)?;
+                    mgr.key_rotate_with_kek(sandbox, &new_kek)?
+                }
+                (None, None) => {
+                    return Err(SandboxError::invalid_arg("key-rotate requires --new-key-file or --new-key-ref"));
+                }
+            };
             emit.ok(Some(id), rev, enc, |e| format!("rotated master key (new key_fingerprint={}, algorithm={})", e.key_fingerprint, e.algorithm));
         }
         Commands::Fork { sandbox, name, from_snapshot, copy_keychain, quota_mb } => {
@@ -202,23 +252,47 @@ fn dispatch(cli: &Cli, emit: Emitter<'_>, owner_epoch: Option<u64>) -> Result<i3
     Ok(0)
 }
 
-fn handle_image(mgr: &SandboxManager, sub: &ImageSubcommand, emit: Emitter<'_>) -> Result<()> {
+fn handle_image(mgr: &SandboxManager, resolver: &SecretResolver, sub: &ImageSubcommand, emit: Emitter<'_>) -> Result<()> {
     match sub {
         ImageSubcommand::Bootstrap { name, busybox, url, force } => {
             let m = bootstrap_image(&mgr.ctx, name, busybox.as_deref(), url.as_deref(), *force, mgr.store_ref())?;
             emit.ok(None, None, m, |m| format!("bootstrapped image '{}' ({} files, {} bytes) from {}", m.name, m.file_count, m.total_bytes, m.source));
         }
         ImageSubcommand::Pull { reference, name, platform, username, password, password_stdin, registry_token, auth_file, no_docker_config, insecure_http, max_unpacked_mb, no_cache, force } => {
+            if *password_stdin && password.is_some() {
+                return Err(SandboxError::invalid_arg("image pull accepts either --password or --password-stdin, not both"));
+            }
+            let explicit_creds = username.is_some() || password.is_some() || *password_stdin || registry_token.is_some();
+            let resolved_username = if let Some(u) = username.as_deref() {
+                Some(resolver.resolve_str(u)?.to_string())
+            } else if !explicit_creds {
+                resolver.resolve_bundle_str("oci_username")?.map(|z| z.to_string())
+            } else {
+                None
+            };
             let resolved_password = if *password_stdin {
                 let raw = Zeroizing::new(read_stdin_bounded(4096, "registry password")?);
                 let mut s = Zeroizing::new(String::from_utf8(raw.to_vec()).map_err(|e| SandboxError::invalid_arg(format!("registry password stdin is not valid UTF-8: {e}")))?);
                 while s.ends_with(['\r', '\n']) { s.pop(); }
                 Some(s)
-            } else { password.clone().map(Zeroizing::new) };
+            } else if let Some(p) = password.as_deref() {
+                Some(resolver.resolve_str(p)?)
+            } else if !explicit_creds {
+                resolver.resolve_bundle_str("oci_password")?
+            } else {
+                None
+            };
+            let resolved_token = if let Some(t) = registry_token.as_deref() {
+                Some(resolver.resolve_str(t)?)
+            } else if !explicit_creds {
+                resolver.resolve_bundle_str("oci_token")?
+            } else {
+                None
+            };
             let max_unpacked_bytes = max_unpacked_mb.checked_mul(1024 * 1024).ok_or_else(|| SandboxError::invalid_arg("--max-unpacked-mb overflow"))?;
             let opts = OciPullOptions {
-                reference: reference.clone(), name: name.clone(), platform: platform.clone(), username: username.clone(),
-                password: resolved_password, registry_token: registry_token.clone().map(Zeroizing::new), auth_file: auth_file.clone(),
+                reference: reference.clone(), name: name.clone(), platform: platform.clone(), username: resolved_username,
+                password: resolved_password, registry_token: resolved_token, auth_file: auth_file.clone(),
                 use_docker_config: !*no_docker_config, insecure_http: *insecure_http, max_unpacked_bytes,
                 use_blob_cache: !*no_cache, shared_blob_cache_dir: None, pull_timeout: None, force: *force,
             };
@@ -358,8 +432,16 @@ fn handle_db(mgr: &SandboxManager, sub: &DbSubcommand, emit: Emitter<'_>) -> Res
 
 fn handle_keychain(mgr: &SandboxManager, sub: &KeychainSubcommand, emit: Emitter<'_>) -> Result<()> {
     match sub {
-        KeychainSubcommand::Set { sandbox, key, value, value_stdin, db } => {
-            if *value_stdin && value.is_some() { return Err(SandboxError::invalid_arg("keychain set accepts either --value or --value-stdin, not both")); }
+        KeychainSubcommand::Set { sandbox, key, value, value_stdin, vault_ref, db } => {
+            let modes = usize::from(*value_stdin) + usize::from(value.is_some()) + usize::from(vault_ref.is_some());
+            if modes != 1 {
+                return Err(SandboxError::invalid_arg("keychain set requires exactly one of --value, --value-stdin, or --vault-ref"));
+            }
+            if let Some(vref) = vault_ref {
+                let (id, meta, rev) = mgr.keychain_set_vault_ref(sandbox, db, key, vref)?;
+                emit.ok(Some(id), rev, meta, |m| format!("stored keychain Vault reference '{}' (updated_at={})", m.key, m.updated_at));
+                return Ok(());
+            }
             let secret = Zeroizing::new(if *value_stdin {
                 let mut bytes = Zeroizing::new(read_stdin_bounded(MAX_KEYCHAIN_STDIN_BYTES, "keychain")?);
                 String::from_utf8(std::mem::take(&mut *bytes)).map_err(|e| {
@@ -367,26 +449,40 @@ fn handle_keychain(mgr: &SandboxManager, sub: &KeychainSubcommand, emit: Emitter
                     zeroize::Zeroize::zeroize(&mut bad);
                     SandboxError::invalid_arg("invalid UTF-8 in keychain value")
                 })?
-            } else { value.clone().ok_or_else(|| SandboxError::invalid_arg("keychain set requires --value or --value-stdin"))? });
+            } else { value.clone().unwrap_or_default() });
             let (id, meta, rev) = mgr.keychain_set(sandbox, db, key, &secret)?;
             emit.ok(Some(id), rev, meta, |m| format!("stored keychain key '{}' (updated_at={})", m.key, m.updated_at));
         }
-        KeychainSubcommand::Get { sandbox, key, raw, db } => {
-            let (id, maybe_entry, rev) = mgr.keychain_get(sandbox, db, key)?;
+        KeychainSubcommand::Get { sandbox, key, raw, raw_ref, db } => {
+            let (id, maybe_entry, rev) = mgr.keychain_get_with_options(sandbox, db, key, *raw_ref)?;
             let entry = maybe_entry.ok_or_else(|| SandboxError::new(ErrorCode::FileNotFound, format!("keychain key '{key}' not found")))?;
-            if *raw && !emit.json { print!("{}", entry.value); } else { emit.ok(Some(id), rev, entry, |e| e.value.clone()); }
+            let display = if *raw_ref {
+                entry.vault_ref.as_deref().unwrap_or(&entry.value)
+            } else {
+                &entry.value
+            };
+            if *raw && !emit.json { print!("{display}"); } else { emit.ok(Some(id), rev, entry, |e| if *raw_ref { e.vault_ref.clone().unwrap_or_else(|| e.value.clone()) } else { e.value.clone() }); }
         }
         KeychainSubcommand::List { sandbox, db } => {
             let (id, keys, rev) = mgr.keychain_list(sandbox, db)?;
-            emit.ok(Some(id), rev, json!({ "keys": keys }), |_| keys.iter().map(|k| format!("{}\t{}", k.key, k.updated_at)).collect::<Vec<_>>().join("\n"));
+            emit.ok(Some(id), rev, json!({ "keys": keys }), |_| keys.iter().map(|k| {
+                let src = match k.source {
+                    Some(rsandbox::crypto::KeychainValueSource::Vault) => "vault",
+                    _ => "literal",
+                };
+                format!("{}\t{}\t{}", k.key, src, k.updated_at)
+            }).collect::<Vec<_>>().join("\n"));
         }
         KeychainSubcommand::Rm { sandbox, key, db } => {
             let (id, deleted, rev) = mgr.keychain_delete(sandbox, db, key)?;
             emit.ok(Some(id), rev, json!({ "key": key, "deleted": deleted }), |_| if deleted { format!("deleted keychain key '{key}'") } else { format!("keychain key '{key}' not found") });
         }
-        KeychainSubcommand::GetMany { sandbox, keys, db } => {
-            let (id, entries, rev) = mgr.keychain_get_many(sandbox, db, keys)?;
-            emit.ok(Some(id), rev, json!({ "entries": entries }), |_| entries.iter().map(|(k, e)| format!("{k}={}", e.value)).collect::<Vec<_>>().join("\n"));
+        KeychainSubcommand::GetMany { sandbox, keys, raw_ref, db } => {
+            let (id, entries, rev) = mgr.keychain_get_many_with_options(sandbox, db, keys, *raw_ref)?;
+            emit.ok(Some(id), rev, json!({ "entries": entries }), |_| entries.iter().map(|(k, e)| {
+                let v = if *raw_ref { e.vault_ref.as_deref().unwrap_or(&e.value) } else { &e.value };
+                format!("{k}={v}")
+            }).collect::<Vec<_>>().join("\n"));
         }
     }
     Ok(())
