@@ -1,6 +1,6 @@
 {
   "name": "@rsandbox/sdk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Official zero-dependency TypeScript SDK for rsandbox AI Agent Sandboxes (1-Hop LeaseTicket, Persistent Sessions, Managed Services, Multimodal FS, and Vercel AI / OpenAI / Anthropic adapters)",
   "license": "Apache-2.0",
   "type": "module",

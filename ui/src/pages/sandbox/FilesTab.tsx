@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { api, describeError, isAbortError } from '../../api/client';
 import type { FsEntryInfo, FsGrepOutput, FsPatchOutput, FsReadOutput } from '../../api/types';
+import { useAuth } from '../../state/auth';
 import { useI18n } from '../../state/i18n';
 import { useToast } from '../../state/toast';
 import { ConfirmModal } from '../../components/SlideOver';
@@ -39,6 +40,7 @@ function highlightLine(line: string, ext: string): React.ReactNode {
 }
 
 export function FilesTab({ sandboxId }: { sandboxId: string }) {
+  const { isAdmin } = useAuth();
   const { t } = useI18n();
   const { pushError, pushSuccess } = useToast();
 
@@ -77,7 +79,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     const gen = ++gens.current.dir;
     setLoadingDir(true); setDirError(null);
     try {
-      const list = await api.fsList(sandboxId, dirPath, true, ac.signal);
+      const list = await api.fsList(sandboxId, dirPath, isAdmin, ac.signal);
       if (ac.signal.aborted || gen !== gens.current.dir) return;
       setEntries([...list].sort((a, b) => (a.kind === 'dir') !== (b.kind === 'dir') ? (a.kind === 'dir' ? -1 : 1) : a.name.localeCompare(b.name)));
       setCurrentDir(dirPath);
@@ -85,7 +87,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
       if (ac.signal.aborted || isAbortError(err) || gen !== gens.current.dir) return;
       setDirError(describeError(err)); pushError('Failed to list directory', err);
     } finally { if (gen === gens.current.dir) setLoadingDir(false); }
-  }, [sandboxId, pushError]);
+  }, [sandboxId, isAdmin, pushError]);
 
   useEffect(() => {
     aborts.current.file?.abort(); aborts.current.grep?.abort(); gens.current.file += 1;
@@ -102,17 +104,18 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     const gen = ++gens.current.file;
     setLoadingFile(true); setSelectedPath(path); setFileError(null); setPatch((p) => ({ ...p, preview: null }));
     try {
-      const out = await api.fsRead(sandboxId, path, 2 * 1024 * 1024, true, ac.signal);
+      const out = await api.fsRead(sandboxId, path, 2 * 1024 * 1024, isAdmin, ac.signal);
       if (ac.signal.aborted || gen !== gens.current.file) return;
       setFileData(out); setEditorText(out.encoding === 'utf-8' ? out.content : ''); setDirty(false);
     } catch (err) {
       if (ac.signal.aborted || isAbortError(err) || gen !== gens.current.file) return;
       setFileError(describeError(err)); setFileData(null); pushError('Failed to read file', err);
     } finally { if (gen === gens.current.file) setLoadingFile(false); }
-  }, [sandboxId, pushError]);
+  }, [sandboxId, isAdmin, pushError]);
 
   const guardDirty = (action: () => void) => (dirty ? setPendingNav(() => action) : action());
-  const editable = Boolean(fileData && fileData.encoding === 'utf-8' && !fileData.truncated);
+  const readableText = Boolean(fileData && fileData.encoding === 'utf-8' && !fileData.truncated);
+  const editable = isAdmin && readableText;
 
   const handleSave = useCallback(async () => {
     if (!selectedPath || !editable || saving || !dirty) return;
@@ -185,6 +188,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     try {
       const res = await api.fsGrep(sandboxId, pat, {
         base_path: currentDir, case_insensitive: grep.ignoreCase, fixed_strings: grep.fixed,
+        auto_wake: isAdmin,
         ...(grep.glob.trim() ? { glob: grep.glob.trim() } : {}), max_matches: 150,
       }, ac.signal);
       if (!ac.signal.aborted) setGrep((g) => ({ ...g, result: res }));
@@ -238,15 +242,16 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
   };
 
   const fileExt = (selectedPath?.split('.').pop() ?? '').toLowerCase();
-  const highlightedLines = useMemo(() => (previewMode ? editorText.split('\n').map((l) => highlightLine(l, fileExt)) : []), [previewMode, editorText, fileExt]);
+  const showHighlighted = previewMode || !isAdmin;
+  const highlightedLines = useMemo(() => (showHighlighted ? editorText.split('\n').map((l) => highlightLine(l, fileExt)) : []), [showHighlighted, editorText, fileExt]);
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
       <div
-        className={`surface-card rounded-xl lg:col-span-4 flex flex-col overflow-hidden min-h-[340px] lg:min-h-[440px] transition-colors ${dragActive ? 'ring-2 ring-emerald-500 bg-emerald-500/5' : ''}`}
-        onDragOver={(e) => { e.preventDefault(); if (!dragActive) setDragActive(true); }}
-        onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false); }}
-        onDrop={(e) => { e.preventDefault(); setDragActive(false); void handleUpload(e.dataTransfer.files); }}
+        className={`surface-card rounded-xl lg:col-span-4 flex flex-col overflow-hidden min-h-[340px] lg:min-h-[440px] transition-colors ${isAdmin && dragActive ? 'ring-2 ring-emerald-500 bg-emerald-500/5' : ''}`}
+        onDragOver={(e) => { if (!isAdmin) return; e.preventDefault(); if (!dragActive) setDragActive(true); }}
+        onDragLeave={(e) => { if (!isAdmin) return; if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false); }}
+        onDrop={(e) => { if (!isAdmin) return; e.preventDefault(); setDragActive(false); void handleUpload(e.dataTransfer.files); }}
       >
         <div className="flex items-center justify-between gap-2 border-b border-hairline px-3 py-2.5 bg-slate-50/70 dark:bg-[#0e1219]">
           <div className="flex items-center gap-1.5 min-w-0 font-mono text-xs">
@@ -254,11 +259,19 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
             <span className="truncate font-semibold">{currentDir}</span>
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            <button type="button" onClick={() => { setCreatePath(''); setCreateKind((p) => (p === 'file' ? null : 'file')); }} title="New file" aria-label="Create new file" className="rounded p-1 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"><FilePlus className="h-3.5 w-3.5" /></button>
-            <button type="button" onClick={() => { setCreatePath(''); setCreateKind((p) => (p === 'folder' ? null : 'folder')); }} title="New folder" aria-label="Create new folder" className="rounded p-1 text-amber-600 dark:text-amber-400 hover:bg-amber-500/15 cursor-pointer"><FolderPlus className="h-3.5 w-3.5" /></button>
+            {isAdmin && (
+              <>
+                <button type="button" onClick={() => { setCreatePath(''); setCreateKind((p) => (p === 'file' ? null : 'file')); }} title="New file" aria-label="Create new file" className="rounded p-1 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"><FilePlus className="h-3.5 w-3.5" /></button>
+                <button type="button" onClick={() => { setCreatePath(''); setCreateKind((p) => (p === 'folder' ? null : 'folder')); }} title="New folder" aria-label="Create new folder" className="rounded p-1 text-amber-600 dark:text-amber-400 hover:bg-amber-500/15 cursor-pointer"><FolderPlus className="h-3.5 w-3.5" /></button>
+              </>
+            )}
             <button type="button" onClick={() => setGrep((g) => ({ ...g, open: !g.open }))} title="Search across workspace (fs/grep)" aria-label="Search across workspace" className={`rounded p-1 cursor-pointer ${grep.open ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300' : 'text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800'}`}><Search className="h-3.5 w-3.5" /></button>
-            <button type="button" disabled={uploading} onClick={() => uploadRef.current?.click()} title="Upload UTF-8 or binary file(s) into current directory" aria-label="Upload files" className="rounded p-1 text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 disabled:opacity-40 cursor-pointer"><Upload className="h-3.5 w-3.5" /></button>
-            <input ref={uploadRef} type="file" multiple className="hidden" onChange={(e) => void handleUpload(e.target.files)} />
+            {isAdmin && (
+              <>
+                <button type="button" disabled={uploading} onClick={() => uploadRef.current?.click()} title="Upload UTF-8 or binary file(s) into current directory" aria-label="Upload files" className="rounded p-1 text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 disabled:opacity-40 cursor-pointer"><Upload className="h-3.5 w-3.5" /></button>
+                <input ref={uploadRef} type="file" multiple className="hidden" onChange={(e) => void handleUpload(e.target.files)} />
+              </>
+            )}
             <button type="button" onClick={() => void loadDir(currentDir)} title="Refresh directory" aria-label="Refresh directory" className="rounded p-1 text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"><RefreshCw className={`h-3.5 w-3.5 ${loadingDir ? 'animate-spin' : ''}`} /></button>
           </div>
         </div>
@@ -307,11 +320,13 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
             </div>
           ) : entries.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400 space-y-2.5">
-              <div>Directory is empty. Drag &amp; drop text files here or create one below.</div>
-              <div className="flex justify-center gap-2">
-                <Btn size="xs" onClick={() => { setCreatePath(''); setCreateKind('file'); }}><FilePlus className="h-3.5 w-3.5 text-emerald-500" /> New file</Btn>
-                <Btn size="xs" onClick={() => { setCreatePath(''); setCreateKind('folder'); }}><FolderPlus className="h-3.5 w-3.5 text-amber-500" /> New folder</Btn>
-              </div>
+              <div>{isAdmin ? 'Directory is empty. Drag & drop text files here or create one below.' : 'Directory is empty.'}</div>
+              {isAdmin && (
+                <div className="flex justify-center gap-2">
+                  <Btn size="xs" onClick={() => { setCreatePath(''); setCreateKind('file'); }}><FilePlus className="h-3.5 w-3.5 text-emerald-500" /> New file</Btn>
+                  <Btn size="xs" onClick={() => { setCreatePath(''); setCreateKind('folder'); }}><FolderPlus className="h-3.5 w-3.5 text-amber-500" /> New folder</Btn>
+                </div>
+              )}
             </div>
           ) : entries.map((entry) => (
             <div key={entry.path} className={`group flex items-center justify-between gap-2 px-2 py-1 text-xs ${selectedPath === entry.path ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'}`}>
@@ -321,16 +336,18 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
               </button>
               <div className="flex items-center gap-1.5 shrink-0 pr-1">
                 <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">{entry.kind === 'dir' ? 'dir' : formatBytes(entry.size)}</span>
-                <button type="button" title={`Delete ${entry.name}`} aria-label={`Delete ${entry.name}`} onClick={() => setDeleteTarget(entry)} className="rounded p-1 text-slate-400 opacity-65 sm:opacity-45 group-hover:opacity-100 focus-visible:opacity-100 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer transition-opacity">
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                {isAdmin && (
+                  <button type="button" title={`Delete ${entry.name}`} aria-label={`Delete ${entry.name}`} onClick={() => setDeleteTarget(entry)} className="rounded p-1 text-slate-400 opacity-65 sm:opacity-45 group-hover:opacity-100 focus-visible:opacity-100 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer transition-opacity">
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
             </div>
           ))}
         </div>
 
         <div className="border-t border-hairline px-3 py-1.5 text-[10px] text-slate-500 bg-slate-50/50 dark:bg-[#0e1219]">
-          {uploading ? 'Uploading files…' : dragActive ? `Drop files to upload into ${currentDir}` : 'Tip: drag & drop UTF-8 or binary files (images, data) to upload'}
+          {isAdmin ? (uploading ? 'Uploading files…' : dragActive ? `Drop files to upload into ${currentDir}` : 'Tip: drag & drop UTF-8 or binary files (images, data) to upload') : t('role.readOnlyNotice')}
         </div>
       </div>
 
@@ -410,7 +427,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
             <div className="flex-1 flex flex-col items-center justify-center text-xs text-slate-500 dark:text-slate-400 p-8 text-center">
               <p className="max-w-md leading-relaxed">All filesystem reads, writes, uploads, and mkdir calls are strictly confined beneath <code className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[11px]">/workspace</code> with symlink-escape and path-traversal enforcement.</p>
             </div>
-          ) : !editable ? (
+          ) : !readableText ? (
             <div className="p-5 space-y-3 text-xs">
               {fileData.encoding === 'base64' && fileData.mime_type && PREVIEW_IMG.has(fileData.mime_type) ? (
                 <div className="space-y-3">
@@ -433,7 +450,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
                 </>
               )}
             </div>
-          ) : previewMode ? (
+          ) : showHighlighted ? (
             <div className="flex-1 overflow-auto bg-slate-50/50 dark:bg-[#0b0d12] p-3 font-mono text-xs leading-relaxed">
               {highlightedLines.map((node, i) => (
                 <div key={i} className="flex gap-3 hover:bg-slate-200/40 dark:hover:bg-slate-800/40 px-1">

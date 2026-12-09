@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "rsandbox"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "rsandbox-orch"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1941,11 +1941,15 @@ dependencies = [
  "metrics-exporter-prometheus",
  "opentelemetry",
  "regex",
+ "ring",
  "rsandbox",
  "rustls",
  "rustls-native-certs 0.8.5",
+ "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
@@ -1956,6 +1960,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "ureq",
+ "url",
  "zeroize",
 ]
 

@@ -1,11 +1,11 @@
 //! Orchestrator observability layer: Prometheus metrics, task-local `request_id` propagation,
 //! and bounded low-cardinality metric helpers.
 
-use crate::model::MetricsSnapshot;
+use crate::model::{AuthMethod, ConsoleRole, MetricsSnapshot};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use std::borrow::Cow;
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::Instrument;
 
@@ -19,12 +19,32 @@ const MAX_PATH_ID_BYTES: usize = 128;
 static PROM_HANDLE: OnceLock<Option<PrometheusHandle>> = OnceLock::new();
 static METRICS_ENABLED: AtomicBool = AtomicBool::new(true);
 
+#[derive(Debug, Clone)]
+pub struct RequestAuthContext {
+    pub actor: Arc<str>,
+    pub role: ConsoleRole,
+    pub auth_method: AuthMethod,
+}
+
 tokio::task_local! {
     pub static CURRENT_REQUEST_ID: String;
+    pub static CURRENT_AUTH_CONTEXT: RequestAuthContext;
 }
 
 pub fn current_request_id() -> Option<String> {
     CURRENT_REQUEST_ID.try_with(Clone::clone).ok()
+}
+
+pub fn current_auth_context() -> Option<RequestAuthContext> {
+    CURRENT_AUTH_CONTEXT.try_with(Clone::clone).ok()
+}
+
+pub fn current_actor() -> Option<String> {
+    CURRENT_AUTH_CONTEXT.try_with(|c| c.actor.to_string()).ok()
+}
+
+pub fn current_role() -> Option<ConsoleRole> {
+    CURRENT_AUTH_CONTEXT.try_with(|c| c.role).ok()
 }
 
 pub fn spawn_traced<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
@@ -33,9 +53,13 @@ where
     F::Output: Send + 'static,
 {
     let instrumented = fut.instrument(tracing::Span::current());
-    match current_request_id() {
-        Some(req_id) => tokio::spawn(CURRENT_REQUEST_ID.scope(req_id, instrumented)),
-        None => tokio::spawn(instrumented),
+    match (current_request_id(), current_auth_context()) {
+        (Some(req_id), Some(auth)) => tokio::spawn(
+            CURRENT_REQUEST_ID.scope(req_id, CURRENT_AUTH_CONTEXT.scope(auth, instrumented)),
+        ),
+        (Some(req_id), None) => tokio::spawn(CURRENT_REQUEST_ID.scope(req_id, instrumented)),
+        (None, Some(auth)) => tokio::spawn(CURRENT_AUTH_CONTEXT.scope(auth, instrumented)),
+        (None, None) => tokio::spawn(instrumented),
     }
 }
 

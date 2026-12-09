@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, Code2, Edit3, ListChecks, Play, Plug, Plus, Sparkles, Terminal, Trash2, Wrench } from 'lucide-react';
 import { api } from '../api/client';
 import type { SandboxProfile, SandboxToolSpec, SandboxType, SandboxTypePreset, TypeSessionMode } from '../api/types';
+import { useAuth } from '../state/auth';
 import { useI18n } from '../state/i18n';
 import { usePolledData } from '../hooks/usePolled';
 import { useToast } from '../state/toast';
@@ -61,6 +62,7 @@ const toolToText = (tool: SandboxToolSpec): ToolTexts => ({
 });
 
 export function TypesPage() {
+  const { isAdmin } = useAuth();
   const { t } = useI18n();
   const { pushError, pushSuccess } = useToast();
   const [view, setView] = useState<'registry' | 'playground'>('registry');
@@ -198,7 +200,7 @@ export function TypesPage() {
             { id: 'playground', label: t('mcp.playground'), icon: <Sparkles className="h-3.5 w-3.5" /> },
           ]} />
         }
-        right={<Btn variant="primary" size="md" onClick={() => openEditor()}><Plus className="h-3.5 w-3.5" /> New Sandbox Type</Btn>}
+        right={isAdmin ? <Btn variant="primary" size="md" onClick={() => openEditor()}><Plus className="h-3.5 w-3.5" /> New Sandbox Type</Btn> : undefined}
       />
 
       {view === 'playground' ? (
@@ -236,10 +238,12 @@ export function TypesPage() {
                       </div>
                       {st.description && <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{st.description}</p>}
                     </div>
-                    <div className="flex items-center gap-1">
-                      <Btn size="xs" onClick={() => openEditor(st)} title="Edit SandboxType"><Edit3 className="h-3.5 w-3.5" /></Btn>
-                      <Btn size="xs" variant="ghost" onClick={() => { setForceDelete(false); setDeleteTarget(st); }} title="Delete SandboxType" className="border border-hairline hover:!bg-rose-500/10 hover:!text-rose-500"><Trash2 className="h-3.5 w-3.5" /></Btn>
-                    </div>
+                    {isAdmin && (
+                      <div className="flex items-center gap-1">
+                        <Btn size="xs" onClick={() => openEditor(st)} title="Edit SandboxType"><Edit3 className="h-3.5 w-3.5" /></Btn>
+                        <Btn size="xs" variant="ghost" onClick={() => { setForceDelete(false); setDeleteTarget(st); }} title="Delete SandboxType" className="border border-hairline hover:!bg-rose-500/10 hover:!text-rose-500"><Trash2 className="h-3.5 w-3.5" /></Btn>
+                      </div>
+                    )}
                   </div>
                   <div className="space-y-1.5">
                     <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5"><Wrench className="h-3 w-3" /> MCP Tools ({st.tools.length})</div>

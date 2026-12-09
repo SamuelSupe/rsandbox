@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { NodeRecord, SandboxInstance, SandboxProfile, SandboxState, SandboxType, VolumeMountRequest } from '../api/types';
+import { useAuth } from '../state/auth';
 import { useI18n } from '../state/i18n';
 import { usePolledData } from '../hooks/usePolled';
 import { useToast } from '../state/toast';
@@ -37,6 +38,7 @@ const INIT_CREATE = {
 
 export function SandboxesPage() {
   const navigate = useNavigate();
+  const { isAdmin } = useAuth();
   const { t } = useI18n();
   const { pushError, pushSuccess } = useToast();
 
@@ -205,7 +207,7 @@ export function SandboxesPage() {
             ))}
           </div>
         }
-        right={
+        right={isAdmin ? (
           <>
             {deadSandboxes.length > 0 && (
               <Btn variant="dangerSoft" disabled={bulkBusy} onClick={() => setCleanDeadOpen(true)}>
@@ -214,10 +216,10 @@ export function SandboxesPage() {
             )}
             <Btn variant="primary" size="md" onClick={openCreate}><Plus className="h-3.5 w-3.5" /> Create Sandbox</Btn>
           </>
-        }
+        ) : undefined}
       />
 
-      {selectedIds.size > 0 && (
+      {isAdmin && selectedIds.size > 0 && (
         <Card className="border-emerald-500/35 bg-emerald-500/8 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2">
             <span className="font-semibold text-emerald-700 dark:text-emerald-300">{t('sandboxes.selected', { count: selectedIds.size })}</span>
@@ -249,9 +251,9 @@ export function SandboxesPage() {
           <EmptyState
             className="p-10" icon={<Box className="h-8 w-8" />} title="No sandboxes created yet"
             description="Launch an isolated sandbox from any configured Profile or MCP SandboxType to run commands, edit workspace files, query SQLite, and manage secrets."
-            action={profiles.length === 0 && types.length === 0
+            action={isAdmin ? (profiles.length === 0 && types.length === 0
               ? <Link to="/profiles" className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-500">Create a Profile first</Link>
-              : <Btn variant="primary" size="md" onClick={openCreate}><Plus className="h-3.5 w-3.5" /> Create your first sandbox</Btn>}
+              : <Btn variant="primary" size="md" onClick={openCreate}><Plus className="h-3.5 w-3.5" /> Create your first sandbox</Btn>) : undefined}
           />
         ) : filtered.length === 0 ? (
           <EmptyState className="p-10" icon={<Box className="h-7 w-7" />} description="No sandboxes match the current filters." action={<Btn onClick={clearFilters}>Clear filters</Btn>} />
@@ -280,14 +282,14 @@ export function SandboxesPage() {
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 pt-1">
                       <Link to={`/sandboxes/${encodeURIComponent(s.id)}`} className="inline-flex items-center gap-1 rounded-md border border-hairline px-2 py-1 text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800">Open <ChevronRight className="h-3 w-3" /></Link>
-                      {canWake && <Btn size="xs" variant="primary" disabled={busy} onClick={() => void runAction(s.id, 'Sandbox started', () => api.startSandbox(s.id))}><Play className="h-3 w-3" /> Wake</Btn>}
-                      {isRunning && (
+                      {isAdmin && canWake && <Btn size="xs" variant="primary" disabled={busy} onClick={() => void runAction(s.id, 'Sandbox started', () => api.startSandbox(s.id))}><Play className="h-3 w-3" /> Wake</Btn>}
+                      {isAdmin && isRunning && (
                         <>
                           <Btn size="xs" disabled={busy} onClick={() => void runAction(s.id, 'Sandbox hibernated', () => api.shutdownSandbox(s.id, { mode: 'hibernate' }))}><Pause className="h-3 w-3 text-indigo-400" /> Hibernate</Btn>
                           <Btn size="xs" disabled={busy} onClick={() => void runAction(s.id, 'Sandbox stopped', () => api.shutdownSandbox(s.id, { mode: 'stop' }))}><Square className="h-3 w-3 text-amber-500" /> Stop</Btn>
                         </>
                       )}
-                      {!isTerm && <Btn size="xs" variant="dangerSoft" disabled={busy} className="ml-auto" onClick={() => { setKeepRemote(false); setDestroyTarget(s); }}><Trash2 className="h-3 w-3" /> Destroy</Btn>}
+                      {isAdmin && !isTerm && <Btn size="xs" variant="dangerSoft" disabled={busy} className="ml-auto" onClick={() => { setKeepRemote(false); setDestroyTarget(s); }}><Trash2 className="h-3 w-3" /> Destroy</Btn>}
                     </div>
                   </div>
                 );
@@ -298,14 +300,14 @@ export function SandboxesPage() {
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-hairline bg-slate-50/70 dark:bg-[#0e1219] text-[11px] text-slate-600 dark:text-slate-400">
-                    <th className="py-2.5 pl-4 pr-2 w-8"><input type="checkbox" checked={allOnPageSelected} onChange={toggleSelectPage} aria-label="Select all sandboxes on this page" className="cursor-pointer" /></th>
+                    {isAdmin && <th className="py-2.5 pl-4 pr-2 w-8"><input type="checkbox" checked={allOnPageSelected} onChange={toggleSelectPage} aria-label="Select all sandboxes on this page" className="cursor-pointer" /></th>}
                     {sortTh('name', 'Sandbox')}
                     {sortTh('state', 'State')}
                     {sortTh('profile', 'Profile / Type')}
                     <th className="py-2.5 pr-3 font-medium">Node</th>
                     <th className="py-2.5 pr-3 font-medium">Epoch / Rev</th>
                     {sortTh('last_active_at', 'Last Active')}
-                    <th className="py-2.5 pr-4 font-medium text-right">Actions</th>
+                    {isAdmin && <th className="py-2.5 pr-4 font-medium text-right">Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/70">
@@ -325,8 +327,8 @@ export function SandboxesPage() {
                     ];
                     return (
                       <tr key={s.id} onClick={() => navigate(`/sandboxes/${encodeURIComponent(s.id)}`)} className={`hover:bg-slate-50 dark:hover:bg-slate-800/30 transition-colors cursor-pointer ${isSel ? 'bg-emerald-500/5' : ''}`}>
-                        <td className="py-2.5 pl-4 pr-2" onClick={(e) => e.stopPropagation()}><input type="checkbox" checked={isSel} onChange={() => toggleSelect(s.id)} aria-label={`Select sandbox ${s.name ?? s.id}`} className="cursor-pointer" /></td>
-                        <td className="py-2.5 pr-3">
+                        {isAdmin && <td className="py-2.5 pl-4 pr-2" onClick={(e) => e.stopPropagation()}><input type="checkbox" checked={isSel} onChange={() => toggleSelect(s.id)} aria-label={`Select sandbox ${s.name ?? s.id}`} className="cursor-pointer" /></td>}
+                        <td className={`py-2.5 pr-3 ${isAdmin ? '' : 'pl-4'}`}>
                           <div className="flex items-center gap-1.5">
                             <Link to={`/sandboxes/${encodeURIComponent(s.id)}`} onClick={(e) => e.stopPropagation()} className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 hover:underline inline-flex items-center gap-0.5">
                               {s.name ?? s.id}<ChevronRight className="h-3.5 w-3.5 opacity-60" />
@@ -352,20 +354,22 @@ export function SandboxesPage() {
                         </td>
                         <td className="py-2.5 pr-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">e{s.lease_epoch}{s.sync_revision != null ? ` · r${s.sync_revision}` : ''}</td>
                         <td className="py-2.5 pr-3 font-mono text-[11px] text-slate-600 dark:text-slate-400 whitespace-nowrap">{formatRelativeTime(s.last_active_at)}</td>
-                        <td className="py-2.5 pr-4" onClick={(e) => e.stopPropagation()}>
-                          <div className="flex items-center justify-end gap-1">
-                            {canWake && (
-                              <button type="button" disabled={busy} title="Start / Wake" aria-label={`Start or wake ${s.name ?? s.id}`} onClick={() => void runAction(s.id, 'Sandbox started', () => api.startSandbox(s.id))} className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-40 cursor-pointer">
-                                <Play className="h-3.5 w-3.5" /><span className="hidden xl:inline">Wake</span>
-                              </button>
-                            )}
-                            {iconActs.map((a) => (
-                              <button key={a.title} type="button" disabled={busy} title={a.title} aria-label={`${a.title} ${s.name ?? s.id}`} onClick={a.onClick} className={`rounded p-1.5 disabled:opacity-40 cursor-pointer ${a.cls}`}>
-                                {a.icon}
-                              </button>
-                            ))}
-                          </div>
-                        </td>
+                        {isAdmin && (
+                          <td className="py-2.5 pr-4" onClick={(e) => e.stopPropagation()}>
+                            <div className="flex items-center justify-end gap-1">
+                              {canWake && (
+                                <button type="button" disabled={busy} title="Start / Wake" aria-label={`Start or wake ${s.name ?? s.id}`} onClick={() => void runAction(s.id, 'Sandbox started', () => api.startSandbox(s.id))} className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-40 cursor-pointer">
+                                  <Play className="h-3.5 w-3.5" /><span className="hidden xl:inline">Wake</span>
+                                </button>
+                              )}
+                              {iconActs.map((a) => (
+                                <button key={a.title} type="button" disabled={busy} title={a.title} aria-label={`${a.title} ${s.name ?? s.id}`} onClick={a.onClick} className={`rounded p-1.5 disabled:opacity-40 cursor-pointer ${a.cls}`}>
+                                  {a.icon}
+                                </button>
+                              ))}
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}

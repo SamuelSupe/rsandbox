@@ -8,6 +8,7 @@ pub mod mcp;
 pub mod mcp_schema;
 pub mod mcp_stdio;
 pub mod model;
+pub mod oidc;
 pub mod pg_store;
 pub mod pty;
 pub mod scheduler;

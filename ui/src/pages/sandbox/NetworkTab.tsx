@@ -3,20 +3,22 @@ import { CheckCircle2, Globe, RefreshCw, Shield, ShieldAlert, ShieldOff } from '
 import { api } from '../../api/client';
 import type { SandboxInstance, SandboxNetEventRecord, SandboxProfile } from '../../api/types';
 import { usePolledData } from '../../hooks/usePolled';
+import { useAuth } from '../../state/auth';
 import { Badge, Btn, Card, EmptyState, ErrorBanner, ModeToggle, PageHeader } from '../../components/ui';
 import { formatTimestamp } from '../../utils/format';
 
 export function NetworkTab({ sandbox }: { sandbox: SandboxInstance }) {
+  const { isAdmin } = useAuth();
   const [actionFilter, setActionFilter] = useState<'all' | 'allow' | 'block'>('all');
   const { data, loading, error: loadError, reload } = usePolledData(
     async (sig) => {
       const [evRes, profile] = await Promise.all([
-        api.listNetEvents(sandbox.id, { limit: 200, action: actionFilter }, sig),
+        api.listNetEvents(sandbox.id, { limit: 200, action: actionFilter, auto_wake: isAdmin }, sig),
         api.getProfile(sandbox.profile).catch(() => null),
       ]);
       return { events: evRes.events ?? [], profile };
     },
-    { initial: { events: [] as SandboxNetEventRecord[], profile: null as SandboxProfile | null }, deps: [sandbox.id, sandbox.profile, actionFilter], poll: false, trackUpdated: false, reportReachability: false, errorTitle: 'Failed to load network events' },
+    { initial: { events: [] as SandboxNetEventRecord[], profile: null as SandboxProfile | null }, deps: [sandbox.id, sandbox.profile, actionFilter, isAdmin], poll: false, trackUpdated: false, reportReachability: false, errorTitle: 'Failed to load network events' },
   );
 
   const { events, profile } = data;

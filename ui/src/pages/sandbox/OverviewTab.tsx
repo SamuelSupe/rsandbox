@@ -3,12 +3,14 @@ import { Link } from 'react-router-dom';
 import { Check, Clock, Cpu, HardDrive, RefreshCw, Skull } from 'lucide-react';
 import { api, isAbortError } from '../../api/client';
 import type { ActiveExecInfo, SandboxInstance } from '../../api/types';
+import { useAuth } from '../../state/auth';
 import { useToast } from '../../state/toast';
 import { CopyButton } from '../../components/CopyButton';
 import { Badge, Btn, Card, ErrorBanner, Input } from '../../components/ui';
 import { formatRelativeTime, formatTimestamp, shortDigest } from '../../utils/format';
 
 export function OverviewTab({ sandbox, onUpdated }: { sandbox: SandboxInstance; onUpdated: () => Promise<void> }) {
+  const { isAdmin } = useAuth();
   const { pushError, pushSuccess } = useToast();
   const [execs, setExecs] = useState<ActiveExecInfo[]>([]);
   const [loadingExecs, setLoadingExecs] = useState(false);
@@ -93,9 +95,9 @@ export function OverviewTab({ sandbox, onUpdated }: { sandbox: SandboxInstance; 
           <Card className="p-4 space-y-2.5 text-xs">
             <label htmlFor="sandbox-idle-ttl" className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 flex items-center gap-1.5"><Clock className="h-3.5 w-3.5" /> Idle Auto-Hibernation TTL</label>
             <div className="flex flex-wrap items-center gap-2">
-              <Input id="sandbox-idle-ttl" mono type="number" min={0} value={ttlInput} onChange={(e) => setTtlInput(e.target.value)} className="!w-32" />
+              <Input id="sandbox-idle-ttl" mono type="number" min={0} disabled={!isAdmin} value={ttlInput} onChange={(e) => setTtlInput(e.target.value)} className="!w-32" />
               <span className="text-slate-600 dark:text-slate-400">seconds (0 disables auto-hibernate)</span>
-              <Btn variant="primary" disabled={savingTtl || ttlInput === String(sandbox.idle_ttl_secs)} onClick={() => void handleSaveTtl()} className="ml-auto"><Check className="h-3.5 w-3.5" /> Save</Btn>
+              {isAdmin && <Btn variant="primary" disabled={savingTtl || ttlInput === String(sandbox.idle_ttl_secs)} onClick={() => void handleSaveTtl()} className="ml-auto"><Check className="h-3.5 w-3.5" /> Save</Btn>}
             </div>
           </Card>
 
@@ -114,7 +116,7 @@ export function OverviewTab({ sandbox, onUpdated }: { sandbox: SandboxInstance; 
                       <div className="truncate font-semibold">{ex.command.join(' ')}</div>
                       <div className="text-slate-500 dark:text-slate-400">{ex.exec_id} · started {formatRelativeTime(ex.started_at)}</div>
                     </div>
-                    <Btn size="xs" variant="dangerSoft" disabled={killingId === ex.exec_id} onClick={() => void handleKill(ex.exec_id)}><Skull className="h-3 w-3" /> Kill</Btn>
+                    {isAdmin && <Btn size="xs" variant="dangerSoft" disabled={killingId === ex.exec_id} onClick={() => void handleKill(ex.exec_id)}><Skull className="h-3 w-3" /> Kill</Btn>}
                   </div>
                 ))}
               </div>

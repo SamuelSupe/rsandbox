@@ -14,6 +14,7 @@ import { Btn, Card, EmptyState, ErrorBanner, Input, ModeToggle, PageHeader, Sear
 import { formatTimestamp } from '../utils/format';
 
 const KNOWN_AUDIT_KINDS = [
+  'auth.oidc.login', 'auth.oidc.denied', 'auth.oidc.logout', 'auth.denied',
   'sandbox.create', 'sandbox.warm_claim', 'sandbox.running', 'sandbox.update', 'sandbox.shutdown', 'sandbox.migrate', 'sandbox.pty_ticket',
   'image.pull', 'image.delete', 'snapshot.create', 'snapshot.restore', 'snapshot.delete',
   'profile.upsert', 'profile.delete', 'type.upsert', 'type.delete',
@@ -21,7 +22,7 @@ const KNOWN_AUDIT_KINDS = [
   'keychain.set', 'keychain.get', 'keychain.get_many', 'keychain.delete',
 ];
 
-const EMPTY_FILTER = { kind: '', sandboxId: '', nodeId: '' };
+const EMPTY_FILTER = { kind: '', actor: '', sandboxId: '', nodeId: '' };
 
 export function AuditMetricsPage() {
   const { bootstrap } = useAuth();
@@ -43,6 +44,7 @@ export function AuditMetricsPage() {
     (signal) => api.listAudit({
       limit: 100,
       kind: applied.kind || undefined,
+      actor: applied.actor || undefined,
       sandbox_id: applied.sandboxId || undefined,
       node_id: applied.nodeId || undefined,
     }, signal),
@@ -76,11 +78,11 @@ export function AuditMetricsPage() {
     return q ? families.filter((f) => f.name.toLowerCase().includes(q) || f.help.toLowerCase().includes(q) || f.samples.some((s) => s.rawLine.toLowerCase().includes(q))) : families;
   }, [families, promSearch]);
 
-  const hasAnyFilter = Boolean(draft.kind || draft.sandboxId.trim() || draft.nodeId.trim() || applied.kind || applied.sandboxId || applied.nodeId);
+  const hasAnyFilter = Boolean(draft.kind || draft.actor.trim() || draft.sandboxId.trim() || draft.nodeId.trim() || applied.kind || applied.actor || applied.sandboxId || applied.nodeId);
 
   const handleApply = (e: React.FormEvent) => {
     e.preventDefault();
-    setApplied({ kind: draft.kind, sandboxId: draft.sandboxId.trim(), nodeId: draft.nodeId.trim() });
+    setApplied({ kind: draft.kind, actor: draft.actor.trim(), sandboxId: draft.sandboxId.trim(), nodeId: draft.nodeId.trim() });
     auditPolled.reload();
   };
   const handleClear = () => { setDraft(EMPTY_FILTER); setApplied(EMPTY_FILTER); auditPolled.reload(); };
@@ -90,7 +92,7 @@ export function AuditMetricsPage() {
     setLoadingMore(true);
     try {
       const res = await api.listAudit({
-        limit: 100, kind: applied.kind || undefined, sandbox_id: applied.sandboxId || undefined,
+        limit: 100, kind: applied.kind || undefined, actor: applied.actor || undefined, sandbox_id: applied.sandboxId || undefined,
         node_id: applied.nodeId || undefined, before_ts: events[events.length - 1].timestamp,
       });
       auditPolled.setData((prev) => ({ events: [...prev.events, ...res.events], has_more: res.has_more }));
@@ -131,6 +133,7 @@ export function AuditMetricsPage() {
               <option value="">All event kinds</option>
               {KNOWN_AUDIT_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}
             </Select>
+            <Input mono aria-label="Filter by actor" value={draft.actor} onChange={(e) => setDraft((d) => ({ ...d, actor: e.target.value }))} placeholder={t('audit.filterActor')} className="w-full sm:!w-48" />
             <Input mono aria-label="Filter by sandbox ID" value={draft.sandboxId} onChange={(e) => setDraft((d) => ({ ...d, sandboxId: e.target.value }))} placeholder="Filter sandbox_id…" className="w-full sm:!w-48" />
             <Input mono aria-label="Filter by node ID" value={draft.nodeId} onChange={(e) => setDraft((d) => ({ ...d, nodeId: e.target.value }))} placeholder="Filter node_id…" className="w-full sm:!w-40" />
             <div className="flex items-center gap-2">
@@ -156,6 +159,7 @@ export function AuditMetricsPage() {
                         <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{formatTimestamp(ev.timestamp)}</span>
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]">
+                        {ev.actor && <span className="text-indigo-700 dark:text-indigo-300 font-medium">{ev.actor}</span>}
                         {ev.sandbox_id && <Link to={`/sandboxes/${encodeURIComponent(ev.sandbox_id)}`} className="text-emerald-700 dark:text-emerald-400 hover:underline font-medium">sbx:{ev.sandbox_id}</Link>}
                         {ev.node_id && <Link to="/nodes" className="text-sky-700 dark:text-sky-400 hover:underline font-medium">node:{ev.node_id}</Link>}
                       </div>
@@ -169,6 +173,7 @@ export function AuditMetricsPage() {
                     <thead>
                       <tr className="border-b border-hairline bg-slate-50/70 dark:bg-[#0e1219] text-[11px] text-slate-600 dark:text-slate-400">
                         <th className="py-2.5 pl-4 pr-3 font-medium">Timestamp</th><th className="py-2.5 pr-3 font-medium">Kind</th>
+                        <th className="py-2.5 pr-3 font-medium">{t('audit.actor')}</th>
                         <th className="py-2.5 pr-3 font-medium">Controller</th><th className="py-2.5 pr-3 font-medium">Sandbox</th>
                         <th className="py-2.5 pr-3 font-medium">Node</th><th className="py-2.5 pr-4 font-medium">Detail</th>
                       </tr>
@@ -178,6 +183,7 @@ export function AuditMetricsPage() {
                         <tr key={`${ev.id ?? ev.timestamp}-${i}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
                           <td className="py-2 pl-4 pr-3 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">{formatTimestamp(ev.timestamp)}</td>
                           <td className="py-2 pr-3 whitespace-nowrap"><span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[11px]">{ev.kind}</span></td>
+                          <td className="py-2 pr-3 font-mono text-[11px] text-indigo-700 dark:text-indigo-300 whitespace-nowrap">{ev.actor ?? <span className="text-slate-400">—</span>}</td>
                           <td className="py-2 pr-3 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">{ev.controller ?? '—'}</td>
                           <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">
                             {ev.sandbox_id ? <Link to={`/sandboxes/${encodeURIComponent(ev.sandbox_id)}`} className="text-emerald-700 dark:text-emerald-400 hover:underline font-medium">{ev.sandbox_id}</Link> : <span className="text-slate-400">—</span>}

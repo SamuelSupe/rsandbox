@@ -14,9 +14,32 @@ export type SessionKind = 'shell' | 'python' | 'node';
 export type SessionStatus = 'running' | 'busy' | 'exited' | 'failed';
 export type ServiceStatus = 'starting' | 'ready' | 'running' | 'exited' | 'failed';
 
+export type ConsoleRole = 'admin' | 'viewer';
+export type AuthMethod = 'oidc' | 'api_token' | 'mcp_token' | 'none';
+export interface OidcBootstrapInfo {
+  enabled: boolean;
+  display_name: string;
+  login_path: string;
+}
+export interface AuthUserInfo {
+  subject: string;
+  email?: string | null;
+  name?: string | null;
+  role: ConsoleRole;
+  auth_method: AuthMethod;
+}
+export interface AuthMeResponse {
+  authenticated: boolean;
+  user?: AuthUserInfo | null;
+}
+export interface LogoutResponse {
+  ok: boolean;
+  logout_redirect_url?: string | null;
+}
 export interface UiBootstrapResponse {
-  version: string; auth_required: boolean; ha_mode: string;
-  store_configured: boolean; metrics_enabled: boolean; mcp_exposed: boolean;
+  version: string; auth_required: boolean; token_login_enabled: boolean;
+  oidc?: OidcBootstrapInfo | null;
+  ha_mode: string; store_configured: boolean; metrics_enabled: boolean; mcp_exposed: boolean;
 }
 export interface ReadinessResponse {
   ok: boolean; ha_mode: string; controller_id: string;
@@ -32,7 +55,7 @@ export interface MetricsSnapshot {
 }
 export type AuditOutcome = "success" | "failure" | "unknown";
 export interface AuditEventView {
-  id?: number; timestamp: string; controller?: string; kind: string; outcome?: AuditOutcome;
+  id?: number; timestamp: string; controller?: string; kind: string; actor?: string | null; outcome?: AuditOutcome;
   sandbox_id?: string; node_id?: string; detail: string;
 }
 export interface AuditListResponse { events: AuditEventView[]; has_more: boolean; }

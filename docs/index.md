@@ -22,6 +22,7 @@ title: rsandbox
 ## 部署参考
 
 - [单机和多节点编排](https://github.com/SamuelSupe/rsandbox#7-single-node--multi-node-cluster-orchestration-rsandboxd)
+- [控制台 OIDC 登录与基础 RBAC](https://github.com/SamuelSupe/rsandbox#%E6%8E%A7%E5%88%B6%E5%8F%B0-oidc-%E7%99%BB%E5%BD%95%E4%B8%8E%E5%9F%BA%E7%A1%80-rbac)
 - [HashiCorp Vault / OpenBao 密钥托管](https://github.com/SamuelSupe/rsandbox#hashicorp-vault--openbao-%E5%AF%86%E9%92%A5%E9%85%8D%E7%BD%AE%E7%AE%A1%E7%90%86kubernetes-%E5%8E%9F%E7%94%9F%E7%9B%B4%E8%BF%9E)
 - [滚动升级与对象存储验收](https://github.com/SamuelSupe/rsandbox#滚动升级与对象存储验收)
 - [PostgreSQL 高可用](https://github.com/SamuelSupe/rsandbox#controller-active-active-high-availability-postgresql--global-capacity-cap)

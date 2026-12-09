@@ -258,12 +258,14 @@ pub struct ControllerVaultOptions {
     pub pg_dsn_provider: Option<Arc<crate::pg_store::PgDsnProvider>>,
     pub external_default_keychain_kek_b64: Option<Zeroizing<String>>,
     pub live_auth: Option<Arc<LiveAuthTokens>>,
+    pub oidc: Option<Arc<crate::oidc::OidcManager>>,
 }
 
 /// Central Control Plane orchestrating single-node (`standalone`) and multi-node clusters.
 pub struct ControllerEngine {
     pub cfg: ControllerConfig,
     pub live_auth: Arc<LiveAuthTokens>,
+    pub oidc: Option<Arc<crate::oidc::OidcManager>>,
     pub secret_resolver: Option<Arc<rsandbox::secret::SecretResolver>>,
     oci_allowed_prefixes: Vec<String>,
     pub controller_id: String,
@@ -307,7 +309,7 @@ pub struct ControllerEngine {
 impl ControllerEngine {
     #[allow(clippy::too_many_arguments)]
     fn assemble(
-        cfg: ControllerConfig, live_auth: Arc<LiveAuthTokens>,
+        cfg: ControllerConfig, live_auth: Arc<LiveAuthTokens>, oidc: Option<Arc<crate::oidc::OidcManager>>,
         secret_resolver: Option<Arc<rsandbox::secret::SecretResolver>>, oci_allowed_prefixes: Vec<String>,
         controller_id: String, pg: Option<Arc<PgStore>>,
         store_backend: Option<Arc<dyn ObjectStore>>, state_store: StateStore, initial_state: ClusterState,
@@ -319,7 +321,7 @@ impl ControllerEngine {
         let ticket_signer = TicketSigner::new(&cfg.cluster_token);
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
-            cfg, live_auth, secret_resolver, oci_allowed_prefixes,
+            cfg, live_auth, oidc, secret_resolver, oci_allowed_prefixes,
             controller_id, pg, store_backend, state_store, state: RwLock::new(initial_state),
             persist_lock: AsyncMutex::new(()), persist_epoch: AtomicU64::new(0), persisted_epoch: AtomicU64::new(0),
             local_audit_tx: std::sync::Mutex::new(local_audit.0), local_audit_task: AsyncMutex::new(local_audit.1),
@@ -367,10 +369,14 @@ impl ControllerEngine {
         let live_auth = opts.live_auth.unwrap_or_else(|| Arc::new(LiveAuthTokens::new(cfg.api_token.clone(), cfg.mcp_token.clone())));
         let local_audit = Self::maybe_spawn_local_audit(&state_store);
         Ok(Self::assemble(
-            cfg, live_auth, opts.secret_resolver, opts.oci_allowed_prefixes,
+            cfg, live_auth, opts.oidc, opts.secret_resolver, opts.oci_allowed_prefixes,
             controller_id, None, store_backend, state_store, loaded, local_audit, kms,
             default_kek, local_worker, broadcast::channel(64).0, broadcast::channel(256).0,
         ))
+    }
+
+    pub fn is_auth_required(&self) -> bool {
+        self.live_auth.snapshot().api_token.is_some() || self.oidc.is_some()
     }
 
     pub fn local_state(&self) -> &RwLock<ClusterState> { &self.state }
@@ -414,7 +420,7 @@ impl ControllerEngine {
 
         let live_auth = opts.live_auth.unwrap_or_else(|| Arc::new(LiveAuthTokens::new(cfg.api_token.clone(), cfg.mcp_token.clone())));
         Ok(Self::assemble(
-            cfg, live_auth, opts.secret_resolver, opts.oci_allowed_prefixes,
+            cfg, live_auth, opts.oidc, opts.secret_resolver, opts.oci_allowed_prefixes,
             controller_id, Some(pg_store), store_backend, state_store, ClusterState::default(),
             (None, None), kms, Zeroizing::new(shared_kek), local_worker, mcp_notify_tx, mcp_progress_tx,
         ))
@@ -1465,7 +1471,12 @@ impl ControllerEngine {
                         format!("operation outcome unknown; check sandbox state before retrying: {}", e.message),
                     ));
                 }
-                Err(e) if attempt == 0 && auto_wake && is_recoverable_worker_slot_error(&e) => {
+                Err(e)
+                    if attempt == 0
+                        && auto_wake
+                        && is_recoverable_worker_slot_error(&e)
+                        && crate::telemetry::current_role() != Some(crate::model::ConsoleRole::Viewer) =>
+                {
                     if e.code == OrchErrorCode::WorkerUnavailable { exclude_node = sbx.assigned_node.clone(); }
                     self.mark_stale_for_rewake(&sbx.id, sbx.lease_epoch).await;
                     continue;
@@ -2156,6 +2167,12 @@ impl ControllerEngine {
         if !auto_wake {
             return Err(OrchError::conflict(format!("sandbox '{}' is {:?} and auto_wake=false", sbx.id, sbx.state)));
         }
+        if crate::telemetry::current_role() == Some(crate::model::ConsoleRole::Viewer) {
+            return Err(OrchError::forbidden(format!(
+                "read-only viewer role cannot auto-wake {:?} sandbox '{}'",
+                sbx.state, sbx.id
+            )));
+        }
         let (woken, woken_node) = self.start_sandbox_with_target(
             &sbx.id, StartSandboxRequest { mounts: None, target_node: None, require_linux_exec }, exclude_node, false,
         ).await?;
@@ -2244,8 +2261,15 @@ impl ControllerEngine {
     }
 
     pub(crate) fn audit_result(&self, kind: &str, outcome: AuditOutcome, sandbox_id: Option<&str>, node_id: Option<&str>, detail: String) {
+        self.audit_result_with_actor(kind, outcome, crate::telemetry::current_actor(), sandbox_id, node_id, detail);
+    }
+
+    pub(crate) fn audit_result_with_actor(
+        &self, kind: &str, outcome: AuditOutcome, actor: Option<String>,
+        sandbox_id: Option<&str>, node_id: Option<&str>, detail: String,
+    ) {
         let ev = AuditEvent {
-            timestamp: Utc::now(), kind: kind.to_string(), outcome,
+            timestamp: Utc::now(), kind: kind.to_string(), actor, outcome,
             sandbox_id: sandbox_id.map(str::to_string), node_id: node_id.map(str::to_string), detail,
         };
         if let Some(ref pg) = self.pg { pg.append_audit_async(ev); return; }

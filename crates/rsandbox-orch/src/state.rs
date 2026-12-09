@@ -24,6 +24,7 @@ type SandboxIndex = Arc<HashMap<String, Vec<(u32, u32)>>>;
 pub struct AuditEvent {
     pub timestamp: DateTime<Utc>,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub actor: Option<String>,
     #[serde(default)] pub outcome: AuditOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub sandbox_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub node_id: Option<String>,
@@ -271,6 +272,7 @@ impl StateStore {
         let filter_sbx = query.sandbox_id.as_deref().filter(|s| !s.is_empty());
         let filter_node = query.node_id.as_deref().filter(|s| !s.is_empty());
         let filter_kind = query.kind.as_deref().filter(|s| !s.is_empty());
+        let filter_actor = query.actor.as_deref().filter(|s| !s.is_empty());
         let before_ts = query.before_ts;
 
         let mut events = Vec::with_capacity(limit.min(64));
@@ -292,6 +294,7 @@ impl StateStore {
                 || filter_sbx.is_some_and(|s| ev.sandbox_id.as_deref() != Some(s))
                 || filter_node.is_some_and(|n| ev.node_id.as_deref() != Some(n))
                 || filter_kind.is_some_and(|k| ev.kind != k)
+                || filter_actor.is_some_and(|a| ev.actor.as_deref() != Some(a))
             {
                 return false;
             }
@@ -304,6 +307,7 @@ impl StateStore {
                 timestamp: ev.timestamp,
                 controller: Some(controller_id.to_string()),
                 kind: ev.kind,
+                actor: ev.actor,
                 outcome: ev.outcome,
                 sandbox_id: ev.sandbox_id,
                 node_id: ev.node_id,
@@ -324,12 +328,13 @@ impl StateStore {
             return Ok(AuditListResponse { events, has_more });
         }
 
-        // Fast Reverse BMH scan on inner unquoted needle bytes for `node_id`/`kind`/escaped `sandbox_id`.
+        // Fast Reverse BMH scan on inner unquoted needle bytes for `node_id`/`kind`/`actor`/escaped `sandbox_id`.
         let primary_needle: Option<Vec<u8>> = filter_sbx
             .or(filter_node)
             .or(filter_kind)
+            .or(filter_actor)
             .and_then(|s| serde_json::to_string(s).ok())
-            .map(|q| q[1..q.len() - 1].as_bytes().to_vec());
+            .map(|q| q.as_bytes()[1..q.len() - 1].to_vec());
 
         if let Some(ref needle) = primary_needle && !needle.is_empty() {
             let m = needle.len();

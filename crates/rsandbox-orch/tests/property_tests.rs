@@ -203,6 +203,7 @@ fn prop_state_store_audit_filter_fast_path_matches_naive() {
     let sbxs = ["orch_a", "orch_b", "orch_special_1", "orch_quote\"x"];
     let nodes = ["worker-1", "worker-2", "worker-3"];
     let kinds = ["sandbox.exec", "sandbox.create", "node.drain", "sandbox.fork"];
+    let actors = ["api-token", "oidc:alice@example.com", "oidc:bob@example.com"];
     let base_ts = Utc::now() - ChronoDuration::seconds(1000);
 
     let mut all_events = Vec::new();
@@ -212,6 +213,11 @@ fn prop_state_store_audit_filter_fast_path_matches_naive() {
             outcome: *rng.pick(&[AuditOutcome::Success, AuditOutcome::Failure, AuditOutcome::Unknown]),
             timestamp: base_ts + ChronoDuration::seconds(i as i64),
             kind: (*rng.pick(&kinds)).to_string(),
+            actor: if rng.range(4) == 0 {
+                None
+            } else {
+                Some((*rng.pick(&actors)).to_string())
+            },
             sandbox_id: if rng.range(5) == 0 {
                 None
             } else {
@@ -253,6 +259,11 @@ fn prop_state_store_audit_filter_fast_path_matches_naive() {
             None
         };
 
+        let filter_actor = if rng.bool() {
+            Some((*rng.pick(&actors)).to_string())
+        } else {
+            None
+        };
         let since_ts = rng.bool().then(|| base_ts + ChronoDuration::seconds(rng.range(420) as i64));
         let outcome = rng.bool().then(|| *rng.pick(&[AuditOutcome::Success, AuditOutcome::Failure, AuditOutcome::Unknown]));
         let q = AuditListQuery {
@@ -260,6 +271,7 @@ fn prop_state_store_audit_filter_fast_path_matches_naive() {
             sandbox_id: filter_sbx.clone(),
             node_id: filter_node.clone(),
             kind: filter_kind.clone(),
+            actor: filter_actor.clone(),
             limit: Some(limit),
             before_ts,
         };
@@ -269,7 +281,10 @@ fn prop_state_store_audit_filter_fast_path_matches_naive() {
         let mut exp = Vec::new();
         let mut exp_more = false;
         for ev in all_events.iter().rev() {
-            if since_ts.is_some_and(|ts| ev.timestamp < ts) || outcome.is_some_and(|o| ev.outcome != o) {
+            if since_ts.is_some_and(|ts| ev.timestamp < ts)
+                || outcome.is_some_and(|o| ev.outcome != o)
+                || filter_actor.as_deref().is_some_and(|a| ev.actor.as_deref() != Some(a))
+            {
                 continue;
             }
             if let Some(ts) = before_ts

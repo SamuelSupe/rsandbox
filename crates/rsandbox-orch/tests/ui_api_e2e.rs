@@ -226,6 +226,8 @@ async fn ui_router_security_headers_spa_fallback_etag_and_disable_flag() {
     assert_eq!(st_boot, 200);
     let boot: UiBootstrapResponse = serde_json::from_str(&body_boot).unwrap();
     assert!(boot.auth_required);
+    assert!(boot.token_login_enabled);
+    assert!(boot.oidc.is_none());
     assert_eq!(boot.ha_mode, "local");
     assert!(!boot.store_configured);
     assert!(boot.mcp_exposed);

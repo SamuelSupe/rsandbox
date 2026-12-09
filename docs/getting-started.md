@@ -6,10 +6,10 @@ title: 安装与快速上手
 
 ## 安装 Linux 二进制
 
-在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。下面的命令按主机架构下载 `v0.4.0`，核对 SHA-256 后，将两个程序安装到当前用户的 `~/.local/bin`。
+在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。下面的命令按主机架构下载 `v0.5.0`，核对 SHA-256 后，将两个程序安装到当前用户的 `~/.local/bin`。
 
 ```sh
-version=v0.4.0
+version=v0.5.0
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
   aarch64) arch=arm64 ;;
@@ -63,12 +63,31 @@ rsandboxd ctl profile apply --name default --image default
 
 ## 安装 SDK
 
-在 [同一版本的 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.4.0) 下载所需包，并用附带的 `SHA256SUMS` 核对。
+在 [同一版本的 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.0) 下载所需包，并用附带的 `SHA256SUMS` 核对。
 
 | SDK | 本地安装 |
 | --- | --- |
-| [Python 3.10+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/python) | `python -m pip install ./rsandbox-0.4.0-py3-none-any.whl` |
-| [Node.js 20+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/typescript) | `npm install ./rsandbox-sdk-0.4.0.tgz` |
+| [Python 3.10+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/python) | `python -m pip install ./rsandbox-0.5.0-py3-none-any.whl` |
+| [Node.js 20+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/typescript) | `npm install ./rsandbox-sdk-0.5.0.tgz` |
+
+## 为控制台启用 OIDC 登录与 RBAC
+
+`rsandboxd` 控制台（`/ui/`）支持直接通过企业 OIDC IdP（Keycloak / Okta / Auth0 / Google Workspace 等）走 Authorization Code + PKCE 登录，采用无状态 AES-256-GCM 加密 `HttpOnly` Cookie（天然兼容 Active-Active PostgreSQL HA），并按 `admin`（完整读写与 MCP Playground）/ `viewer`（严格只读）划分角色：
+
+```sh
+rsandboxd standalone \
+  --listen 0.0.0.0:8080 \
+  --cluster-token "$CLUSTER_TOKEN" \
+  --oidc-issuer-url "https://idp.example.com/realms/prod" \
+  --oidc-client-id "rsandbox-console" \
+  --oidc-client-secret "vault://secret/rsandbox/oidc#client_secret" \
+  --oidc-redirect-url "https://sandbox.example.com/v1/auth/oidc/callback" \
+  --oidc-groups-claim "realm_access.roles" \
+  --oidc-admin-groups "rsandbox-admin" \
+  --oidc-viewer-groups "rsandbox-viewer"
+```
+
+可选同时保留 `--api-token` 作为控制台折叠备用入口及 CLI/SDK Bearer Token，或使用 `--oidc-disable-token-login=true` 隐藏控制台 Token 表单。完整参数说明见仓库根 [`README.md`](https://github.com/SamuelSupe/rsandbox#%E6%8E%A7%E5%88%B6%E5%8F%B0-oidc-%E7%99%BB%E5%BD%95%E4%B8%8E%E5%9F%BA%E7%A1%80-rbac)。
 
 ## 使用 Vault 管理密码与密钥（Kubernetes 原生直连）
 

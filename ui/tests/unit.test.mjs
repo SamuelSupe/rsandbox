@@ -14,7 +14,7 @@ const [prometheus, client] = await Promise.all([
   vite.ssrLoadModule('/src/api/client.ts'),
 ]).finally(() => vite.close());
 const { parsePrometheusText, sumMetric, sumMetricExcluding, getHistogramStats } = prometheus;
-const { api, encodeKeychainKey, keychainPath, parseMcpResponse } = client;
+const { api, CSRF_HEADER_NAME, encodeKeychainKey, keychainPath, mapOidcErrorKey, parseMcpResponse, sanitizeReturnToPath } = client;
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -270,6 +270,60 @@ test('Vault keychain API client supports vault_ref payload and raw_ref query par
       { url: '/v1/sandboxes/sbx-v/keychain/gh/token?raw_ref=true', method: 'GET', body: null },
       { url: '/v1/sandboxes/sbx-v/keychain/gh/token?db_path=%2Fworkspace%2Fcustom.db&raw_ref=true', method: 'GET', body: null },
     ]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('OIDC console client: CSRF header on mutations, same-origin credentials, authMe/logout, and error/returnTo helpers', async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({
+      url: String(url),
+      method: init?.method ?? 'GET',
+      credentials: init?.credentials,
+      csrf: init?.headers?.[CSRF_HEADER_NAME],
+    });
+    if (String(url) === '/v1/auth/me') {
+      return new Response(JSON.stringify({ authenticated: true, user: { subject: 'u1', email: 'a@corp.example', role: 'viewer', auth_method: 'oidc' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, logout_redirect_url: 'https://idp.example/logout' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  try {
+    const me = await api.authMe();
+    assert.equal(me.authenticated, true);
+    assert.equal(me.user.role, 'viewer');
+
+    const lo = await api.logout();
+    assert.equal(lo.ok, true);
+    assert.equal(lo.logout_redirect_url, 'https://idp.example/logout');
+
+    await api.listAudit({ limit: 25, actor: 'oidc:a@corp.example' });
+    await api.fsGlob('sbx-1', '*.rs', { auto_wake: false });
+
+    assert.deepEqual(calls, [
+      { url: '/v1/auth/me', method: 'GET', credentials: 'same-origin', csrf: undefined },
+      { url: '/v1/auth/logout', method: 'POST', credentials: 'same-origin', csrf: '1' },
+      { url: '/v1/audit?limit=25&actor=oidc%3Aa%40corp.example', method: 'GET', credentials: 'same-origin', csrf: undefined },
+      { url: '/v1/sandboxes/sbx-1/fs/glob', method: 'POST', credentials: 'same-origin', csrf: '1' },
+    ]);
+
+    assert.equal(mapOidcErrorKey('role_denied'), 'login.err.roleDenied');
+    assert.equal(mapOidcErrorKey('state_invalid'), 'login.err.stateInvalid');
+    assert.equal(mapOidcErrorKey('something_else'), 'login.err.unknown');
+    assert.equal(mapOidcErrorKey(null), null);
+
+    assert.equal(sanitizeReturnToPath('/ui/sandboxes', '?state=active'), '/ui/sandboxes?state=active');
+    assert.equal(sanitizeReturnToPath('/ui'), '/ui/');
+    assert.equal(sanitizeReturnToPath('//evil.com'), '/ui/');
+    assert.equal(sanitizeReturnToPath('/v1/metrics'), '/ui/');
   } finally {
     globalThis.fetch = origFetch;
   }

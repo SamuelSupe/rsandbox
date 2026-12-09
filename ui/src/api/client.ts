@@ -1,14 +1,38 @@
 import { readNdjsonStream } from './stream.ts';
 import type {
-  ActiveExecInfo, AuditListResponse, AuditOutcome, CreateSandboxRequest, DbExecOutput, DbQueryOutput,
+  ActiveExecInfo, AuditListResponse, AuditOutcome, AuthMeResponse, CreateSandboxRequest, DbExecOutput, DbQueryOutput,
   DbSchemaOutput, ExecRequest, ExecStreamEvent, ForkSandboxRequest, FsEntryInfo, FsGlobOutput,
   FsGrepOutput, FsPatchOutput, FsPatchRequest, FsReadOutput, FsWriteOutput, ImageManifest,
-  ImagePullStreamEvent, KeychainEntry, KeychainMeta, KeychainSetPayload, LeaseTicketResponse, McpRpcOutcome,
+  ImagePullStreamEvent, KeychainEntry, KeychainMeta, KeychainSetPayload, LeaseTicketResponse, LogoutResponse, McpRpcOutcome,
   MetricsSnapshot, NodeRecord, PtyTicketResponse, PullImageRequest, ReadinessResponse,
   SandboxInstance, SandboxNetEventRecord, SandboxProfile, SandboxType, SandboxTypePreset,
   ServiceInfo, ServiceLogsResponse, SessionExecResponse, SessionInfo, SessionKind,
   ShutdownSandboxRequest, SnapshotMeta, UiBootstrapResponse,
 } from './types.ts';
+
+export const CSRF_HEADER_NAME = 'X-Rsandbox-Csrf';
+
+const OIDC_ERROR_KEY_MAP: Record<string, string> = {
+  oidc_disabled: 'login.err.oidcDisabled',
+  provider_error: 'login.err.providerError',
+  state_invalid: 'login.err.stateInvalid',
+  token_exchange_failed: 'login.err.tokenExchangeFailed',
+  id_token_invalid: 'login.err.idTokenInvalid',
+  role_denied: 'login.err.roleDenied',
+};
+
+export function mapOidcErrorKey(code: string | null | undefined): string | null {
+  const clean = code?.trim();
+  if (!clean) return null;
+  return OIDC_ERROR_KEY_MAP[clean] ?? 'login.err.unknown';
+}
+
+export function sanitizeReturnToPath(pathname: string, search = ''): string {
+  const combined = `${pathname}${search}`;
+  if (!combined || combined.length > 512 || combined.startsWith('//') || combined.includes('\\')) return '/ui/';
+  if (combined === '/ui') return '/ui/';
+  return combined.startsWith('/ui/') ? combined : '/ui/';
+}
 
 export class ApiError extends Error {
   status: number;
@@ -84,8 +108,11 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
 });
 
 async function rawFetch(path: string, opts: RequestOpts = {}): Promise<Response> {
-  const method = opts.method ?? 'GET';
+  const method = (opts.method ?? 'GET').toUpperCase();
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    headers[CSRF_HEADER_NAME] = '1';
+  }
   const tok = opts.overrideToken?.trim() || activeToken;
   if (!opts.skipAuth && tok) headers['Authorization'] = `Bearer ${tok}`;
   let body: string | undefined;
@@ -108,7 +135,7 @@ async function rawFetch(path: string, opts: RequestOpts = {}): Promise<Response>
       ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs)
       : null;
     try {
-      const resp = await fetch(path, { method, headers, body, signal: controller.signal });
+      const resp = await fetch(path, { method, headers, body, credentials: 'same-origin', signal: controller.signal });
       if (!resp.ok) {
         const err = await parseErrorResponse(resp);
         if (resp.status === 401 && !opts.overrideToken && !opts.skipAuth) onUnauthorizedHandler?.();
@@ -169,14 +196,16 @@ const del = <T>(path: string) => requestJson<T>(path, { method: 'DELETE' });
 const enc = encodeURIComponent;
 
 export const api = {
-  // Public probes
+  // Public probes & Auth
   bootstrap: (signal?: AbortSignal) => requestJson<UiBootstrapResponse>('/v1/ui/bootstrap', { skipAuth: true, signal }),
   readyz: (signal?: AbortSignal) => requestJson<ReadinessResponse>('/v1/readyz', { skipAuth: true, signal }),
+  authMe: (overrideToken?: string, signal?: AbortSignal) => requestJson<AuthMeResponse>('/v1/auth/me', { overrideToken, signal }),
+  logout: () => post<LogoutResponse>('/v1/auth/logout'),
 
   // Metrics & Audit
   metrics: (overrideToken?: string, signal?: AbortSignal) => requestJson<MetricsSnapshot>('/v1/metrics', { overrideToken, signal }),
   prometheusText: (signal?: AbortSignal) => requestText('/metrics', { signal }),
-  listAudit: (p: { limit?: number; sandbox_id?: string; node_id?: string; kind?: string; action?: string; outcome?: AuditOutcome; since_ts?: string; before_ts?: string }, signal?: AbortSignal) =>
+  listAudit: (p: { limit?: number; sandbox_id?: string; node_id?: string; kind?: string; action?: string; actor?: string; outcome?: AuditOutcome; since_ts?: string; before_ts?: string }, signal?: AbortSignal) =>
     requestJson<AuditListResponse>(`/v1/audit${qs({ ...p, limit: p.limit || undefined })}`, { signal }),
 
   // Nodes
@@ -237,9 +266,9 @@ export const api = {
   fsWrite: (id: string, path: string, content: string, append = false, auto_wake = true, encoding: 'utf-8' | 'base64' = 'utf-8') =>
     post<FsWriteOutput>(sbx(id, '/fs/write'), { path, content, encoding, append, auto_wake }),
   fsPatch: (id: string, req: FsPatchRequest) => post<FsPatchOutput>(sbx(id, '/fs/patch'), req),
-  fsGlob: (id: string, pattern: string, opts?: { base_path?: string; include_dirs?: boolean; max_results?: number }) =>
+  fsGlob: (id: string, pattern: string, opts?: { base_path?: string; include_dirs?: boolean; max_results?: number; auto_wake?: boolean }) =>
     post<FsGlobOutput>(sbx(id, '/fs/glob'), { pattern, auto_wake: true, ...opts }),
-  fsGrep: (id: string, pattern: string, opts?: { fixed_strings?: boolean; case_insensitive?: boolean; base_path?: string; glob?: string; max_matches?: number }, signal?: AbortSignal) =>
+  fsGrep: (id: string, pattern: string, opts?: { fixed_strings?: boolean; case_insensitive?: boolean; base_path?: string; glob?: string; max_matches?: number; auto_wake?: boolean }, signal?: AbortSignal) =>
     post<FsGrepOutput>(sbx(id, '/fs/grep'), { pattern, auto_wake: true, ...opts }, { signal }),
   fsDelete: (id: string, path: string, recursive = false, auto_wake = true) =>
     post<{ removed: boolean }>(sbx(id, '/fs/delete'), { path, recursive, auto_wake }),
@@ -267,8 +296,8 @@ export const api = {
   },
   startService: (id: string, req: { name: string; command: string[]; workdir?: string; ready_regex?: string; wait_ready_ms?: number }) =>
     post<ServiceInfo>(sbx(id, '/services'), { workdir: '/workspace', auto_wake: true, ...req }),
-  getServiceLogs: (id: string, name: string, opts?: { tail?: number; since_seq?: number }, signal?: AbortSignal) =>
-    requestJson<ServiceLogsResponse>(sbx(id, `/services/${enc(name)}/logs${qs({ auto_wake: true, tail: opts?.tail, since_seq: opts?.since_seq })}`), { signal }),
+  getServiceLogs: (id: string, name: string, opts?: { tail?: number; since_seq?: number; auto_wake?: boolean }, signal?: AbortSignal) =>
+    requestJson<ServiceLogsResponse>(sbx(id, `/services/${enc(name)}/logs${qs({ auto_wake: opts?.auto_wake ?? true, tail: opts?.tail, since_seq: opts?.since_seq })}`), { signal }),
   stopService: (id: string, name: string) => del<{ ok: boolean; stopped: boolean }>(sbx(id, `/services/${enc(name)}`)),
 
   // Snapshots, NetGateway & PTY

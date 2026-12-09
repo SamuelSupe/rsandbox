@@ -3,16 +3,18 @@ import { Camera, History, Plus, RefreshCw, RotateCcw, Trash2 } from 'lucide-reac
 import { api } from '../../api/client';
 import type { SnapshotMeta } from '../../api/types';
 import { usePolledData } from '../../hooks/usePolled';
+import { useAuth } from '../../state/auth';
 import { useToast } from '../../state/toast';
 import { ConfirmModal } from '../../components/SlideOver';
 import { Btn, Card, EmptyState, ErrorBanner, Input } from '../../components/ui';
 import { formatBytes, formatRelativeTime, formatTimestamp } from '../../utils/format';
 
 export function SnapshotsTab({ sandboxId, onMutated }: { sandboxId: string; onMutated: () => Promise<void> }) {
+  const { isAdmin } = useAuth();
   const { pushError, pushSuccess } = useToast();
   const { data: snapshots, loading, error: loadError, reload } = usePolledData(
-    async (sig) => (await api.listSnapshots(sandboxId, true, sig)).snapshots ?? [],
-    { initial: [] as SnapshotMeta[], deps: [sandboxId], poll: false, trackUpdated: false, reportReachability: false, errorTitle: 'Failed to load snapshots' },
+    async (sig) => (await api.listSnapshots(sandboxId, isAdmin, sig)).snapshots ?? [],
+    { initial: [] as SnapshotMeta[], deps: [sandboxId, isAdmin], poll: false, trackUpdated: false, reportReachability: false, errorTitle: 'Failed to load snapshots' },
   );
 
   const [newName, setNewName] = useState('');
@@ -53,17 +55,23 @@ export function SnapshotsTab({ sandboxId, onMutated }: { sandboxId: string; onMu
 
   return (
     <div className="space-y-4 text-xs">
-      <form onSubmit={(e) => void handleCreate(e)} className="surface-card rounded-xl p-4 flex flex-wrap items-end justify-between gap-3">
-        <div className="flex-1 min-w-[220px] space-y-1">
-          <label htmlFor="new-snap-name" className="block font-semibold text-slate-700 dark:text-slate-200">Create Point-in-Time Snapshot</label>
-          <p className="text-[11px] text-slate-500">Captures the sandbox&apos;s current <code>/workspace</code> state (encrypted at rest for encrypted sandboxes) so you can roll back cleanly at any time.</p>
+      {isAdmin ? (
+        <form onSubmit={(e) => void handleCreate(e)} className="surface-card rounded-xl p-4 flex flex-wrap items-end justify-between gap-3">
+          <div className="flex-1 min-w-[220px] space-y-1">
+            <label htmlFor="new-snap-name" className="block font-semibold text-slate-700 dark:text-slate-200">Create Point-in-Time Snapshot</label>
+            <p className="text-[11px] text-slate-500">Captures the sandbox&apos;s current <code>/workspace</code> state (encrypted at rest for encrypted sandboxes) so you can roll back cleanly at any time.</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input id="new-snap-name" mono value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="e.g. before-migration" className="!w-52" />
+            <Btn type="submit" variant="primary" size="md" disabled={creating || !newName.trim()}><Plus className="h-3.5 w-3.5" /> {creating ? 'Creating…' : 'Create Snapshot'}</Btn>
+            <Btn onClick={reload} title="Refresh snapshots"><RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /></Btn>
+          </div>
+        </form>
+      ) : (
+        <div className="flex justify-end">
+          <Btn onClick={reload} title="Refresh snapshots"><RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh</Btn>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Input id="new-snap-name" mono value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="e.g. before-migration" className="!w-52" />
-          <Btn type="submit" variant="primary" size="md" disabled={creating || !newName.trim()}><Plus className="h-3.5 w-3.5" /> {creating ? 'Creating…' : 'Create Snapshot'}</Btn>
-          <Btn onClick={reload} title="Refresh snapshots"><RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /></Btn>
-        </div>
-      </form>
+      )}
 
       {loadError && <ErrorBanner message={loadError} onRetry={reload} />}
 
@@ -90,10 +98,12 @@ export function SnapshotsTab({ sandboxId, onMutated }: { sandboxId: string; onMu
                     <td className="py-2.5 pr-3 font-mono text-slate-600 dark:text-slate-300">{formatBytes(snap.total_bytes)}</td>
                     <td className="py-2.5 pr-3 font-mono text-slate-500 whitespace-nowrap" title={formatTimestamp(snap.created_at)}>{formatRelativeTime(snap.created_at)}</td>
                     <td className="py-2.5 pr-4 text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <Btn size="xs" variant="sky" onClick={() => setRestoreTarget(snap)}><RotateCcw className="h-3 w-3" /> Restore</Btn>
-                        <button type="button" onClick={() => setDeleteTarget(snap)} className="rounded-md p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer" title={`Delete snapshot ${snap.name}`}><Trash2 className="h-3.5 w-3.5" /></button>
-                      </div>
+                      {isAdmin ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <Btn size="xs" variant="sky" onClick={() => setRestoreTarget(snap)}><RotateCcw className="h-3 w-3" /> Restore</Btn>
+                          <button type="button" onClick={() => setDeleteTarget(snap)} className="rounded-md p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer" title={`Delete snapshot ${snap.name}`}><Trash2 className="h-3.5 w-3.5" /></button>
+                        </div>
+                      ) : <span className="text-slate-400">—</span>}
                     </td>
                   </tr>
                 ))}

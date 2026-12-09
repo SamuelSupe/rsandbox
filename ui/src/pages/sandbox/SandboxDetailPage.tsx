@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { ApiError, api, describeError, isAbortError } from '../../api/client';
 import type { NodeRecord, SandboxInstance } from '../../api/types';
+import { useAuth } from '../../state/auth';
 import { useI18n } from '../../state/i18n';
 import { usePolling } from '../../state/polling';
 import { useToast } from '../../state/toast';
@@ -41,6 +42,7 @@ const TABS: { id: TabId; labelKey: string; icon: typeof Info }[] = [
 export function SandboxDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const { isAdmin } = useAuth();
   const { t } = useI18n();
   const { tick, markUpdated, triggerRefresh, reportReachabilityFailure, reportReachabilitySuccess } = usePolling();
   const { pushError, pushSuccess } = useToast();
@@ -180,23 +182,25 @@ export function SandboxDetailPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
-            {canWake && <Btn variant="primary" disabled={busy} onClick={() => void runAction('Sandbox started', () => api.startSandbox(sandbox.id))}><Play className="h-3.5 w-3.5" /> Start / Wake</Btn>}
-            {isRunning && (
-              <>
-                <Btn disabled={busy} onClick={() => void runAction('Checkpoint completed', () => api.checkpointSandbox(sandbox.id))}><Save className="h-3.5 w-3.5 text-sky-500" /> Checkpoint</Btn>
-                <Btn disabled={busy} onClick={() => void runAction('Sandbox hibernated', () => api.shutdownSandbox(sandbox.id, { mode: 'hibernate' }))}><Pause className="h-3.5 w-3.5 text-indigo-400" /> Hibernate</Btn>
-                <Btn disabled={busy} onClick={() => void runAction('Sandbox stopped', () => api.shutdownSandbox(sandbox.id, { mode: 'stop' }))}><Square className="h-3.5 w-3.5 text-amber-500" /> Stop</Btn>
-                <Btn disabled={busy} onClick={() => { setMigrateNode(''); setMigrateOpen(true); }}><ArrowRightLeft className="h-3.5 w-3.5 text-cyan-500" /> Migrate</Btn>
-              </>
-            )}
-            {!isTerminated && (
-              <>
-                <Btn variant="emeraldSoft" disabled={busy} onClick={() => setForkOpen(true)}><GitFork className="h-3.5 w-3.5" /> {t('sandbox.fork')}</Btn>
-                <Btn variant="dangerSoft" disabled={busy} onClick={() => { setKeepRemote(false); setDestroyOpen(true); }}><Trash2 className="h-3.5 w-3.5" /> Destroy</Btn>
-              </>
-            )}
-          </div>
+          {isAdmin && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
+              {canWake && <Btn variant="primary" disabled={busy} onClick={() => void runAction('Sandbox started', () => api.startSandbox(sandbox.id))}><Play className="h-3.5 w-3.5" /> Start / Wake</Btn>}
+              {isRunning && (
+                <>
+                  <Btn disabled={busy} onClick={() => void runAction('Checkpoint completed', () => api.checkpointSandbox(sandbox.id))}><Save className="h-3.5 w-3.5 text-sky-500" /> Checkpoint</Btn>
+                  <Btn disabled={busy} onClick={() => void runAction('Sandbox hibernated', () => api.shutdownSandbox(sandbox.id, { mode: 'hibernate' }))}><Pause className="h-3.5 w-3.5 text-indigo-400" /> Hibernate</Btn>
+                  <Btn disabled={busy} onClick={() => void runAction('Sandbox stopped', () => api.shutdownSandbox(sandbox.id, { mode: 'stop' }))}><Square className="h-3.5 w-3.5 text-amber-500" /> Stop</Btn>
+                  <Btn disabled={busy} onClick={() => { setMigrateNode(''); setMigrateOpen(true); }}><ArrowRightLeft className="h-3.5 w-3.5 text-cyan-500" /> Migrate</Btn>
+                </>
+              )}
+              {!isTerminated && (
+                <>
+                  <Btn variant="emeraldSoft" disabled={busy} onClick={() => setForkOpen(true)}><GitFork className="h-3.5 w-3.5" /> {t('sandbox.fork')}</Btn>
+                  <Btn variant="dangerSoft" disabled={busy} onClick={() => { setKeepRemote(false); setDestroyOpen(true); }}><Trash2 className="h-3.5 w-3.5" /> Destroy</Btn>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         <div role="tablist" aria-label="Sandbox workbench sections" className="flex flex-wrap items-center gap-1 border-t border-hairline pt-3">
@@ -215,11 +219,11 @@ export function SandboxDetailPage() {
 
       <div id={`wb-panel-${tab}`} role="tabpanel" aria-labelledby={`wb-tab-${tab}`}>
         {tab === 'overview' && <OverviewTab sandbox={sandbox} onUpdated={fetchSandbox} />}
-        {tab === 'exec' && <ExecConsoleTab sandboxId={sandbox.id} onExecFinished={fetchSandbox} />}
+        {tab === 'exec' && (isAdmin ? <ExecConsoleTab sandboxId={sandbox.id} onExecFinished={fetchSandbox} /> : <Card className="p-8 text-center text-xs text-slate-600 dark:text-slate-400">{t('role.execAdminOnly')}</Card>)}
         {tab === 'sessions' && <SessionsServicesTab sandboxId={sandbox.id} />}
         {tab === 'files' && <FilesTab sandboxId={sandbox.id} />}
         {tab === 'sqlite' && <SqliteTab sandboxId={sandbox.id} />}
-        {tab === 'keychain' && <KeychainTab sandboxId={sandbox.id} />}
+        {tab === 'keychain' && (isAdmin ? <KeychainTab sandboxId={sandbox.id} /> : <Card className="p-8 text-center text-xs text-slate-600 dark:text-slate-400">{t('role.keychainAdminOnly')}</Card>)}
         {tab === 'snapshots' && <SnapshotsTab sandboxId={sandbox.id} onMutated={fetchSandbox} />}
         {tab === 'network' && <NetworkTab sandbox={sandbox} />}
         {tab === 'access' && <AccessMcpTab sandbox={sandbox} />}

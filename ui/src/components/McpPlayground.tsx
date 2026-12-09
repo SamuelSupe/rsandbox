@@ -6,6 +6,7 @@ import {
 import { api, describeError, getApiToken, isAbortError } from '../api/client';
 import { readLineStream } from '../api/stream';
 import type { McpResourceItem, McpResourceTemplate, McpRpcOutcome, McpToolDef } from '../api/types';
+import { useAuth } from '../state/auth';
 import { useI18n } from '../state/i18n';
 import { useObservability } from '../state/observability';
 import { useToast } from '../state/toast';
@@ -25,6 +26,7 @@ function buildDefaults(schema?: Record<string, unknown>): Record<string, unknown
 }
 
 export function McpPlayground({ endpoint, initialToolName, compact = false }: { endpoint: string; initialToolName?: string; compact?: boolean }) {
+  const { isAdmin } = useAuth();
   const { t } = useI18n();
   const { buildTraceUrl } = useObservability();
   const { pushError, pushSuccess } = useToast();
@@ -110,12 +112,11 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
     }
   }, [endpoint, debouncedToken, pushError]);
 
-  useEffect(() => { void loadTools(); }, [loadTools]);
-  useEffect(() => { if (activeView === 'resources') void loadResources(); }, [activeView, loadResources]);
+  const canCallMcp = isAdmin || Boolean(debouncedToken.trim());
 
   const readResource = async (uriToRead: string) => {
     const uri = uriToRead.trim();
-    if (!uri) return;
+    if (!uri || !canCallMcp) return;
     setResourceUri(uri); setReadingRes(true);
     try {
       const res = await api.mcpRpc(endpoint, 'resources/read', { uri }, mcpToken);
@@ -124,6 +125,9 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
     } catch (err) { if (!isAbortError(err)) pushError('MCP resources/read failed', err); }
     finally { setReadingRes(false); }
   };
+
+  useEffect(() => { if (canCallMcp) void loadTools(); else { setTools([]); setToolsError(null); } }, [loadTools, canCallMcp]);
+  useEffect(() => { if (activeView === 'resources' && canCallMcp) void loadResources(); }, [activeView, loadResources, canCallMcp]);
 
   const selectedTool = useMemo(() => tools.find((x) => x.name === selectedName) ?? null, [tools, selectedName]);
   useEffect(() => {
@@ -165,7 +169,7 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
   };
 
   const executeTool = async () => {
-    if (!selectedTool) return;
+    if (!selectedTool || !canCallMcp) return;
     let args: Record<string, unknown>;
     if (mode === 'json') {
       try { args = JSON.parse(rawJson || '{}') as Record<string, unknown>; setJsonErr(null); }
@@ -182,7 +186,7 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
 
     void (async () => {
       try {
-        const resp = await fetch(endpoint, { method: 'GET', headers: { Accept: 'text/event-stream', ...(tok ? { Authorization: `Bearer ${tok}` } : {}) }, signal: sseAc.signal });
+        const resp = await fetch(endpoint, { method: 'GET', credentials: 'same-origin', headers: { Accept: 'text/event-stream', ...(tok ? { Authorization: `Bearer ${tok}` } : {}) }, signal: sseAc.signal });
         if (!resp.ok || !resp.body) return;
         await readLineStream(resp.body, (line) => {
           if (!line.startsWith('data:')) return;
@@ -238,12 +242,18 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
             <KeyRound className="h-3 w-3 text-slate-400" />
             <input type="password" value={mcpToken} onChange={(e) => setMcpToken(e.target.value)} placeholder="Optional MCP token override" aria-label="Optional MCP Bearer token override" className="w-36 bg-transparent text-[11px] font-mono focus:outline-none" />
           </div>
-          <Btn onClick={() => void (activeView === 'tools' ? loadTools() : loadResources())} disabled={activeView === 'tools' ? loadingTools : loadingRes}>
+          <Btn onClick={() => void (activeView === 'tools' ? loadTools() : loadResources())} disabled={!canCallMcp || (activeView === 'tools' ? loadingTools : loadingRes)}>
             <RefreshCw className={`h-3.5 w-3.5 ${(activeView === 'tools' ? loadingTools : loadingRes) ? 'animate-spin' : ''}`} />
             {activeView === 'tools' ? t('mcp.listTools') : 'resources/list'}
           </Btn>
         </div>
       </div>
+
+      {!canCallMcp && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+          {t('role.mcpViewerNotice')}
+        </div>
+      )}
 
       {activeView === 'resources' ? (
         <div className="space-y-3">
@@ -254,7 +264,7 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
                 <label className="block text-[10px] uppercase text-slate-500">Read Resource URI (rsandbox://...)</label>
                 <div className="flex items-center gap-1.5">
                   <Input mono value={resourceUri} onChange={(e) => setResourceUri(e.target.value)} placeholder="rsandbox://<sandbox_id>/sqlite/schema" className="flex-1 min-w-0" />
-                  <Btn variant="primary" disabled={readingRes || !resourceUri.trim()} onClick={() => void readResource(resourceUri)}>{readingRes ? '…' : 'Read'}</Btn>
+                  <Btn variant="primary" disabled={!canCallMcp || readingRes || !resourceUri.trim()} onClick={() => void readResource(resourceUri)}>{readingRes ? '…' : 'Read'}</Btn>
                 </div>
               </div>
               {templates.length > 0 && (
@@ -336,7 +346,7 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
                     ]} />
                     <div className="flex items-center gap-1.5">
                       {calling && <Btn variant="dangerSoft" onClick={() => void cancelCall()}><Square className="h-3 w-3" /> {t('mcp.cancelCall')}</Btn>}
-                      <Btn variant="primary" onClick={() => void executeTool()} disabled={calling}>
+                      <Btn variant="primary" onClick={() => void executeTool()} disabled={!canCallMcp || calling}>
                         <Play className="h-3.5 w-3.5" /> {calling ? 'Running…' : t('mcp.callTool')}
                       </Btn>
                     </div>

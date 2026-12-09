@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="rsandbox v0.4.0 架构图，覆盖控制面、Linux 执行节点、存储、Vault 密钥托管和两阶段沙箱隔离。">
-  <title>rsandbox v0.4.0 架构图</title>
+  <meta name="description" content="rsandbox v0.5.0 架构图，覆盖控制面（含 OIDC SSO 与 RBAC）、Linux 执行节点、存储、Vault 密钥托管和两阶段沙箱隔离。">
+  <title>rsandbox v0.5.0 架构图</title>
   <style>
     :root {
       color-scheme: light;
@@ -151,7 +151,7 @@
       <div class="intro">
         <h1>rsandbox 架构图</h1>
         <p>从 Agent 发起请求到 Linux 节点执行，查看调度、隔离和数据持久化各自发生在哪里。</p>
-        <a class="version" href="https://github.com/SamuelSupe/rsandbox/releases/tag/v0.4.0">v0.4.0 发布说明</a>
+        <a class="version" href="https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.0">v0.5.0 发布说明</a>
       </div>
     </header>
 
@@ -410,15 +410,16 @@
     <footer id="source">
       <h2>对应源码</h2>
       <ul>
-        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.4.0/crates/rsandbox-orch/src/main.rs">部署入口</a></li>
-        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.4.0/crates/rsandbox-orch/src/api.rs">API 与票据校验</a></li>
-        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.4.0/crates/rsandbox-orch/src/controller/mod.rs">Controller</a></li>
-        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.4.0/crates/rsandbox-orch/src/pg_store.rs">PostgreSQL 状态</a></li>
-        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.4.0/crates/rsandbox-orch/src/worker.rs">Worker</a></li>
-        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.4.0/src/secret/mod.rs">Vault 密钥解析</a></li>
-        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.4.0/src/runtime/linux/mod.rs">Linux 执行</a></li>
-        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.4.0/src/runtime/net_gateway/mod.rs">网络网关</a></li>
-        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.4.0/src/storage/object_store/sync.rs">存储同步</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/crates/rsandbox-orch/src/main.rs">部署入口</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/crates/rsandbox-orch/src/api.rs">API、RBAC 与票据校验</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/crates/rsandbox-orch/src/oidc.rs">控制台 OIDC 与会话加密</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/crates/rsandbox-orch/src/controller/mod.rs">Controller</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/crates/rsandbox-orch/src/pg_store.rs">PostgreSQL 状态</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/crates/rsandbox-orch/src/worker.rs">Worker</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/src/secret/mod.rs">Vault 密钥解析</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/src/runtime/linux/mod.rs">Linux 执行</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/src/runtime/net_gateway/mod.rs">网络网关</a></li>
+        <li><a href="https://github.com/SamuelSupe/rsandbox/blob/v0.5.0/src/storage/object_store/sync.rs">存储同步</a></li>
       </ul>
     </footer>
   </main>

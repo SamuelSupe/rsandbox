@@ -4,6 +4,7 @@ import { Server, Cpu, ShieldCheck, HardDrive, ChevronDown, ChevronRight, PauseCi
 import { api } from '../api/client';
 import type { NodeRecord } from '../api/types';
 import { usePolledData } from '../hooks/usePolled';
+import { useAuth } from '../state/auth';
 import { useToast } from '../state/toast';
 import { NodeStateBadge } from '../components/StatusBadge';
 import { ConfirmModal } from '../components/SlideOver';
@@ -12,6 +13,7 @@ import { Badge, Btn, Card, EmptyState, ProgressBar } from '../components/ui';
 import { formatBytes, formatRelativeTime, shortDigest } from '../utils/format';
 
 export function NodesPage() {
+  const { isAdmin } = useAuth();
   const { pushError, pushSuccess } = useToast();
   const { data: nodes, loading, reload } = usePolledData((sig) => api.listNodes(sig), {
     initial: [] as NodeRecord[], errorTitle: 'Failed to load nodes', dedupeKey: 'nodes-load',
@@ -108,9 +110,9 @@ export function NodesPage() {
                       </div>
                       <ProgressBar pct={cachePct} color="bg-sky-500" />
                     </div>
-                    {node.state === 'draining'
+                    {isAdmin && (node.state === 'draining'
                       ? <Btn variant="emeraldSoft" disabled={busyId === node.node_id} onClick={() => void runNodeAction(node, 'uncordon')}><PlayCircle className="h-3.5 w-3.5" /> Uncordon</Btn>
-                      : <Btn variant="amber" disabled={busyId === node.node_id} onClick={() => setDrainTarget(node)}><PauseCircle className="h-3.5 w-3.5" /> Drain</Btn>}
+                      : <Btn variant="amber" disabled={busyId === node.node_id} onClick={() => setDrainTarget(node)}><PauseCircle className="h-3.5 w-3.5" /> Drain</Btn>)}
                   </div>
                 </div>
 

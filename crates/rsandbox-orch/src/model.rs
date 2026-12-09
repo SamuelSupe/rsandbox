@@ -921,10 +921,54 @@ pub struct ReadinessResponse {
     pub is_reconcile_leader: bool, pub active_controllers: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleRole { Admin, Viewer }
+
+impl ConsoleRole {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Admin => "admin", Self::Viewer => "viewer" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod { Oidc, ApiToken, McpToken, None }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcBootstrapInfo {
+    pub enabled: bool,
+    pub display_name: String,
+    pub login_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthUserInfo {
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub name: Option<String>,
+    pub role: ConsoleRole,
+    pub auth_method: AuthMethod,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthMeResponse {
+    pub authenticated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub user: Option<AuthUserInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogoutResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub logout_redirect_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiBootstrapResponse {
-    pub version: String, pub auth_required: bool, pub ha_mode: String,
-    pub store_configured: bool, pub metrics_enabled: bool, pub mcp_exposed: bool,
+    pub version: String, pub auth_required: bool,
+    #[serde(default)] pub token_login_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub oidc: Option<OidcBootstrapInfo>,
+    pub ha_mode: String, pub store_configured: bool, pub metrics_enabled: bool, pub mcp_exposed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -946,6 +990,7 @@ pub struct AuditListQuery {
     #[serde(default)] pub sandbox_id: Option<String>,
     #[serde(default)] pub node_id: Option<String>,
     #[serde(default, alias = "action")] pub kind: Option<String>,
+    #[serde(default)] pub actor: Option<String>,
     #[serde(default)] pub outcome: Option<AuditOutcome>,
     #[serde(default)] pub since_ts: Option<DateTime<Utc>>,
     #[serde(default)] pub before_ts: Option<DateTime<Utc>>,
@@ -958,6 +1003,7 @@ pub struct AuditEventView {
     pub timestamp: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub controller: Option<String>,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub actor: Option<String>,
     #[serde(default)] pub outcome: AuditOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub sandbox_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub node_id: Option<String>,

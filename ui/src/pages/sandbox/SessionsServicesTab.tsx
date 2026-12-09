@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, Play, Plus, RefreshCw, ScrollText, Square, Terminal, Trash2, Zap } from 'lucide-react';
 import { api, describeError, isAbortError } from '../../api/client';
 import type { ServiceInfo, ServiceLogsResponse, SessionExecResponse, SessionInfo, SessionKind } from '../../api/types';
+import { useAuth } from '../../state/auth';
 import { useI18n } from '../../state/i18n';
 import { useToast } from '../../state/toast';
 import { Badge, Btn, Card, CheckBox, ErrorBanner, Input, Select, Textarea, type Tone } from '../../components/ui';
@@ -28,6 +29,7 @@ const STARTER_SNIPPET: Record<SessionKind, string> = {
 };
 
 export function SessionsServicesTab({ sandboxId }: { sandboxId: string }) {
+  const { isAdmin } = useAuth();
   const { t } = useI18n();
   const { pushError, pushSuccess } = useToast();
 
@@ -140,7 +142,7 @@ export function SessionsServicesTab({ sandboxId }: { sandboxId: string }) {
     const ac = (logsAbortRef.current = new AbortController());
     setLogsTarget(name); setLoadingLogs(true);
     try {
-      const res = await api.getServiceLogs(sandboxId, name, { tail: 200 }, ac.signal);
+      const res = await api.getServiceLogs(sandboxId, name, { tail: 200, auto_wake: isAdmin }, ac.signal);
       if (!ac.signal.aborted) setLogsData(res);
     } catch (err) { if (!ac.signal.aborted && !isAbortError(err)) pushError(`Failed to load logs for ${name}`, err); }
     finally { if (!ac.signal.aborted) setLoadingLogs(false); }
@@ -175,21 +177,23 @@ export function SessionsServicesTab({ sandboxId }: { sandboxId: string }) {
           </Btn>
         </div>
 
-        <form onSubmit={(e) => void handleCreateSession(e)} className="flex flex-wrap items-end gap-2 text-xs">
-          <div>
-            <label className="block text-[10px] uppercase text-slate-500 mb-1">Runtime Kind</label>
-            <Select mono value={newKind} onChange={(e) => setNewKind(e.target.value as SessionKind)} className="!w-auto">
-              <option value="shell">shell (/bin/sh)</option><option value="python">python (REPL)</option><option value="node">node (vm REPL)</option>
-            </Select>
-          </div>
-          <div className="flex-1 min-w-[160px] max-w-xs">
-            <label className="block text-[10px] uppercase text-slate-500 mb-1">Workdir</label>
-            <Input mono value={newWorkdir} onChange={(e) => setNewWorkdir(e.target.value)} />
-          </div>
-          <Btn type="submit" variant="primary" disabled={creatingSession}>
-            <Plus className="h-3.5 w-3.5" /> {creatingSession ? t('sessions.starting') : t('sessions.new')}
-          </Btn>
-        </form>
+        {isAdmin && (
+          <form onSubmit={(e) => void handleCreateSession(e)} className="flex flex-wrap items-end gap-2 text-xs">
+            <div>
+              <label className="block text-[10px] uppercase text-slate-500 mb-1">Runtime Kind</label>
+              <Select mono value={newKind} onChange={(e) => setNewKind(e.target.value as SessionKind)} className="!w-auto">
+                <option value="shell">shell (/bin/sh)</option><option value="python">python (REPL)</option><option value="node">node (vm REPL)</option>
+              </Select>
+            </div>
+            <div className="flex-1 min-w-[160px] max-w-xs">
+              <label className="block text-[10px] uppercase text-slate-500 mb-1">Workdir</label>
+              <Input mono value={newWorkdir} onChange={(e) => setNewWorkdir(e.target.value)} />
+            </div>
+            <Btn type="submit" variant="primary" disabled={creatingSession}>
+              <Plus className="h-3.5 w-3.5" /> {creatingSession ? t('sessions.starting') : t('sessions.new')}
+            </Btn>
+          </form>
+        )}
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           <div className="lg:col-span-5 space-y-2">
@@ -207,10 +211,12 @@ export function SessionsServicesTab({ sandboxId }: { sandboxId: string }) {
                     <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">{s.kind}</span>
                     <Badge pill tone={STATUS_TONE[s.status] ?? 'slate'} className="!text-[10px]">{s.status}</Badge>
                   </div>
-                  <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                    <button type="button" title="Send SIGINT" onClick={() => void handleInterrupt(s.session_id)} className="rounded p-1 text-amber-600 dark:text-amber-400 hover:bg-amber-500/15 cursor-pointer"><Zap className="h-3.5 w-3.5" /></button>
-                    <button type="button" title="Close session" onClick={() => void handleCloseSession(s.session_id)} className="rounded p-1 text-rose-500 hover:bg-rose-500/15 cursor-pointer"><Trash2 className="h-3.5 w-3.5" /></button>
-                  </div>
+                  {isAdmin && (
+                    <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                      <button type="button" title="Send SIGINT" onClick={() => void handleInterrupt(s.session_id)} className="rounded p-1 text-amber-600 dark:text-amber-400 hover:bg-amber-500/15 cursor-pointer"><Zap className="h-3.5 w-3.5" /></button>
+                      <button type="button" title="Close session" onClick={() => void handleCloseSession(s.session_id)} className="rounded p-1 text-rose-500 hover:bg-rose-500/15 cursor-pointer"><Trash2 className="h-3.5 w-3.5" /></button>
+                    </div>
+                  )}
                 </div>
                 <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
                   <span>{s.session_id}</span><span>cwd={s.cwd}</span><span>runs={s.exec_count}</span><span>{formatRelativeTime(s.last_active_at)}</span>
@@ -220,7 +226,9 @@ export function SessionsServicesTab({ sandboxId }: { sandboxId: string }) {
           </div>
 
           <div className="lg:col-span-7 rounded-xl border border-hairline bg-slate-50/50 dark:bg-[#0d1118] p-3 space-y-3">
-            {!activeSession ? (
+            {!isAdmin ? (
+              <div className="py-10 text-center text-xs text-slate-500">{t('role.readOnlyNotice')}</div>
+            ) : !activeSession ? (
               <div className="py-10 text-center text-xs text-slate-500">Select or create a session to execute stateful code snippets.</div>
             ) : (
               <>
@@ -285,15 +293,17 @@ export function SessionsServicesTab({ sandboxId }: { sandboxId: string }) {
           <span className="font-mono text-[11px] text-slate-500">{services.length} service(s)</span>
         </div>
 
-        <form onSubmit={(e) => void handleStartService(e)} className="grid grid-cols-1 gap-2 sm:grid-cols-12 text-xs">
-          <div className="sm:col-span-2"><label className="block text-[10px] uppercase text-slate-500 mb-1">Name</label><Input mono required value={svc.name} onChange={(e) => setSvc((s) => ({ ...s, name: e.target.value }))} placeholder="web-dev" /></div>
-          <div className="sm:col-span-4"><label className="block text-[10px] uppercase text-slate-500 mb-1">Command (argv)</label><Input mono required value={svc.cmd} onChange={(e) => setSvc((s) => ({ ...s, cmd: e.target.value }))} placeholder="/bin/sh -c 'echo Listening on :3000; sleep 300'" /></div>
-          <div className="sm:col-span-2"><label className="block text-[10px] uppercase text-slate-500 mb-1">Workdir</label><Input mono value={svc.workdir} onChange={(e) => setSvc((s) => ({ ...s, workdir: e.target.value }))} /></div>
-          <div className="sm:col-span-2"><label className="block text-[10px] uppercase text-slate-500 mb-1">Ready Regex (opt)</label><Input mono value={svc.readyRegex} onChange={(e) => setSvc((s) => ({ ...s, readyRegex: e.target.value }))} placeholder="Listening on" /></div>
-          <div className="sm:col-span-2 flex items-end">
-            <Btn type="submit" disabled={svc.starting} className="w-full bg-sky-600 text-white hover:bg-sky-500 border-0"><Play className="h-3.5 w-3.5" /> {svc.starting ? 'Starting…' : t('services.start')}</Btn>
-          </div>
-        </form>
+        {isAdmin && (
+          <form onSubmit={(e) => void handleStartService(e)} className="grid grid-cols-1 gap-2 sm:grid-cols-12 text-xs">
+            <div className="sm:col-span-2"><label className="block text-[10px] uppercase text-slate-500 mb-1">Name</label><Input mono required value={svc.name} onChange={(e) => setSvc((s) => ({ ...s, name: e.target.value }))} placeholder="web-dev" /></div>
+            <div className="sm:col-span-4"><label className="block text-[10px] uppercase text-slate-500 mb-1">Command (argv)</label><Input mono required value={svc.cmd} onChange={(e) => setSvc((s) => ({ ...s, cmd: e.target.value }))} placeholder="/bin/sh -c 'echo Listening on :3000; sleep 300'" /></div>
+            <div className="sm:col-span-2"><label className="block text-[10px] uppercase text-slate-500 mb-1">Workdir</label><Input mono value={svc.workdir} onChange={(e) => setSvc((s) => ({ ...s, workdir: e.target.value }))} /></div>
+            <div className="sm:col-span-2"><label className="block text-[10px] uppercase text-slate-500 mb-1">Ready Regex (opt)</label><Input mono value={svc.readyRegex} onChange={(e) => setSvc((s) => ({ ...s, readyRegex: e.target.value }))} placeholder="Listening on" /></div>
+            <div className="sm:col-span-2 flex items-end">
+              <Btn type="submit" disabled={svc.starting} className="w-full bg-sky-600 text-white hover:bg-sky-500 border-0"><Play className="h-3.5 w-3.5" /> {svc.starting ? 'Starting…' : t('services.start')}</Btn>
+            </div>
+          </form>
+        )}
 
         {services.length === 0 ? (
           <div className="rounded-xl border border-dashed border-hairline p-6 text-center text-xs text-slate-500">{loading ? 'Loading services…' : t('services.empty')}</div>
@@ -311,7 +321,7 @@ export function SessionsServicesTab({ sandboxId }: { sandboxId: string }) {
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <Btn size="xs" onClick={() => void loadLogs(s.name)}><ScrollText className="h-3.5 w-3.5 text-sky-500" /> {t('services.logs')}</Btn>
-                  <Btn size="xs" variant="dangerSoft" onClick={() => void handleStopService(s.name)}><Square className="h-3.5 w-3.5" /> {t('services.stop')}</Btn>
+                  {isAdmin && <Btn size="xs" variant="dangerSoft" onClick={() => void handleStopService(s.name)}><Square className="h-3.5 w-3.5" /> {t('services.stop')}</Btn>}
                 </div>
               </div>
             ))}

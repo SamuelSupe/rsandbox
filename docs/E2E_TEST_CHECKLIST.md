@@ -187,7 +187,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | :---: | --- | --- | --- | --- |
 | 回归通过 | **E2E-OBS-01** | 健康检查与指标导出：请求 `/v1/healthz`、`/v1/readyz`、`/v1/metrics` (JSON) 与 `/metrics` (Prometheus，验证开关关闭时 404，开启时含 Vault/HTTP 参数化路由指标) | 未鉴权访问 `/v1/metrics` 或 `/metrics` 返回 `401`（非 loopback）；Prometheus 指标标签格式合法无非法转义。 | `AUTO-ALL` · `observability_e2e.rs` |
 | 实机通过 | **E2E-OBS-02** | 链路追踪与 OTLP 导出：携带 `X-Request-Id` 与 W3C `traceparent` 调用 Controller -> Worker，开启 `--otlp-enabled`（Header 含 `Bearer vault://...` 动态解析）导出到本地 Collector | 全链路日志与响应头保留 `request_id` 与同一 `trace_id`；OTLP Collector 真实收到 span 与已解析的认证 Header。 | `AUTO-ALL` · `observability_e2e.rs` · `src/telemetry.rs` |
-| 实机通过 | **E2E-OBS-03** | 审计日志查询与索引过滤：在 Local 与 PG HA 模式下执行增删改/鉴权失败操作，调用 `GET /v1/audit` 按 `action`（兼容 `kind`）、`sandbox_id`、`outcome`、`since_ts`（含）、`before_ts`（不含）和 `limit` 过滤 | BMH/索引快路径与全量朴素过滤结果 100% 一致（不变量 **I-29**）；审计记录永不包含明文密码/Token。 | `AUTO-ALL` · `ui_api_e2e.rs` · `crates/rsandbox-orch/tests/property_tests.rs` |
+| 实机通过 | **E2E-OBS-03** | 审计日志查询与索引过滤：在 Local 与 PG HA 模式下执行增删改/鉴权失败/OIDC 登录登出操作，调用 `GET /v1/audit` 按 `action`（兼容 `kind`）、`actor`、`sandbox_id`、`outcome`、`since_ts`（含）、`before_ts`（不含）和 `limit` 过滤 | BMH/索引快路径（含 PG Migration v4 局部索引 `idx_orch_audit_events_actor_ts`）与全量朴素过滤结果 100% 一致（不变量 **I-29**）；审计记录准确归因 `actor` 且永不包含明文密码/Token。 | `AUTO-ALL` · `ui_api_e2e.rs` · `oidc_e2e.rs` · `crates/rsandbox-orch/tests/property_tests.rs` |
 
 ---
 
@@ -196,7 +196,8 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | 勾选 | 用例 ID | 场景与步骤 | 核心预期与安全断言 | 标签 / 自动化映射 |
 | :---: | --- | --- | --- | --- |
 | 实机通过 | **E2E-CLI-01** | `rsandboxd ctl` 全指令集与高可用切换：配置逗号分隔双 Controller URL (`--url u1,u2`)，模拟 `u1` 不可达；执行 `ready`、`metrics`、`image`、`profile apply --key-ref`、`type`、`sandbox up/start/exec(--stream)/fs/db/keychain-set(--vault-ref)/keychain-get(--raw-ref)/checkpoint/lease-ticket/shutdown/migrate/rm`、`node ls/drain/uncordon` | 幂等/带 `Idempotency-Key` 请求自动故障转移至 `u2`；非幂等写请求仅在预连接错误时安全重试；CLI 凭证可从 Vault 解析。 | `AUTO-ALL` · `orchestrator_e2e.rs` · `pg_ha_e2e.rs` |
-| 回归通过 | **E2E-UI-01** | Web UI 静态托管与安全头：请求 `/ui/`、SPA 子路由回退、ETag 304 缓存、检查 CSP / `X-Frame-Options` / `X-Content-Type-Options`、验证 `--ui-enabled=false` 时关闭 UI；运行 `ui/tests/unit.test.mjs` | 参数化路由 Prometheus 文本正确解析（不变量 **I-30**）；Keychain 键名前导 `/` 自动归一化；UI Keychain 客户端支持 `vault_ref` 与 `raw_ref=true`。 | `AUTO-ALL` · `ui_api_e2e.rs` · `ui/tests/unit.test.mjs` |
+| 回归通过 | **E2E-UI-01** | Web UI 静态托管与安全头：请求 `/ui/`、SPA 子路由回退、ETag 304 缓存、检查 CSP / `X-Frame-Options` / `X-Content-Type-Options`、验证 `--ui-enabled=false` 时关闭 UI；运行 `ui/tests/unit.test.mjs` | 参数化路由 Prometheus 文本正确解析（不变量 **I-30**）；Keychain 键名前导 `/` 自动归一化；UI 客户端支持 `vault_ref`/`raw_ref=true`、OIDC CSRF 头、`credentials: 'same-origin'` 与 `authMe`/`logout`。 | `AUTO-ALL` · `ui_api_e2e.rs` · `ui/tests/unit.test.mjs` |
+| 回归通过 | **E2E-UI-03** | 控制台 OIDC BFF 登录、无状态 HA、RBAC 与安全加固：验证授权码 + PKCE（EdDSA/ES256/ES384/RS256/PS256）、JWKS 密钥轮换与 30s 冷却防放大、2 副本无状态 HA 跨副本会话接管、UserInfo 补全与 `sub`/跨邮箱 `email_verified` 防伪造、`admin`/`viewer` 全路由 Fail-Closed 策略（含禁 `auto_wake`/Keychain/MCP）、严格同源（拦回环与 HTTP 降级）/ `Sec-Fetch-Site: same-site` CSRF / 畸形与重复 `Authorization` 头防回退、32 并发请求、审计 `actor` 与 RP-Initiated Logout 及 CLI 负向启动校验 | 不变量 **I-39**、**I-40** 全部成立；纯 OIDC（无 `--api-token`）与 OIDC + Token 共存模式均通过验证。 | `AUTO-ALL` · `oidc_e2e.rs` · `oidc::tests::*` · `ui/tests/unit.test.mjs` |
 | 实机通过 | **E2E-UI-02** | 浏览器实机 Web UI 全页面验收：依次操作 **Overview**、**Nodes**（Drain/Uncordon）、**Images**（流式拉取/删除）、**Profiles**（含 KMS `key_ref`）、**Types**、**Sandboxes** 列表与详情全 9 Tab（Overview / Exec Console 流式+Kill 与交互 PTY / Files 读写+Patch+Grep / Sessions & Services / Snapshots / SQLite / Keychain Local+Vault 创建与轮换回填 / Network / Access & MCP）以及 **Audit & Metrics** | 所有页面零控制台报错、鉴权弹窗正确切换 Token、Keychain Tab 区分 `Local`/`Vault` 徽章且轮换时自动回填 `raw_ref`、PTY 终端可交互输入输出。 | `LIVE-INFRA`（浏览器/Playwright） |
 | 实机通过 | **E2E-SDK-TS** | TypeScript SDK（ESM + CJS）：验证 1-Hop Worker 直连与 `409 LEASE_FENCED` 自动回退、非幂等操作仅限 6 种预连接错误回退、NDJSON `execStream` + `AbortSignal` 触发 `killExec`、`keychainSet(vault_ref)` 强制经 Controller、`keychainGet` 遇未解析 Vault 自动回退 Controller、以及 **OpenAI / Anthropic / Vercel AI** 适配器 | `npm run build`（ESM & CJS）及单测 + 实机 `e2e.test.mjs` 全通过（不变量 **I-30**）。 | `AUTO-ALL` + `LIVE-INFRA` · `sdks/typescript/tests/unit.test.mjs` · `e2e.test.mjs` |
 | 实机通过 | **E2E-SDK-PY** | Python SDK（Sync + Async）：验证 1-Hop 直连与自动续票、Keychain 路径归一化与 `vault_ref`/`raw_ref`、文件/SQLite/Session/Service/Snapshot API、以及 **OpenAI Agents / Anthropic / LangGraph** 适配器 | `pytest tests/test_unit.py` 及实机 `tests/test_e2e.py` 全通过（不变量 **I-30**）。 | `AUTO-ALL` + `LIVE-INFRA` · `sdks/python/tests/test_unit.py` · `test_e2e.py` |
@@ -261,3 +262,12 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | 1.5 万条审计记录过滤 | 0.111 ms/op | 0.130 ms/op |
 
 Vault 单独三轮中，缓存读取为 16.7–20.4 ns/op，编译后的前缀匹配为 59.2–64.5 ns/op，SigV4 签名键快照为 26.3–32.1 ns/op。每轮 128 个线程同时冷读均仅发起 1 次 Vault HTTP 请求。
+
+---
+
+### v0.5.0 增量签核记录（控制台 OIDC 登录、RBAC 与审计溯源）
+
+2026-12-09，基于 `v0.4.0`（`e32ddcc`）叠加控制台 OIDC SSO、RBAC、无状态 HA Cookie、审计 `actor`（含 PostgreSQL Migration v4 及局部索引 `idx_orch_audit_events_actor_ts`）与第二轮安全/性能加固提交。全部构建、静态检查与测试在 OrbStack Ubuntu Linux 中完成：
+
+- **Rust `rsandbox-orch` 全量回归**：`--lib` 40/40（含 7 项 OIDC 核心单测，1 ignored）、`oidc_e2e` 4/4、`ui_api_e2e` 5/5（含真实 PostgreSQL Migration v4 与局部索引核验）、`pg_ha_e2e` 5/5（真实 PostgreSQL 实跑）、`mcp_e2e` 9/9、`property_tests` 12/12（含 `actor` 审计过滤快慢路径等价）、`vault_orch_e2e` 3/3、`observability_e2e` 1/1、`agent_platform_e2e` 2/2、`orchestrator_e2e` 11/11，全部通过；`rsandbox-orch` Clippy 0 warning。
+- **Web UI 与多语言 SDK**：Web UI `tsc --noEmit`、`unit.test.mjs`（7/7）与生产构建通过；双架构 Linux 发布二进制（`amd64` / `arm64`）、Python wheel 与 TypeScript tarball 完成构建、SHA-256 核对与启动冒烟验证。

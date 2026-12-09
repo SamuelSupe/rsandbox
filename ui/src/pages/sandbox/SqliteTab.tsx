@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, Database, Play, RefreshCw, ShieldAlert, Table2 } from 'lucide-react';
 import { api, describeError } from '../../api/client';
 import type { DbExecOutput, DbQueryOutput, DbSchemaOutput } from '../../api/types';
+import { useAuth } from '../../state/auth';
 import { useToast } from '../../state/toast';
 import { ConfirmModal } from '../../components/SlideOver';
 import { Badge, Btn, Card, Input, ModeToggle, Textarea } from '../../components/ui';
@@ -10,6 +11,7 @@ import { formatBytes } from '../../utils/format';
 const DEFAULT_DB_PATH = '/workspace/data.db';
 
 export function SqliteTab({ sandboxId }: { sandboxId: string }) {
+  const { isAdmin } = useAuth();
   const { pushError, pushSuccess } = useToast();
   const [dbPath, setDbPath] = useState(DEFAULT_DB_PATH);
   const [schema, setSchema] = useState<DbSchemaOutput | null>(null);
@@ -27,16 +29,18 @@ export function SqliteTab({ sandboxId }: { sandboxId: string }) {
 
   const loadSchema = async (path = dbPath) => {
     setLoadingSchema(true); setSchemaError(null);
-    try { setSchema(await api.dbSchema(sandboxId, path)); }
+    try { setSchema(await api.dbSchema(sandboxId, path, isAdmin)); }
     catch (err) { setSchemaError(describeError(err)); pushError('Failed to inspect SQLite schema', err); }
     finally { setLoadingSchema(false); }
   };
+
+  const effectiveMode: 'query' | 'exec' = isAdmin ? mode : 'query';
 
   useEffect(() => {
     setQueryOut(null); setExecOut(null); setRunError(null);
     void loadSchema(DEFAULT_DB_PATH);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sandboxId]);
+  }, [sandboxId, isAdmin]);
 
   const executeSql = async (isWrite: boolean) => {
     let params: unknown;
@@ -52,7 +56,7 @@ export function SqliteTab({ sandboxId }: { sandboxId: string }) {
         pushSuccess('SQLite write executed', `${out.statements_executed} stmt(s), ${out.changes} row(s) changed`);
         await loadSchema(dbPath);
       } else {
-        setQueryOut(await api.dbQuery(sandboxId, sql, params, dbPath));
+        setQueryOut(await api.dbQuery(sandboxId, sql, params, dbPath, 200, isAdmin));
       }
     } catch (err) {
       if (isWrite) { setExecOut(null); setConfirmExecOpen(false); } else setQueryOut(null);
@@ -61,7 +65,7 @@ export function SqliteTab({ sandboxId }: { sandboxId: string }) {
     } finally { setRunning(false); }
   };
 
-  const triggerSubmit = () => { if (!sql.trim() || running) return; if (mode === 'query') void executeSql(false); else setConfirmExecOpen(true); };
+  const triggerSubmit = () => { if (!sql.trim() || running) return; if (effectiveMode === 'query') void executeSql(false); else setConfirmExecOpen(true); };
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -92,12 +96,12 @@ export function SqliteTab({ sandboxId }: { sandboxId: string }) {
             <div className="text-center text-slate-500 dark:text-slate-400 py-8 space-y-1.5 px-2">
               <p>Database does not exist yet at</p>
               <code className="inline-block rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[11px] break-all">{schema.db_path}</code>
-              <p className="text-[11px] pt-1">Switch to Write/DDL mode and run <code>CREATE TABLE ...</code> to initialize it.</p>
+              {isAdmin && <p className="text-[11px] pt-1">Switch to Write/DDL mode and run <code>CREATE TABLE ...</code> to initialize it.</p>}
             </div>
           ) : schema.tables.length === 0 ? (
             <div className="text-center text-slate-500 dark:text-slate-400 py-8 space-y-1.5 px-2">
               <Badge pill tone="emerald">Database Ready (0 tables)</Badge>
-              <p className="text-[11px]">Initialized at <code className="font-mono">{schema.db_path}</code>. Run SQL queries or switch to Write/DDL mode to create tables.</p>
+              <p className="text-[11px]">Initialized at <code className="font-mono">{schema.db_path}</code>.{isAdmin ? ' Run SQL queries or switch to Write/DDL mode to create tables.' : ' No tables defined yet.'}</p>
             </div>
           ) : schema.tables.map((t) => (
             <div key={t.name} className="surface-subtle rounded-lg p-2.5 space-y-1.5">
@@ -123,13 +127,17 @@ export function SqliteTab({ sandboxId }: { sandboxId: string }) {
       <Card className="lg:col-span-8 flex flex-col overflow-hidden min-h-[380px] lg:min-h-[420px]">
         <form onSubmit={(e) => { e.preventDefault(); triggerSubmit(); }} className="border-b border-hairline p-3.5 space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <ModeToggle value={mode} onChange={setMode} options={[{ value: 'query', label: 'Read-Only Query (SELECT)' }, { value: 'exec', label: 'Write / DDL Exec' }]} />
-            <Btn type="submit" disabled={running || !sql.trim()} className={mode === 'exec' ? 'bg-amber-600 text-white hover:bg-amber-500 border-0' : 'bg-emerald-600 text-white hover:bg-emerald-500 border-0'}>
-              <Play className="h-3.5 w-3.5" /> {running ? 'Running…' : mode === 'exec' ? 'Execute Write SQL' : 'Run Query'}
+            <ModeToggle
+              value={effectiveMode}
+              onChange={(m) => setMode(isAdmin ? m : 'query')}
+              options={isAdmin ? [{ value: 'query', label: 'Read-Only Query (SELECT)' }, { value: 'exec', label: 'Write / DDL Exec' }] : [{ value: 'query', label: 'Read-Only Query (SELECT)' }]}
+            />
+            <Btn type="submit" disabled={running || !sql.trim()} className={effectiveMode === 'exec' ? 'bg-amber-600 text-white hover:bg-amber-500 border-0' : 'bg-emerald-600 text-white hover:bg-emerald-500 border-0'}>
+              <Play className="h-3.5 w-3.5" /> {running ? 'Running…' : effectiveMode === 'exec' ? 'Execute Write SQL' : 'Run Query'}
               <kbd className="hidden sm:inline rounded bg-black/20 px-1 text-[10px] font-mono">⌘↵</kbd>
             </Btn>
           </div>
-          {mode === 'exec' && (
+          {effectiveMode === 'exec' && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
               <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
               <span>Write/DDL mode executes with SQLite authorizer &amp; <code>journal_mode=DELETE</code> (sync-safe). Requires confirmation.</span>
@@ -142,7 +150,7 @@ export function SqliteTab({ sandboxId }: { sandboxId: string }) {
         <div className="flex-1 overflow-auto p-3.5 text-xs">
           {runError && (
             <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3.5 text-rose-700 dark:text-rose-300 space-y-1">
-              <div className="flex items-center gap-1.5 font-semibold"><AlertTriangle className="h-4 w-4 shrink-0" /> {mode === 'exec' ? 'SQLite Write Error' : 'SQLite Query Error'}</div>
+              <div className="flex items-center gap-1.5 font-semibold"><AlertTriangle className="h-4 w-4 shrink-0" /> {effectiveMode === 'exec' ? 'SQLite Write Error' : 'SQLite Query Error'}</div>
               <pre className="font-mono text-[11px] whitespace-pre-wrap break-words">{runError}</pre>
             </div>
           )}

@@ -3,7 +3,7 @@ import { NavLink, useLocation } from 'react-router-dom';
 import {
   Activity, Box, Crown, ExternalLink, Globe, Layers, LayoutDashboard, Link2, LogOut, Menu,
   Moon, PanelLeftClose, PanelLeftOpen, Plug, RefreshCw, Search, Server, ShieldAlert, Sliders,
-  Sun, WifiOff, X,
+  Sun, User, WifiOff, X,
 } from 'lucide-react';
 import { useAuth } from '../state/auth';
 import { useI18n } from '../state/i18n';
@@ -26,7 +26,7 @@ const NAV_ITEMS = [
 ];
 
 export function Layout({ children }: { children: React.ReactNode }) {
-  const { bootstrap, signOut } = useAuth();
+  const { bootstrap, user, isAdmin, signOut } = useAuth();
   const { intervalMs, setIntervalMs, triggerRefresh, readiness, connectionState, connectionError, lastUpdated } = usePolling();
   const { theme, toggleTheme } = useTheme();
   const { lang, toggleLang, t } = useI18n();
@@ -240,9 +240,24 @@ export function Layout({ children }: { children: React.ReactNode }) {
               {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </button>
 
+            {bootstrap?.auth_required && user && (
+              <div
+                title={`${user.name ?? user.email ?? user.subject}${user.email && user.name ? ` (${user.email})` : ''} · sub=${user.subject} · ${user.auth_method}`}
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-slate-50 dark:bg-[#151a24] px-2 py-1 text-[11px] max-w-[220px]"
+              >
+                <User className="h-3 w-3 text-slate-400 shrink-0" />
+                <span className="truncate font-medium text-slate-700 dark:text-slate-200">
+                  {user.name || user.email || user.subject}
+                </span>
+                <span className={`rounded px-1.5 py-0.25 text-[10px] font-semibold shrink-0 ${isAdmin ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'}`}>
+                  {isAdmin ? t('role.admin') : t('role.viewer')}
+                </span>
+              </div>
+            )}
+
             {bootstrap?.auth_required && (
               <button
-                type="button" onClick={signOut} title={t('topbar.signOut')} aria-label={t('topbar.signOut')}
+                type="button" onClick={() => void signOut()} title={t('topbar.signOut')} aria-label={t('topbar.signOut')}
                 className="inline-flex items-center gap-1 rounded-lg border border-hairline p-1.5 md:px-2 md:py-1 text-xs text-slate-600 dark:text-slate-400 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-500/30 cursor-pointer"
               >
                 <LogOut className="h-3.5 w-3.5" />

@@ -3,6 +3,7 @@ import { Layers, Download, Lock, ChevronDown, ChevronRight, CheckCircle2, AlertT
 import { ApiError, api } from '../api/client';
 import type { ImageManifest, ImagePullStreamEvent, PullImageRequest } from '../api/types';
 import { usePolledData } from '../hooks/usePolled';
+import { useAuth } from '../state/auth';
 import { useToast } from '../state/toast';
 import { SlideOver, ConfirmModal } from '../components/SlideOver';
 import { CopyButton } from '../components/CopyButton';
@@ -31,6 +32,7 @@ function pullHint(code: string, message: string, status?: number): string | unde
 }
 
 export function ImagesPage() {
+  const { isAdmin } = useAuth();
   const { pushError, pushSuccess } = useToast();
   const { data: images, loading, reload } = usePolledData((sig) => api.listImages(sig), {
     initial: [] as ImageManifest[], errorTitle: 'Failed to list images', dedupeKey: 'images-load',
@@ -141,7 +143,7 @@ export function ImagesPage() {
     <div className="space-y-4">
       <PageHeader
         left={<SearchInput value={search} onChange={setSearch} placeholder="Filter by alias, OCI ref, digest…" className="w-full sm:w-80" />}
-        right={<Btn variant="primary" size="md" onClick={() => { setPullError(null); setLastPulled(null); setPullOpen(true); }}><Download className="h-3.5 w-3.5" /> Pull OCI Image</Btn>}
+        right={isAdmin ? <Btn variant="primary" size="md" onClick={() => { setPullError(null); setLastPulled(null); setPullOpen(true); }}><Download className="h-3.5 w-3.5" /> Pull OCI Image</Btn> : undefined}
       />
 
       <Card className="overflow-hidden">
@@ -188,9 +190,11 @@ export function ImagesPage() {
                         </td>
                         <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">{formatRelativeTime(img.created_at)}</td>
                         <td className="py-2.5 pr-4 text-right">
-                          <button type="button" onClick={() => { setForceDelete(false); setDeleteTarget(img); }} title={`Delete image ${img.name}`} aria-label={`Delete image ${img.name}`} className="rounded p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer">
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          {isAdmin ? (
+                            <button type="button" onClick={() => { setForceDelete(false); setDeleteTarget(img); }} title={`Delete image ${img.name}`} aria-label={`Delete image ${img.name}`} className="rounded p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer">
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          ) : <span className="text-slate-400">—</span>}
                         </td>
                       </tr>
                       {isOpen && (

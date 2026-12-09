@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react';
 import { Clock, Eye, EyeOff, Plug, Ticket } from 'lucide-react';
 import { api } from '../../api/client';
 import type { LeaseTicketResponse, SandboxInstance } from '../../api/types';
+import { useAuth } from '../../state/auth';
 import { useToast } from '../../state/toast';
 import { CopyButton } from '../../components/CopyButton';
 import { McpPlayground } from '../../components/McpPlayground';
 import { Badge, Btn, Card, Select } from '../../components/ui';
 
 export function AccessMcpTab({ sandbox }: { sandbox: SandboxInstance }) {
+  const { isAdmin } = useAuth();
   const { pushError, pushSuccess } = useToast();
   const [ttlSecs, setTtlSecs] = useState(60);
   const [issuing, setIssuing] = useState(false);
@@ -64,43 +66,45 @@ export function AccessMcpTab({ sandbox }: { sandbox: SandboxInstance }) {
 
       <Card className="p-4"><McpPlayground endpoint={`/mcp/sandboxes/${encodeURIComponent(sandbox.id)}`} /></Card>
 
-      <Card className="p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 font-semibold"><Ticket className="h-4 w-4 text-cyan-500 shrink-0" /> 1-Hop Direct Worker Lease Ticket</div>
-            <p className="mt-0.5 text-slate-600 dark:text-slate-400">Issues a short-lived HMAC-signed <code>X-Lease-Ticket</code> bound to this sandbox&apos;s active node and fencing <code>lease_epoch</code> for low-latency direct data-plane calls.</p>
+      {isAdmin && (
+        <Card className="p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 font-semibold"><Ticket className="h-4 w-4 text-cyan-500 shrink-0" /> 1-Hop Direct Worker Lease Ticket</div>
+              <p className="mt-0.5 text-slate-600 dark:text-slate-400">Issues a short-lived HMAC-signed <code>X-Lease-Ticket</code> bound to this sandbox&apos;s active node and fencing <code>lease_epoch</code> for low-latency direct data-plane calls.</p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Select mono aria-label="Lease ticket TTL" value={ttlSecs} onChange={(e) => setTtlSecs(Number(e.target.value))} className="!w-auto">
+                {[30, 60, 180, 300].map((s) => <option key={s} value={s}>{s}s TTL</option>)}
+              </Select>
+              <Btn variant="primary" size="md" disabled={issuing} onClick={() => void issueTicket()}>{issuing ? 'Issuing…' : 'Issue Lease Ticket'}</Btn>
+            </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <Select mono aria-label="Lease ticket TTL" value={ttlSecs} onChange={(e) => setTtlSecs(Number(e.target.value))} className="!w-auto">
-              {[30, 60, 180, 300].map((s) => <option key={s} value={s}>{s}s TTL</option>)}
-            </Select>
-            <Btn variant="primary" size="md" disabled={issuing} onClick={() => void issueTicket()}>{issuing ? 'Issuing…' : 'Issue Lease Ticket'}</Btn>
-          </div>
-        </div>
 
-        {ticket && (
-          <div className="surface-subtle rounded-lg p-3.5 space-y-2.5 font-mono text-[11px]">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-3">
-                <span><span className="text-slate-500">node:</span> {ticket.node_id}</span>
-                <span><span className="text-slate-500">epoch:</span> #{ticket.lease_epoch}</span>
-                <span className="break-all"><span className="text-slate-500">direct_url:</span> {ticket.worker_direct_url}</span>
+          {ticket && (
+            <div className="surface-subtle rounded-lg p-3.5 space-y-2.5 font-mono text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span><span className="text-slate-500">node:</span> {ticket.node_id}</span>
+                  <span><span className="text-slate-500">epoch:</span> #{ticket.lease_epoch}</span>
+                  <span className="break-all"><span className="text-slate-500">direct_url:</span> {ticket.worker_direct_url}</span>
+                </div>
+                <Badge tone={remainingSec > 0 ? 'emerald' : 'rose'}><Clock className="h-3 w-3" /> {remainingSec > 0 ? `expires in ${remainingSec}s` : 'EXPIRED'}</Badge>
               </div>
-              <Badge tone={remainingSec > 0 ? 'emerald' : 'rose'}><Clock className="h-3 w-3" /> {remainingSec > 0 ? `expires in ${remainingSec}s` : 'EXPIRED'}</Badge>
-            </div>
-            <div className="flex items-center justify-between gap-2 rounded border border-hairline bg-white dark:bg-[#0b0d12] px-2.5 py-1.5">
-              <span className="truncate">{showTicket ? ticket.ticket : '••••••••••••••••••••••••••••••••••••••••'}</span>
-              <div className="flex items-center gap-1 shrink-0">
-                <button type="button" onClick={() => setShowTicket((v) => !v)} className="p-1 text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer" aria-label={showTicket ? 'Hide lease ticket' : 'Show lease ticket'}>
-                  {showTicket ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                </button>
-                <CopyButton value={ticket.ticket} label="Ticket" />
-                <CopyButton value={directCurl} label="cURL" />
+              <div className="flex items-center justify-between gap-2 rounded border border-hairline bg-white dark:bg-[#0b0d12] px-2.5 py-1.5">
+                <span className="truncate">{showTicket ? ticket.ticket : '••••••••••••••••••••••••••••••••••••••••'}</span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button type="button" onClick={() => setShowTicket((v) => !v)} className="p-1 text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer" aria-label={showTicket ? 'Hide lease ticket' : 'Show lease ticket'}>
+                    {showTicket ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                  <CopyButton value={ticket.ticket} label="Ticket" />
+                  <CopyButton value={directCurl} label="cURL" />
+                </div>
               </div>
             </div>
-          </div>
-        )}
-      </Card>
+          )}
+        </Card>
+      )}
     </div>
   );
 }

@@ -2,10 +2,11 @@ use crate::controller::ControllerEngine;
 use crate::error::{OrchError, Result};
 use crate::mcp;
 use crate::model::{
-    AuditListQuery, AuditOutcome, CreateSandboxRequest, CreateSessionRequest, DbExecRequest, DbQueryRequest,
+    AuditListQuery, AuditOutcome, AuthMeResponse, AuthMethod, AuthUserInfo, ConsoleRole,
+    CreateSandboxRequest, CreateSessionRequest, DbExecRequest, DbQueryRequest,
     DbSchemaRequest, ExecRequest, ForkSandboxRequest, FsGlobRequest, FsGrepRequest, FsMkdirRequest,
     FsPatchRequest, FsPathRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
-    LeaseTicketRequest, MigrateSandboxRequest, NetEventsQuery, PtyTicketRequest, PtyWsQuery,
+    LeaseTicketRequest, LogoutResponse, MigrateSandboxRequest, NetEventsQuery, PtyTicketRequest, PtyWsQuery,
     PullImageRequest, SandboxProfile, SandboxType, ServiceLogsQuery, SessionExecRequest,
     ShutdownSandboxRequest, SnapshotCreateRequest, SnapshotOpQuery, StartSandboxRequest,
     StartServiceRequest, UiBootstrapResponse, UpdateSandboxRequest, WorkerCheckpointRpcRequest,
@@ -17,7 +18,12 @@ use crate::model::{
     WorkerSessionListRpcRequest, WorkerShutdownRpcRequest, WorkerSnapshotRpcRequest,
     WorkerWakeRequest,
 };
+use crate::oidc::{
+    OIDC_CALLBACK_PATH, OIDC_LOGIN_PATH, OidcCallbackErrorCode, extract_origin_authority,
+    is_loopback_authority, validate_same_origin_headers,
+};
 use crate::pty;
+use crate::telemetry::RequestAuthContext;
 use crate::ticket::{LeaseTicketClaims, TicketSigner};
 use crate::ui;
 use crate::worker::WorkerEngine;
@@ -88,6 +94,10 @@ pub fn build_controller_router_with_options(ctrl: Arc<ControllerEngine>, opts: C
     let public = Router::new()
         .route("/v1/healthz", get(ctrl_healthz))
         .route("/v1/readyz", get(ctrl_readyz))
+        .route(OIDC_LOGIN_PATH, get(ctrl_oidc_login))
+        .route(OIDC_CALLBACK_PATH, get(ctrl_oidc_callback))
+        .route("/v1/auth/me", get(ctrl_auth_me))
+        .route("/v1/auth/logout", post(ctrl_auth_logout))
         .with_state(Arc::clone(&ctrl));
 
     let ui_bootstrap = Router::new()
@@ -280,14 +290,18 @@ fn build_direct_worker_data_routes(st: WorkerAppState) -> Router {
 #[derive(Clone)]
 struct MatchedRoute(Arc<str>);
 
+#[derive(Clone)]
+struct AuditActor(Arc<str>);
+
 async fn audit_access_denial(State(ctrl): State<Arc<ControllerEngine>>, req: Request, next: Next) -> Response {
     let route = req.extensions().get::<MatchedPath>().cloned();
     let method = crate::telemetry::normalize_http_method(req.method().as_str());
-    let response = next.run(req).await;
+    let mut response = next.run(req).await;
     if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         // A template omits untrusted path parameters, query strings and credentials.
         let path = route.as_ref().map(MatchedPath::as_str).unwrap_or("unmatched");
-        ctrl.audit_result("auth.denied", AuditOutcome::Failure, None, None,
+        let actor = response.extensions_mut().remove::<AuditActor>().map(|a| a.0.to_string());
+        ctrl.audit_result_with_actor("auth.denied", AuditOutcome::Failure, actor, None, None,
             format!("{method} {path} status={}", response.status().as_u16()));
     }
     response
@@ -326,7 +340,8 @@ async fn observe_http_inner(role: &'static str, req: Request, next: Next) -> Res
         "http.request", role = role, request_id = %req_id,
         sandbox_id = tracing::field::Empty, node_id = tracing::field::Empty,
         lease_epoch = tracing::field::Empty, http.method = method,
-        http.route = tracing::field::Empty, http.status_code = tracing::field::Empty
+        http.route = tracing::field::Empty, http.status_code = tracing::field::Empty,
+        auth.actor = tracing::field::Empty, auth.role = tracing::field::Empty
     );
     if let Some(ref sid) = path_sid { span.record("sandbox_id", sid.as_str()); }
     if let Some(ref nid) = path_nid { span.record("node_id", nid.as_str()); }
@@ -352,7 +367,7 @@ async fn observe_http_inner(role: &'static str, req: Request, next: Next) -> Res
 
     let is_probe = matches!(
         route.as_ref(),
-        "/v1/healthz" | "/v1/readyz" | "/v1/ui/bootstrap" | "/internal/v1/healthz" | "/metrics" | "/" | "/ui" | "/ui/" | "/ui/{*path}"
+        "/v1/healthz" | "/v1/readyz" | "/v1/ui/bootstrap" | "/v1/auth/me" | "/internal/v1/healthz" | "/metrics" | "/" | "/ui" | "/ui/" | "/ui/{*path}"
     );
     let duration_ms = elapsed.as_millis() as u64;
     let _enter = span.enter();
@@ -392,44 +407,11 @@ async fn apply_request_body_timeout(req: Request, next: Next) -> Response {
     next.run(Request::from_parts(parts, Body::new(TimeoutBody { inner: body, deadline: Box::pin(tokio::time::sleep(timeout)) }))).await
 }
 
-fn is_loopback_host(host_port: &str) -> bool {
-    let t = host_port.trim();
-    if t.is_empty() { return false; }
-    let host = if let Some(rest) = t.strip_prefix('[') {
-        let Some((h, tail)) = rest.split_once(']') else { return false };
-        if !tail.is_empty() && !tail.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) { return false; }
-        h
-    } else if let Some((h, port)) = t.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) { return false; }
-        h
-    } else { t };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
-fn extract_origin_authority(origin: &str) -> Option<&str> {
-    let auth = origin.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &origin[7..])
-        .or_else(|| origin.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).map(|_| &origin[8..]))?;
-    (!auth.is_empty() && !auth.contains(['/', '?', '#', '@'])).then_some(auth)
-}
-
-fn check_ws_origin(headers: &HeaderMap) -> Result<()> {
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(str::trim);
-    for origin_val in headers.get_all(header::ORIGIN) {
-        let origin_str = origin_val.to_str().map_err(|_| OrchError::forbidden("invalid Origin header"))?;
-        let auth = extract_origin_authority(origin_str)
-            .ok_or_else(|| OrchError::forbidden(format!("cross-origin WebSocket request from '{origin_str}' is forbidden")))?;
-        if !is_loopback_host(auth) && !host.is_some_and(|h| auth.eq_ignore_ascii_case(h)) {
-            return Err(OrchError::forbidden(format!("cross-origin WebSocket request from '{origin_str}' is forbidden")));
-        }
-    }
-    Ok(())
-}
-
 pub fn check_origin_and_dns_rebinding(headers: &HeaderMap, enforce_origin: bool, unauthenticated: bool) -> Result<()> {
     if enforce_origin || unauthenticated {
         for origin_val in headers.get_all(header::ORIGIN) {
             let s = origin_val.to_str().map_err(|_| OrchError::forbidden("invalid Origin header"))?;
-            if !extract_origin_authority(s).is_some_and(is_loopback_host) {
+            if !extract_origin_authority(s).is_some_and(is_loopback_authority) {
                 return Err(OrchError::forbidden(format!("cross-origin request from '{s}' is forbidden")));
             }
         }
@@ -440,7 +422,7 @@ pub fn check_origin_and_dns_rebinding(headers: &HeaderMap, enforce_origin: bool,
             host_count += 1;
             if host_count > 1 { return Err(OrchError::forbidden("multiple Host headers rejected on unauthenticated endpoint")); }
             let host_str = host_val.to_str().map_err(|_| OrchError::forbidden("invalid Host header"))?;
-            if !is_loopback_host(host_str) {
+            if !is_loopback_authority(host_str) {
                 return Err(OrchError::forbidden(format!("non-loopback Host header '{host_str}' rejected on unauthenticated endpoint (DNS rebinding protection)")));
             }
         }
@@ -451,31 +433,251 @@ pub fn check_origin_and_dns_rebinding(headers: &HeaderMap, enforce_origin: bool,
     Ok(())
 }
 
-async fn require_api_auth(State(ctrl): State<Arc<ControllerEngine>>, req: Request, next: Next) -> Result<Response> {
-    let auth = ctrl.live_auth.snapshot();
-    let expected = auth.api_token.as_deref().map(String::as_str);
-    check_origin_and_dns_rebinding(req.headers(), false, expected.is_none())?;
-    check_bearer(expected, req.headers())?;
-    Ok(next.run(req).await)
+/// Fail-closed RBAC route policy: any route not explicitly listed as read-only
+/// requires `ConsoleRole::Admin`.
+pub fn required_role_for_route(method: &Method, route: &str) -> ConsoleRole {
+    match (method, route) {
+        (
+            &Method::GET,
+            "/v1/metrics"
+            | "/metrics"
+            | "/v1/audit"
+            | "/v1/images"
+            | "/v1/profiles"
+            | "/v1/profiles/{name}"
+            | "/v1/types"
+            | "/v1/types/presets"
+            | "/v1/types/{name}"
+            | "/v1/sandboxes"
+            | "/v1/sandboxes/{id}"
+            | "/v1/sandboxes/{id}/execs"
+            | "/v1/sandboxes/{id}/sessions"
+            | "/v1/sandboxes/{id}/services"
+            | "/v1/sandboxes/{id}/services/{name}/logs"
+            | "/v1/sandboxes/{id}/snapshots"
+            | "/v1/sandboxes/{id}/net-events"
+            | "/v1/nodes",
+        )
+        | (
+            &Method::POST,
+            "/v1/sandboxes/{id}/fs/read"
+            | "/v1/sandboxes/{id}/fs/list"
+            | "/v1/sandboxes/{id}/fs/glob"
+            | "/v1/sandboxes/{id}/fs/grep"
+            | "/v1/sandboxes/{id}/db/query"
+            | "/v1/sandboxes/{id}/db/schema",
+        ) => ConsoleRole::Viewer,
+        _ => ConsoleRole::Admin,
+    }
 }
 
-async fn require_mcp_auth(State(ctrl): State<Arc<ControllerEngine>>, req: Request, next: Next) -> Result<Response> {
+enum AuthorizationHeader<'a> {
+    Missing,
+    Bearer(&'a str),
+    Invalid(&'static str),
+}
+
+fn parse_authorization_header(headers: &HeaderMap) -> AuthorizationHeader<'_> {
+    let mut iter = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first) = iter.next() else {
+        return AuthorizationHeader::Missing;
+    };
+    if iter.next().is_some() {
+        return AuthorizationHeader::Invalid("multiple Authorization headers are not allowed");
+    }
+    let Ok(raw) = first.to_str() else {
+        return AuthorizationHeader::Invalid("invalid Authorization header encoding");
+    };
+    if let Some((sch, tok)) = raw.trim().split_once(char::is_whitespace)
+        && sch.eq_ignore_ascii_case("bearer")
+    {
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            return AuthorizationHeader::Bearer(tok);
+        }
+    }
+    AuthorizationHeader::Invalid("missing or invalid Bearer API token")
+}
+
+fn verify_bearer_token(expected: &str, supplied: &str) -> Result<()> {
+    if expected.is_empty() {
+        return Err(OrchError::unauthorized("API token is misconfigured (empty expected token)"));
+    }
+    if rsandbox::crypto::constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(OrchError::unauthorized("missing or invalid Bearer API token"))
+    }
+}
+
+fn error_response_with_actor(err: OrchError, actor: Option<Arc<str>>) -> Response {
+    let mut resp = err.into_response();
+    if let Some(a) = actor {
+        resp.extensions_mut().insert(AuditActor(a));
+    }
+    resp
+}
+
+struct AuthPolicy<'a> {
+    expected_bearer: Option<&'a str>,
+    bearer_actor: &'static str,
+    bearer_method: AuthMethod,
+    enforce_origin: bool,
+    require_admin_cookie: bool,
+    no_bearer_msg: &'static str,
+    missing_auth_msg: &'static str,
+}
+
+#[allow(clippy::result_large_err)]
+fn authenticate_request(
+    ctrl: &ControllerEngine,
+    method: &Method,
+    headers: &HeaderMap,
+    policy: AuthPolicy<'_>,
+) -> std::result::Result<RequestAuthContext, Response> {
+    if policy.expected_bearer.is_none() && ctrl.oidc.is_none() {
+        if let Err(e) = check_origin_and_dns_rebinding(headers, policy.enforce_origin, true) {
+            return Err(e.into_response());
+        }
+        return Ok(RequestAuthContext {
+            actor: Arc::from("local-dev"),
+            role: ConsoleRole::Admin,
+            auth_method: AuthMethod::None,
+        });
+    }
+
+    if policy.enforce_origin {
+        let expected_origin = ctrl.oidc.as_deref().and_then(|o| o.expected_redirect_origin());
+        if let Err(e) = validate_same_origin_headers(headers, expected_origin, expected_origin.is_none()) {
+            return Err(e.into_response());
+        }
+    }
+
+    match parse_authorization_header(headers) {
+        AuthorizationHeader::Bearer(supplied) => {
+            let Some(expected) = policy.expected_bearer else {
+                return Err(OrchError::unauthorized(policy.no_bearer_msg).into_response());
+            };
+            if let Err(e) = verify_bearer_token(expected, supplied) {
+                return Err(e.into_response());
+            }
+            Ok(RequestAuthContext {
+                actor: Arc::from(policy.bearer_actor),
+                role: ConsoleRole::Admin,
+                auth_method: policy.bearer_method,
+            })
+        }
+        AuthorizationHeader::Invalid(msg) => Err(OrchError::unauthorized(msg).into_response()),
+        AuthorizationHeader::Missing => {
+            let Some(ref oidc) = ctrl.oidc else {
+                return Err(OrchError::unauthorized("missing or invalid Bearer API token").into_response());
+            };
+            match oidc.verify_session_cookie(headers) {
+                Ok(Some(session)) => {
+                    let actor: Arc<str> = Arc::from(session.actor_id());
+                    if let Err(e) = oidc.validate_cookie_csrf(method, headers) {
+                        return Err(error_response_with_actor(e, Some(actor)));
+                    }
+                    if policy.require_admin_cookie && session.role != ConsoleRole::Admin {
+                        return Err(error_response_with_actor(
+                            OrchError::forbidden("MCP access requires admin role"),
+                            Some(actor),
+                        ));
+                    }
+                    Ok(RequestAuthContext { actor, role: session.role, auth_method: AuthMethod::Oidc })
+                }
+                Ok(None) => Err(OrchError::unauthorized(policy.missing_auth_msg).into_response()),
+                Err(e) => Err(e.into_response()),
+            }
+        }
+    }
+}
+
+async fn run_with_auth_context(auth_ctx: RequestAuthContext, req: Request, next: Next) -> Response {
+    let actor_for_audit = Arc::clone(&auth_ctx.actor);
+    let span = tracing::Span::current();
+    span.record("auth.actor", auth_ctx.actor.as_ref());
+    span.record("auth.role", auth_ctx.role.as_str());
+    let mut resp = crate::telemetry::CURRENT_AUTH_CONTEXT
+        .scope(auth_ctx, next.run(req))
+        .await;
+    if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && resp.extensions().get::<AuditActor>().is_none()
+    {
+        resp.extensions_mut().insert(AuditActor(actor_for_audit));
+    }
+    resp
+}
+
+async fn require_api_auth(State(ctrl): State<Arc<ControllerEngine>>, req: Request, next: Next) -> Response {
     let auth = ctrl.live_auth.snapshot();
-    let expected = auth.mcp_token.as_deref().map(String::as_str)
-        .or_else(|| auth.api_token.as_deref().map(String::as_str));
-    check_origin_and_dns_rebinding(req.headers(), true, expected.is_none())?;
-    check_bearer(expected, req.headers())?;
+    let auth_ctx = match authenticate_request(
+        &ctrl,
+        req.method(),
+        req.headers(),
+        AuthPolicy {
+            expected_bearer: auth.api_token.as_deref().map(String::as_str),
+            bearer_actor: "api-token",
+            bearer_method: AuthMethod::ApiToken,
+            enforce_origin: false,
+            require_admin_cookie: false,
+            no_bearer_msg: "API Bearer token authentication is not configured; sign in via OIDC",
+            missing_auth_msg: "missing Bearer API token or valid OIDC session",
+        },
+    ) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+
+    let route = req.extensions().get::<MatchedPath>().map(MatchedPath::as_str).unwrap_or("");
+    if required_role_for_route(req.method(), route) == ConsoleRole::Admin && auth_ctx.role != ConsoleRole::Admin {
+        return error_response_with_actor(
+            OrchError::forbidden(format!(
+                "insufficient role: '{}' requires admin role (current role: {})",
+                route,
+                auth_ctx.role.as_str()
+            )),
+            Some(auth_ctx.actor),
+        );
+    }
+    run_with_auth_context(auth_ctx, req, next).await
+}
+
+async fn require_mcp_auth(State(ctrl): State<Arc<ControllerEngine>>, req: Request, next: Next) -> Response {
+    let auth = ctrl.live_auth.snapshot();
+    let (expected_bearer, bearer_actor, bearer_method) = match auth.mcp_token.as_deref() {
+        Some(t) => (Some(t.as_str()), "mcp-token", AuthMethod::McpToken),
+        None => (auth.api_token.as_deref().map(String::as_str), "api-token", AuthMethod::ApiToken),
+    };
+    let auth_ctx = match authenticate_request(
+        &ctrl,
+        req.method(),
+        req.headers(),
+        AuthPolicy {
+            expected_bearer,
+            bearer_actor,
+            bearer_method,
+            enforce_origin: true,
+            require_admin_cookie: true,
+            no_bearer_msg: "MCP Bearer token authentication is not configured",
+            missing_auth_msg: "missing Bearer MCP token or admin OIDC session",
+        },
+    ) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+
     if *req.method() == Method::POST {
         let is_json = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
             .and_then(|ct| ct.split(';').next()).map(str::trim)
             .is_some_and(|m| m.eq_ignore_ascii_case("application/json"));
         if !is_json {
-            return Ok((StatusCode::UNSUPPORTED_MEDIA_TYPE, Json(json!({
+            return (StatusCode::UNSUPPORTED_MEDIA_TYPE, Json(json!({
                 "ok": false, "error": { "code": "BAD_REQUEST", "message": "POST /mcp requires Content-Type: application/json" }
-            }))).into_response());
+            }))).into_response();
         }
     }
-    Ok(next.run(req).await)
+    run_with_auth_context(auth_ctx, req, next).await
 }
 
 async fn require_cluster_auth(State(expected): State<String>, req: Request, next: Next) -> Result<Response> {
@@ -485,19 +687,6 @@ async fn require_cluster_auth(State(expected): State<String>, req: Request, next
         Ok(next.run(req).await)
     } else {
         Err(OrchError::unauthorized("missing or invalid X-Cluster-Token"))
-    }
-}
-
-fn check_bearer(expected: Option<&str>, headers: &HeaderMap) -> Result<()> {
-    let Some(expected) = expected else { return Ok(()) };
-    if expected.is_empty() { return Err(OrchError::unauthorized("API token is misconfigured (empty expected token)")); }
-    let supplied = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split_once(' ').and_then(|(sch, tok)| sch.eq_ignore_ascii_case("bearer").then_some(tok.trim())))
-        .filter(|t| !t.is_empty());
-    if supplied.is_some_and(|s| rsandbox::crypto::constant_time_eq(s.as_bytes(), expected.as_bytes())) {
-        Ok(())
-    } else {
-        Err(OrchError::unauthorized("missing or invalid Bearer API token"))
     }
 }
 
@@ -684,17 +873,201 @@ ctrl_handlers!(path2_bool:
 
 async fn ctrl_healthz() -> impl IntoResponse { Json(json!({ "ok": true, "status": "healthy" })) }
 
-async fn ctrl_ui_bootstrap(State(st): State<UiBootstrapState>, headers: HeaderMap) -> Result<impl IntoResponse> {
-    let auth_required = st.ctrl.live_auth.snapshot().api_token.is_some();
+async fn ctrl_ui_bootstrap(State(st): State<UiBootstrapState>, headers: HeaderMap) -> Result<Response> {
+    let has_api_token = st.ctrl.live_auth.snapshot().api_token.is_some();
+    let auth_required = has_api_token || st.ctrl.oidc.is_some();
     check_origin_and_dns_rebinding(&headers, false, !auth_required)?;
-    Ok(Json(UiBootstrapResponse {
+    let token_login_enabled = has_api_token && !st.ctrl.oidc.as_deref().is_some_and(|o| o.disable_token_login());
+    let oidc = st.ctrl.oidc.as_deref().map(|o| o.bootstrap_info());
+    let mut resp = Json(UiBootstrapResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         auth_required,
+        token_login_enabled,
+        oidc,
         ha_mode: st.ctrl.ha_mode_str().to_string(),
         store_configured: st.ctrl.store_configured(),
         metrics_enabled: st.ctrl.metrics_enabled(),
         mcp_exposed: st.expose_mcp,
-    }))
+    }).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OidcLoginQuery {
+    #[serde(default)] return_to: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OidcCallbackQuery {
+    #[serde(default)] code: Option<String>,
+    #[serde(default)] state: Option<String>,
+    #[serde(default)] error: Option<String>,
+}
+
+fn redirect_response(location: &str, set_cookies: &[String]) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::FOUND;
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(loc) = HeaderValue::from_str(location) {
+        h.insert(header::LOCATION, loc);
+    }
+    for c in set_cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            h.append(header::SET_COOKIE, v);
+        }
+    }
+    resp
+}
+
+async fn ctrl_oidc_login(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Query(q): Query<OidcLoginQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(oidc) = ctrl.oidc.clone() else {
+        return redirect_response(&format!("/ui/?auth_error={}", OidcCallbackErrorCode::OidcDisabled.as_str()), &[]);
+    };
+    let return_to = q.return_to.clone();
+    let res = tokio::task::spawn_blocking(move || oidc.begin_login(&headers, return_to.as_deref())).await;
+    match res {
+        Ok(Ok((auth_url, tx_cookie))) => redirect_response(&auth_url, &[tx_cookie]),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "failed to initiate OIDC login flow");
+            ctrl.audit_result_with_actor("auth.oidc.login", AuditOutcome::Failure, None, None, None, e.message);
+            redirect_response(&format!("/ui/?auth_error={}", OidcCallbackErrorCode::ProviderError.as_str()), &[])
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "OIDC login task panicked");
+            redirect_response(&format!("/ui/?auth_error={}", OidcCallbackErrorCode::ProviderError.as_str()), &[])
+        }
+    }
+}
+
+async fn ctrl_oidc_callback(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    Query(q): Query<OidcCallbackQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(oidc) = ctrl.oidc.clone() else {
+        return redirect_response(&format!("/ui/?auth_error={}", OidcCallbackErrorCode::OidcDisabled.as_str()), &[]);
+    };
+    let (code, state, provider_err) = (q.code, q.state, q.error);
+    let headers_for_clear = headers.clone();
+    let oidc_for_clear = Arc::clone(&oidc);
+    let res = tokio::task::spawn_blocking(move || {
+        oidc.complete_callback(&headers, code.as_deref(), state.as_deref(), provider_err.as_deref())
+    }).await;
+    match res {
+        Ok(Ok((session, return_to, session_cookie, clear_tx_cookie))) => {
+            ctrl.audit_result_with_actor(
+                "auth.oidc.login",
+                AuditOutcome::Success,
+                Some(session.actor_id()),
+                None,
+                None,
+                format!("role={} sid={}", session.role.as_str(), session.sid),
+            );
+            redirect_response(&return_to, &[clear_tx_cookie, session_cookie])
+        }
+        Ok(Err(fail)) => {
+            let kind = if fail.code == OidcCallbackErrorCode::RoleDenied {
+                "auth.oidc.denied"
+            } else {
+                "auth.oidc.login"
+            };
+            ctrl.audit_result_with_actor(kind, AuditOutcome::Failure, fail.actor, None, None, fail.detail);
+            redirect_response(&format!("/ui/?auth_error={}", fail.code.as_str()), &[fail.clear_tx_cookie])
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "OIDC callback task panicked");
+            let clear_tx = oidc_for_clear.clear_tx_cookie(&headers_for_clear);
+            redirect_response(&format!("/ui/?auth_error={}", OidcCallbackErrorCode::ProviderError.as_str()), &[clear_tx])
+        }
+    }
+}
+
+async fn ctrl_auth_me(State(ctrl): State<Arc<ControllerEngine>>, headers: HeaderMap) -> Result<Response> {
+    let auth = ctrl.live_auth.snapshot();
+    let expected_api = auth.api_token.as_deref().map(String::as_str);
+    let auth_required = expected_api.is_some() || ctrl.oidc.is_some();
+
+    let payload = if !auth_required {
+        check_origin_and_dns_rebinding(&headers, false, true)?;
+        AuthMeResponse {
+            authenticated: true,
+            user: Some(AuthUserInfo {
+                subject: "local-dev".to_string(),
+                email: None,
+                name: Some("Local Dev".to_string()),
+                role: ConsoleRole::Admin,
+                auth_method: AuthMethod::None,
+            }),
+        }
+    } else {
+        match parse_authorization_header(&headers) {
+            AuthorizationHeader::Bearer(supplied) => {
+                if expected_api.is_some_and(|exp| verify_bearer_token(exp, supplied).is_ok()) {
+                    AuthMeResponse {
+                        authenticated: true,
+                        user: Some(AuthUserInfo {
+                            subject: "api-token".to_string(),
+                            email: None,
+                            name: Some("Admin API Token".to_string()),
+                            role: ConsoleRole::Admin,
+                            auth_method: AuthMethod::ApiToken,
+                        }),
+                    }
+                } else {
+                    AuthMeResponse { authenticated: false, user: None }
+                }
+            }
+            AuthorizationHeader::Invalid(_) => AuthMeResponse { authenticated: false, user: None },
+            AuthorizationHeader::Missing => {
+                if let Some(ref oidc) = ctrl.oidc
+                    && let Ok(Some(session)) = oidc.verify_session_cookie(&headers)
+                {
+                    oidc.validate_cookie_csrf(&Method::GET, &headers)?;
+                    AuthMeResponse { authenticated: true, user: Some(session.to_user_info()) }
+                } else {
+                    AuthMeResponse { authenticated: false, user: None }
+                }
+            }
+        }
+    };
+
+    let mut resp = Json(payload).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn ctrl_auth_logout(State(ctrl): State<Arc<ControllerEngine>>, headers: HeaderMap) -> Result<Response> {
+    let Some(oidc) = ctrl.oidc.clone() else {
+        let mut resp = Json(LogoutResponse { ok: true, logout_redirect_url: None }).into_response();
+        resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(resp);
+    };
+    oidc.validate_cookie_csrf(&Method::POST, &headers)?;
+    if let Ok(Some(session)) = oidc.verify_session_cookie(&headers) {
+        ctrl.audit_result_with_actor(
+            "auth.oidc.logout",
+            AuditOutcome::Success,
+            Some(session.actor_id()),
+            None,
+            None,
+            format!("sid={}", session.sid),
+        );
+    }
+    let (clear_cookie, logout_redirect_url) = tokio::task::spawn_blocking(move || oidc.build_logout(&headers))
+        .await
+        .map_err(|e| OrchError::internal(format!("OIDC logout task error: {e}")))?;
+    let mut resp = Json(LogoutResponse { ok: true, logout_redirect_url }).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&clear_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    Ok(resp)
 }
 
 async fn ctrl_list_audit(State(ctrl): State<Arc<ControllerEngine>>, Query(q): Query<AuditListQuery>) -> Result<impl IntoResponse> {
@@ -841,11 +1214,11 @@ async fn ctrl_keychain_delete(State(ctrl): State<Arc<ControllerEngine>>, AxumPat
 
 #[allow(clippy::too_many_arguments)]
 fn upgrade_pty_ws(
-    headers: &HeaderMap, enforce_dns_rebinding: bool, ticket_signer: &TicketSigner,
-    worker: Arc<WorkerEngine>, shutdown_rx: watch::Receiver<bool>,
+    headers: &HeaderMap, enforce_dns_rebinding: bool, expected_origin: Option<&str>,
+    ticket_signer: &TicketSigner, worker: Arc<WorkerEngine>, shutdown_rx: watch::Receiver<bool>,
     path_sandbox_id: &str, q: PtyWsQuery, ws: WebSocketUpgrade,
 ) -> Result<Response> {
-    check_ws_origin(headers)?;
+    validate_same_origin_headers(headers, expected_origin, expected_origin.is_none())?;
     if enforce_dns_rebinding { check_origin_and_dns_rebinding(headers, false, true)?; }
     let claims = ticket_signer.verify_pty(&q.ticket)?;
     if claims.node_id != worker.cfg.node_id {
@@ -870,7 +1243,8 @@ async fn ctrl_pty_ws(
     let lw = ctrl.local_worker().ok_or_else(|| OrchError::bad_request(
         "controller-hosted PTY requires standalone mode; connect via direct_ws_url on multi-node clusters",
     ))?;
-    upgrade_pty_ws(&headers, ctrl.live_auth.snapshot().api_token.is_none(), &ctrl.ticket_signer, Arc::clone(lw), ctrl.subscribe_shutdown(), &id, q, ws)
+    let expected_origin = ctrl.oidc.as_deref().and_then(|o| o.expected_redirect_origin());
+    upgrade_pty_ws(&headers, !ctrl.is_auth_required(), expected_origin, &ctrl.ticket_signer, Arc::clone(lw), ctrl.subscribe_shutdown(), &id, q, ws)
 }
 
 // ---------------- Worker Internal RPC Handlers ----------------
@@ -1075,7 +1449,7 @@ async fn wk_direct_service_stop(State(st): State<WorkerAppState>, DirectTicket(c
 }
 
 async fn wk_direct_pty_ws(State(st): State<WorkerAppState>, AxumPath(id): AxumPath<String>, Query(q): Query<PtyWsQuery>, headers: HeaderMap, ws: WebSocketUpgrade) -> Result<Response> {
-    upgrade_pty_ws(&headers, false, &st.ticket_signer, Arc::clone(&st.worker), st.shutdown_rx.clone(), &id, q, ws)
+    upgrade_pty_ws(&headers, false, None, &st.ticket_signer, Arc::clone(&st.worker), st.shutdown_rx.clone(), &id, q, ws)
 }
 
 async fn wk_direct_db_query(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<DbQueryRequest>) -> Result<impl IntoResponse> {

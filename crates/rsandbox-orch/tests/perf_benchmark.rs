@@ -26,6 +26,7 @@ fn bench_all_orch() {
                 timestamp: now,
                 outcome: Default::default(),
                 kind: "sandbox.exec".into(),
+                actor: None,
                 sandbox_id: Some(sbx),
                 node_id: Some(format!("worker-{}", i % 16)),
                 detail: format!("exec completed in {}ms with exit_code=0 payload_padding_abcdef0123456789", i % 100),

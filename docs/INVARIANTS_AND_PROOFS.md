@@ -653,9 +653,35 @@ Verified across 100 randomized `(secret_key, date, region)` SigV4 derivations, 1
 
 ---
 
+### I-39: OIDC BFF PKCE/Nonce Integrity, Pure-`ring` JWS/JWKS Verification & HKDF Domain-Separated Stateless Session Cookies — **PROVEN**
+
+**Formal Specification**:
+1. *(AEAD Key & AAD Domain Separation)* `CookieCipher` derives two distinct 256-bit keys via `HKDF-SHA256(salt="rsandbox-orch-oidc-v1", ikm=cookie_secret)` with disjoint info labels (`"oidc-tx-cookie-v1"` vs `"oidc-session-cookie-v1"`) and binds disjoint AADs (`AAD_TX` vs `AAD_SESSION`). A login transaction cookie (`rsandboxd_oidc_tx`) can never decrypt as a console session cookie (`rsandboxd_session`), and any bit flip fails AES-256-GCM INT-CTXT verification.
+2. *(Strict Asymmetric JWS & Claims Verification)* `parse_jws_compact` and `ParsedJwk::verify` accept only asymmetric algorithms (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), explicitly reject `alg: none`, `HS*`, non-empty `crit`, and JWKs with `use != "sig"` or `key_ops` lacking `"verify"`. `validate_id_token_claims` enforces exact `iss`, bounded non-empty `sub`, string-only `aud` containing `client_id`, matching string `azp` whenever `azp` is present or `|aud| > 1`, RFC 7519 numeric `exp`/`nbf`/`iat` within clock skew, and constant-time `nonce` matching the encrypted transaction cookie.
+3. *(UserInfo Sub Binding & Anti-Spoofing Merge)* UserInfo claims are rejected unless `userinfo.sub == id_token.sub`; `merge_userinfo_claims` applies `userinfo.email_verified` only when UserInfo refers to the same email address (and honors revocation `email_verified = false`).
+4. *(Bounded Refresh & Stateless HA)* Discovery and pre-parsed `Arc<[ParsedJwk]>` caches use double-checked locking with a 30s forced-refresh cooldown (`TtlCache`), preventing IdP amplification DoS while allowing seamless multi-replica Active-Active HA login handoff across controllers sharing `oidc_session_secret` / `cluster_token`.
+
+**Verification**:
+Covered by `oidc::tests::*` (7 unit tests) and `crates/rsandbox-orch/tests/oidc_e2e.rs` (4 E2E suites covering EdDSA/ES256/ES384/RS256/PS256, mid-flight JWKS rotation + cooldown bound, 2-replica stateless HA, UserInfo `sub` mismatch, and cross-email `email_verified` anti-spoofing). $\square$
+
+---
+
+### I-40: Fail-Closed Console RBAC, Strict Same-Origin/CSRF Defense & Unambiguous Auth-Header Precedence — **PROVEN**
+
+**Formal Specification**:
+1. *(Fail-Closed Startup & Route Policy)* Enabling OIDC with zero explicit role rules and default `--oidc-default-role=deny`, passing orphan OIDC flags without `--oidc-issuer-url`, passing explicit whitespace-only `--oidc-session-secret`/`--oidc-client-secret`, or omitting `--oidc-redirect-url` on non-loopback listeners fails closed at boot. Every route not explicitly allowlisted as read-only in `required_role_for_route` requires `ConsoleRole::Admin`.
+2. *(Zero State Mutation by `Viewer`)* `ConsoleRole::Viewer` is rejected (`403`) on all mutations, `exec`, PTY, Keychain (`GET`/`PUT`/`DELETE`), lease tickets, `/mcp*`, `auto_wake` of non-running sandboxes in `resolve_running_target`, and transient worker-slot `mark_stale_for_rewake` recovery in `run_sandbox_rpc_with_recovery`.
+3. *(Strict Same-Origin & CSRF)* When `expected_redirect_origin` is configured (from `--oidc-redirect-url`), `is_allowed_same_origin` requires an exact canonical `(scheme, host, port)` match — blocking HTTP scheme downgrade and unrelated `http://localhost:*` origins across API, MCP, `/v1/auth/me`, and PTY WebSockets. Cookie-authenticated mutating requests additionally require `X-Rsandbox-Csrf: 1` and `Sec-Fetch-Site ∈ {same-origin, none}` (blocking both `cross-site` and sibling-subdomain `same-site` CSRF).
+4. *(Unambiguous `Authorization` Precedence)* Any request carrying an `Authorization` header (including malformed `Bearer`, non-Bearer `Basic`, or duplicate `Authorization` headers) is authenticated strictly against Bearer rules and **never** silently falls back to an OIDC session cookie.
+
+**Verification**:
+Covered by `oidc::tests::same_origin_blocks_loopback_bypass_and_scheme_downgrade` and `oidc_e2e.rs::oidc_hardened_origin_auth_headers_cooldown_concurrency_and_cli_validation` (including duplicate wire `Authorization` headers, 32 concurrent authenticated requests, and real `rsandboxd standalone` CLI rejection tests). $\square$
+
+---
+
 ## Summary of Remaining Architectural & Operational Boundaries (Honest Inventory)
 
-Beyond the 34 proven / restored invariants above, the formal audit surfaced **7 structural boundaries (`C1..C7`)** that represent genuine OS, protocol, or availability-vs-freshness tradeoffs rather than localized bugs:
+Beyond the 36 proven / restored invariants above, the formal audit surfaced **7 structural boundaries (`C1..C7`)** that represent genuine OS, protocol, or availability-vs-freshness tradeoffs rather than localized bugs:
 
 1. **C1 (`SCM_RIGHTS` FD Hiding in `CallerVerifier`)**: Requires Linux `seccomp_unotify` / eBPF socket-cgroup tagging or seccomp filtering of `sendmsg` ancillary control messages in `CliBound` mode.
 2. **C2 (S3 Non-Conditional-DELETE & Per-Key ABA in `volume_write.rs`)**: Cluster-level `ObjectStoreRw` prefix exclusion is enforced in both local & PG backends, protecting against concurrent orchestrator-managed sandboxes; full storage-level fencing against external/partitioned writers requires S3 backends with conditional `DELETE If-Match` + CAS-versioned volume manifests.

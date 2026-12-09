@@ -604,6 +604,14 @@ impl PgStore {
                 tx.batch_execute(&format!("CREATE UNIQUE INDEX orch_cluster_one_keychain_kek ON orch_cluster_kv ((1)) WHERE k IN {MODES}"))
                     .await.map_err(map_pg_err)?;
             }
+            if tx.exec("INSERT INTO orch_schema_migrations (version) VALUES (4) ON CONFLICT DO NOTHING", &[]).await? == 1 {
+                tx.batch_execute(
+                    "ALTER TABLE orch_audit_events ADD COLUMN IF NOT EXISTS actor TEXT;\
+                     CREATE INDEX IF NOT EXISTS idx_orch_audit_events_actor_ts ON orch_audit_events (actor, ts DESC, id DESC) WHERE actor IS NOT NULL;",
+                )
+                .await
+                .map_err(map_pg_err)?;
+            }
         })
     }
 
@@ -769,8 +777,8 @@ impl PgStore {
         if batch.is_empty() { return; }
         let Ok(mut client) = self.pool.get().await else { return };
         let Ok(stmt) = client.prepare_cached(
-            "INSERT INTO orch_audit_events (ts, controller, kind, sandbox_id, node_id, detail, succeeded) \
-             SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[])",
+            "INSERT INTO orch_audit_events (ts, controller, kind, sandbox_id, node_id, detail, succeeded, actor) \
+             SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[], $8::text[])",
         ).await else { return };
         let ts: Vec<DateTime<Utc>> = batch.iter().map(|e| e.timestamp).collect();
         let ctrls: Vec<&str> = vec![self.controller_id.as_str(); batch.len()];
@@ -779,7 +787,8 @@ impl PgStore {
         let nodes: Vec<Option<&str>> = batch.iter().map(|e| e.node_id.as_deref()).collect();
         let details: Vec<&str> = batch.iter().map(|e| e.detail.as_str()).collect();
         let results: Vec<Option<bool>> = batch.iter().map(|e| e.outcome.succeeded()).collect();
-        let _ = client.execute(&stmt, &[&ts, &ctrls, &kinds, &sbxs, &nodes, &details, &results]).await;
+        let actors: Vec<Option<&str>> = batch.iter().map(|e| e.actor.as_deref()).collect();
+        let _ = client.execute(&stmt, &[&ts, &ctrls, &kinds, &sbxs, &nodes, &details, &results, &actors]).await;
     }
 
     pub async fn shutdown(&self) {
@@ -1785,25 +1794,27 @@ impl PgStore {
         observe_pg_op("list_audit_events", span, async move {
             let mut client = self.pool.get().await?;
             let stmt = client.prepare_cached(
-                "SELECT id, ts, controller, kind, sandbox_id, node_id, detail, succeeded FROM orch_audit_events \
+                "SELECT id, ts, controller, kind, sandbox_id, node_id, detail, succeeded, actor FROM orch_audit_events \
                  WHERE ($1::TEXT IS NULL OR sandbox_id = $1) AND ($2::TEXT IS NULL OR node_id = $2) \
                    AND ($3::TEXT IS NULL OR kind = $3) AND ($4::TIMESTAMPTZ IS NULL OR ts < $4) \
-                 AND ($6::TIMESTAMPTZ IS NULL OR ts >= $6) \
+                   AND ($6::TIMESTAMPTZ IS NULL OR ts >= $6) \
                    AND (NOT $7::BOOLEAN OR succeeded IS NOT DISTINCT FROM $8::BOOLEAN) \
+                   AND ($9::TEXT IS NULL OR actor = $9) \
                  ORDER BY ts DESC, id DESC LIMIT $5",
             ).await?;
             let fetch_limit = (limit + 1) as i64;
-            let (sbx, node, kind) = (
+            let (sbx, node, kind, actor) = (
                 query.sandbox_id.as_deref().filter(|s| !s.is_empty()),
                 query.node_id.as_deref().filter(|s| !s.is_empty()),
                 query.kind.as_deref().filter(|s| !s.is_empty()),
+                query.actor.as_deref().filter(|s| !s.is_empty()),
             );
             let result = query.outcome.and_then(AuditOutcome::succeeded);
-            let rows = client.query(&stmt, &[&sbx, &node, &kind, &query.before_ts, &fetch_limit, &query.since_ts, &query.outcome.is_some(), &result]).await.map_err(map_pg_err)?;
+            let rows = client.query(&stmt, &[&sbx, &node, &kind, &query.before_ts, &fetch_limit, &query.since_ts, &query.outcome.is_some(), &result, &actor]).await.map_err(map_pg_err)?;
             let has_more = rows.len() > limit;
             let events = rows.into_iter().take(limit).map(|r| AuditEventView {
                 id: Some(r.get(0)), timestamp: r.get(1), controller: Some(r.get(2)), kind: r.get(3),
-                sandbox_id: r.get(4), node_id: r.get(5), detail: r.get(6), outcome: AuditOutcome::from_succeeded(r.get(7)),
+                actor: r.get(8), sandbox_id: r.get(4), node_id: r.get(5), detail: r.get(6), outcome: AuditOutcome::from_succeeded(r.get(7)),
             }).collect();
             Ok(AuditListResponse { events, has_more })
         }).await

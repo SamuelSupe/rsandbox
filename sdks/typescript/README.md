@@ -14,7 +14,7 @@ Official **zero-dependency** TypeScript / JavaScript SDK for **rsandbox** AI Age
 With Node.js 20 or later, download the SDK tarball for your release and install it locally.
 
 ```bash
-npm install ./rsandbox-sdk-0.4.0.tgz
+npm install ./rsandbox-sdk-0.5.0.tgz
 ```
 
 ```ts

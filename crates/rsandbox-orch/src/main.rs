@@ -25,6 +25,10 @@ use rsandbox_orch::kms::{
 };
 use rsandbox_orch::mcp_stdio::{McpStdioArgs, run_mcp_stdio_with_resolver};
 use rsandbox_orch::model::{WorkerHeartbeatResponse, WorkerRegisterRequest};
+use rsandbox_orch::oidc::{
+    DEFAULT_OIDC_SESSION_TTL_SECS, OidcConfig, OidcCookieSecure, OidcDefaultRole, OidcManager,
+    OidcRbacConfig, OidcUserInfoMode,
+};
 use rsandbox_orch::pg_store::{MAX_IDLE_TTL_SECS, PgDsnProvider, PgStore};
 use rsandbox_orch::state::StateStore;
 use rsandbox_orch::ticket::TicketSigner;
@@ -139,6 +143,119 @@ struct CommonStoreArgs {
     #[arg(long, env = "RSANDBOX_S3_PATH_STYLE", default_value_t = true)] s3_path_style: bool,
 }
 
+#[derive(Debug, Clone, Args)]
+struct OidcArgs {
+    #[arg(long, env = "RSANDBOXD_OIDC_ISSUER_URL")]
+    oidc_issuer_url: Option<String>,
+    #[arg(long, env = "RSANDBOXD_OIDC_CLIENT_ID")]
+    oidc_client_id: Option<String>,
+    #[arg(long, env = "RSANDBOXD_OIDC_CLIENT_SECRET")]
+    oidc_client_secret: Option<String>,
+    #[arg(long, env = "RSANDBOXD_OIDC_REDIRECT_URL")]
+    oidc_redirect_url: Option<String>,
+    #[arg(long, env = "RSANDBOXD_OIDC_SCOPES", value_delimiter = ',', default_values_t = vec!["openid".to_string(), "profile".to_string(), "email".to_string()])]
+    oidc_scopes: Vec<String>,
+    #[arg(long, env = "RSANDBOXD_OIDC_DISPLAY_NAME", default_value = "OIDC")]
+    oidc_display_name: String,
+    #[arg(long, env = "RSANDBOXD_OIDC_DISABLE_TOKEN_LOGIN", default_value_t = false, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    oidc_disable_token_login: bool,
+    #[arg(long, env = "RSANDBOXD_OIDC_SESSION_TTL_SECS", default_value_t = DEFAULT_OIDC_SESSION_TTL_SECS)]
+    oidc_session_ttl_secs: u64,
+    #[arg(long, env = "RSANDBOXD_OIDC_SESSION_SECRET")]
+    oidc_session_secret: Option<String>,
+    #[arg(long, env = "RSANDBOXD_OIDC_COOKIE_SECURE", value_enum, default_value_t = OidcCookieSecure::Auto)]
+    oidc_cookie_secure: OidcCookieSecure,
+    #[arg(long, env = "RSANDBOXD_OIDC_CA_CERT")]
+    oidc_ca_cert: Option<PathBuf>,
+    #[arg(long, env = "RSANDBOXD_OIDC_ALLOW_INSECURE_HTTP", default_value_t = false, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    oidc_allow_insecure_http: bool,
+    #[arg(long, env = "RSANDBOXD_OIDC_FETCH_USERINFO", value_enum, default_value_t = OidcUserInfoMode::Auto)]
+    oidc_fetch_userinfo: OidcUserInfoMode,
+    #[arg(long, env = "RSANDBOXD_OIDC_END_SESSION_LOGOUT", default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    oidc_end_session_logout: bool,
+    #[arg(long, env = "RSANDBOXD_OIDC_GROUPS_CLAIM", default_value = "groups")]
+    oidc_groups_claim: String,
+    #[arg(long = "oidc-admin-groups", env = "RSANDBOXD_OIDC_ADMIN_GROUPS", value_delimiter = ',')]
+    oidc_admin_groups: Vec<String>,
+    #[arg(long = "oidc-viewer-groups", env = "RSANDBOXD_OIDC_VIEWER_GROUPS", value_delimiter = ',')]
+    oidc_viewer_groups: Vec<String>,
+    #[arg(long = "oidc-admin-emails", env = "RSANDBOXD_OIDC_ADMIN_EMAILS", value_delimiter = ',')]
+    oidc_admin_emails: Vec<String>,
+    #[arg(long = "oidc-viewer-emails", env = "RSANDBOXD_OIDC_VIEWER_EMAILS", value_delimiter = ',')]
+    oidc_viewer_emails: Vec<String>,
+    #[arg(long = "oidc-admin-subjects", env = "RSANDBOXD_OIDC_ADMIN_SUBJECTS", value_delimiter = ',')]
+    oidc_admin_subjects: Vec<String>,
+    #[arg(long = "oidc-viewer-subjects", env = "RSANDBOXD_OIDC_VIEWER_SUBJECTS", value_delimiter = ',')]
+    oidc_viewer_subjects: Vec<String>,
+    #[arg(long = "oidc-allowed-email-domains", env = "RSANDBOXD_OIDC_ALLOWED_EMAIL_DOMAINS", value_delimiter = ',')]
+    oidc_allowed_email_domains: Vec<String>,
+    #[arg(long, env = "RSANDBOXD_OIDC_REQUIRE_EMAIL_VERIFIED", default_value_t = false, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    oidc_require_email_verified: bool,
+    #[arg(long, env = "RSANDBOXD_OIDC_DEFAULT_ROLE", value_enum, default_value_t = OidcDefaultRole::Deny)]
+    oidc_default_role: OidcDefaultRole,
+}
+
+impl OidcArgs {
+    fn is_enabled(&self) -> bool {
+        self.oidc_issuer_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn has_orphan_flags(&self) -> bool {
+        let non_empty = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        !self.is_enabled()
+            && (non_empty(&self.oidc_client_id)
+                || non_empty(&self.oidc_client_secret)
+                || non_empty(&self.oidc_redirect_url)
+                || non_empty(&self.oidc_session_secret)
+                || self.oidc_ca_cert.is_some()
+                || self.oidc_disable_token_login
+                || self.oidc_require_email_verified
+                || self.oidc_default_role != OidcDefaultRole::Deny
+                || !self.oidc_admin_groups.is_empty()
+                || !self.oidc_viewer_groups.is_empty()
+                || !self.oidc_admin_emails.is_empty()
+                || !self.oidc_viewer_emails.is_empty()
+                || !self.oidc_admin_subjects.is_empty()
+                || !self.oidc_viewer_subjects.is_empty()
+                || !self.oidc_allowed_email_domains.is_empty())
+    }
+
+    fn to_config(&self, client_secret: Option<zeroize::Zeroizing<String>>) -> Result<OidcConfig> {
+        let issuer_url = self.oidc_issuer_url.clone().unwrap_or_default();
+        let client_id = self
+            .oidc_client_id
+            .clone()
+            .ok_or_else(|| OrchError::bad_request("--oidc-issuer-url requires --oidc-client-id"))?;
+        Ok(OidcConfig {
+            issuer_url,
+            client_id,
+            client_secret,
+            redirect_url: self.oidc_redirect_url.clone(),
+            scopes: self.oidc_scopes.clone(),
+            display_name: self.oidc_display_name.clone(),
+            disable_token_login: self.oidc_disable_token_login,
+            session_ttl_secs: self.oidc_session_ttl_secs,
+            cookie_secure: self.oidc_cookie_secure,
+            ca_cert: self.oidc_ca_cert.clone(),
+            allow_insecure_http: self.oidc_allow_insecure_http,
+            fetch_userinfo: self.oidc_fetch_userinfo,
+            end_session_logout: self.oidc_end_session_logout,
+            rbac: OidcRbacConfig {
+                groups_claim: self.oidc_groups_claim.clone(),
+                admin_groups: self.oidc_admin_groups.clone(),
+                viewer_groups: self.oidc_viewer_groups.clone(),
+                admin_emails: self.oidc_admin_emails.clone(),
+                viewer_emails: self.oidc_viewer_emails.clone(),
+                admin_subjects: self.oidc_admin_subjects.clone(),
+                viewer_subjects: self.oidc_viewer_subjects.clone(),
+                allowed_email_domains: self.oidc_allowed_email_domains.clone(),
+                require_email_verified: self.oidc_require_email_verified,
+                default_role: self.oidc_default_role,
+            },
+        })
+    }
+}
+
 #[derive(Debug, Args)]
 struct CommonControllerArgs {
     #[arg(long, default_value = "127.0.0.1:8080")] listen: SocketAddr,
@@ -166,6 +283,7 @@ struct CommonControllerArgs {
     #[arg(long, env = "RSANDBOXD_UI_ENABLED", default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
     ui_enabled: bool,
     #[arg(long, env = "RSANDBOXD_UI_DIR")] ui_dir: Option<PathBuf>,
+    #[command(flatten)] oidc: OidcArgs,
     #[command(flatten)] store: CommonStoreArgs,
 }
 
@@ -437,7 +555,11 @@ fn resolve_store_material(store: &CommonStoreArgs, resolver: &Arc<SecretResolver
     Ok(ResolvedStoreMaterial { resolved_store, s3_session_token: st, s3_creds_provider })
 }
 
-fn validate_listener(listen: SocketAddr, cluster_token: &str, management: Option<(Option<&str>, Option<&str>)>) -> Result<()> {
+fn validate_listener(
+    listen: SocketAddr,
+    cluster_token: &str,
+    management: Option<(Option<&str>, Option<&str>, bool, bool)>,
+) -> Result<()> {
     if cluster_token.trim().is_empty() {
         return Err(OrchError::bad_request("--cluster-token cannot be empty or whitespace-only"));
     }
@@ -445,21 +567,30 @@ fn validate_listener(listen: SocketAddr, cluster_token: &str, management: Option
     if !listen.ip().is_loopback() && is_default_cluster {
         return Err(OrchError::bad_request("a non-loopback listener requires a private --cluster-token"));
     }
-    if let Some((admin, mcp)) = management {
+    if let Some((admin, mcp, oidc_enabled, has_oidc_session_secret)) = management {
         if admin.is_some_and(|a| a.trim().is_empty()) {
             return Err(OrchError::bad_request("--api-token cannot be empty or whitespace-only"));
         }
-        if !listen.ip().is_loopback() && admin.is_none_or(|s| s.trim().is_empty()) {
-            return Err(OrchError::bad_request("a non-loopback management listener requires --api-token"));
+        if !listen.ip().is_loopback() && admin.is_none_or(|s| s.trim().is_empty()) && !oidc_enabled {
+            return Err(OrchError::bad_request("a non-loopback management listener requires --api-token or --oidc-issuer-url"));
         }
         if (admin.is_some() || mcp.is_some()) && is_default_cluster {
             return Err(OrchError::bad_request("configuring --api-token or --mcp-token requires a private --cluster-token (not the hardcoded default)"));
         }
+        if oidc_enabled && !has_oidc_session_secret && is_default_cluster {
+            return Err(OrchError::bad_request("configuring OIDC without --oidc-session-secret requires a private --cluster-token (not the hardcoded default)"));
+        }
         if admin == Some(cluster_token) {
             return Err(OrchError::bad_request("use separate administrative and cluster credentials"));
         }
-        if let Some(tools) = mcp && (tools.trim().is_empty() || tools == cluster_token || admin.is_none_or(|a| a == tools)) {
-            return Err(OrchError::bad_request("--mcp-token requires distinct administrative, cluster and MCP credentials"));
+        if let Some(tools) = mcp {
+            let bad_mcp = tools.trim().is_empty()
+                || tools == cluster_token
+                || admin == Some(tools)
+                || (!oidc_enabled && admin.is_none());
+            if bad_mcp {
+                return Err(OrchError::bad_request("--mcp-token requires distinct administrative, cluster and MCP credentials"));
+            }
         }
     }
     Ok(())
@@ -537,11 +668,15 @@ async fn join_handles_bounded(handles: Vec<tokio::task::JoinHandle<()>>) {
 struct AuthRefreshCtx {
     resolver: Arc<SecretResolver>,
     live_auth: Arc<LiveAuthTokens>,
+    oidc: Option<Arc<OidcManager>>,
+    has_oidc_session_secret: bool,
     listen: SocketAddr,
     cluster_token: String,
     raw_api_token: Option<String>,
     raw_mcp_token: Option<String>,
+    raw_oidc_client_secret: Option<String>,
     refresh_tokens: bool,
+    refresh_oidc_secret: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -556,6 +691,10 @@ async fn boot_and_serve_controller(
     store_mat: ResolvedStoreMaterial,
 ) -> Result<()> {
     validate_controller_timings(node_timeout_secs, common.default_idle_ttl_secs, common.controller_lease_ttl_secs, common.db_max_connections)?;
+    if common.oidc.has_orphan_flags() {
+        return Err(OrchError::bad_request("OIDC client options require --oidc-issuer-url"));
+    }
+    let oidc_enabled = common.oidc.is_enabled();
 
     // Fail-fast Vault startup authentication when any Vault feature is explicitly active on the controller.
     let vault_features_active = resolver.has_bundle_source()
@@ -563,10 +702,12 @@ async fn boot_and_serve_controller(
         || common.vault_kms_prefix.as_deref().is_some_and(|s| !s.trim().is_empty())
         || !common.vault_kms_allowed_prefixes.is_empty()
         || !common.vault_oci_allowed_prefixes.is_empty()
-        || common.vault_default_key_ref.as_deref().is_some_and(|s| is_vault_ref_str(s))
-        || common.vault_default_keychain_key_ref.as_deref().is_some_and(|s| is_vault_ref_str(s))
+        || common.vault_default_key_ref.as_deref().is_some_and(is_vault_ref_str)
+        || common.vault_default_keychain_key_ref.as_deref().is_some_and(is_vault_ref_str)
         || common.api_token.as_deref().is_some_and(is_vault_ref_str)
         || common.mcp_token.as_deref().is_some_and(is_vault_ref_str)
+        || common.oidc.oidc_client_secret.as_deref().is_some_and(is_vault_ref_str)
+        || common.oidc.oidc_session_secret.as_deref().is_some_and(is_vault_ref_str)
         || common.database_url.as_deref().is_some_and(is_vault_ref_str)
         || common.database_password.as_deref().is_some_and(is_vault_ref_str);
     if vault_features_active && resolver.is_vault_configured() {
@@ -575,22 +716,80 @@ async fn boot_and_serve_controller(
     }
 
     let (raw_api_token, raw_mcp_token) = (common.api_token.clone(), common.mcp_token.clone());
+    let (raw_oidc_client_secret, raw_oidc_session_secret) = (
+        common.oidc.oidc_client_secret.clone(),
+        common.oidc.oidc_session_secret.clone(),
+    );
     let refresh_tokens = is_dynamic_secret_spec(raw_api_token.as_deref(), &resolver)
         || is_dynamic_secret_spec(raw_mcp_token.as_deref(), &resolver);
+    let refresh_oidc_secret = oidc_enabled && is_dynamic_secret_spec(raw_oidc_client_secret.as_deref(), &resolver);
 
-    let (resolved_api, resolved_mcp) = {
-        let (r, a, m) = (Arc::clone(&resolver), raw_api_token.clone(), raw_mcp_token.clone());
+    let (resolved_api, resolved_mcp, resolved_oidc_client_secret, resolved_oidc_session_secret) = {
+        let (r, a, m, ocs, oss) = (
+            Arc::clone(&resolver),
+            raw_api_token.clone(),
+            raw_mcp_token.clone(),
+            raw_oidc_client_secret.clone(),
+            raw_oidc_session_secret.clone(),
+        );
         run_blocking("auth token resolve", move || {
             let api = r.resolve_optional(a.as_deref(), "api_token").map_err(OrchError::from)?.map(|z| z.to_string());
             let mcp = r.resolve_optional(m.as_deref(), "mcp_token").map_err(OrchError::from)?.map(|z| z.to_string());
-            Ok((api, mcp))
+            let oidc_cs = if oidc_enabled {
+                r.resolve_optional(ocs.as_deref(), "oidc_client_secret").map_err(OrchError::from)?
+            } else {
+                None
+            };
+            let oidc_ss = if oidc_enabled {
+                r.resolve_optional(oss.as_deref(), "oidc_session_secret").map_err(OrchError::from)?
+            } else {
+                None
+            };
+            Ok((api, mcp, oidc_cs, oidc_ss))
         }).await?
     };
     common.api_token = resolved_api.clone();
     common.mcp_token = resolved_mcp.clone();
     common.store = store_mat.resolved_store;
+    if oidc_enabled
+        && raw_oidc_client_secret.is_some()
+        && resolved_oidc_client_secret.as_deref().is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(OrchError::bad_request("--oidc-client-secret cannot be empty or whitespace-only"));
+    }
+    if oidc_enabled
+        && raw_oidc_session_secret.is_some()
+        && resolved_oidc_session_secret.as_deref().is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(OrchError::bad_request("--oidc-session-secret cannot be empty or whitespace-only"));
+    }
+    let has_oidc_session_secret = resolved_oidc_session_secret.is_some();
 
-    validate_listener(common.listen, &cluster_token, Some((common.api_token.as_deref(), common.mcp_token.as_deref())))?;
+    validate_listener(
+        common.listen,
+        &cluster_token,
+        Some((common.api_token.as_deref(), common.mcp_token.as_deref(), oidc_enabled, has_oidc_session_secret)),
+    )?;
+
+    let oidc_mgr: Option<Arc<OidcManager>> = if oidc_enabled {
+        let cookie_secret = resolved_oidc_session_secret
+            .as_deref()
+            .map(String::as_str)
+            .unwrap_or(&cluster_token);
+        let oidc_cfg = common.oidc.to_config(resolved_oidc_client_secret)?;
+        let mgr = Arc::new(OidcManager::new(
+            oidc_cfg,
+            cookie_secret.as_bytes(),
+            common.listen.ip().is_loopback(),
+        )?);
+        let warm_mgr = Arc::clone(&mgr);
+        if let Err(e) = run_blocking("OIDC discovery warm", move || warm_mgr.warm_discovery()).await {
+            tracing::warn!(error = %e, "OIDC discovery warm fetch failed at startup (will retry lazily on first login)");
+        }
+        Some(mgr)
+    } else {
+        None
+    };
 
     let kms = build_controller_kms(
         common.key_file.as_deref(),
@@ -652,6 +851,7 @@ async fn boot_and_serve_controller(
         pg_dsn_provider,
         external_default_keychain_kek_b64: ext_kc_kek,
         live_auth: Some(Arc::clone(&live_auth)),
+        oidc: oidc_mgr.clone(),
     };
     let ctrl = ControllerEngine::new_async_with_options(
         common.into_config(state_dir, cluster_token.clone(), node_timeout_secs, direct_url),
@@ -670,15 +870,19 @@ async fn boot_and_serve_controller(
         spawn_periodic_loop(bg_sd_rx.clone(), ha_hb, Arc::clone(&ctrl), |c| async move { let _ = c.run_ha_heartbeat_tick().await; }),
         spawn_periodic_loop(reconcile_sd_rx, interval, Arc::clone(&ctrl), |c| async move { c.run_reconcile_tick().await; }),
     ];
-    if resolver.is_vault_configured() || refresh_tokens {
+    if resolver.is_vault_configured() || refresh_tokens || refresh_oidc_secret {
         let auth_ctx = Arc::new(AuthRefreshCtx {
             resolver: Arc::clone(&resolver),
             live_auth: Arc::clone(&live_auth),
+            oidc: oidc_mgr.clone(),
+            has_oidc_session_secret,
             listen,
             cluster_token,
             raw_api_token,
             raw_mcp_token,
+            raw_oidc_client_secret,
             refresh_tokens,
+            refresh_oidc_secret,
         });
         bg_handles.push(spawn_periodic_loop(bg_sd_rx.clone(), VAULT_MAINTAIN_INTERVAL, auth_ctx, |ctx| async move {
             let res = tokio::task::spawn_blocking(move || {
@@ -692,7 +896,11 @@ async fn boot_and_serve_controller(
                         (Ok(api_opt), Ok(mcp_opt)) => {
                             let api_s = api_opt.map(|z| z.to_string());
                             let mcp_s = mcp_opt.map(|z| z.to_string());
-                            match validate_listener(ctx.listen, &ctx.cluster_token, Some((api_s.as_deref(), mcp_s.as_deref()))) {
+                            match validate_listener(
+                                ctx.listen,
+                                &ctx.cluster_token,
+                                Some((api_s.as_deref(), mcp_s.as_deref(), ctx.oidc.is_some(), ctx.has_oidc_session_secret)),
+                            ) {
                                 Ok(()) => ctx.live_auth.update(api_s, mcp_s),
                                 Err(e) => tracing::error!(error = %e, "refreshed Vault api_token/mcp_token failed listener validation; preserving previous tokens"),
                             }
@@ -700,6 +908,12 @@ async fn boot_and_serve_controller(
                         (Err(e), _) | (_, Err(e)) => {
                             tracing::warn!(error = %e, "failed refreshing api_token/mcp_token from Vault/file; preserving previous tokens");
                         }
+                    }
+                }
+                if ctx.refresh_oidc_secret && let Some(ref oidc) = ctx.oidc {
+                    match ctx.resolver.resolve_optional(ctx.raw_oidc_client_secret.as_deref(), "oidc_client_secret") {
+                        Ok(secret_opt) => oidc.update_client_secret(secret_opt),
+                        Err(e) => tracing::warn!(error = %e, "failed refreshing oidc_client_secret from Vault/file; preserving previous secret"),
                     }
                 }
             }).await;

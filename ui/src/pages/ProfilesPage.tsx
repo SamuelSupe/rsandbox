@@ -3,6 +3,7 @@ import { Sliders, Plus, Edit3, Trash2, Shield, Cpu, Lock, Code2, ListChecks, Ale
 import { api } from '../api/client';
 import type { CgroupMode, ImageManifest, NetworkPolicy, SandboxProfile, StorageDriverKind, SyncStrategy } from '../api/types';
 import { usePolledData } from '../hooks/usePolled';
+import { useAuth } from '../state/auth';
 import { useToast } from '../state/toast';
 import { SlideOver, ConfirmModal } from '../components/SlideOver';
 import { MountsEditor, cleanVolumeMounts } from '../components/MountsEditor';
@@ -34,6 +35,7 @@ const profileToTexts = (p: SandboxProfile) => ({
 });
 
 export function ProfilesPage() {
+  const { isAdmin } = useAuth();
   const { pushError, pushSuccess } = useToast();
   const { data, loading, error: loadError, reload } = usePolledData(
     async (sig) => {
@@ -134,7 +136,7 @@ export function ProfilesPage() {
     <div className="space-y-4">
       <PageHeader
         left={<p className="text-xs text-slate-500 dark:text-slate-400">Reusable sandbox security, cgroups v2 resource limits, Per-CLI NetGateway rules, and warm-pool policy templates.</p>}
-        right={<Btn variant="primary" size="md" onClick={() => openEditor()}><Plus className="h-3.5 w-3.5" /> New Profile</Btn>}
+        right={isAdmin ? <Btn variant="primary" size="md" onClick={() => openEditor()}><Plus className="h-3.5 w-3.5" /> New Profile</Btn> : undefined}
       />
 
       {loadError && <ErrorBanner message={loadError} onRetry={reload} />}
@@ -160,10 +162,12 @@ export function ProfilesPage() {
                       {p.updated_at ? ` · updated ${formatRelativeTime(p.updated_at)}` : ''}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1">
-                    <Btn size="xs" onClick={() => openEditor(p)} title="Edit profile"><Edit3 className="h-3.5 w-3.5" /></Btn>
-                    <Btn size="xs" variant="ghost" onClick={() => setDeleteTarget(p)} title="Delete profile" className="border border-hairline hover:!bg-rose-500/10 hover:!text-rose-500"><Trash2 className="h-3.5 w-3.5" /></Btn>
-                  </div>
+                  {isAdmin && (
+                    <div className="flex items-center gap-1">
+                      <Btn size="xs" onClick={() => openEditor(p)} title="Edit profile"><Edit3 className="h-3.5 w-3.5" /></Btn>
+                      <Btn size="xs" variant="ghost" onClick={() => setDeleteTarget(p)} title="Delete profile" className="border border-hairline hover:!bg-rose-500/10 hover:!text-rose-500"><Trash2 className="h-3.5 w-3.5" /></Btn>
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] font-mono">

@@ -17,7 +17,7 @@ import { Badge, Btn, Card, ErrorBanner, ProgressBar } from '../components/ui';
 import { formatDurationMs, formatRelativeTime } from '../utils/format';
 
 const UI_AND_PROBE_ROUTES = new Set([
-  '/', '/ui', '/ui/', '/ui/{*path}', '/v1/ui/bootstrap', '/v1/readyz', '/v1/healthz', '/v1/metrics', '/metrics', '/v1/audit',
+  '/', '/ui', '/ui/', '/ui/{*path}', '/v1/ui/bootstrap', '/v1/auth/me', '/v1/readyz', '/v1/healthz', '/v1/metrics', '/metrics', '/v1/audit',
 ]);
 
 function renderLatency(s: HistogramStats): { value: string; sub: string } {
@@ -27,7 +27,7 @@ function renderLatency(s: HistogramStats): { value: string; sub: string } {
 }
 
 export function OverviewPage() {
-  const { bootstrap } = useAuth();
+  const { bootstrap, isAdmin } = useAuth();
   const { t } = useI18n();
   const { safeGrafanaUrl } = useObservability();
   const { lastUpdated, readiness, connectionState, triggerRefresh } = usePolling();
@@ -128,8 +128,8 @@ export function OverviewPage() {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <Link to="/sandboxes" className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 whitespace-nowrap"><Box className="h-3.5 w-3.5" /> Manage Sandboxes</Link>
-          <Link to="/images" className="inline-flex items-center gap-1.5 rounded-lg border border-hairline px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"><Layers className="h-3.5 w-3.5" /> Pull OCI Image</Link>
+          <Link to="/sandboxes" className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 whitespace-nowrap"><Box className="h-3.5 w-3.5" /> {isAdmin ? 'Manage Sandboxes' : 'Browse Sandboxes'}</Link>
+          <Link to="/images" className="inline-flex items-center gap-1.5 rounded-lg border border-hairline px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"><Layers className="h-3.5 w-3.5" /> {isAdmin ? 'Pull OCI Image' : 'Browse Images'}</Link>
           {safeGrafanaUrl && (
             <a href={safeGrafanaUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 whitespace-nowrap">
               <ExternalLink className="h-3.5 w-3.5" /> {t('obs.openGrafana')}
@@ -247,6 +247,7 @@ export function OverviewPage() {
                     <thead>
                       <tr className="border-b border-hairline text-[11px] text-slate-600 dark:text-slate-400">
                         <th className="py-2 pr-3 font-medium">Time</th><th className="py-2 pr-3 font-medium">Kind</th>
+                        <th className="py-2 pr-3 font-medium">{t('audit.actor')}</th>
                         <th className="py-2 pr-3 font-medium">Target</th><th className="py-2 font-medium">Detail</th>
                       </tr>
                     </thead>
@@ -255,6 +256,7 @@ export function OverviewPage() {
                         <tr key={`${ev.id ?? ev.timestamp}-${i}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
                           <td className="py-2 pr-3 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">{formatRelativeTime(ev.timestamp)}</td>
                           <td className="py-2 pr-3 whitespace-nowrap"><span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[11px]">{ev.kind}</span></td>
+                          <td className="py-2 pr-3 font-mono text-[11px] text-indigo-700 dark:text-indigo-300 whitespace-nowrap">{ev.actor ?? <span className="text-slate-400">—</span>}</td>
                           <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">
                             {ev.sandbox_id ? <Link to={`/sandboxes/${encodeURIComponent(ev.sandbox_id)}`} className="text-emerald-700 dark:text-emerald-400 hover:underline font-medium">{ev.sandbox_id}</Link>
                               : ev.node_id ? <Link to="/nodes" className="text-sky-700 dark:text-sky-400 hover:underline font-medium">{ev.node_id}</Link>

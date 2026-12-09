@@ -212,7 +212,41 @@ rsandboxd standalone \
 
 使用同一个数据目录重启 `standalone` 时，服务会在接收请求前恢复本地节点上运行中和预热的沙箱，并沿用现有租约。已有本地缓存且租约仍有效时，待写回的工作区和已挂载可写卷可继续使用。正常退出会尝试提交待写数据。主机或本地数据目录丢失后，从对象存储恢复到最近一次成功提交的检查点。
 
-控制台默认位于 `/ui/`。配置管理 API 令牌后，使用该令牌登录。首次部署时，按[快速上手](https://samuelsupe.github.io/rsandbox/getting-started.html)准备 Worker 的基础镜像和 `default` 配置。可用 `--ui-enabled=false` 关闭页面，或用 `--ui-dir` 指定外部静态资源目录。工作台支持文件、SQLite、快照和交互式终端。新建或重置沙箱会初始化默认数据库 `/workspace/data.db`。唤醒旧沙箱时，Worker 会在工作区配额允许且默认数据库缺失时补建它。
+控制台默认位于 `/ui/`。配置管理 API 令牌后，使用该令牌登录；也支持通过 **OIDC（授权码 + PKCE）** 登录控制台并按角色划分权限（`admin` 读写 / `viewer` 只读）。首次部署时，按[快速上手](https://samuelsupe.github.io/rsandbox/getting-started.html)准备 Worker 的基础镜像和 `default` 配置。可用 `--ui-enabled=false` 关闭页面，或用 `--ui-dir` 指定外部静态资源目录。工作台支持文件、SQLite、快照和交互式终端。新建或重置沙箱会初始化默认数据库 `/workspace/data.db`。唤醒旧沙箱时，Worker 会在工作区配额允许且默认数据库缺失时补建它。
+
+#### 控制台 OIDC 登录与基础 RBAC
+
+控制台 OIDC 采用 BFF（Backend-for-Frontend）授权码 + PKCE（S256）流程与无状态 AES-256-GCM 加密 `HttpOnly` Cookie，天然兼容 **Active-Active PG HA** 多副本（无需粘性会话与额外数据库会话表），并内置 CSRF 校验（`SameSite=Lax` + `Origin` / `Sec-Fetch-Site` + `X-Rsandbox-Csrf`）与审计 `actor` 记录：
+
+```bash
+RSANDBOXD_CLUSTER_TOKEN="$CLUSTER_TOKEN" \
+RSANDBOXD_API_TOKEN="$ADMIN_TOKEN" \
+RSANDBOXD_OIDC_ISSUER_URL="https://idp.example.com/realms/prod" \
+RSANDBOXD_OIDC_CLIENT_ID="rsandbox-console" \
+RSANDBOXD_OIDC_CLIENT_SECRET="vault://secret/rsandbox/oidc#client_secret" \
+RSANDBOXD_OIDC_REDIRECT_URL="https://sandbox.example.com/v1/auth/oidc/callback" \
+RSANDBOXD_OIDC_DISPLAY_NAME="Keycloak" \
+RSANDBOXD_OIDC_GROUPS_CLAIM="realm_access.roles" \
+RSANDBOXD_OIDC_ADMIN_GROUPS="rsandbox-admin" \
+RSANDBOXD_OIDC_VIEWER_GROUPS="rsandbox-viewer" \
+rsandboxd controller --listen 0.0.0.0:8080 --state-dir /var/lib/rsandboxd-ctrl
+```
+
+- **登录共存与纯 OIDC 模式**：同时配置 `--api-token` 与 OIDC 时，控制台默认以 OIDC 为主按钮，并提供可折叠的管理员 API Token 备用登录（设置 `--oidc-disable-token-login=true` 可隐藏 UI Token 表单，CLI/SDK 仍可继续使用 Bearer Token）；未配置 `--api-token` 时也可单独使用 OIDC 保护控制台与非回环监听。
+- **角色与权限（Fail-Closed）**：支持通过 `--oidc-admin-groups` / `--oidc-viewer-groups`（`--oidc-groups-claim` 支持嵌套路径如 `realm_access.roles`）、`--oidc-admin-emails` / `--oidc-viewer-emails`、`--oidc-admin-subjects` / `--oidc-viewer-subjects` 与 `--oidc-allowed-email-domains` 映射角色；未配置任何映射规则且 `--oidc-default-role` 为默认 `deny` 时启动直接失败（本地测试可显式设置 `--oidc-default-role=admin|viewer`）。`viewer` 仅允许只读查看，拦截所有变更、执行、PTY、Keychain、MCP 调用及自动唤醒休眠沙箱；`admin` OIDC 会话可直接调试控制台内已开放的 MCP Playground。
+- **密钥、私有 CA 与登出**：`--oidc-client-secret` 与 `--oidc-session-secret` 均支持 `vault://` / `file://` 与 Vault 集中密钥包（`oidc_client_secret` 支持后台热刷新，显式传入纯空白密钥会在启动阶段 Fail-Closed 拒绝）；未显式配置 `--oidc-session-secret` 时从私有 `cluster_token` 通过 HKDF 派生。内部自签 IdP 可通过 `--oidc-ca-cert` 指定 PEM CA 证书。登出时清除会话 Cookie，并在 IdP 声明 `end_session_endpoint` 时支持 RP-Initiated Logout（可通过 `--oidc-end-session-logout=false` 关闭）。
+- **审计溯源**：本地 `events.jsonl` 与 PostgreSQL `orch_audit_events`（Migration v4，含局部索引 `idx_orch_audit_events_actor_ts`）均记录 `actor`（如 `oidc:alice@example.com`、`api-token`、`mcp-token`），支持在控制台与 `GET /v1/audit?actor=...` 按操作人检索，包含 `auth.oidc.login`、`auth.oidc.denied`、`auth.oidc.logout` 与 `auth.denied`。
+
+| OIDC 参数 | 环境变量 | 默认值 / 说明 |
+| --- | --- | --- |
+| `--oidc-issuer-url` | `RSANDBOXD_OIDC_ISSUER_URL` | IdP Issuer URL（配置后启用 OIDC；非回环必须 HTTPS，开发测试可加 `--oidc-allow-insecure-http`） |
+| `--oidc-client-id` / `--oidc-client-secret` | `RSANDBOXD_OIDC_CLIENT_ID` / `_SECRET` | OIDC Client ID 与可选 Client Secret（支持 Public PKCE 或 Confidential Client；支持 `vault://`/`file://`） |
+| `--oidc-redirect-url` | `RSANDBOXD_OIDC_REDIRECT_URL` | 回调地址（非回环监听必填，形如 `https://<host>/v1/auth/oidc/callback`） |
+| `--oidc-session-secret` / `--oidc-session-ttl-secs` | `RSANDBOXD_OIDC_SESSION_SECRET` / `_TTL_SECS` | Cookie 加密主密钥（默认从私有 `cluster_token` 派生）与会话有效期（默认 `28800` 秒） |
+| `--oidc-groups-claim` | `RSANDBOXD_OIDC_GROUPS_CLAIM` | 组/角色 Claim 路径，默认 `groups`，支持嵌套路径如 `realm_access.roles` |
+| `--oidc-admin-groups` / `--oidc-viewer-groups` | `RSANDBOXD_OIDC_ADMIN_GROUPS` / `_VIEWER_GROUPS` | 逗号分隔的 `admin` / `viewer` 组名（同样支持 `*-emails`、`*-subjects` 与 `--oidc-allowed-email-domains`） |
+| `--oidc-default-role` / `--oidc-require-email-verified` | `RSANDBOXD_OIDC_DEFAULT_ROLE` / `_REQUIRE_EMAIL_VERIFIED` | 未命中显式规则时的默认角色（默认 `deny`）与是否强制要求 `email_verified=true` |
+| `--oidc-disable-token-login` / `--oidc-ca-cert` | `RSANDBOXD_OIDC_DISABLE_TOKEN_LOGIN` / `_CA_CERT` | 是否隐藏控制台 API Token 登录表单；私有 IdP PEM CA 证书路径 |
 
 在控制台删除镜像别名后，已有沙箱仍可从共享存储读取其固定摘要对应的镜像版本。
 
@@ -242,7 +276,7 @@ rsandboxd worker \
   --max-cache-mb 8192
 ```
 
-Controller 和 Worker 默认只监听回环地址。对外提供服务时须设置私有集群令牌，Controller 和 standalone 还需要管理 API 令牌。非回环监听仅在配置独立的 `RSANDBOXD_MCP_TOKEN` 后开放 MCP 端点，工具令牌仅可访问 MCP。仅监听回环地址的旧部署仍可用管理令牌连接 MCP。
+Controller 和 Worker 默认只监听回环地址。对外提供服务时须设置私有集群令牌，Controller 和 standalone 还需要配置管理 API 令牌（`--api-token`）或 OIDC 登录（`--oidc-issuer-url`）。非回环监听仅在配置独立的 `RSANDBOXD_MCP_TOKEN` 后开放 MCP 端点，工具令牌仅可访问 MCP。仅监听回环地址的旧部署仍可用管理令牌连接 MCP。
 
 集群控制台的交互式终端通过 WebSocket 直连目标 Worker。浏览器需要能够访问该 Worker 的公布地址。控制台通过 HTTPS 提供时，Worker 的公布地址也应使用 HTTPS，以便浏览器建立 WSS 连接。
 
@@ -450,7 +484,7 @@ rsandbox cli bind-net my-box /usr/bin/curl \
 
 `rsandbox` CLI 与 `rsandboxd`（`standalone` / `controller` / `worker` / `ctl` / `mcp-stdio` / `migrate-state`）原生内置 Vault / OpenBao 密钥解析与认证库（`src/secret/`），在完全兼容原有明文参数、环境变量和密钥文件的前提下，支持全部三类敏感凭据的统一托管：
 
-1. **基础设施与启动凭据**：`api_token`、`mcp_token`、`cluster_token`、PostgreSQL `database_url` / `--database-password`、S3 `access_key` / `secret_key` / `session_token`、OCI Registry `username` / `password` / `registry_token`、OTLP `Authorization` Header。
+1. **基础设施与启动凭据**：`api_token`、`mcp_token`、`cluster_token`、`oidc_client_secret`、`oidc_session_secret`、PostgreSQL `database_url` / `--database-password`、S3 `access_key` / `secret_key` / `session_token`、OCI Registry `username` / `password` / `registry_token`、OTLP `Authorization` Header。
 2. **主加密密钥（KEK）与 Profile KMS**：`RSANDBOX_MASTER_KEY`、`--key-ref`、`rsandbox key-rotate --new-key-ref`、`SandboxProfile.key_ref` 以及 PG HA 集群可选的 Vault 托管 `default_keychain_kek`（数据库仅落盘 SHA-256 指纹校验值 `default_keychain_kek_sha256`）。
 3. **沙箱 Keychain 动态引用（`RSBKV1`）**：在沙箱隐藏 SQLite 表中仅加密存放 `vault://...` 引用（绝不落盘真实密钥），由控制面或 CLI 按需向 Vault 解析，经 Linux `memfd_create`（`--keychain-fd 5`）传入沙箱并在 MCP 输出中自动脱敏。
 
@@ -460,7 +494,7 @@ rsandbox cli bind-net my-box /usr/bin/curl \
 
 - **Vault Token 仅存进程内存**：`client_token` 使用 `Zeroizing<String>` 驻留内存，绝不写入本地磁盘、PostgreSQL、日志或子进程环境变量。
 - **自动续期与重登**：后台按 `2/3 lease_duration` 周期自动调用 `POST /v1/auth/token/renew-self` 续期；触及 `max_ttl` 租约衰减时自动重读最新轮换的 SA JWT 重新登录；遇到 `403` 令牌失效时单飞（Single-Flight）触发重登并重试 1 次。
-- **无痛热轮换**：Controller 后台维护协程定时刷新内存中的 `api_token` / `mcp_token`（通过安全校验后原子替换）与动态 S3/PG 凭据，无需重启服务。
+- **无痛热轮换**：Controller 后台维护协程定时刷新内存中的 `api_token` / `mcp_token` / `oidc_client_secret`（通过安全校验后原子替换）与动态 S3/PG 凭据，无需重启服务。
 
 ### 2. 多站点 SRE 地址与传输层配置矩阵
 
@@ -530,4 +564,4 @@ rsandboxd ctl sandbox keychain-set agent-01 github/token \
 rsandboxd ctl sandbox keychain-get agent-01 github/token --raw-ref
 ```
 
-完整安全不变量证明（`I-01 .. I-38`）与架构边界说明请参阅 [docs/INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)，全功能端到端验收清单与实机证据请参阅 [docs/E2E_TEST_CHECKLIST.md](docs/E2E_TEST_CHECKLIST.md)。
+完整安全不变量证明（`I-01 .. I-40`）与架构边界说明请参阅 [docs/INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)，全功能端到端验收清单与实机证据请参阅 [docs/E2E_TEST_CHECKLIST.md](docs/E2E_TEST_CHECKLIST.md)。
