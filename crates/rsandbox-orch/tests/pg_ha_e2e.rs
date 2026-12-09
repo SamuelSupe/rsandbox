@@ -7,9 +7,10 @@ use rsandbox_orch::controller::{ControllerConfig, ControllerEngine};
 use rsandbox_orch::endpoint_pool::EndpointPool;
 use rsandbox_orch::kms::LocalKeyProvider;
 use rsandbox_orch::model::{
-    CreateSandboxRequest, MetricsSnapshot, MigrateSandboxRequest, ReadinessResponse,
-    SandboxInstance, SandboxProfile, SandboxState, SandboxType, ShutdownMode,
-    ShutdownSandboxRequest, SyncStrategy, TypeSessionMode, WorkerRegisterRequest,
+    CreateSandboxRequest, ForkSandboxRequest, FsReadRequest, FsWriteRequest, MetricsSnapshot,
+    MigrateSandboxRequest, ReadinessResponse, SandboxInstance, SandboxProfile, SandboxState,
+    SandboxType, ShutdownMode, ShutdownSandboxRequest, SyncStrategy, TypeSessionMode,
+    WorkerRegisterRequest,
 };
 use rsandbox_orch::pg_store::PgStore;
 use rsandbox_orch::state::{ClusterState, IdempotencyRecord, StateStore};
@@ -1055,6 +1056,8 @@ async fn test_pg_ha_state_json_migration_roundtrip() {
         SandboxInstance {
             pending_shutdown: None,
             is_warm_provisioning: false,
+            fork_pending_hibernate: false,
+            requires_versioned_blobs: false,
             profile_updated_at: None,
             image_digest: None,
             id: "orch_mig_1".to_string(),
@@ -1542,6 +1545,8 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
         last_error: None,
         profile_updated_at: Some(prof.updated_at),
         image_digest: None,
+        fork_pending_hibernate: false,
+        requires_versioned_blobs: false,
         is_warm_provisioning: false,
         pending_shutdown: None,
         forked_from: None,
@@ -1639,4 +1644,759 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
     assert!(swept.assigned_node.is_none());
 
     pg_store.shutdown().await;
+}
+
+/// P1 #2: Retrying a fork with the same `Idempotency-Key` after a controller crash
+/// (with child persisted in `Created`, `Failed`, or dead-controller `Provisioning` and
+/// `rsandbox_id = None`) MUST resume the original fork and deliver parent data, rather
+/// than falling back to `start_sandbox` and returning an empty child sandbox.
+#[tokio::test]
+async fn test_p1_02_pg_ha_fork_crash_retry_resumes_fork_with_parent_data() {
+    let Some(pg) = TestPostgresInstance::start().await else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("bucket");
+    fs::create_dir_all(&store_dir).unwrap();
+    let store_url = format!("file://{}", store_dir.display());
+    let wk_home = tmp.path().join("wk-home");
+    fs::create_dir_all(&wk_home).unwrap();
+    prepare_test_image(&[wk_home.as_path()], &store_url, "fork-ha-img", tmp.path());
+
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let cluster_tok = "pg-fork-cluster-tok";
+    let api_tok = "pg-fork-api-tok";
+    let auth = vec![("Authorization".to_string(), format!("Bearer {api_tok}"))];
+
+    let (ctrl_a, url_a, h_a) = spawn_pg_controller(
+        &pg.url,
+        tmp.path().join("ctrl-a"),
+        &store_url,
+        "ctrl-fork-a",
+        cluster_tok,
+        Some(api_tok),
+        None,
+        None,
+        4,
+        Arc::clone(&kms) as Arc<dyn rsandbox_orch::kms::KeyProvider>,
+    )
+    .await;
+    let (_ctrl_b, url_b, h_b) = spawn_pg_controller(
+        &pg.url,
+        tmp.path().join("ctrl-b"),
+        &store_url,
+        "ctrl-fork-b",
+        cluster_tok,
+        Some(api_tok),
+        None,
+        None,
+        4,
+        kms as Arc<dyn rsandbox_orch::kms::KeyProvider>,
+    )
+    .await;
+
+    let (wk, wk_url, h_wk) =
+        spawn_cluster_worker("node-fork-1", wk_home, &store_url, cluster_tok, 16).await;
+    ctrl_a
+        .register_node(WorkerRegisterRequest {
+            node_id: wk.cfg.node_id.clone(),
+            rpc_url: wk_url.clone(),
+            direct_url: Some(wk_url.clone()),
+            capabilities: wk.capabilities.clone(),
+            max_sandboxes: wk.cfg.max_sandboxes,
+            cache_budget_bytes: wk.cfg.cache_budget_bytes,
+            labels: BTreeMap::new(),
+            images: wk.list_local_images(),
+            image_digests: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    ctrl_a
+        .upsert_profile(make_profile("fork-prof", "fork-ha-img", 300))
+        .await
+        .unwrap();
+
+    // 1) Create parent sandbox, write `/workspace/marker`, and checkpoint to shared object store.
+    let (st_p, parent): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url_a}/v1/sandboxes"),
+        Some(
+            serde_json::to_value(CreateSandboxRequest {
+                profile: "fork-prof".to_string(),
+                sandbox_type: None,
+                name: Some("parent-box".to_string()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st_p, 201);
+
+    let (st_w, _): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url_a}/v1/sandboxes/{}/fs/write", parent.id),
+        Some(
+            serde_json::to_value(FsWriteRequest {
+                path: "/workspace/marker".to_string(),
+                content: "PARENT_MARKER_P1_02".to_string(),
+                encoding: Default::default(),
+                append: false,
+                create_new: false,
+                auto_wake: true,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st_w, 200);
+
+    let (st_cp, _): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url_a}/v1/sandboxes/{}/shutdown", parent.id),
+        Some(
+            serde_json::to_value(ShutdownSandboxRequest {
+                mode: ShutdownMode::Hibernate,
+                grace_ms: 2_000,
+                keep_remote: true,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st_cp, 200);
+
+    // 2) Simulate a true controller crash mid-fork by hanging the worker RPC on a silent TCP
+    //    listener until the child row + idempotency key are persisted in PostgreSQL, then
+    //    killing the controller's heartbeat/lease and restoring the real worker URL.
+    let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_wk_url = format!("http://{}", hang_listener.local_addr().unwrap());
+    let held_conns = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let held_bg = Arc::clone(&held_conns);
+    let h_hang = tokio::spawn(async move {
+        while let Ok((stream, _)) = hang_listener.accept().await {
+            held_bg.lock().await.push(stream);
+        }
+    });
+
+    let (client, conn) = tokio_postgres::connect(&pg.url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // Helper: trigger a fork on `ctrl_url` against the hanging worker until `child_name` is
+    // persisted in PostgreSQL, leaving the request suspended (simulating a hard controller crash).
+    let trigger_hung_fork = |ctrl_url: String,
+                             parent_id: String,
+                             req: ForkSandboxRequest,
+                             idem_key: String,
+                             auth_hdrs: Vec<(String, String)>| {
+        tokio::spawn(async move {
+            let mut hdrs = auth_hdrs;
+            hdrs.push(("Idempotency-Key".to_string(), idem_key));
+            let _ = http_req_json::<Value>(
+                "POST",
+                format!("{ctrl_url}/v1/sandboxes/{parent_id}/fork"),
+                Some(serde_json::to_value(&req).unwrap()),
+                hdrs,
+            )
+            .await;
+        })
+    };
+
+    // --- Crash Case A: controller dies while child is in `Provisioning` with `rsandbox_id = NULL` ---
+    client
+        .execute(
+            "UPDATE orch_nodes SET spec = jsonb_set(spec, '{rpc_url}', to_jsonb($1::text)) WHERE node_id = 'node-fork-1'",
+            &[&hang_wk_url],
+        )
+        .await
+        .unwrap();
+
+    let fork_req_prov = ForkSandboxRequest {
+        name: Some("child-crash-prov".to_string()),
+        from_snapshot: None,
+        copy_keychain: true,
+        profile: None,
+        sandbox_type: None,
+        start: true,
+        mounts: None,
+        env: BTreeMap::new(),
+        idle_ttl_secs: None,
+        node_selector: BTreeMap::new(),
+        require_linux_exec: false,
+    };
+    let hung_req_a = trigger_hung_fork(
+        url_a.clone(),
+        parent.id.clone(),
+        fork_req_prov.clone(),
+        "idem-fork-crash-prov".to_string(),
+        auth.clone(),
+    );
+
+    let mut child_prov_id = None;
+    for _ in 0..80 {
+        if let Ok(Some(row)) = client
+            .query_opt(
+                "SELECT id, state FROM orch_sandboxes WHERE name = 'child-crash-prov'",
+                &[],
+            )
+            .await
+        {
+            let st: String = row.get(1);
+            if st == "provisioning" {
+                child_prov_id = Some(row.get::<_, String>(0));
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let child_prov_id = child_prov_id.expect("child-crash-prov must be persisted in provisioning state");
+
+    // Simulate hard crash of ctrl_a: stop its heartbeat, expire its lease, restore live worker URL
+    h_a.abort();
+    hung_req_a.abort();
+    client
+        .execute(
+            "UPDATE orch_controllers SET expires_at = now() - interval '30 seconds' WHERE controller_id = 'ctrl-fork-a'",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE orch_sandboxes SET transition_started_at = now() - interval '30 seconds' WHERE id = $1",
+            &[&child_prov_id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE orch_nodes SET spec = jsonb_set(spec, '{rpc_url}', to_jsonb($1::text)) WHERE node_id = 'node-fork-1'",
+            &[&wk_url],
+        )
+        .await
+        .unwrap();
+
+    // Retry fork on surviving peer controller B with the SAME Idempotency-Key
+    let mut retry_hdrs_prov = auth.clone();
+    retry_hdrs_prov.push(("Idempotency-Key".to_string(), "idem-fork-crash-prov".to_string()));
+    let (st_ok_prov, child_prov): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url_b}/v1/sandboxes/{}/fork", parent.id),
+        Some(serde_json::to_value(&fork_req_prov).unwrap()),
+        retry_hdrs_prov,
+    )
+    .await;
+    assert_eq!(st_ok_prov, 201, "idempotent fork retry after mid-Provisioning crash must succeed");
+    assert_eq!(child_prov.id, child_prov_id);
+    assert_eq!(child_prov.state, SandboxState::Running);
+    assert_eq!(child_prov.forked_from.as_deref(), Some(parent.id.as_str()));
+    assert!(child_prov.rsandbox_id.is_some());
+
+    let (st_rp, marker_prov): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url_b}/v1/sandboxes/{}/fs/read", child_prov.id),
+        Some(
+            serde_json::to_value(FsReadRequest {
+                path: "/workspace/marker".to_string(),
+                max_bytes: 4096,
+                auto_wake: true,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st_rp, 200, "child_prov must contain parent's /workspace/marker: {marker_prov}");
+    assert_eq!(marker_prov["content"].as_str(), Some("PARENT_MARKER_P1_02"));
+
+    // --- Crash Case B: controller dies right after persisting child row in `Created` state
+    //     (before Provisioning / before worker fork) ---
+    let (_ctrl_c, url_c, h_c) = spawn_pg_controller(
+        &pg.url,
+        tmp.path().join("ctrl-c"),
+        &store_url,
+        "ctrl-fork-c",
+        cluster_tok,
+        Some(api_tok),
+        None,
+        None,
+        4,
+        Arc::new(LocalKeyProvider::from_sources(None, None).unwrap())
+            as Arc<dyn rsandbox_orch::kms::KeyProvider>,
+    )
+    .await;
+
+    client
+        .execute(
+            "UPDATE orch_nodes SET spec = jsonb_set(spec, '{rpc_url}', to_jsonb($1::text)) WHERE node_id = 'node-fork-1'",
+            &[&hang_wk_url],
+        )
+        .await
+        .unwrap();
+
+    let fork_req_created = ForkSandboxRequest {
+        name: Some("child-crash-created".to_string()),
+        from_snapshot: None,
+        copy_keychain: true,
+        profile: None,
+        sandbox_type: None,
+        start: true,
+        mounts: None,
+        env: BTreeMap::new(),
+        idle_ttl_secs: None,
+        node_selector: BTreeMap::new(),
+        require_linux_exec: false,
+    };
+    let hung_req_c = trigger_hung_fork(
+        url_c,
+        parent.id.clone(),
+        fork_req_created.clone(),
+        "idem-fork-crash-created".to_string(),
+        auth.clone(),
+    );
+
+    let mut child_created_id = None;
+    for _ in 0..80 {
+        if let Ok(Some(row)) = client
+            .query_opt(
+                "SELECT id FROM orch_sandboxes WHERE name = 'child-crash-created'",
+                &[],
+            )
+            .await
+        {
+            child_created_id = Some(row.get::<_, String>(0));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let child_created_id = child_created_id.expect("child-crash-created must be persisted");
+
+    // Simulate crash right after `create_or_claim_sandbox_tx` (state still `Created`, `rsandbox_id = NULL`)
+    h_c.abort();
+    hung_req_c.abort();
+    client
+        .execute(
+            "UPDATE orch_sandboxes SET state = 'created', assigned_node = NULL, transition_owner = NULL, transition_started_at = NULL, \
+             spec = spec || '{\"state\":\"created\",\"assigned_node\":null,\"rsandbox_id\":null}'::jsonb WHERE id = $1",
+            &[&child_created_id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE orch_nodes SET spec = jsonb_set(spec, '{rpc_url}', to_jsonb($1::text)) WHERE node_id = 'node-fork-1'",
+            &[&wk_url],
+        )
+        .await
+        .unwrap();
+
+    // Direct `start_sandbox` on an unmaterialized fork row MUST fail closed instead of starting an empty sandbox!
+    let (st_start_unmat, _): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url_b}/v1/sandboxes/{child_created_id}/start"),
+        Some(json!({})),
+        auth.clone(),
+    )
+    .await;
+    assert!(
+        st_start_unmat >= 400,
+        "direct start on unmaterialized fork row must be rejected (got {st_start_unmat})"
+    );
+
+    // Retry fork on surviving peer controller B with the SAME Idempotency-Key -> resumes fork with parent data!
+    let mut retry_hdrs_created = auth.clone();
+    retry_hdrs_created.push(("Idempotency-Key".to_string(), "idem-fork-crash-created".to_string()));
+    let (st_ok_created, child_created): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url_b}/v1/sandboxes/{}/fork", parent.id),
+        Some(serde_json::to_value(&fork_req_created).unwrap()),
+        retry_hdrs_created,
+    )
+    .await;
+    assert_eq!(st_ok_created, 201, "idempotent fork retry from Created state must succeed");
+    assert_eq!(child_created.id, child_created_id);
+    assert_eq!(child_created.state, SandboxState::Running);
+    assert_eq!(child_created.forked_from.as_deref(), Some(parent.id.as_str()));
+    assert!(child_created.rsandbox_id.is_some());
+
+    let (st_rc, marker_created): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url_b}/v1/sandboxes/{}/fs/read", child_created.id),
+        Some(
+            serde_json::to_value(FsReadRequest {
+                path: "/workspace/marker".to_string(),
+                max_bytes: 4096,
+                auto_wake: true,
+            })
+            .unwrap(),
+        ),
+        auth,
+    )
+    .await;
+    assert_eq!(st_rc, 200, "child_created must contain parent's /workspace/marker: {marker_created}");
+    assert_eq!(marker_created["content"].as_str(), Some("PARENT_MARKER_P1_02"));
+
+    h_hang.abort();
+    h_b.abort();
+    h_wk.abort();
+}
+
+/// R2 P1 #8: Fork with `start=false` interrupted after persisting child as `Running` (before
+/// hibernate completes) MUST transition the child to `Hibernated` on idempotent retry on a
+/// peer controller, and MUST NOT later hibernate a child that was manually started.
+#[tokio::test]
+async fn test_r2_p1_08_pg_ha_fork_start_false_crash_retry_hibernates_child() {
+    let Some(pg) = TestPostgresInstance::start().await else {
+        eprintln!("[pg_ha_e2e] skipping test_r2_p1_08: RSANDBOXD_TEST_POSTGRES_URL not set");
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let bucket_dir = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket_dir).unwrap();
+    let store_url = format!("file://{}", bucket_dir.display());
+    let wk_home = tmp.path().join("worker-1");
+    std::fs::create_dir_all(&wk_home).unwrap();
+    prepare_test_image(&[wk_home.as_path()], &store_url, "r2-08-img", tmp.path());
+
+    let cluster_tok = "r2-08-cluster-tok";
+    let api_tok = "r2-08-api-tok";
+
+    let (ctrl_a, url_a, h_a) = spawn_pg_controller(
+        &pg.url,
+        tmp.path().join("ctrl-a"),
+        &store_url,
+        "ctrl-r2-08-a",
+        cluster_tok,
+        Some(api_tok),
+        None,
+        None,
+        4,
+        Arc::new(LocalKeyProvider::from_sources(None, None).unwrap())
+            as Arc<dyn rsandbox_orch::kms::KeyProvider>,
+    )
+    .await;
+    let (_ctrl_b, url_b, h_b) = spawn_pg_controller(
+        &pg.url,
+        tmp.path().join("ctrl-b"),
+        &store_url,
+        "ctrl-r2-08-b",
+        cluster_tok,
+        Some(api_tok),
+        None,
+        None,
+        4,
+        Arc::new(LocalKeyProvider::from_sources(None, None).unwrap())
+            as Arc<dyn rsandbox_orch::kms::KeyProvider>,
+    )
+    .await;
+
+    let (wk, wk_url, h_wk) =
+        spawn_cluster_worker("node-r2-08", wk_home, &store_url, cluster_tok, 8).await;
+    ctrl_a
+        .register_node(WorkerRegisterRequest {
+            node_id: wk.cfg.node_id.clone(),
+            rpc_url: wk_url.clone(),
+            direct_url: Some(wk_url.clone()),
+            capabilities: wk.capabilities.clone(),
+            max_sandboxes: wk.cfg.max_sandboxes,
+            cache_budget_bytes: wk.cfg.cache_budget_bytes,
+            labels: BTreeMap::new(),
+            images: wk.list_local_images(),
+            image_digests: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let mut prof = make_profile("r2-08-prof", "r2-08-img", 300);
+    prof.sync_strategy = SyncStrategy::WriteBack;
+    ctrl_a.upsert_profile(prof).await.unwrap();
+
+    let auth = vec![("Authorization".to_string(), format!("Bearer {api_tok}"))];
+
+    // 1) Create parent sandbox, write `/workspace/marker`, and hibernate it.
+    let (st_p, parent): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url_a}/v1/sandboxes"),
+        Some(
+            serde_json::to_value(CreateSandboxRequest {
+                profile: "r2-08-prof".to_string(),
+                sandbox_type: None,
+                name: Some("parent-r2-08".to_string()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st_p, 201);
+
+    let (st_w, _): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url_a}/v1/sandboxes/{}/fs/write", parent.id),
+        Some(
+            serde_json::to_value(FsWriteRequest {
+                path: "/workspace/marker".to_string(),
+                content: "PARENT_R2_08".to_string(),
+                encoding: rsandbox::storage::patch::FsContentEncoding::Utf8,
+                append: false,
+                create_new: true,
+                auto_wake: true,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st_w, 200);
+
+    let (st_h, _): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url_a}/v1/sandboxes/{}/shutdown", parent.id),
+        Some(
+            serde_json::to_value(ShutdownSandboxRequest {
+                mode: ShutdownMode::Hibernate,
+                grace_ms: 2_000,
+                keep_remote: true,
+            })
+            .unwrap(),
+        ),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st_h, 200);
+
+    // 2) Put an intercepting proxy in front of the real worker:
+    //    - `/internal/v1/fork` forwards transparently to the real worker (so `complete_wake`
+    //      persists the child as `Running` with `fork_pending_hibernate = true`)
+    //    - `/internal/v1/shutdown` hangs indefinitely (simulating controller A crashing right
+    //      between `complete_wake` and hibernate!).
+    let shutdown_hit = Arc::new(tokio::sync::Notify::new());
+    let shutdown_hit_srv = Arc::clone(&shutdown_hit);
+    let real_wk_for_proxy = wk_url.clone();
+    let proxy_router = axum::Router::new()
+        .route(
+            "/internal/v1/fork",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                let real_wk = real_wk_for_proxy.clone();
+                async move {
+                    let tok = headers
+                        .get("x-cluster-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let (st, resp_text) = tokio::task::spawn_blocking(move || {
+                        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
+                        let req = agent
+                            .post(&format!("{real_wk}/internal/v1/fork"))
+                            .set("Content-Type", "application/json")
+                            .set("X-Cluster-Token", &tok);
+                        match req.send_string(&body) {
+                            Ok(r) => (r.status(), r.into_string().unwrap()),
+                            Err(ureq::Error::Status(c, r)) => (c, r.into_string().unwrap()),
+                            Err(e) => (500, format!("{{\"error\":{{\"message\":\"{e}\"}}}}")),
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    (
+                        axum::http::StatusCode::from_u16(st).unwrap(),
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        resp_text,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/internal/v1/shutdown",
+            axum::routing::post(move || {
+                let hit = Arc::clone(&shutdown_hit_srv);
+                async move {
+                    hit.notify_one();
+                    std::future::pending::<()>().await;
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let h_proxy = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_router).await;
+    });
+
+    let (client, conn) = tokio_postgres::connect(&pg.url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    client
+        .execute(
+            "UPDATE orch_nodes SET spec = jsonb_set(spec, '{rpc_url}', to_jsonb($1::text)) WHERE node_id = 'node-r2-08'",
+            &[&proxy_url],
+        )
+        .await
+        .unwrap();
+
+    let fork_req = ForkSandboxRequest {
+        name: Some("child-start-false".to_string()),
+        from_snapshot: None,
+        copy_keychain: true,
+        profile: None,
+        sandbox_type: None,
+        start: false,
+        mounts: None,
+        env: BTreeMap::new(),
+        idle_ttl_secs: None,
+        node_selector: BTreeMap::new(),
+        require_linux_exec: false,
+    };
+    let idem_key = "idem-r2-08-start-false".to_string();
+
+    let req_a_url = format!("{url_a}/v1/sandboxes/{}/fork", parent.id);
+    let req_a_body = serde_json::to_value(&fork_req).unwrap();
+    let mut req_a_hdrs = auth.clone();
+    req_a_hdrs.push(("Idempotency-Key".to_string(), idem_key.clone()));
+    let h_req_a = tokio::spawn(async move {
+        let _ = http_req_json::<Value>("POST", req_a_url, Some(req_a_body), req_a_hdrs).await;
+    });
+
+    // Wait until controller A finished fork (`complete_wake`) and hit `/internal/v1/shutdown`!
+    tokio::time::timeout(Duration::from_secs(20), shutdown_hit.notified())
+        .await
+        .expect("controller A must complete fork and enter shutdown");
+
+    let row = client
+        .query_one(
+            "SELECT id, spec->>'fork_pending_hibernate', spec->>'rsandbox_id' FROM orch_sandboxes WHERE name = 'child-start-false'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let child_id: String = row.get(0);
+    assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("true"));
+    assert!(row.get::<_, Option<String>>(2).is_some());
+
+    // Abort controller A and put the PG row into the exact audit #8 crash window:
+    // child persisted as `running` with `fork_pending_hibernate = true`, before hibernate started!
+    h_a.abort();
+    h_req_a.abort();
+    h_proxy.abort();
+    client
+        .execute(
+            "UPDATE orch_sandboxes SET state = 'running', transition_owner = NULL, transition_started_at = NULL, \
+             spec = (spec || '{\"state\":\"running\",\"pending_shutdown\":null,\"fork_pending_hibernate\":true}'::jsonb) \
+             WHERE id = $1",
+            &[&child_id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE orch_nodes SET spec = jsonb_set(spec, '{rpc_url}', to_jsonb($1::text)) WHERE node_id = 'node-r2-08'",
+            &[&wk_url],
+        )
+        .await
+        .unwrap();
+
+    // 3) Retry fork on surviving peer controller B with the SAME Idempotency-Key!
+    //    MUST complete hibernation and return `Hibernated` (NOT `Running`)!
+    let mut retry_hdrs = auth.clone();
+    retry_hdrs.push(("Idempotency-Key".to_string(), idem_key.clone()));
+    let (st_retry, child_after): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url_b}/v1/sandboxes/{}/fork", parent.id),
+        Some(serde_json::to_value(&fork_req).unwrap()),
+        retry_hdrs.clone(),
+    )
+    .await;
+    assert_eq!(st_retry, 201, "idempotent fork(start=false) retry must succeed");
+    assert_eq!(child_after.id, child_id);
+    assert_eq!(
+        child_after.state,
+        SandboxState::Hibernated,
+        "child must be Hibernated after crash recovery retry, got {:?}",
+        child_after.state
+    );
+    assert!(!child_after.fork_pending_hibernate);
+
+    let db_after = client
+        .query_one(
+            "SELECT state, spec->>'fork_pending_hibernate' FROM orch_sandboxes WHERE id = $1",
+            &[&child_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(db_after.get::<_, String>(0), "hibernated");
+    assert_ne!(
+        db_after.get::<_, Option<String>>(1).as_deref(),
+        Some("true"),
+        "fork_pending_hibernate must be cleared in PostgreSQL after hibernation"
+    );
+
+    // 4) Explicitly start the child -> verify parent data is intact, AND verify replaying the
+    //    old Idempotency-Key does NOT shut down the manually started child!
+    let (st_start, started): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url_b}/v1/sandboxes/{child_id}/start"),
+        Some(json!({})),
+        auth.clone(),
+    )
+    .await;
+    assert_eq!(st_start, 200);
+    assert_eq!(started.state, SandboxState::Running);
+
+    let (st_r, marker): (u16, Value) = http_req_json(
+        "POST",
+        format!("{url_b}/v1/sandboxes/{child_id}/fs/read"),
+        Some(
+            serde_json::to_value(FsReadRequest {
+                path: "/workspace/marker".to_string(),
+                max_bytes: 4096,
+                auto_wake: true,
+            })
+            .unwrap(),
+        ),
+        auth,
+    )
+    .await;
+    assert_eq!(st_r, 200);
+    assert_eq!(marker["content"].as_str(), Some("PARENT_R2_08"));
+
+    let (st_replay, replayed): (u16, SandboxInstance) = http_req_json(
+        "POST",
+        format!("{url_b}/v1/sandboxes/{}/fork", parent.id),
+        Some(serde_json::to_value(&fork_req).unwrap()),
+        retry_hdrs,
+    )
+    .await;
+    assert_eq!(st_replay, 201);
+    assert_eq!(
+        replayed.state,
+        SandboxState::Running,
+        "replaying old fork(start=false) key after manual start must NOT re-hibernate the running child"
+    );
+
+    h_b.abort();
+    h_wk.abort();
 }

@@ -10,6 +10,7 @@ import { useI18n } from '../../state/i18n';
 import { useToast } from '../../state/toast';
 import { ConfirmModal } from '../../components/SlideOver';
 import { Btn, CheckBox, Input, ModeToggle, Textarea } from '../../components/ui';
+import { prepareFileDownload, resolveActiveFile, triggerBrowserDownload } from '../../utils/fileOps';
 import { formatBytes } from '../../utils/format';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -59,6 +60,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
   const [dirty, setDirty] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -70,7 +72,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
   const [pendingNav, setPendingNav] = useState<(() => void) | null>(null);
 
   const uploadRef = useRef<HTMLInputElement | null>(null);
-  const aborts = useRef<{ dir?: AbortController; file?: AbortController; grep?: AbortController }>({});
+  const aborts = useRef<{ dir?: AbortController; file?: AbortController; download?: AbortController; grep?: AbortController }>({});
   const gens = useRef({ dir: 0, file: 0 });
 
   const loadDir = useCallback(async (dirPath: string) => {
@@ -90,8 +92,8 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
   }, [sandboxId, isAdmin, pushError]);
 
   useEffect(() => {
-    aborts.current.file?.abort(); aborts.current.grep?.abort(); gens.current.file += 1;
-    setSelectedPath(null); setFileData(null); setFileError(null); setEditorText(''); setDirty(false);
+    aborts.current.file?.abort(); aborts.current.download?.abort(); aborts.current.grep?.abort(); gens.current.file += 1;
+    setSelectedPath(null); setFileData(null); setFileError(null); setEditorText(''); setDirty(false); setDownloading(false);
     setPreviewMode(false); setGrep((g) => ({ ...g, result: null })); setPatch((p) => ({ ...p, open: false, preview: null }));
     setCreateKind(null); setCreatePath(''); setDeleteTarget(null); setPendingNav(null); setDirError(null);
     void loadDir('/workspace');
@@ -102,7 +104,13 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     aborts.current.file?.abort();
     const ac = (aborts.current.file = new AbortController());
     const gen = ++gens.current.file;
-    setLoadingFile(true); setSelectedPath(path); setFileError(null); setPatch((p) => ({ ...p, preview: null }));
+    setLoadingFile(true);
+    setSelectedPath(path);
+    setFileData(null);
+    setFileError(null);
+    setEditorText('');
+    setDirty(false);
+    setPatch((p) => ({ ...p, preview: null }));
     try {
       const out = await api.fsRead(sandboxId, path, 2 * 1024 * 1024, isAdmin, ac.signal);
       if (ac.signal.aborted || gen !== gens.current.file) return;
@@ -114,20 +122,22 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
   }, [sandboxId, isAdmin, pushError]);
 
   const guardDirty = (action: () => void) => (dirty ? setPendingNav(() => action) : action());
-  const readableText = Boolean(fileData && fileData.encoding === 'utf-8' && !fileData.truncated);
+  const activeFile = resolveActiveFile(fileData, selectedPath);
+  const readableText = Boolean(activeFile && activeFile.encoding === 'utf-8' && !activeFile.truncated);
   const editable = isAdmin && readableText;
 
   const handleSave = useCallback(async () => {
-    if (!selectedPath || !editable || saving || !dirty) return;
+    if (!activeFile || !editable || saving || !dirty) return;
+    const targetPath = activeFile.path;
     setSaving(true);
     try {
-      const out = await api.fsWrite(sandboxId, selectedPath, editorText, false);
+      const out = await api.fsWrite(sandboxId, targetPath, editorText, false);
       pushSuccess('File saved', `${out.path} (${formatBytes(out.bytes_written)})`);
       setDirty(false);
-      await openFile(selectedPath); await loadDir(currentDir);
+      await openFile(targetPath); await loadDir(currentDir);
     } catch (err) { pushError('Save file failed', err); }
     finally { setSaving(false); }
-  }, [selectedPath, editable, saving, dirty, sandboxId, editorText, pushSuccess, openFile, loadDir, currentDir, pushError]);
+  }, [activeFile, editable, saving, dirty, sandboxId, editorText, pushSuccess, openFile, loadDir, currentDir, pushError]);
 
   useEffect(() => {
     if (!selectedPath || !editable) return;
@@ -144,7 +154,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     setSaving(true);
     try {
       if (createKind === 'folder') { await api.fsMkdir(sandboxId, full); pushSuccess('Folder created', full); }
-      else { await api.fsWrite(sandboxId, full, '', false); pushSuccess('File created', full); }
+      else { await api.fsWrite(sandboxId, full, '', false, true, 'utf-8', true); pushSuccess('File created', full); }
       const wasFile = createKind === 'file';
       setCreateKind(null); setCreatePath('');
       await loadDir(currentDir);
@@ -211,15 +221,31 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     finally { setPatch((p) => ({ ...p, busy: false })); }
   };
 
-  const handleDownload = () => {
-    if (!fileData || !selectedPath) return;
-    const blob = fileData.encoding === 'base64'
-      ? new Blob([Uint8Array.from(atob(fileData.content), (c) => c.charCodeAt(0))], { type: 'application/octet-stream' })
-      : new Blob([editable ? editorText : fileData.content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = selectedPath.split('/').pop() || 'file'; a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const handleDownload = async () => {
+    if (!activeFile || loadingFile || downloading) return;
+    const targetPath = activeFile.path;
+    aborts.current.download?.abort();
+    const ac = (aborts.current.download = new AbortController());
+    setDownloading(true);
+    try {
+      const result = await prepareFileDownload({
+        sandboxId,
+        targetPath,
+        activeFile,
+        editable,
+        dirty,
+        editorText,
+        autoWake: isAdmin,
+        signal: ac.signal,
+        fetchDownload: api.fsDownload,
+      });
+      if (ac.signal.aborted) return;
+      triggerBrowserDownload(result.blob, result.filename);
+    } catch (err) {
+      if (!ac.signal.aborted && !isAbortError(err)) pushError('Download file failed', err);
+    } finally {
+      if (aborts.current.download === ac) setDownloading(false);
+    }
   };
 
   const handleDelete = async (entry: FsEntryInfo) => {
@@ -228,6 +254,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
       await api.fsDelete(sandboxId, entry.path, entry.kind === 'dir');
       pushSuccess('Deleted', entry.path);
       if (selectedPath === entry.path || (entry.kind === 'dir' && selectedPath?.startsWith(`${entry.path}/`))) {
+        aborts.current.file?.abort(); gens.current.file += 1; setLoadingFile(false);
         setSelectedPath(null); setFileData(null); setEditorText(''); setDirty(false); setPatch((p) => ({ ...p, open: false, preview: null }));
       }
       setDeleteTarget(null); await loadDir(currentDir);
@@ -357,10 +384,10 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
             {selectedPath ? <span>{selectedPath} {dirty && <span className="text-amber-600 dark:text-amber-400 font-semibold">(unsaved)</span>}</span>
               : <span className="text-slate-500 dark:text-slate-400">Select a file from /workspace to inspect, download, or edit</span>}
           </div>
-          {fileData && (
+          {activeFile && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                {formatBytes(fileData.size_bytes ?? fileData.size)} · {fileData.encoding}{fileData.mime_type ? ` · ${fileData.mime_type}` : ''}
+                {formatBytes(activeFile.size_bytes ?? activeFile.size)} · {activeFile.encoding}{activeFile.mime_type ? ` · ${activeFile.mime_type}` : ''}
               </span>
               {editable && (
                 <>
@@ -368,7 +395,9 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
                   <Btn size="xs" onClick={() => setPreviewMode((v) => !v)}>{previewMode ? <><Edit3 className="h-3 w-3" /> Edit</> : <><Code2 className="h-3 w-3" /> Highlighted</>}</Btn>
                 </>
               )}
-              <Btn size="xs" onClick={handleDownload} title="Download file"><Download className="h-3 w-3" /> Download</Btn>
+              <Btn size="xs" disabled={loadingFile || downloading} onClick={() => void handleDownload()} title="Download full file">
+                <Download className="h-3 w-3" /> {downloading ? 'Downloading…' : 'Download'}
+              </Btn>
               {editable && (
                 <Btn size="xs" variant="primary" disabled={saving || !dirty} onClick={() => void handleSave()}>
                   <Save className="h-3.5 w-3.5" /> <span>{saving ? 'Saving…' : 'Save'}</span>
@@ -423,30 +452,30 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
               <div className="font-mono text-[11px] break-words">{fileError}</div>
               {selectedPath && <Btn variant="danger" size="xs" onClick={() => void openFile(selectedPath)}>Retry</Btn>}
             </div>
-          ) : !fileData ? (
+          ) : !activeFile ? (
             <div className="flex-1 flex flex-col items-center justify-center text-xs text-slate-500 dark:text-slate-400 p-8 text-center">
               <p className="max-w-md leading-relaxed">All filesystem reads, writes, uploads, and mkdir calls are strictly confined beneath <code className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[11px]">/workspace</code> with symlink-escape and path-traversal enforcement.</p>
             </div>
           ) : !readableText ? (
             <div className="p-5 space-y-3 text-xs">
-              {fileData.encoding === 'base64' && fileData.mime_type && PREVIEW_IMG.has(fileData.mime_type) ? (
+              {activeFile.encoding === 'base64' && !activeFile.truncated && activeFile.mime_type && PREVIEW_IMG.has(activeFile.mime_type) ? (
                 <div className="space-y-3">
                   <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-emerald-800 dark:text-emerald-300">
-                    <ImageIcon className="h-4 w-4 shrink-0" /> Image preview ({fileData.mime_type}, {formatBytes(fileData.size_bytes ?? fileData.size)})
+                    <ImageIcon className="h-4 w-4 shrink-0" /> Image preview ({activeFile.mime_type}, {formatBytes(activeFile.size_bytes ?? activeFile.size)})
                   </div>
                   <div className="rounded-xl border border-hairline bg-slate-100/70 dark:bg-[#0b0d12] p-4 flex items-center justify-center">
-                    <img src={`data:${fileData.mime_type};base64,${fileData.content}`} alt={selectedPath ?? 'workspace image'} className="max-h-96 max-w-full rounded shadow-sm object-contain" />
+                    <img src={`data:${activeFile.mime_type};base64,${activeFile.content}`} alt={activeFile.path} className="max-h-96 max-w-full rounded shadow-sm object-contain" />
                   </div>
                 </div>
               ) : (
                 <>
                   <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300 flex items-center gap-2">
                     <AlertTriangle className="h-4 w-4 shrink-0" />
-                    <span>{fileData.encoding !== 'utf-8'
-                      ? `Binary file (${fileData.mime_type ?? fileData.encoding}, ${formatBytes(fileData.size_bytes ?? fileData.size)}) — use Download above to save locally.`
-                      : `File truncated at ${formatBytes(fileData.size_bytes ?? fileData.size)} — inline editing disabled to prevent accidental truncation.`}</span>
+                    <span>{activeFile.truncated
+                      ? `Preview truncated at ${formatBytes(activeFile.size_bytes ?? activeFile.size)} — inline editing disabled; use Download above to fetch the full file.`
+                      : `Binary file (${activeFile.mime_type ?? activeFile.encoding}, ${formatBytes(activeFile.size_bytes ?? activeFile.size)}) — use Download above to save locally.`}</span>
                   </div>
-                  <pre className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 font-mono text-[11px] overflow-auto max-h-80 break-all">{fileData.content.slice(0, 4000)}</pre>
+                  <pre className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 font-mono text-[11px] overflow-auto max-h-80 break-all">{activeFile.content.slice(0, 4000)}</pre>
                 </>
               )}
             </div>
@@ -474,7 +503,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
 
       <ConfirmModal
         open={!!pendingNav} onClose={() => setPendingNav(null)}
-        onConfirm={() => { const next = pendingNav; setPendingNav(null); setEditorText(fileData?.encoding === 'utf-8' ? fileData.content : ''); setDirty(false); next?.(); }}
+        onConfirm={() => { const next = pendingNav; setPendingNav(null); setEditorText(activeFile?.encoding === 'utf-8' ? activeFile.content : ''); setDirty(false); next?.(); }}
         title="Discard unsaved changes?"
         description={`You have unsaved edits in ${selectedPath ?? 'the current file'}. Discard them and continue?`}
         confirmLabel="Discard & Continue" danger

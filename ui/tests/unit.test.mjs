@@ -9,12 +9,14 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
   server: { middlewareMode: true, watch: null, ws: false },
 });
-const [prometheus, client] = await Promise.all([
+const [prometheus, client, fileOps] = await Promise.all([
   vite.ssrLoadModule('/src/api/prometheus.ts'),
   vite.ssrLoadModule('/src/api/client.ts'),
+  vite.ssrLoadModule('/src/utils/fileOps.ts'),
 ]).finally(() => vite.close());
 const { parsePrometheusText, sumMetric, sumMetricExcluding, getHistogramStats } = prometheus;
 const { api, CSRF_HEADER_NAME, encodeKeychainKey, keychainPath, mapOidcErrorKey, parseMcpResponse, sanitizeReturnToPath } = client;
+const { filenameFromPath, prepareFileDownload, resolveActiveFile } = fileOps;
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -324,6 +326,129 @@ test('OIDC console client: CSRF header on mutations, same-origin credentials, au
     assert.equal(sanitizeReturnToPath('/ui'), '/ui/');
     assert.equal(sanitizeReturnToPath('//evil.com'), '/ui/');
     assert.equal(sanitizeReturnToPath('/v1/metrics'), '/ui/');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('P1-14: fsWrite sends create_new=true only when requested for atomic new-file creation', async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method, body: JSON.parse(String(init?.body)) });
+    return new Response(JSON.stringify({ path: '/workspace/new.txt', bytes_written: 0 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  try {
+    await api.fsWrite('sbx-1', '/workspace/existing.txt', '', false, true, 'utf-8', true);
+    await api.fsWrite('sbx-1', '/workspace/edit.txt', 'hello', false, true, 'utf-8');
+    assert.deepEqual(calls, [
+      {
+        url: '/v1/sandboxes/sbx-1/fs/write',
+        method: 'POST',
+        body: {
+          path: '/workspace/existing.txt',
+          content: '',
+          encoding: 'utf-8',
+          append: false,
+          create_new: true,
+          auto_wake: true,
+        },
+      },
+      {
+        url: '/v1/sandboxes/sbx-1/fs/write',
+        method: 'POST',
+        body: {
+          path: '/workspace/edit.txt',
+          content: 'hello',
+          encoding: 'utf-8',
+          append: false,
+          auto_wake: true,
+        },
+      },
+    ]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('P1-15: fsDownload fetches complete >2 MiB binary file and binds filename to the exact read path', async () => {
+  const origFetch = globalThis.fetch;
+  const fullPayload = new Uint8Array(3 * 1024 * 1024);
+  for (let i = 0; i < fullPayload.length; i++) fullPayload[i] = (i * 31) & 0xff;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method, body: JSON.parse(String(init?.body)) });
+    return new Response(fullPayload, {
+      status: 200,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-length': String(fullPayload.length),
+        'x-rsandbox-file-path': '/workspace/payload.bin',
+      },
+    });
+  };
+  try {
+    // Even when preview state has truncated=true and only 2 MiB preview content,
+    // prepareFileDownload must fetch the full 3 MiB payload via /fs/download.
+    const truncatedPreview = {
+      path: '/workspace/payload.bin',
+      content: 'AAAA',
+      encoding: 'base64',
+      size: fullPayload.length,
+      size_bytes: fullPayload.length,
+      truncated: true,
+    };
+    const result = await prepareFileDownload({
+      sandboxId: 'sbx-1',
+      targetPath: '/workspace/payload.bin',
+      activeFile: truncatedPreview,
+      editable: false,
+      dirty: false,
+      editorText: '',
+      autoWake: false,
+      fetchDownload: api.fsDownload,
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, '/v1/sandboxes/sbx-1/fs/download');
+    assert.deepEqual(calls[0].body, { path: '/workspace/payload.bin', auto_wake: false });
+    assert.equal(result.filename, 'payload.bin');
+    assert.equal(result.path, '/workspace/payload.bin');
+    assert.equal(result.blob.size, 3 * 1024 * 1024);
+    const downloadedBytes = new Uint8Array(await result.blob.arrayBuffer());
+    assert.equal(downloadedBytes[0], fullPayload[0]);
+    assert.equal(downloadedBytes[2 * 1024 * 1024], fullPayload[2 * 1024 * 1024]);
+    assert.equal(downloadedBytes[fullPayload.length - 1], fullPayload[fullPayload.length - 1]);
+
+    // Switching files while preview is still loading must yield null activeFile
+    // and never pair old preview bytes with the new filename.
+    assert.equal(resolveActiveFile(truncatedPreview, '/workspace/other.bin'), null);
+    assert.equal(resolveActiveFile(truncatedPreview, '/workspace/payload.bin'), truncatedPreview);
+    assert.equal(filenameFromPath('/workspace/dir/nested.tar.gz'), 'nested.tar.gz');
+
+    // Even if an unsaved editor buffer exists for another file, prepareFileDownload
+    // must ignore it when targetPath doesn't match and download the targetPath cleanly.
+    const switchedResult = await prepareFileDownload({
+      sandboxId: 'sbx-1',
+      targetPath: '/workspace/payload.bin',
+      activeFile: {
+        path: '/workspace/stale.txt',
+        content: 'STALE_CONTENT',
+        encoding: 'utf-8',
+        size: 13,
+        size_bytes: 13,
+        truncated: false,
+      },
+      editable: true,
+      dirty: true,
+      editorText: 'STALE_EDITED',
+      autoWake: true,
+      fetchDownload: api.fsDownload,
+    });
+    assert.equal(switchedResult.filename, 'payload.bin');
+    assert.equal(switchedResult.blob.size, 3 * 1024 * 1024);
   } finally {
     globalThis.fetch = origFetch;
   }

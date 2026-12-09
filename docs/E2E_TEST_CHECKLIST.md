@@ -271,3 +271,13 @@ Vault 单独三轮中，缓存读取为 16.7–20.4 ns/op，编译后的前缀�
 
 - **Rust `rsandbox-orch` 全量回归**：`--lib` 40/40（含 7 项 OIDC 核心单测，1 ignored）、`oidc_e2e` 4/4、`ui_api_e2e` 5/5（含真实 PostgreSQL Migration v4 与局部索引核验）、`pg_ha_e2e` 5/5（真实 PostgreSQL 实跑）、`mcp_e2e` 9/9、`property_tests` 12/12（含 `actor` 审计过滤快慢路径等价）、`vault_orch_e2e` 3/3、`observability_e2e` 1/1、`agent_platform_e2e` 2/2、`orchestrator_e2e` 11/11，全部通过；`rsandbox-orch` Clippy 0 warning。
 - **Web UI 与多语言 SDK**：Web UI `tsc --noEmit`、`unit.test.mjs`（7/7）与生产构建通过；双架构 Linux 发布二进制（`amd64` / `arm64`）、Python wheel 与 TypeScript tarball 完成构建、SHA-256 核对与启动冒烟验证。
+
+---
+
+### v0.5.1 增量签核记录（4 轮 46 项 P1 数据一致性、崩溃恢复、滚动升级与会话隔离修复）
+
+2026-12-09，基于 `v0.5.0`（`f23865f`）完成 4 轮深度审计与回归修复（累计关闭 **46 项 P1**：第 1 轮 15 项、第 2 轮 12 项、第 3 轮 9 项、第 4 轮 10 项）。全部构建、静态检查与测试在 OrbStack Ubuntu Linux 中完成：
+
+- **存储、同步与崩溃恢复（`tests/p1_audit_regressions.rs`、`p1_round2_regressions.rs`、`p1_round3_regressions.rs`、`p1_round4_regressions.rs`）**：覆盖 SQLite 热日志受控回滚、加密 delta 回滚遇 `EIO` 保留备份、单事务日志原子提交（`workspace`/`upper`/`work`/`vfs_rootfs`/加密索引/`config.json`/`.sync_state.json`）、版本化内容对象防并发 GC 误删、快照分代隔离与并发删除/覆写/fork 读写锁升级、远端已删快照拒绝恢复、OverlayFS whiteout 与 `user.overlay.opaque` Fail-Closed、仅改权限拉取不污染原 inode、远端名称条件占用防抢占、禁止普通 `push` 复活已销毁沙箱、`push --force` 完整重建可浏览路径、`.rsbx_` 用户文件与 258 层深目录保护，全部通过。
+- **控制面、滚动升级、会话与控制台（`crates/rsandbox-orch/tests/p1_orch_regressions.rs` 13/13、`pg_ha_e2e.rs` 7/7）**：覆盖真实 PostgreSQL 17 上 `fork`（含 `start=true` 与 `start=false`）控制器崩溃幂等恢复、多加密后台服务工作区与可写根层合并、持续写入周期自动检查点、自然退出服务不阻断检查点、新旧 Worker 双向迁移预检与混部 `fork` 能力调度、快照恢复失效旧会话并防止加密 tmpfs 覆盖、Python/Node 持久会话超时进程组隔离与 `RSBX_EOT` 原始管道排空屏障、控制台原子新建（`create_new` + 混部兼容）与完整大文件流式下载（`/fs/download`），全部通过。
+- **全工作区与产物验收**：Rust workspace 全量测试 **237 通过、0 失败、5 忽略**（含真实 PostgreSQL 17 HA 测试 7/7）；Web UI `tsc -b`、`vite build` 与 `unit.test.mjs`（9/9）通过；TypeScript SDK 与 Python SDK 单测通过；双架构 Linux 发布二进制（`arm64` / `amd64`）、Python wheel 与 TypeScript tarball 完成构建与 SHA-256 核对。

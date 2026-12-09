@@ -539,6 +539,7 @@ async fn test_standalone_warm_pool_singleflight_idle_ttl_streaming_and_encrypted
             content: "ENCRYPTED_ORCH_SECRET_777".to_string(),
             encoding: Default::default(),
             append: false,
+            create_new: false,
             auto_wake: true,
         })
         .unwrap(),
@@ -1027,6 +1028,7 @@ async fn test_cluster_multi_node_drain_migration_direct_ticket_and_lease_fencing
             content: "WRITTEN_ON_WORKER_A_DIRECT".to_string(),
             encoding: Default::default(),
             append: false,
+            create_new: false,
             auto_wake: false,
         })
         .unwrap(),
@@ -1329,6 +1331,7 @@ async fn test_stability_concurrent_shutdown_direct_activity_and_graceful_drain()
             content: "GRACEFUL_DRAIN_SURVIVOR".to_string(),
             encoding: Default::default(),
             append: false,
+            create_new: false,
             auto_wake: false,
         })
         .unwrap(),
@@ -2952,6 +2955,7 @@ async fn test_orchestrator_oci_image_pull_list_profile_and_mcp_isolation() {
             content: "pulled-via-controller".to_string(),
             encoding: Default::default(),
             append: false,
+            create_new: false,
             auto_wake: true,
         },
     )

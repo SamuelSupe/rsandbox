@@ -3,8 +3,9 @@ use crate::crypto::{Dek, KeychainCipher, KeychainStoredValue, KeychainValueSourc
 use crate::error::{ErrorCode, Result, SandboxError};
 use crate::storage::SandboxLayout;
 use crate::storage::encrypted_ws::{
-    enc_entry_exists_with_index, enc_read_bytes_with_index, enc_read_file_bytes,
-    enc_remaining_quota_bytes, enc_write_bytes_with_index,
+    EncryptedEntryMeta, EncryptedWorkspaceIndex, enc_entry_exists_with_index,
+    enc_read_bytes_with_index, enc_read_file_bytes, enc_remaining_quota_bytes,
+    enc_write_bytes_with_index, save_encrypted_index,
 };
 #[cfg(target_os = "linux")]
 use crate::storage::fs_ops::open_confined_regular_file;
@@ -324,21 +325,29 @@ fn harden_sqlite_engine(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn checkpoint_sqlite_wals_in_dir(root: &Path) {
+    use std::collections::HashSet;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(canon_root) = fs::canonicalize(root) else { return };
-    fn walk(canon_root: &Path, dir: &Path, depth: usize) {
-        if depth > 64 { return; }
-        let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut seen_dbs: HashSet<PathBuf> = HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH { continue; }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
             let p = entry.path();
             let Ok(meta) = fs::symlink_metadata(&p) else { continue };
             if meta.file_type().is_symlink() { continue; }
-            if meta.file_type().is_dir() { walk(canon_root, &p, depth + 1); continue; }
-            let Some(base) = meta.file_type().is_file().then(|| p.file_name().and_then(|s| s.to_str())).flatten().and_then(|f| f.strip_suffix("-wal")) else { continue };
+            if meta.file_type().is_dir() { stack.push((p, depth + 1)); continue; }
+            let Some(base) = meta.file_type().is_file()
+                .then(|| p.file_name().and_then(|s| s.to_str()))
+                .flatten()
+                .and_then(|f| f.strip_suffix("-wal").or_else(|| f.strip_suffix("-journal")))
+            else { continue };
             let db_path = p.with_file_name(base);
+            if !seen_dbs.insert(db_path.clone()) { continue; }
             let valid = fs::symlink_metadata(&db_path).is_ok_and(|m| m.file_type().is_file())
-                && db_path.parent().and_then(|d| fs::canonicalize(d).ok()).is_some_and(|cp| cp.starts_with(canon_root))
+                && db_path.parent().and_then(|d| fs::canonicalize(d).ok()).is_some_and(|cp| cp.starts_with(&canon_root))
                 && reject_unsafe_sqlite_sidecars(&db_path, base).is_ok();
             let mut magic = [0u8; 16];
             if !valid
@@ -351,12 +360,88 @@ pub(crate) fn checkpoint_sqlite_wals_in_dir(root: &Path) {
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
             if let Ok(conn) = Connection::open_with_flags(&db_path, flags) {
                 let _ = harden_sqlite_engine(&conn);
-                let _timeout = ProgressTimeoutGuard::start(&conn, Duration::from_secs(2));
-                let _ = conn.execute_batch("PRAGMA busy_timeout = 2000; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;");
+                let _timeout = ProgressTimeoutGuard::start(&conn, Duration::from_secs(5));
+                // Trigger hot rollback-journal recovery first (`SELECT 1 FROM sqlite_master`),
+                // then checkpoint any WAL and switch to DELETE mode so clean sidecars are removed.
+                let _ = conn.execute_batch(
+                    "PRAGMA busy_timeout = 2000; \
+                     SELECT 1 FROM sqlite_master LIMIT 1; \
+                     PRAGMA wal_checkpoint(TRUNCATE); \
+                     PRAGMA journal_mode = DELETE;"
+                );
             }
         }
     }
-    walk(&canon_root, root, 0);
+}
+
+/// Recovers any hot SQLite rollback journals (`-journal`) or WAL sidecars (`-wal`) present
+/// in an encrypted workspace cache by staging only those DB + sidecar files in a temporary
+/// directory, running SQLite's built-in recovery/checkpoint, and re-encrypting the clean DB.
+pub(crate) fn checkpoint_encrypted_sqlite_in_cache(
+    layout: &SandboxLayout,
+    dek: &Dek,
+    enc_index: &mut EncryptedWorkspaceIndex,
+) -> Result<bool> {
+    let mut base_rels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (rel, meta) in &enc_index.entries {
+        if !matches!(meta, EncryptedEntryMeta::File { .. }) { continue; }
+        let Some(base) = rel.strip_suffix("-wal").or_else(|| rel.strip_suffix("-journal")) else { continue };
+        if matches!(enc_index.entries.get(base), Some(EncryptedEntryMeta::File { .. })) {
+            base_rels.insert(base.to_string());
+        }
+    }
+    if base_rels.is_empty() { return Ok(false); }
+
+    let mut changed = false;
+    for base_rel in base_rels {
+        let base_sbx = format!("/workspace/{base_rel}");
+        let Some((_, base_bytes)) = enc_read_file_bytes(layout, dek, &base_sbx)? else { continue };
+        if base_bytes.len() < 16 || &base_bytes[..16] != b"SQLite format 3\0" { continue; }
+
+        let stage = tempfile::Builder::new().prefix(".rsbx_enc_sql_").tempdir()?;
+        let stage_db = stage.path().join("db.sqlite");
+        fs::write(&stage_db, &base_bytes)?;
+
+        let mut present_sidecars = Vec::new();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let side_rel = format!("{base_rel}{suffix}");
+            if matches!(enc_index.entries.get(&side_rel), Some(EncryptedEntryMeta::File { .. }))
+                && let Some((_, side_bytes)) = enc_read_file_bytes(layout, dek, &format!("/workspace/{side_rel}"))?
+            {
+                fs::write(stage.path().join(format!("db.sqlite{suffix}")), &side_bytes)?;
+                present_sidecars.push((suffix, side_rel));
+            }
+        }
+
+        checkpoint_sqlite_wals_in_dir(stage.path());
+
+        let recovered_bytes = Zeroizing::new(fs::read(&stage_db)?);
+        if recovered_bytes.as_slice() != base_bytes.as_slice() {
+            enc_write_bytes_with_index(layout, dek, enc_index, &base_sbx, &recovered_bytes, u64::MAX)?;
+            changed = true;
+        }
+        for (suffix, side_rel) in present_sidecars {
+            let side_stage = stage.path().join(format!("db.sqlite{suffix}"));
+            let side_meta = fs::symlink_metadata(&side_stage).ok();
+            let remove_sidecar = match side_meta {
+                None => true,
+                Some(m) => suffix == "-shm" || m.len() == 0,
+            };
+            if remove_sidecar {
+                let _ = fs::remove_file(layout.workspace_dir().join(&side_rel));
+                enc_index.entries.remove(&side_rel);
+                changed = true;
+            } else {
+                let updated = Zeroizing::new(fs::read(&side_stage)?);
+                enc_write_bytes_with_index(layout, dek, enc_index, &format!("/workspace/{side_rel}"), &updated, u64::MAX)?;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        save_encrypted_index(layout, dek, enc_index)?;
+    }
+    Ok(changed)
 }
 
 fn open_ro_conn(layout: &SandboxLayout, dek: Option<&Dek>, sbx_path: &str, rel: &Path, privileged: bool) -> Result<Option<Connection>> {

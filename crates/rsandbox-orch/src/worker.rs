@@ -4,7 +4,7 @@ use crate::model::{
     ServiceInfo, ServiceLogsResponse, ServiceStatus, SessionExecResponse, SessionInfo,
     SessionStatus, SessionStreamEvent, ShutdownMode, SyncStrategy, VolumeKind, VolumeMountRequest,
     WorkerCheckpointRpcRequest, WorkerCheckpointRpcResponse, WorkerDbRpcRequest,
-    WorkerExecRpcRequest, WorkerForkRpcRequest, WorkerFsRpcRequest, WorkerHeartbeatRequest,
+    WorkerExecRpcRequest, WorkerForkRpcRequest, WorkerFsDownloadRpcRequest, WorkerFsRpcRequest, WorkerHeartbeatRequest,
     WorkerKeychainRpcRequest, WorkerKillExecRpcRequest, WorkerNetEventsRpcRequest,
     WorkerServiceListRpcRequest, WorkerServiceLogsRpcRequest, WorkerServiceStartRpcRequest,
     WorkerServiceStopRpcRequest, WorkerSessionControlRpcRequest, WorkerSessionCreateRpcRequest,
@@ -52,6 +52,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, mpsc};
 use zeroize::{Zeroize, Zeroizing};
+
+pub struct WorkerFsDownloadStream {
+    pub path: String,
+    pub size: Option<u64>,
+    pub rx: mpsc::Receiver<std::result::Result<bytes::Bytes, std::io::Error>>,
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkerStoreConfig {
@@ -626,7 +632,7 @@ impl WorkerEngine {
         };
         self.ensure_not_fenced()?;
 
-        let (sbx_id, rsbx_id, epoch, mounts, slot_kek, is_enc, slot_sessions, slot_services) = {
+        let (sbx_id, rsbx_id, epoch, mounts, slot_kek, is_enc, slot_sessions, slot_services, is_dirty) = {
             let s = slot_mtx.lock().await;
             if s.closing.load(Ordering::Acquire) {
                 return Err(OrchError::conflict(format!("sandbox '{}' is shutting down on worker '{}'", s.sandbox_id, self.cfg.node_id)));
@@ -634,10 +640,12 @@ impl WorkerEngine {
             if let Some(exp) = expected_epoch && s.lease_epoch != exp {
                 return Err(OrchError::lease_fenced(format!("lease epoch mismatch during checkpoint: expected={exp}, worker={}", s.lease_epoch)));
             }
-            if only_if_dirty && !s.dirty { return Ok(None); }
             (s.sandbox_id.clone(), s.rsandbox_id.clone(), s.lease_epoch, s.checkpoint_mounts(),
-             s.kek_b64.clone(), s.profile.encrypted, Arc::clone(&s.sessions), Arc::clone(&s.services))
+             s.kek_b64.clone(), s.profile.encrypted, Arc::clone(&s.sessions), Arc::clone(&s.services), s.dirty)
         };
+        let active_service_before = has_active_services(&slot_services).await;
+        let exited_pending_before = collect_exited_uncheckpointed_services(&slot_services).await;
+        if only_if_dirty && !is_dirty && !active_service_before && exited_pending_before.is_empty() { return Ok(None); }
         if is_enc { sync_slot_encrypted_children(&slot_sessions, &slot_services, None, true).await?; }
         self.verify_same_slot(&sbx_id, slot_mtx, Some(&rsbx_id), epoch).await?;
 
@@ -645,10 +653,24 @@ impl WorkerEngine {
         self.volumes.sync_rw_volumes_inner(&sbx_id, &mounts, self.store.clone(), Some((&rsbx_id, epoch))).await?;
         let rev = if self.store.is_some() { Some(self.run_rsandbox_sync_push(&rsbx_id, epoch, kek).await?) } else { None };
 
+        // Clear the exited-uncheckpointed marker only on handles that had already finished
+        // BEFORE `sync_push` read disk, so a service that exited mid-push still gets flushed next tick.
+        for h in exited_pending_before {
+            let mut st = h.state.lock().await;
+            if !is_service_active(st.status) {
+                st.exited_uncheckpointed = false;
+            }
+        }
+        // Keep `dirty = true` if any background service was running during or after this checkpoint
+        // or if another service exited while this checkpoint was in flight.
+        let keep_dirty = active_service_before || has_services_needing_checkpoint(&slot_services).await;
         let cleared = {
             let mut s = slot_mtx.lock().await;
-            if s.lease_epoch == epoch { s.dirty = false; s.last_checkpoint_at = Instant::now(); std::mem::take(&mut s.pending_volumes) }
-            else { Vec::new() }
+            if s.lease_epoch == epoch {
+                s.dirty = keep_dirty;
+                s.last_checkpoint_at = Instant::now();
+                std::mem::take(&mut s.pending_volumes)
+            } else { Vec::new() }
         };
         if !cleared.is_empty() { self.volumes.evict_rw_volume_dirs(&sbx_id, &cleared).await; }
         Ok(rev)
@@ -659,20 +681,20 @@ impl WorkerEngine {
         let snapshot: Vec<_> = self.slots.read().await.values().cloned().collect();
         stream::iter(snapshot).for_each_concurrent(8, |slot_mtx| async move {
             if self.is_fenced() { return; }
-            let due = {
+            let candidate = {
                 let s = slot_mtx.lock().await;
                 let iv = s.profile.checkpoint_interval_secs;
-                (!s.closing.load(Ordering::Acquire) && s.dirty && iv > 0 && s.last_checkpoint_at.elapsed() >= Duration::from_secs(iv))
-                    .then(|| (s.sandbox_id.clone(), s.lease_epoch))
+                (!s.closing.load(Ordering::Acquire) && iv > 0 && s.last_checkpoint_at.elapsed() >= Duration::from_secs(iv))
+                    .then(|| (s.sandbox_id.clone(), s.lease_epoch, s.dirty, Arc::clone(&s.services)))
             };
-            if let Some((sbx_id, epoch)) = due {
-                match self.checkpoint_slot_under_lock(&slot_mtx, Some(epoch), None, true, true).await {
-                    Ok(_) => {}
-                    Err(e) if e.code == OrchErrorCode::LeaseFenced => {
-                        if !self.is_fenced() && !e.message.contains("is self-fenced") { self.quarantine_local_slot(&sbx_id, epoch).await; }
-                    }
-                    Err(e) => tracing::warn!(sandbox_id = %sbx_id, node_id = %self.cfg.node_id, lease_epoch = epoch, error = %e, "periodic write-back checkpoint failed"),
+            let Some((sbx_id, epoch, is_dirty, services)) = candidate else { return };
+            if !is_dirty && !has_services_needing_checkpoint(&services).await { return; }
+            match self.checkpoint_slot_under_lock(&slot_mtx, Some(epoch), None, true, true).await {
+                Ok(_) => {}
+                Err(e) if e.code == OrchErrorCode::LeaseFenced => {
+                    if !self.is_fenced() && !e.message.contains("is self-fenced") { self.quarantine_local_slot(&sbx_id, epoch).await; }
                 }
+                Err(e) => tracing::warn!(sandbox_id = %sbx_id, node_id = %self.cfg.node_id, lease_epoch = epoch, error = %e, "periodic write-back checkpoint failed"),
             }
         }).await;
     }
@@ -681,7 +703,9 @@ impl WorkerEngine {
         let snapshot: Vec<_> = self.slots.read().await.values().cloned().collect();
         stream::iter(snapshot.iter().cloned()).for_each_concurrent(8, |slot_mtx| async move {
             let (sessions, services) = { let s = slot_mtx.lock().await; (Arc::clone(&s.sessions), Arc::clone(&s.services)) };
+            let had_children = !sessions.lock().await.is_empty() || !services.lock().await.is_empty();
             close_all_slot_sessions_and_services(&sessions, &services).await;
+            if had_children { slot_mtx.lock().await.dirty = true; }
         }).await;
         if self.is_fenced() || self.store.is_none() { return Ok(()); }
         let failures: Vec<String> = stream::iter(snapshot)
@@ -1337,24 +1361,25 @@ impl WorkerEngine {
         let is_write = match req.op.as_str() {
             "read" | "list" | "glob" | "grep" => false,
             "patch" => !req.dry_run,
-            "write" | "delete" | "mkdir" => true,
+            "write" | "create_new" | "delete" | "mkdir" => true,
             other => return Err(OrchError::bad_request(format!("unsupported fs op '{other}'"))),
         };
         let WorkerFsRpcRequest {
-            sandbox_id, rsandbox_id, lease_epoch, op, path, content, encoding, append,
+            sandbox_id, rsandbox_id, lease_epoch, op, path, content, encoding, append, create_new,
             recursive, max_bytes, patch_spec, dry_run, glob_opts, grep_opts, kek_b64,
         } = req;
         let rid = rsandbox_id.clone();
         self.run_slot_in_process_op(&sandbox_id, &rid, lease_epoch, kek_b64.as_deref(), is_write, move |mgr| match op.as_str() {
             "read" => Ok(serde_json::to_value(mgr.fs_read(&rsandbox_id, &path, max_bytes, None, None)?.1)?),
-            "write" => {
+            "write" | "create_new" => {
+                let eff_create_new = create_new || op == "create_new";
                 let raw = content.unwrap_or_default();
                 let decoded = match encoding {
                     rsandbox::storage::patch::FsContentEncoding::Utf8 => raw.into_bytes(),
                     rsandbox::storage::patch::FsContentEncoding::Base64 => base64::engine::general_purpose::STANDARD
                         .decode(raw.trim()).map_err(|e| SandboxError::invalid_arg(format!("invalid base64 content: {e}")))?,
                 };
-                Ok(serde_json::to_value(mgr.fs_write(&rsandbox_id, &path, &decoded, append, true, None)?.1)?)
+                Ok(serde_json::to_value(mgr.fs_write_with_opts(&rsandbox_id, &path, &decoded, append, eff_create_new, true, None)?.1)?)
             }
             "list" => Ok(serde_json::to_value(mgr.fs_ls(&rsandbox_id, &path)?.1)?),
             "delete" => Ok(serde_json::json!({ "removed": mgr.fs_rm(&rsandbox_id, &path, recursive)?.1 })),
@@ -1364,6 +1389,41 @@ impl WorkerEngine {
             "grep" => Ok(serde_json::to_value(mgr.fs_grep(&rsandbox_id, &grep_opts.ok_or_else(|| SandboxError::invalid_arg("fs grep requires grep_opts"))?)?.1)?),
             _ => unreachable!(),
         }).await
+    }
+
+    pub async fn fs_download(&self, req: WorkerFsDownloadRpcRequest) -> Result<WorkerFsDownloadStream> {
+        let locked = self.lock_fenced_slot(
+            &req.sandbox_id, Some(&req.rsandbox_id), req.lease_epoch, |p, _| Some(p.encrypted), true, None,
+        ).await?;
+        let kek = req.kek_b64.as_deref().or_else(|| locked.slot_kek.as_deref().map(String::as_str));
+        let (rsbx_id, path, epoch) = (req.rsandbox_id, req.path, req.lease_epoch);
+        let mut handle = self.run_in_process(sync_mode_for(locked.profile.sync_strategy), kek, Some(epoch), move |mgr| {
+            mgr.fs_open_download(&rsbx_id, &path)
+        }).await?;
+        touch_slot_epoch(&locked.slot_mtx, epoch, None).await;
+        let (resolved_path, size) = (handle.path.clone(), handle.size);
+        let (tx, rx) = mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(16);
+        let op_guards = locked.guards;
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            let _hold = op_guards;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match handle.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(WorkerFsDownloadStream { path: resolved_path, size: Some(size), rx })
     }
 
     pub async fn db_op(&self, req: WorkerDbRpcRequest) -> Result<Value> {
@@ -1475,10 +1535,32 @@ impl WorkerEngine {
         };
         let WorkerSnapshotRpcRequest { sandbox_id, rsandbox_id, lease_epoch, op, name, kek_b64 } = req;
         let rid = rsandbox_id.clone();
+        if op == "restore" {
+            let locked = self.lock_fenced_slot(
+                &sandbox_id, Some(&rid), lease_epoch, |_, _| Some(true), false, None,
+            ).await?;
+            let kek = kek_b64.as_deref().or_else(|| locked.slot_kek.as_deref().map(String::as_str));
+            let was_dirty = {
+                let mut s = locked.slot_mtx.lock().await;
+                let old = s.dirty;
+                s.dirty = true;
+                old
+            };
+            let snap_name = name.unwrap_or_default();
+            let data = self.run_in_process(sync_mode_for(locked.profile.sync_strategy), kek, Some(lease_epoch), move |mgr| {
+                Ok(serde_json::to_value(mgr.snapshot_restore(&rsandbox_id, &snap_name)?.1)?)
+            }).await?;
+            // Snapshot restore atomically swaps `workspace/` & `upper/` and removes `vfs_rootfs/`.
+            // Terminate all live persistent sessions & background services (discarding Stage 1
+            // exit flushes) so none stay attached to the pre-restore directory inode or stale
+            // OverlayFS/VFS mount, nor flush pre-restore tmpfs back over the restored snapshot.
+            discard_all_slot_sessions_and_services(&locked.sessions, &locked.services).await;
+            touch_slot_epoch(&locked.slot_mtx, lease_epoch, Some(was_dirty || locked.profile.sync_strategy == SyncStrategy::WriteBack)).await;
+            return Ok(data);
+        }
         self.run_slot_in_process_op(&sandbox_id, &rid, lease_epoch, kek_b64.as_deref(), is_write, move |mgr| match op.as_str() {
             "list" => Ok(serde_json::json!({ "snapshots": mgr.snapshot_list(&rsandbox_id)?.1 })),
             "create" => Ok(serde_json::to_value(mgr.snapshot_create(&rsandbox_id, name.as_deref().unwrap_or_default())?.1)?),
-            "restore" => Ok(serde_json::to_value(mgr.snapshot_restore(&rsandbox_id, name.as_deref().unwrap_or_default())?.1)?),
             "delete" => { let sn = name.as_deref().unwrap_or_default(); mgr.snapshot_rm(&rsandbox_id, sn)?; Ok(serde_json::json!({ "ok": true, "deleted": sn })) }
             _ => unreachable!(),
         }).await
@@ -1802,6 +1884,7 @@ impl WorkerEngine {
                 workdir, status: initial_status, started_at: now, updated_at: now, exit_code: None,
                 ready_matched: !has_ready_re, error: None, logs: RingLogBuffer::default(),
                 keychain_isolated: req.req.keychain_keys.as_ref().is_some_and(Vec::is_empty),
+                exited_uncheckpointed: false,
             }));
             let (cg_mgr, cg_leaf) = leaf_guard.into_parts();
             let handle = Arc::new(spawn_managed_service_supervisor(
@@ -1864,7 +1947,11 @@ impl WorkerEngine {
         self.ensure_not_fenced()?;
         let slot_mtx = self.get_fenced_slot_checked(&req.sandbox_id, None, req.lease_epoch).await?;
         let removed = Arc::clone(&slot_mtx.lock().await.services).lock().await.remove(&req.name);
-        if let Some(h) = removed { h.stop_gracefully().await; Ok(true) } else { Ok(false) }
+        if let Some(h) = removed {
+            h.stop_gracefully().await;
+            touch_slot_epoch(&slot_mtx, req.lease_epoch, Some(true)).await;
+            Ok(true)
+        } else { Ok(false) }
     }
 
     pub async fn checkpoint(&self, req: WorkerCheckpointRpcRequest) -> Result<WorkerCheckpointRpcResponse> {
@@ -2347,7 +2434,7 @@ impl WorkerEngine {
     }
 }
 
-fn is_service_active(st: ServiceStatus) -> bool { matches!(st, ServiceStatus::Starting | ServiceStatus::Ready | ServiceStatus::Running) }
+pub(crate) fn is_service_active(st: ServiceStatus) -> bool { matches!(st, ServiceStatus::Starting | ServiceStatus::Ready | ServiceStatus::Running) }
 
 #[cfg(target_os = "linux")]
 async fn count_active_services(svcs: &HashMap<String, Arc<ManagedServiceHandle>>) -> usize {
@@ -2603,6 +2690,35 @@ impl Drop for DirCleanupGuard {
     }
 }
 
+async fn has_active_services(services: &ServiceMap) -> bool {
+    let svcs = services.lock().await;
+    for h in svcs.values() {
+        if is_service_active(h.state.lock().await.status) { return true; }
+    }
+    false
+}
+
+async fn has_services_needing_checkpoint(services: &ServiceMap) -> bool {
+    let svcs = services.lock().await;
+    for h in svcs.values() {
+        let st = h.state.lock().await;
+        if is_service_active(st.status) || st.exited_uncheckpointed { return true; }
+    }
+    false
+}
+
+async fn collect_exited_uncheckpointed_services(services: &ServiceMap) -> Vec<Arc<ManagedServiceHandle>> {
+    let svcs = services.lock().await;
+    let mut out = Vec::new();
+    for h in svcs.values() {
+        let st = h.state.lock().await;
+        if !is_service_active(st.status) && st.exited_uncheckpointed {
+            out.push(Arc::clone(h));
+        }
+    }
+    out
+}
+
 async fn sync_slot_encrypted_children(sessions: &SessionMap, services: &ServiceMap, skip_session_id: Option<&str>, flush: bool) -> Result<()> {
     let sess_list: Vec<_> = sessions.lock().await.iter().filter(|(id, _)| skip_session_id != Some(id.as_str())).map(|(_, h)| Arc::clone(h)).collect();
     let svc_list: Vec<_> = services.lock().await.values().cloned().collect();
@@ -2622,6 +2738,15 @@ async fn close_all_slot_sessions_and_services(sessions: &SessionMap, services: &
     tokio::join!(
         stream::iter(drained_s).for_each_concurrent(8, |s| async move { s.close_gracefully().await; }),
         stream::iter(drained_v).for_each_concurrent(8, |v| async move { v.stop_gracefully().await; }),
+    );
+}
+
+async fn discard_all_slot_sessions_and_services(sessions: &SessionMap, services: &ServiceMap) {
+    let drained_s: Vec<_> = sessions.lock().await.drain().map(|(_, v)| v).collect();
+    let drained_v: Vec<_> = services.lock().await.drain().map(|(_, v)| v).collect();
+    tokio::join!(
+        stream::iter(drained_s).for_each_concurrent(8, |s| async move { s.close_discarding_state().await; }),
+        stream::iter(drained_v).for_each_concurrent(8, |v| async move { v.stop_discarding_state().await; }),
     );
 }
 

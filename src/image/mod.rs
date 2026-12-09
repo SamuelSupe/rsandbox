@@ -53,7 +53,7 @@ impl ImageManifest {
     }
 }
 
-fn validate_image_digest(digest: &str) -> Result<()> {
+pub(crate) fn validate_image_digest(digest: &str) -> Result<()> {
     if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(SandboxError::invalid_arg("invalid pinned image digest"));
     }
@@ -466,6 +466,9 @@ fn append_dir_deterministic<W: Write>(
         let rel = if archive_prefix == Path::new(".") { PathBuf::from(entry.file_name()) } else { archive_prefix.join(entry.file_name()) };
         let mode = meta.permissions().mode() & 0o7777;
         if ft.is_dir() {
+            if import::is_overlay_opaque_dir(&path) {
+                builder.append_pax_extensions([("SCHILY.xattr.user.overlay.opaque", &b"y"[..])])?;
+            }
             builder.append_data(&mut gnu_tar_header(tar::EntryType::Directory, mode, 0), &rel, std::io::empty())?;
             append_dir_deterministic(builder, &path, &rel, seen_inodes)?;
         } else if ft.is_symlink() {
@@ -549,6 +552,14 @@ pub fn unpack_targz_from_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<()
     import::unpack_tar_reader(&mut gz, dst_dir)?;
     drain_bounded(&mut gz, MAX_TAR_TRAILER_BYTES, "gzip stream")?;
     Ok(())
+}
+
+pub(crate) fn unpack_overlay_upper_targz_from_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<import::OverlayUnpackSkipped> {
+    fs::create_dir_all(dst_dir)?;
+    let mut gz = MultiGzDecoder::new(reader);
+    let skipped = import::unpack_overlay_upper_tar_reader(&mut gz, dst_dir)?;
+    drain_bounded(&mut gz, MAX_TAR_TRAILER_BYTES, "gzip stream")?;
+    Ok(skipped)
 }
 
 pub fn is_gzip_file(path: &Path) -> Result<bool> {

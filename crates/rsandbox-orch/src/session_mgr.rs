@@ -32,69 +32,563 @@ const MAX_SESSION_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SERVICE_LINE_READ_BYTES: usize = 32 * 1024;
 
 /// Compact zero-dependency Python 3 persistent REPL driver running inside Stage 2.
+///
+/// Uses a two-process supervisor + detached inner worker (`start_new_session=True`) architecture:
+/// - Normal turns keep full persistent `_ns` state in the inner child and bind output attribution
+///   per-request (and per spawned `Thread`/`Timer` via `Thread.__init__` capture) instead of a
+///   shared global request ID, so late background threads from a prior turn cannot pollute the
+///   next command's stdout/stderr.
+/// - On timeout or `SIGINT`, the outer supervisor immediately `SIGKILL`s the inner child's entire
+///   process group, waits until the process group is fully terminated so no delayed `Timer`/thread
+///   or subprocess can write files after timeout, and respawns a fresh inner worker at `last_cwd`.
 pub const PYTHON_REPL_DRIVER: &str = r#"
-import ast, io, json, os, signal, sys, traceback
-_proto_out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8", errors="replace")
+import codecs, json, os, signal, subprocess, sys, threading, time
+
+_INNER_CODE = r'''
+import ast, io, json, os, sys, threading, traceback
+
+_proto_fd = int(os.environ.pop("_RSBX_PROTO_FD"))
+_sync_tok = os.environ.pop("_RSBX_SYNC_TOK", "")
+_raw_out_fd = os.dup(1)
+_raw_err_fd = os.dup(2)
+_proto_out = os.fdopen(_proto_fd, "w", buffering=1, encoding="utf-8", errors="replace")
+_emit_lock = threading.Lock()
 def _emit(obj):
-    _proto_out.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    _proto_out.flush()
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _emit_lock:
+        try:
+            _proto_out.write(line)
+            _proto_out.flush()
+        except Exception:
+            pass
+
+def _write_all_fd(fd, data):
+    try:
+        mv = memoryview(data)
+        while mv:
+            n = os.write(fd, mv)
+            if n <= 0:
+                break
+            mv = mv[n:]
+    except Exception:
+        pass
+
+_main_tid = threading.get_ident()
+_main_req = None
+
+_orig_thread_init = threading.Thread.__init__
+def _rsbx_thread_init(self, *args, **kwargs):
+    _orig_thread_init(self, *args, **kwargs)
+    cur = threading.current_thread()
+    self._rsbx_req = _main_req if cur.ident == _main_tid else getattr(cur, "_rsbx_req", None)
+threading.Thread.__init__ = _rsbx_thread_init
+
 class _StreamProxy(io.TextIOBase):
-    def __init__(self, name): self._name, self._id, self._proto = name, "", ""
+    def __init__(self, name):
+        self._name = name
     def write(self, s):
-        if s: _emit({"event": self._name, "id": self._id, "_proto": self._proto, "data": str(s)})
+        if s:
+            cur = threading.current_thread()
+            req = _main_req if cur.ident == _main_tid else getattr(cur, "_rsbx_req", None)
+            if req is not None and req["active"]:
+                _emit({"event": self._name, "id": req["id"], "_proto": req["proto"], "data": str(s)})
         return len(s)
-    def flush(self): pass
+    def flush(self):
+        pass
+
 _out_proxy, _err_proxy = _StreamProxy("stdout"), _StreamProxy("stderr")
 sys.stdout, sys.stderr = _out_proxy, _err_proxy
-class _EvalTimeout(BaseException): pass
-def _on_alarm(signum, frame): raise _EvalTimeout("session execution timed out")
-signal.signal(signal.SIGALRM, _on_alarm)
 _ns = {"__name__": "__main__", "__builtins__": __builtins__}
 _emit({"event": "ready", "cwd": os.getcwd()})
+
 while True:
-    try: _raw = sys.stdin.readline()
-    except KeyboardInterrupt: continue
-    if not _raw: break
+    _raw = sys.stdin.readline()
+    if not _raw:
+        break
     _raw = _raw.strip()
-    if not _raw: continue
-    try: _req = json.loads(_raw)
-    except Exception as _e:
-        _emit({"event": "error", "message": f"invalid request json: {_e}"})
+    if not _raw:
         continue
-    if _req.get("op") == "close": break
-    _rid, _ptok, _code, _timeout_ms = str(_req.get("id", "")), str(_req.get("_proto", "")), str(_req.get("code", "")), int(_req.get("timeout_ms", 30000))
-    _out_proxy._id = _err_proxy._id = _rid
-    _out_proxy._proto = _err_proxy._proto = _ptok
-    _ec, _timed_out = 0, False
     try:
-        if _timeout_ms > 0: signal.setitimer(signal.ITIMER_REAL, _timeout_ms / 1000.0)
+        _req = json.loads(_raw)
+    except Exception:
+        continue
+    _rid = str(_req.get("id", ""))
+    _ptok = str(_req.get("_proto", ""))
+    _code = str(_req.get("code", ""))
+    _state = {"id": _rid, "proto": _ptok, "active": True}
+    _main_req = _state
+    _ec = 0
+    try:
         _tree = ast.parse(_code, filename="<session>", mode="exec")
         if _tree.body and isinstance(_tree.body[-1], ast.Expr):
             _last = _tree.body.pop()
-            if _tree.body: exec(compile(_tree, "<session>", "exec"), _ns, _ns)
+            if _tree.body:
+                exec(compile(_tree, "<session>", "exec"), _ns, _ns)
             _val = eval(compile(ast.Expression(_last.value), "<session>", "eval"), _ns, _ns)
-            if _val is not None: print(repr(_val))
+            if _val is not None:
+                print(repr(_val))
         else:
             exec(compile(_tree, "<session>", "exec"), _ns, _ns)
-    except _EvalTimeout: _timed_out, _ec = True, 124; _err_proxy.write("Execution timed out\n")
-    except KeyboardInterrupt: _ec = 130; _err_proxy.write("KeyboardInterrupt\n")
-    except SystemExit as _se: _ec = _se.code if isinstance(_se.code, int) else 1
-    except BaseException: _ec = 1; traceback.print_exc(file=_err_proxy)
-    finally: signal.setitimer(signal.ITIMER_REAL, 0)
-    _emit({"event": "done", "id": _rid, "_proto": _ptok, "exit_code": _ec, "timed_out": _timed_out, "cwd": os.getcwd()})
+    except KeyboardInterrupt:
+        _ec = 130
+        _err_proxy.write("KeyboardInterrupt\n")
+    except SystemExit as _se:
+        _ec = _se.code if isinstance(_se.code, int) else 1
+    except BaseException:
+        _ec = 1
+        traceback.print_exc(file=_err_proxy)
+    finally:
+        _state["active"] = False
+        _main_req = None
+    for _s in (sys.__stdout__, sys.__stderr__):
+        try:
+            if _s is not None:
+                _s.flush()
+        except Exception:
+            pass
+    _eot = f"\x00RSBX_EOT:{_sync_tok}:{_rid}:{_ptok}\x00".encode("utf-8")
+    _write_all_fd(_raw_out_fd, _eot)
+    _write_all_fd(_raw_err_fd, _eot)
+    _emit({"event": "done", "id": _rid, "_proto": _ptok, "exit_code": _ec, "timed_out": False, "cwd": os.getcwd()})
+'''
+
+_outer_out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8", errors="replace")
+_outer_lock = threading.Lock()
+def _outer_emit(obj):
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _outer_lock:
+        try:
+            _outer_out.write(line)
+            _outer_out.flush()
+        except Exception:
+            pass
+
+_state_lock = threading.Lock()
+_child = None
+_last_cwd = os.getcwd()
+_active_req = None
+_sigint_flag = False
+
+class _ChildProc:
+    def __init__(self, proc, proto_file, sync_tok):
+        self.proc = proc
+        self.proto_file = proto_file
+        self.sync_tok = sync_tok
+        self.ready_ev = threading.Event()
+        self.ready_ok = False
+        self.closed_ev = threading.Event()
+        self.rc = None
+
+def _kill_child_now(c):
+    if c is None:
+        return
+    try:
+        os.killpg(c.proc.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        c.proc.kill()
+    except Exception:
+        pass
+
+def _kill_and_reap(c):
+    global _child
+    if c is None:
+        return
+    with _state_lock:
+        if _child is c:
+            _child = None
+    _kill_child_now(c)
+    c.closed_ev.wait(timeout=2.0)
+    for stream in (c.proc.stdin, c.proc.stdout, c.proc.stderr, c.proto_file):
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
+
+def _finish_done_locked(req):
+    global _last_cwd
+    if req["settled"] or req["done_msg"] is None:
+        return
+    req["settled"] = True
+    req["outcome"] = ("done",)
+    msg = req["done_msg"]
+    cwd = msg.get("cwd")
+    if isinstance(cwd, str) and cwd:
+        _last_cwd = cwd
+    _outer_emit(msg)
+    req["done_ev"].set()
+
+def _maybe_finish_done_locked(req):
+    if req["done_msg"] is not None and req["stdout_drained"] and req["stderr_drained"]:
+        _finish_done_locked(req)
+
+def _trigger_abort(req, exit_code, timed_out, err_msg):
+    with _state_lock:
+        if _active_req is not req or req["settled"]:
+            return
+        req["settled"] = True
+        req["outcome"] = ("abort", exit_code, timed_out, err_msg)
+        c = req["child"]
+    _kill_child_now(c)
+    req["done_ev"].set()
+
+def _spawn_inner():
+    global _child, _last_cwd
+    proto_r, proto_w = os.pipe()
+    os.set_inheritable(proto_w, True)
+    sync_tok = os.urandom(16).hex()
+    env = os.environ.copy()
+    env["_RSBX_PROTO_FD"] = str(proto_w)
+    env["_RSBX_SYNC_TOK"] = sync_tok
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", _INNER_CODE],
+            cwd=_last_cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            pass_fds=(proto_w,),
+            start_new_session=True,
+            env=env,
+        )
+    finally:
+        os.close(proto_w)
+    proto_file = os.fdopen(proto_r, "r", encoding="utf-8", errors="replace")
+    c = _ChildProc(proc, proto_file, sync_tok)
+
+    def _proto_pump():
+        global _last_cwd
+        try:
+            for line in c.proto_file:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                ev = msg.get("event")
+                if ev == "ready":
+                    cwd = msg.get("cwd")
+                    if isinstance(cwd, str) and cwd:
+                        _last_cwd = cwd
+                    c.ready_ok = True
+                    c.ready_ev.set()
+                    continue
+                with _state_lock:
+                    req = _active_req
+                    if req is None or req["settled"] or req["child"] is not c:
+                        continue
+                    if msg.get("id") != req["id"] or msg.get("_proto") != req["proto"]:
+                        continue
+                    if ev in ("stdout", "stderr"):
+                        _outer_emit(msg)
+                    elif ev == "done":
+                        req["done_msg"] = msg
+                        req["proto_done_at"] = time.monotonic()
+                        _maybe_finish_done_locked(req)
+        except Exception:
+            pass
+
+    def _raw_pump(stream, ev_name):
+        drain_key = ev_name + "_drained"
+        prefix = f"\x00RSBX_EOT:{c.sync_tok}:".encode("utf-8")
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        buf = b""
+        fd = stream.fileno()
+        def _emit_chunk(data, final=False):
+            text = decoder.decode(data, final=final)
+            if final:
+                decoder.reset()
+            if not text:
+                return
+            with _state_lock:
+                req = _active_req
+                if req is not None and not req["settled"] and req["child"] is c:
+                    _outer_emit({"event": ev_name, "id": req["id"], "_proto": req["proto"], "data": text})
+        try:
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    if buf:
+                        _emit_chunk(buf, final=True)
+                        buf = b""
+                    else:
+                        _emit_chunk(b"", final=True)
+                    with _state_lock:
+                        req = _active_req
+                        if req is not None and not req["settled"] and req["child"] is c:
+                            req[drain_key] = True
+                            _maybe_finish_done_locked(req)
+                    break
+                buf += chunk
+                while buf:
+                    idx = buf.find(prefix)
+                    if idx != -1:
+                        if idx > 0:
+                            _emit_chunk(buf[:idx], final=True)
+                        else:
+                            _emit_chunk(b"", final=True)
+                        end = buf.find(b"\x00", idx + len(prefix))
+                        if end == -1:
+                            buf = buf[idx:]
+                            break
+                        meta = buf[idx + len(prefix):end].decode("utf-8", errors="replace")
+                        buf = buf[end + 1:]
+                        parts = meta.split(":", 1)
+                        if len(parts) == 2:
+                            m_rid, m_ptok = parts
+                            with _state_lock:
+                                req = _active_req
+                                if (
+                                    req is not None
+                                    and not req["settled"]
+                                    and req["child"] is c
+                                    and req["id"] == m_rid
+                                    and req["proto"] == m_ptok
+                                ):
+                                    req[drain_key] = True
+                                    _maybe_finish_done_locked(req)
+                    else:
+                        keep = 0
+                        tail_start = max(0, len(buf) - (len(prefix) - 1))
+                        nul_pos = buf.rfind(b"\x00", tail_start)
+                        if nul_pos != -1 and prefix.startswith(buf[nul_pos:]):
+                            keep = len(buf) - nul_pos
+                        safe_len = len(buf) - keep
+                        if safe_len > 0:
+                            _emit_chunk(buf[:safe_len], final=False)
+                            buf = buf[safe_len:]
+                        break
+        except Exception:
+            with _state_lock:
+                req = _active_req
+                if req is not None and not req["settled"] and req["child"] is c:
+                    req[drain_key] = True
+                    _maybe_finish_done_locked(req)
+
+    def _waiter():
+        global _child
+        try:
+            rc = c.proc.wait()
+        except Exception:
+            rc = 1
+        c.rc = rc
+        c.closed_ev.set()
+        c.ready_ev.set()
+        with _state_lock:
+            if _child is c:
+                _child = None
+            req = _active_req
+            if req is not None and not req["settled"] and req["child"] is c:
+                req["settled"] = True
+                req["outcome"] = ("crashed", rc)
+                req["done_ev"].set()
+
+    for fn, args in (
+        (_proto_pump, ()),
+        (_raw_pump, (c.proc.stdout, "stdout")),
+        (_raw_pump, (c.proc.stderr, "stderr")),
+        (_waiter, ()),
+    ):
+        t = threading.Thread(target=fn, args=args, daemon=True)
+        t.start()
+
+    c.ready_ev.wait(timeout=15.0)
+    if not c.ready_ok:
+        _kill_and_reap(c)
+        raise RuntimeError(f"inner python worker failed to start (rc={c.rc})")
+    with _state_lock:
+        _child = c
+    return c
+
+def _ensure_child():
+    with _state_lock:
+        c = _child
+    if c is not None and c.proc.poll() is None:
+        return c
+    return _spawn_inner()
+
+def _on_sigint(signum, frame):
+    global _sigint_flag
+    _sigint_flag = True
+
+def _on_sigterm(signum, frame):
+    _kill_child_now(_child)
+    os._exit(0)
+
+signal.signal(signal.SIGINT, _on_sigint)
+signal.signal(signal.SIGTERM, _on_sigterm)
+
+try:
+    _ensure_child()
+except Exception as _e:
+    _outer_emit({"event": "error", "message": str(_e)})
+    sys.exit(1)
+
+_outer_emit({"event": "ready", "cwd": _last_cwd})
+
+try:
+    while True:
+        _sigint_flag = False
+        _raw = sys.stdin.readline()
+        if not _raw:
+            break
+        _raw = _raw.strip()
+        if not _raw:
+            continue
+        try:
+            _req = json.loads(_raw)
+        except Exception as _e:
+            _outer_emit({"event": "error", "message": f"invalid request json: {_e}"})
+            continue
+        if _req.get("op") == "close":
+            break
+        _rid = str(_req.get("id", ""))
+        _ptok = str(_req.get("_proto", ""))
+        _code = str(_req.get("code", ""))
+        _timeout_ms = 30000 if _req.get("timeout_ms") is None else int(_req.get("timeout_ms"))
+        try:
+            _c = _ensure_child()
+        except Exception as _e:
+            _outer_emit({"event": "stderr", "id": _rid, "_proto": _ptok, "data": f"{_e}\n"})
+            _outer_emit({"event": "done", "id": _rid, "_proto": _ptok, "exit_code": 1, "timed_out": False, "cwd": _last_cwd})
+            continue
+
+        _done_ev = threading.Event()
+        _req_obj = {
+            "id": _rid, "proto": _ptok, "child": _c, "settled": False, "outcome": None, "done_ev": _done_ev,
+            "done_msg": None, "proto_done_at": None, "stdout_drained": False, "stderr_drained": False,
+        }
+        with _state_lock:
+            _active_req = _req_obj
+
+        _timer = None
+        if _timeout_ms > 0:
+            _timer = threading.Timer(_timeout_ms / 1000.0, _trigger_abort, args=(_req_obj, 124, True, "Execution timed out\n"))
+            _timer.daemon = True
+            _timer.start()
+
+        try:
+            _payload = (json.dumps({"id": _rid, "_proto": _ptok, "code": _code}) + "\n").encode("utf-8")
+            _c.proc.stdin.write(_payload)
+            _c.proc.stdin.flush()
+        except Exception as _e:
+            _trigger_abort(_req_obj, 1, False, f"{_e}\n")
+
+        while not _done_ev.wait(timeout=0.02):
+            if _sigint_flag:
+                _sigint_flag = False
+                _trigger_abort(_req_obj, 130, False, "KeyboardInterrupt\n")
+            else:
+                with _state_lock:
+                    if (
+                        not _req_obj["settled"]
+                        and _req_obj["done_msg"] is not None
+                        and _req_obj["proto_done_at"] is not None
+                        and (time.monotonic() - _req_obj["proto_done_at"]) >= 2.0
+                    ):
+                        _finish_done_locked(_req_obj)
+
+        if _timer is not None:
+            _timer.cancel()
+
+        _outcome = _req_obj["outcome"]
+        with _state_lock:
+            _active_req = None
+
+        if _outcome and _outcome[0] == "abort":
+            _, _ec, _to, _msg = _outcome
+            _kill_and_reap(_c)
+            try:
+                _ensure_child()
+            except Exception:
+                pass
+            if _msg:
+                _outer_emit({"event": "stderr", "id": _rid, "_proto": _ptok, "data": _msg})
+            _outer_emit({"event": "done", "id": _rid, "_proto": _ptok, "exit_code": _ec, "timed_out": _to, "cwd": _last_cwd})
+        elif _outcome and _outcome[0] == "crashed":
+            _, _rc = _outcome
+            _kill_and_reap(_c)
+            try:
+                _ensure_child()
+            except Exception:
+                pass
+            if _rc is not None and _rc < 0:
+                _outer_emit({"event": "stderr", "id": _rid, "_proto": _ptok, "data": f"Python session worker terminated by signal {-_rc}\n"})
+            _ec = _rc if (_rc is not None and _rc >= 0) else 1
+            _outer_emit({"event": "done", "id": _rid, "_proto": _ptok, "exit_code": _ec, "timed_out": False, "cwd": _last_cwd})
+finally:
+    _kill_and_reap(_child)
 "#;
 
 /// Compact zero-dependency Node.js persistent VM REPL driver running inside Stage 2.
+///
+/// Uses a two-process supervisor + detached inner VM worker architecture:
+/// - Normal turns keep full persistent VM state in the inner child and bind output attribution
+///   via `AsyncLocalStorage` (never a mutable global request ID), so late fire-and-forget timers
+///   from an earlier turn cannot leak output into a subsequent command.
+/// - On timeout or `SIGINT`, the outer supervisor immediately `SIGKILL`s the inner child's entire
+///   process group, awaits child termination so no delayed async callbacks can keep mutating files,
+///   and respawns a fresh inner VM at `lastCwd` before returning `done`.
 pub const NODE_REPL_DRIVER: &str = r#"
+const fs = require('fs'), readline = require('readline'), cp = require('child_process'), crypto = require('crypto');
+const { StringDecoder } = require('string_decoder');
+const INNER_CODE = `
 const fs = require('fs'), readline = require('readline'), util = require('util'), vm = require('vm');
-process.on('SIGINT', () => {});
-const protoWrite = (obj) => fs.writeSync(1, JSON.stringify(obj) + '\n');
-let currentId = '', currentProto = '';
-const emitStream = (stream, args) => protoWrite({ event: stream, id: currentId, _proto: currentProto, data: util.format(...args) + '\n' });
+const { AsyncLocalStorage } = require('async_hooks');
+const syncTok = String(process.env._RSBX_SYNC_TOK || '');
+delete process.env._RSBX_SYNC_TOK;
+const als = new AsyncLocalStorage();
+const protoWrite = (obj) => { try { fs.writeSync(3, JSON.stringify(obj) + '\\n'); } catch {} };
+const writeAllFd = (fd, buf) => {
+  let off = 0;
+  while (off < buf.length) {
+    try {
+      const n = fs.writeSync(fd, buf, off, buf.length - off);
+      if (n <= 0) break;
+      off += n;
+    } catch { break; }
+  }
+};
+const emitRaw = (stream, chunk) => {
+  const st = als.getStore();
+  if (!st || !st.active) return;
+  const data = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : (typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+  if (data.length > 0) protoWrite({ event: stream, id: st.id, _proto: st.proto, data });
+};
+process.stdout.write = (chunk, enc, cb) => {
+  const fn = typeof enc === 'function' ? enc : cb;
+  emitRaw('stdout', chunk);
+  if (typeof fn === 'function') fn();
+  return true;
+};
+process.stderr.write = (chunk, enc, cb) => {
+  const fn = typeof enc === 'function' ? enc : cb;
+  emitRaw('stderr', chunk);
+  if (typeof fn === 'function') fn();
+  return true;
+};
+const emitStream = (stream, args) => {
+  const st = als.getStore();
+  if (!st || !st.active) return;
+  protoWrite({ event: stream, id: st.id, _proto: st.proto, data: util.format(...args) + '\\n' });
+};
 const customConsole = {
   log: (...a) => emitStream('stdout', a), info: (...a) => emitStream('stdout', a), debug: (...a) => emitStream('stdout', a),
   warn: (...a) => emitStream('stderr', a), error: (...a) => emitStream('stderr', a),
 };
+process.on('uncaughtException', (e) => {
+  const st = als.getStore();
+  if (st && st.active) protoWrite({ event: 'stderr', id: st.id, _proto: st.proto, data: (e && e.stack ? e.stack : String(e)) + '\\n' });
+});
+process.on('unhandledRejection', (e) => {
+  const st = als.getStore();
+  if (st && st.active) protoWrite({ event: 'stderr', id: st.id, _proto: st.proto, data: (e && e.stack ? e.stack : String(e)) + '\\n' });
+});
 const ctx = vm.createContext({
   console: customConsole, process, Buffer, require, setTimeout, clearTimeout, setInterval, clearInterval,
   URL, URLSearchParams, fetch: globalThis.fetch,
@@ -110,28 +604,314 @@ async function drain() {
     const raw = queue.shift();
     if (!raw || !raw.trim()) continue;
     let req;
-    try { req = JSON.parse(raw); } catch (e) { protoWrite({ event: 'error', message: String(e) }); continue; }
-    if (req.op === 'close') process.exit(0);
-    currentId = String(req.id || ''); currentProto = String(req._proto || '');
-    const code = String(req.code || ''), timeoutMs = Number(req.timeout_ms || 30000);
-    let exitCode = 0, timedOut = false, timer = null;
-    try {
-      const result = /\bawait\b/.test(code)
-        ? await Promise.race([
-            vm.runInContext(`(async () => {\n${code}\n})()`, ctx, { timeout: timeoutMs }),
-            new Promise((_, rej) => { timer = setTimeout(() => rej(Object.assign(new Error('Execution timed out'), { _rsbxTimeout: true })), timeoutMs); }),
-          ])
-        : vm.runInContext(code, ctx, { timeout: timeoutMs });
-      if (result !== undefined) protoWrite({ event: 'stdout', id: currentId, _proto: currentProto, data: util.inspect(result) + '\n' });
-    } catch (e) {
-      if (e && (e._rsbxTimeout || e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT')) { timedOut = true; exitCode = 124; } else { exitCode = 1; }
-      protoWrite({ event: 'stderr', id: currentId, _proto: currentProto, data: (e && e.stack ? e.stack : String(e)) + '\n' });
-    } finally { if (timer !== null) clearTimeout(timer); }
-    protoWrite({ event: 'done', id: currentId, _proto: currentProto, exit_code: exitCode, timed_out: timedOut, cwd: process.cwd() });
+    try { req = JSON.parse(raw); } catch { continue; }
+    const id = String(req.id || ''), proto = String(req._proto || '');
+    const code = String(req.code || ''), timeoutMs = req.timeout_ms === undefined ? 30000 : Number(req.timeout_ms);
+    const reqState = { id, proto, active: true };
+    let exitCode = 0, timedOut = false, timeoutErrMsg = '';
+    await als.run(reqState, async () => {
+      try {
+        const vmOpts = timeoutMs > 0 ? { timeout: timeoutMs } : {};
+        const result = /\\bawait\\b/.test(code)
+          ? await vm.runInContext('(async () => {\\n' + code + '\\n})()', ctx, vmOpts)
+          : vm.runInContext(code, ctx, vmOpts);
+        if (result !== undefined && reqState.active) {
+          protoWrite({ event: 'stdout', id, _proto: proto, data: util.inspect(result) + '\\n' });
+        }
+      } catch (e) {
+        if (e && e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') {
+          timedOut = true;
+          timeoutErrMsg = (e && e.stack ? e.stack : 'Error: Execution timed out') + '\\n';
+        } else {
+          exitCode = 1;
+          if (reqState.active) protoWrite({ event: 'stderr', id, _proto: proto, data: (e && e.stack ? e.stack : String(e)) + '\\n' });
+        }
+      } finally {
+        reqState.active = false;
+      }
+    });
+    if (timedOut) {
+      protoWrite({ event: 'timed_out', id, _proto: proto, message: timeoutErrMsg });
+    } else {
+      const eot = Buffer.from('\\x00RSBX_EOT:' + syncTok + ':' + id + ':' + proto + '\\x00', 'utf8');
+      writeAllFd(1, eot);
+      writeAllFd(2, eot);
+      protoWrite({ event: 'done', id, _proto: proto, exit_code: exitCode, timed_out: false, cwd: process.cwd() });
+    }
   }
   busy = false;
 }
 rl.on('line', (line) => { queue.push(line); void drain(); });
+`;
+
+const outerWrite = (obj) => { try { fs.writeSync(1, JSON.stringify(obj) + '\n'); } catch {} };
+let child = null, lastCwd = process.cwd(), activeReq = null, shuttingDown = false, stdinClosed = false;
+
+function killChildSync(c) {
+  if (!c) return;
+  if (child === c) child = null;
+  if (c.pid) {
+    try { process.kill(-c.pid, 'SIGKILL'); } catch {}
+    try { c.kill('SIGKILL'); } catch {}
+  }
+}
+
+async function killChild(c) {
+  if (!c) return;
+  killChildSync(c);
+  if (c._closedPromise) {
+    await Promise.race([c._closedPromise, new Promise((r) => setTimeout(r, 1500))]);
+  }
+}
+
+function finishDone(req) {
+  if (!req || req.settled || !req.doneMsg) return;
+  req.settled = true;
+  if (req.timer) { clearTimeout(req.timer); req.timer = null; }
+  if (req.drainTimer) { clearTimeout(req.drainTimer); req.drainTimer = null; }
+  const msg = req.doneMsg;
+  if (typeof msg.cwd === 'string' && msg.cwd) lastCwd = msg.cwd;
+  outerWrite(msg);
+  req.resolve();
+}
+
+function maybeFinishDone(req) {
+  if (req && !req.settled && req.doneMsg && req.stdoutDrained && req.stderrDrained) {
+    finishDone(req);
+  }
+}
+
+function spawnInner() {
+  return new Promise((resolve, reject) => {
+    const syncTok = crypto.randomBytes(16).toString('hex');
+    const c = cp.spawn(process.execPath, ['-e', INNER_CODE], {
+      cwd: lastCwd,
+      detached: true,
+      env: Object.assign({}, process.env, { _RSBX_SYNC_TOK: syncTok }),
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+    });
+    let readySettled = false;
+    let closedResolve = null;
+    c._closedPromise = new Promise((r) => { closedResolve = r; });
+    c.stdin.on('error', () => {});
+    c.on('error', (err) => {
+      if (child === c) child = null;
+      if (closedResolve) { closedResolve(); closedResolve = null; }
+      if (!readySettled) { readySettled = true; reject(err); }
+    });
+    const attachRawPump = (stream, evName) => {
+      const drainKey = evName + 'Drained';
+      const prefix = Buffer.from('\x00RSBX_EOT:' + syncTok + ':', 'utf8');
+      let buf = Buffer.alloc(0);
+      let dec = new StringDecoder('utf8');
+      const emitSlice = (slice, final) => {
+        const text = final ? (dec.write(slice) + dec.end()) : dec.write(slice);
+        if (final) dec = new StringDecoder('utf8');
+        if (text && child === c && activeReq && !activeReq.settled && activeReq.child === c) {
+          outerWrite({ event: evName, id: activeReq.id, _proto: activeReq.proto, data: text });
+        }
+      };
+      stream.on('data', (chunk) => {
+        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+        while (buf.length > 0) {
+          const idx = buf.indexOf(prefix);
+          if (idx !== -1) {
+            emitSlice(idx > 0 ? buf.subarray(0, idx) : Buffer.alloc(0), true);
+            const end = buf.indexOf(0, idx + prefix.length);
+            if (end === -1) {
+              buf = buf.subarray(idx);
+              break;
+            }
+            const meta = buf.subarray(idx + prefix.length, end).toString('utf8');
+            buf = buf.subarray(end + 1);
+            const sep = meta.indexOf(':');
+            if (sep !== -1) {
+              const mId = meta.slice(0, sep), mProto = meta.slice(sep + 1);
+              if (activeReq && !activeReq.settled && activeReq.child === c && activeReq.id === mId && activeReq.proto === mProto) {
+                activeReq[drainKey] = true;
+                maybeFinishDone(activeReq);
+              }
+            }
+          } else {
+            let keep = 0;
+            const tailStart = Math.max(0, buf.length - (prefix.length - 1));
+            const nulPos = buf.lastIndexOf(0, buf.length - 1);
+            if (nulPos >= tailStart) {
+              const tail = buf.subarray(nulPos);
+              if (prefix.subarray(0, tail.length).equals(tail)) keep = tail.length;
+            }
+            const safeLen = buf.length - keep;
+            if (safeLen > 0) {
+              emitSlice(buf.subarray(0, safeLen), false);
+              buf = buf.subarray(safeLen);
+            }
+            break;
+          }
+        }
+      });
+      stream.on('end', () => {
+        emitSlice(buf, true);
+        buf = Buffer.alloc(0);
+        if (activeReq && !activeReq.settled && activeReq.child === c) {
+          activeReq[drainKey] = true;
+          maybeFinishDone(activeReq);
+        }
+      });
+    };
+    attachRawPump(c.stdout, 'stdout');
+    attachRawPump(c.stderr, 'stderr');
+    const fd3Rl = readline.createInterface({ input: c.stdio[3], crlfDelay: Infinity });
+    fd3Rl.on('line', (line) => {
+      if (!line || !line.trim()) return;
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if (msg.event === 'ready') {
+        if (typeof msg.cwd === 'string' && msg.cwd) lastCwd = msg.cwd;
+        if (!readySettled) { readySettled = true; child = c; resolve(c); }
+        return;
+      }
+      if (!activeReq || activeReq.settled || activeReq.child !== c) return;
+      if (msg.id !== activeReq.id || msg._proto !== activeReq.proto) return;
+      if (msg.event === 'stdout' || msg.event === 'stderr') {
+        outerWrite(msg);
+      } else if (msg.event === 'timed_out') {
+        void abortActiveRequest(124, true, msg.message || 'Error: Execution timed out\n');
+      } else if (msg.event === 'done') {
+        const req = activeReq;
+        req.doneMsg = msg;
+        if (!req.drainTimer) {
+          req.drainTimer = setTimeout(() => finishDone(req), 2000);
+        }
+        maybeFinishDone(req);
+      }
+    });
+    c.on('close', (code, sig) => {
+      try { fd3Rl.close(); } catch {}
+      if (child === c) child = null;
+      if (closedResolve) { closedResolve(); closedResolve = null; }
+      if (!readySettled) {
+        readySettled = true;
+        reject(new Error(`inner node worker exited before ready (code=${code}, sig=${sig})`));
+        return;
+      }
+      if (activeReq && !activeReq.settled && activeReq.child === c) {
+        const req = activeReq;
+        req.settled = true;
+        if (req.timer) { clearTimeout(req.timer); req.timer = null; }
+        if (req.drainTimer) { clearTimeout(req.drainTimer); req.drainTimer = null; }
+        (async () => {
+          if (!shuttingDown) { try { await ensureChild(); } catch {} }
+          if (sig) outerWrite({ event: 'stderr', id: req.id, _proto: req.proto, data: `Node session worker terminated by signal ${sig}\n` });
+          outerWrite({ event: 'done', id: req.id, _proto: req.proto, exit_code: code === null ? 1 : code, timed_out: false, cwd: lastCwd });
+          req.resolve();
+        })();
+      }
+    });
+  });
+}
+
+let spawning = null;
+async function ensureChild() {
+  if (child && child.exitCode === null && !child.killed) return child;
+  if (!spawning) {
+    spawning = spawnInner().finally(() => { spawning = null; });
+  }
+  return spawning;
+}
+
+async function abortActiveRequest(exitCode, timedOut, errMsg) {
+  const req = activeReq;
+  if (!req || req.settled) return;
+  req.settled = true;
+  if (req.timer) { clearTimeout(req.timer); req.timer = null; }
+  if (req.drainTimer) { clearTimeout(req.drainTimer); req.drainTimer = null; }
+  await killChild(req.child);
+  if (!shuttingDown) { try { await ensureChild(); } catch {} }
+  if (errMsg) outerWrite({ event: 'stderr', id: req.id, _proto: req.proto, data: errMsg });
+  outerWrite({ event: 'done', id: req.id, _proto: req.proto, exit_code: exitCode, timed_out: timedOut, cwd: lastCwd });
+  req.resolve();
+}
+
+process.on('SIGINT', () => {
+  if (activeReq && !activeReq.settled) {
+    void abortActiveRequest(130, false, 'Error: Interrupted\n');
+  }
+});
+process.on('SIGTERM', () => {
+  shuttingDown = true;
+  killChildSync(child);
+  process.exit(0);
+});
+
+const startupPromise = (async () => {
+  try {
+    await ensureChild();
+    outerWrite({ event: 'ready', cwd: lastCwd });
+  } catch (e) {
+    outerWrite({ event: 'error', message: String(e) });
+    process.exit(1);
+  }
+})();
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const queue = []; let busy = false;
+async function drain() {
+  if (busy) return;
+  busy = true;
+  await startupPromise;
+  while (queue.length > 0) {
+    const raw = queue.shift();
+    if (!raw || !raw.trim()) continue;
+    let req;
+    try { req = JSON.parse(raw); } catch (e) { outerWrite({ event: 'error', message: 'invalid request json: ' + String(e) }); continue; }
+    if (req.op === 'close') {
+      shuttingDown = true;
+      killChildSync(child);
+      process.exit(0);
+    }
+    const id = String(req.id || ''), proto = String(req._proto || '');
+    const code = String(req.code || ''), timeoutMs = req.timeout_ms === undefined ? 30000 : Number(req.timeout_ms);
+    let c;
+    try { c = await ensureChild(); } catch (e) {
+      outerWrite({ event: 'stderr', id, _proto: proto, data: String(e) + '\n' });
+      outerWrite({ event: 'done', id, _proto: proto, exit_code: 1, timed_out: false, cwd: lastCwd });
+      continue;
+    }
+    let doneResolve = null;
+    const donePromise = new Promise((r) => { doneResolve = r; });
+    activeReq = {
+      id, proto, child: c, settled: false, timer: null, drainTimer: null,
+      doneMsg: null, stdoutDrained: false, stderrDrained: false, resolve: doneResolve,
+    };
+    if (timeoutMs > 0) {
+      activeReq.timer = setTimeout(() => {
+        void abortActiveRequest(124, true, 'Error: Execution timed out\n');
+      }, timeoutMs);
+    }
+    try {
+      c.stdin.write(JSON.stringify({ id, _proto: proto, code, timeout_ms: timeoutMs }) + '\n');
+    } catch (e) {
+      void abortActiveRequest(1, false, String(e) + '\n');
+    }
+    await donePromise;
+    activeReq = null;
+  }
+  busy = false;
+  if (stdinClosed) {
+    shuttingDown = true;
+    killChildSync(child);
+    process.exit(0);
+  }
+}
+rl.on('line', (line) => { queue.push(line); void drain(); });
+rl.on('close', () => {
+  stdinClosed = true;
+  if (!busy) {
+    shuttingDown = true;
+    killChildSync(child);
+    process.exit(0);
+  }
+});
 "#;
 
 /// Wrapper for the Stage 1 control socketpair FD held on the Worker host side.
@@ -342,8 +1122,27 @@ impl PersistentSessionHandle {
         }
     }
 
-    pub async fn flush_encrypted(&self) -> Result<()> { send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'F', "session FLUSH_NOW").await }
-    pub async fn sync_in_encrypted(&self) -> Result<()> { send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'S', "session SYNC_IN").await }
+    pub async fn flush_encrypted(&self) -> Result<()> {
+        if !self.encrypted || matches!(self.meta.lock().await.status, SessionStatus::Exited | SessionStatus::Failed) {
+            return Ok(());
+        }
+        match send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'F', "session FLUSH_NOW").await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if matches!(self.meta.lock().await.status, SessionStatus::Exited | SessionStatus::Failed) {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+    pub async fn sync_in_encrypted(&self) -> Result<()> {
+        if !self.encrypted || matches!(self.meta.lock().await.status, SessionStatus::Exited | SessionStatus::Failed) {
+            return Ok(());
+        }
+        send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'S', "session SYNC_IN").await
+    }
     pub async fn interrupt(&self) -> Result<bool> { self.sync_ctrl.send_cmd(b'I', Duration::from_secs(5)).await }
 
     pub async fn eval(
@@ -483,6 +1282,28 @@ impl PersistentSessionHandle {
         if self.try_close_with_cmd(b'T').await || self.try_close_with_cmd(b'K').await { return; }
         if let Some(ref leaf) = self.cgroup_leaf { kill_cgroup_dir(leaf); }
         force_kill_pid(self.pid);
+        self.sync_ctrl.close();
+        remove_cgroup_leaf(self.cgroup_mgr.clone(), self.cgroup_leaf.clone()).await;
+    }
+
+    /// Terminates Stage 1 immediately without triggering its graceful exit flush.
+    /// Used after `snapshot restore` so encrypted sessions do not flush stale pre-restore tmpfs
+    /// back over the newly restored snapshot, and plaintext sessions cannot observe an unlinked workspace.
+    pub async fn close_discarding_state(&self) {
+        if let Some(ref leaf) = self.cgroup_leaf { kill_cgroup_dir(leaf); }
+        force_kill_pid(self.pid);
+        if let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(2), self.io.lock()).await
+            && let Some(mut io) = guard.take()
+        {
+            drop(guard);
+            drop(io.stdin);
+            let _ = io.child.kill().await;
+            let exit_code = tokio::time::timeout(Duration::from_secs(3), io.child.wait())
+                .await.ok().and_then(std::result::Result::ok).and_then(|s| s.code());
+            let mut m = self.meta.lock().await;
+            if m.status != SessionStatus::Failed { m.status = SessionStatus::Exited; }
+            (m.exit_code, m.last_active_at) = (exit_code, Utc::now());
+        }
         self.sync_ctrl.close();
         remove_cgroup_leaf(self.cgroup_mgr.clone(), self.cgroup_leaf.clone()).await;
     }
@@ -632,13 +1453,18 @@ async fn eval_json_repl(
                         && v.get("id").and_then(serde_json::Value::as_str) == Some(req_id.as_str())
                 });
                 if !is_proto {
-                    if let Some(ref v) = parsed
-                        && v.get("event").and_then(serde_json::Value::as_str) == Some("error")
-                        && v.get("id").is_none()
-                        && let Some(msg) = v.get("message").and_then(serde_json::Value::as_str)
-                        && msg.starts_with("invalid request json:")
-                    {
-                        return Err(OrchError::internal(msg.to_string()));
+                    if let Some(ref v) = parsed {
+                        if v.get("_proto").is_some() {
+                            // Ignore stale/mismatched protocol frames so they never pollute stdout.
+                            continue;
+                        }
+                        if v.get("event").and_then(serde_json::Value::as_str) == Some("error")
+                            && v.get("id").is_none()
+                            && let Some(msg) = v.get("message").and_then(serde_json::Value::as_str)
+                            && msg.starts_with("invalid request json:")
+                        {
+                            return Err(OrchError::internal(msg.to_string()));
+                        }
                     }
                     bufs.push(false, raw_line).await;
                     continue;
@@ -758,6 +1584,10 @@ pub struct ServiceState {
     pub error: Option<String>,
     pub logs: RingLogBuffer,
     pub keychain_isolated: bool,
+    /// Set to `true` when the managed process exits (after Stage 1's exit flush completes) so
+    /// the periodic checkpoint loop still uploads its final writes at least once even after
+    /// `is_service_active(status)` becomes `false`.
+    pub exited_uncheckpointed: bool,
 }
 
 impl ServiceState {
@@ -776,7 +1606,7 @@ pub struct ManagedServiceHandle {
     pub state: Arc<Mutex<ServiceState>>,
     pub status_rx: watch::Receiver<ServiceStatus>,
     pub sync_ctrl: Stage1SyncCtrl,
-    pub stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
     pub supervisor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub encrypted: bool,
 }
@@ -790,13 +1620,47 @@ impl ManagedServiceHandle {
         ServiceLogsResponse { name: st.name.clone(), sandbox_id: st.sandbox_id.clone(), status: st.status, next_seq, entries, truncated }
     }
 
-    pub async fn flush_encrypted(&self) -> Result<()> { send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'F', "service FLUSH_NOW").await }
-    pub async fn sync_in_encrypted(&self) -> Result<()> { send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'S', "service SYNC_IN").await }
+    pub async fn flush_encrypted(&self) -> Result<()> {
+        if !self.encrypted || !crate::worker::is_service_active(*self.status_rx.borrow()) {
+            return Ok(());
+        }
+        match send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'F', "service FLUSH_NOW").await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // The service may have exited normally right as we sent FLUSH_NOW; wait briefly
+                // for the supervisor task to confirm child.wait() completed (meaning Stage 1 has
+                // already executed its final exit flush to disk).
+                let mut rx = self.status_rx.clone();
+                if tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| !crate::worker::is_service_active(*s))).await.is_ok_and(|r| r.is_ok()) {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+    pub async fn sync_in_encrypted(&self) -> Result<()> {
+        if !self.encrypted || !crate::worker::is_service_active(*self.status_rx.borrow()) {
+            return Ok(());
+        }
+        send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'S', "service SYNC_IN").await
+    }
 
     pub async fn stop_gracefully(&self) {
-        if let Some(tx) = self.stop_tx.lock().await.take() { let _ = tx.send(()); }
+        if let Some(tx) = self.stop_tx.lock().await.take() { let _ = tx.send(false); }
         if let Some(handle) = self.supervisor_task.lock().await.take() {
             let _ = tokio::time::timeout(Duration::from_secs(9), handle).await;
+        }
+        self.sync_ctrl.close();
+    }
+
+    /// Terminates the managed service Stage 1 immediately without graceful exit flush.
+    /// Used after `snapshot restore` so encrypted services do not flush stale pre-restore tmpfs
+    /// back over the newly restored snapshot.
+    pub async fn stop_discarding_state(&self) {
+        if let Some(tx) = self.stop_tx.lock().await.take() { let _ = tx.send(true); }
+        if let Some(handle) = self.supervisor_task.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
         }
         self.sync_ctrl.close();
     }
@@ -816,7 +1680,7 @@ pub fn spawn_managed_service_supervisor(
     cgroup_mgr: Option<WorkerCgroupManager>, cgroup_leaf: Option<PathBuf>, encrypted: bool,
 ) -> ManagedServiceHandle {
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<bool>();
     let (status_tx, status_rx) = watch::channel(initial_status);
     let (state_bg, leaf_bg, ctrl_bg, status_tx_arc) = (Arc::clone(&state), cgroup_leaf.clone(), sync_ctrl.clone(), Arc::new(status_tx));
     let ready_flag = Arc::new(AtomicBool::new(compiled_re.is_none()));
@@ -853,18 +1717,27 @@ pub fn spawn_managed_service_supervisor(
         let mut requested_stop = false;
         let exit_status = tokio::select! {
             res = child.wait() => res.ok(),
-            _ = &mut stop_rx => {
+            stop_mode = &mut stop_rx => {
                 requested_stop = true;
-                let _ = ctrl_bg.send_cmd(b'T', Duration::from_secs(2)).await;
-                match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
-                    Ok(Ok(st)) => Some(st),
-                    _ => kill_and_wait_child(&mut child, &ctrl_bg, leaf_bg.as_ref(), None, b'K', 1, 2).await,
+                let discard = stop_mode.unwrap_or(false);
+                if discard {
+                    if let Some(ref lp) = leaf_bg { kill_cgroup_dir(lp); }
+                    force_kill_pid(child.id());
+                    let _ = child.kill().await;
+                    tokio::time::timeout(Duration::from_secs(3), child.wait()).await.ok().and_then(std::result::Result::ok)
+                } else {
+                    let _ = ctrl_bg.send_cmd(b'T', Duration::from_secs(2)).await;
+                    match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                        Ok(Ok(st)) => Some(st),
+                        _ => kill_and_wait_child(&mut child, &ctrl_bg, leaf_bg.as_ref(), None, b'K', 1, 2).await,
+                    }
                 }
             }
         };
         for task in [&mut out_task, &mut err_task] {
             if tokio::time::timeout(Duration::from_secs(1), &mut *task).await.is_err() { task.abort(); }
         }
+        ctrl_bg.close();
         let final_status = {
             let mut g = state_bg.lock().await;
             let code = exit_status.and_then(|s| s.code());
@@ -876,6 +1749,7 @@ pub fn spawn_managed_service_supervisor(
                 ServiceStatus::Failed
             };
             (g.status, g.updated_at) = (st, Utc::now());
+            g.exited_uncheckpointed = true;
             st
         };
         let _ = status_tx_arc.send(final_status);

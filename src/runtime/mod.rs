@@ -18,7 +18,8 @@ use crate::image::{ImageManager, force_remove_dir_all, validate_identifier};
 use crate::runtime::net_gateway::{NetExecSummary, SandboxNetEventRecord};
 use crate::storage::encrypted_ws::{
     EncryptedWorkspaceIndex, enc_fs_cp_in, enc_fs_cp_out, enc_fs_glob, enc_fs_grep, enc_fs_ls,
-    enc_fs_mkdir, enc_fs_patch, enc_fs_read, enc_fs_rm, enc_fs_stat, enc_fs_write, save_encrypted_index,
+    enc_fs_mkdir, enc_fs_open_download, enc_fs_patch, enc_fs_read, enc_fs_rm, enc_fs_stat,
+    enc_fs_write_with_opts, save_encrypted_index,
 };
 use crate::storage::fork::{ForkOptions, populate_fork_storage, resolve_fork_source};
 use crate::storage::object_store::sync::{SyncEngine, SyncStatusReport, SyncTransferSummary};
@@ -41,13 +42,21 @@ const MAX_EXEC_STDIN_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone, Copy)]
 enum LockMode { Shared, ExclusiveNonblock }
 
-struct CreateRollbackGuard { root: Option<PathBuf>, alias_path: Option<PathBuf>, lock_path: Option<PathBuf> }
+struct CreateRollbackGuard {
+    root: Option<PathBuf>,
+    alias_path: Option<PathBuf>,
+    lock_path: Option<PathBuf>,
+    remote_alias: Option<(String, String, Arc<dyn ObjectStore>)>,
+}
 impl CreateRollbackGuard {
-    fn new(root: PathBuf) -> Self { Self { root: Some(root), alias_path: None, lock_path: None } }
-    fn disarm(&mut self) { self.root = None; self.alias_path = None; self.lock_path = None; }
+    fn new(root: PathBuf) -> Self { Self { root: Some(root), alias_path: None, lock_path: None, remote_alias: None } }
+    fn disarm(&mut self) { self.root = None; self.alias_path = None; self.lock_path = None; self.remote_alias = None; }
 }
 impl Drop for CreateRollbackGuard {
     fn drop(&mut self) {
+        if let Some((alias, id, store)) = self.remote_alias.take() {
+            let _ = SyncEngine::unregister_alias_if_owned(&alias, &id, store.as_ref());
+        }
         if let Some(a) = self.alias_path.take() { let _ = fs::remove_file(a); }
         if let Some(r) = self.root.take() { let _ = force_remove_dir_all(&r); }
         if let Some(l) = self.lock_path.take() { let _ = fs::remove_file(l); }
@@ -101,6 +110,19 @@ pub struct ExecResultData {
     pub stdout: String, pub stderr: String, pub stdout_truncated: bool, pub stderr_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")] pub net: Option<NetExecSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub resource_usage: Option<ExecResourceUsage>,
+}
+
+pub struct FsDownloadHandle {
+    pub path: String,
+    pub size: u64,
+    reader: Box<dyn std::io::Read + Send>,
+    _lock: SandboxLock,
+}
+
+impl std::io::Read for FsDownloadHandle {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(buf)
+    }
 }
 
 pub struct SandboxManager {
@@ -179,8 +201,23 @@ impl SandboxManager {
     fn check_alias_available(&self, alias: &str) -> Result<()> {
         validate_identifier(alias, "sandbox alias")?;
         if self.find_local_id_by_name_or_id(alias).is_some() { return Err(SandboxError::sbx_exists(format!("sandbox with alias '{alias}' already exists locally"))); }
-        if let Some(st) = self.store_ref() && SyncEngine::resolve_remote_alias(alias, st)?.is_some() {
+        if let Some(st) = self.store_ref() && (SyncEngine::read_remote_alias_owner(alias, st)?.is_some() || SyncEngine::resolve_remote_alias(alias, st)?.is_some()) {
             return Err(SandboxError::sbx_exists(format!("sandbox with alias '{alias}' already exists in remote object store")));
+        }
+        Ok(())
+    }
+
+    fn reserve_remote_alias(&self, alias: &str, id: &str, rollback: &mut CreateRollbackGuard) -> Result<()> {
+        if let Some(ref st) = self.store {
+            SyncEngine::reserve_pending_alias(alias, id, st.as_ref())?;
+            rollback.remote_alias = Some((alias.to_string(), id.to_string(), Arc::clone(st)));
+        }
+        Ok(())
+    }
+
+    fn commit_remote_alias(&self, alias: &str, id: &str) -> Result<()> {
+        if let Some(ref st) = self.store {
+            SyncEngine::register_alias(alias, id, st.as_ref())?;
         }
         Ok(())
     }
@@ -224,7 +261,9 @@ impl SandboxManager {
         let _lock = SandboxLock::exclusive_blocking(&layout.lock_path())?;
         let mut rollback = CreateRollbackGuard::new(layout.root.clone());
 
-        if let Some(alias) = &args.name { self.reserve_local_alias(alias, &id, &mut rollback)?; }
+        if let Some(alias) = &args.name {
+            self.reserve_local_alias(alias, &id, &mut rollback)?;
+        }
         layout.ensure_dirs()?;
         if let Some(ref dek) = created_dek { save_encrypted_index(&layout, dek, &EncryptedWorkspaceIndex::default())?; }
 
@@ -242,15 +281,23 @@ impl SandboxManager {
 
         let network_policy = if !cli_bindings.is_empty() { NetworkPolicy::CliBound } else { args.net.unwrap_or(NetworkPolicy::Isolated) };
         let cfg = SandboxConfig {
-            id, name: args.name.clone(), image: args.image.clone(), image_digest: Some(image_digest), created_at: Utc::now(),
+            id: id.clone(), name: args.name.clone(), image: args.image.clone(), image_digest: Some(image_digest), created_at: Utc::now(),
             writable_rootfs: args.writable_rootfs, sync_rootfs_upper: args.sync_rootfs_upper, sync_sealed_bins: args.sync_sealed_bins,
             storage_driver: args.storage_driver, allow_cmds: args.allow_cmds.clone(), env: env_map, limits, network_policy,
             cli_net_bindings: cli_bindings, encryption: encryption_cfg, keychain_encryption: None, keychain_db: Some(String::new()),
         };
         layout.save_config(&cfg)?;
         sqlite::init_sqlite_db_if_missing(&layout, created_dek.as_ref(), DEFAULT_SQLITE_DB_PATH, cfg.limits.storage_quota_bytes)?;
-        rollback.disarm();
+        if let Some(alias) = &args.name {
+            self.reserve_remote_alias(alias, &id, &mut rollback)?;
+        }
         let rev = self.auto_flush_if_enabled(&layout, created_dek.as_ref())?;
+        if let Some(alias) = &args.name && rev.is_none() {
+            // In manual sync mode, commit the remote alias once local sandbox creation succeeds
+            // so it is never reclaimed as an abandoned mid-creation pending claim after 60s.
+            self.commit_remote_alias(alias, &id)?;
+        }
+        rollback.disarm();
         Ok((cfg, rev))
     }
 
@@ -281,12 +328,14 @@ impl SandboxManager {
         rollback.lock_path = Some(child_layout.lock_path());
         let _child_lock = SandboxLock::exclusive_blocking(&child_layout.lock_path())?;
 
-        if let Some(alias) = &opts.name { self.reserve_local_alias(alias, &child_id, &mut rollback)?; }
+        if let Some(alias) = &opts.name {
+            self.reserve_local_alias(alias, &child_id, &mut rollback)?;
+        }
         child_layout.ensure_dirs()?;
         populate_fork_storage(&parent_layout, &source, parent_cfg.writable_rootfs, parent_dek.as_ref(), &child_layout, child_dek.as_ref())?;
 
         let mut child_cfg = SandboxConfig {
-            id: child_id, name: opts.name.clone(), image: parent_cfg.image.clone(), image_digest: parent_cfg.image_digest.clone(),
+            id: child_id.clone(), name: opts.name.clone(), image: parent_cfg.image.clone(), image_digest: parent_cfg.image_digest.clone(),
             created_at: Utc::now(), writable_rootfs: parent_cfg.writable_rootfs, sync_rootfs_upper: parent_cfg.sync_rootfs_upper,
             sync_sealed_bins: parent_cfg.sync_sealed_bins, storage_driver: parent_cfg.storage_driver, allow_cmds: parent_cfg.allow_cmds.clone(),
             env: parent_cfg.env.clone(), limits, network_policy: parent_cfg.network_policy, cli_net_bindings: parent_cfg.cli_net_bindings.clone(),
@@ -325,7 +374,13 @@ impl SandboxManager {
             Err(e) if e.code == ErrorCode::QuotaExceeded => {}
             other => { other?; }
         }
+        if let Some(alias) = &opts.name {
+            self.reserve_remote_alias(alias, &child_id, &mut rollback)?;
+        }
         let rev = self.auto_flush_if_enabled(&child_layout, child_dek.as_ref())?;
+        if let Some(alias) = &opts.name && rev.is_none() {
+            self.commit_remote_alias(alias, &child_id)?;
+        }
         rollback.disarm();
         Ok((child_cfg, rev))
     }
@@ -385,11 +440,25 @@ impl SandboxManager {
     }
 
     pub fn destroy(&self, name_or_id: &str, keep_remote: bool) -> Result<String> {
-        let id = self.resolve_id_any(name_or_id)?;
+        let id = match self.resolve_id_any(name_or_id) {
+            Ok(id) => id,
+            Err(e) if e.code == ErrorCode::SandboxNotFound && !keep_remote => {
+                if let Some(st) = self.store_ref()
+                    && let Some(orphan_id) = SyncEngine::read_remote_alias_raw_owner(name_or_id, st)?
+                {
+                    SyncEngine::delete_remote_sandbox(&orphan_id, Some(name_or_id), st)?;
+                    self.remove_local_alias_if_owned(Some(name_or_id), &orphan_id);
+                    return Ok(orphan_id);
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         let (layout, mut alias) = (SandboxLayout::new(&self.ctx, &id), None);
         if layout.root.exists() {
             let _lock = SandboxLock::exclusive_nonblock(&layout.lock_path(), &id)?;
             alias = layout.load_config().ok().and_then(|c| c.name);
+            if alias.is_none() && id != name_or_id { alias = Some(name_or_id.to_string()); }
             self.remove_local_alias_if_owned(alias.as_deref(), &id);
             force_remove_dir_all(&layout.root)?;
             let _ = fs::remove_file(layout.lock_path());
@@ -398,6 +467,7 @@ impl SandboxManager {
             if alias.is_none() && let Ok(Some(bytes)) = st.get(&format!("sandboxes/{id}/_meta/config.json")) && let Ok(cfg) = serde_json::from_slice::<SandboxConfig>(&bytes) {
                 alias = cfg.name;
             }
+            if alias.is_none() && id != name_or_id { alias = Some(name_or_id.to_string()); }
             SyncEngine::delete_remote_sandbox(&id, alias.as_deref(), st)?;
         }
         Ok(id)
@@ -580,6 +650,9 @@ impl SandboxManager {
                 keychain_enabled, keychain_entries, keychain_token,
                 cgroup_root: args.cgroup_root.as_deref(), cgroup_leaf: args.cgroup_leaf.as_deref(), cgroup_mode_override: args.cgroup_mode,
             })?;
+            if cfg.writable_rootfs && dek.is_none() && layout.vfs_rootfs_dir().is_dir() {
+                let _ = crate::storage::vfs::sync_vfs_changes_to_upper_with_store(&layout, self.store_ref())?;
+            }
             layout.invalidate_usage_cache();
             if let Some(ref net_summary) = result.net && !net_summary.events.is_empty() { append_sandbox_net_events(&layout, net_summary); }
             let rev = if !is_exclusive && matches!(self.ctx.sync_mode, SyncMode::Auto) && self.store_ref().is_some() {
@@ -606,10 +679,31 @@ impl SandboxManager {
     pub fn fs_read(&self, id: &str, path: &str, max_bytes: usize, start_line: Option<usize>, end_line: Option<usize>) -> Result<(String, fs_ops::FsReadOutput, Option<u64>)> {
         dispatch_fs_read!(self, id, enc_fs_read, fs_ops::fs_read, path, max_bytes, start_line, end_line)
     }
+    pub fn fs_open_download(&self, id: &str, path: &str) -> Result<FsDownloadHandle> {
+        let (layout, cfg, lock) = self.resolve_and_hydrate_locked(id, LockMode::Shared)?;
+        let dek = self.unwrap_sandbox_dek(&cfg)?;
+        let (sbx_path, size, reader): (String, u64, Box<dyn std::io::Read + Send>) = match dek.as_ref() {
+            Some(d) => {
+                let (p, sz, r) = enc_fs_open_download(&layout, d, path)?;
+                (p, sz, Box::new(r))
+            }
+            None => {
+                let (p, sz, f) = fs_ops::fs_open_download(&layout, path)?;
+                (p, sz, Box::new(f))
+            }
+        };
+        Ok(FsDownloadHandle { path: sbx_path, size, reader, _lock: lock })
+    }
     pub fn fs_write(&self, id: &str, path: &str, data: &[u8], append: bool, mkdirs: bool, mode: Option<&str>) -> Result<(String, fs_ops::FsWriteOutput, Option<u64>)> {
+        self.fs_write_with_opts(id, path, data, append, false, mkdirs, mode)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn fs_write_with_opts(
+        &self, id: &str, path: &str, data: &[u8], append: bool, create_new: bool, mkdirs: bool, mode: Option<&str>,
+    ) -> Result<(String, fs_ops::FsWriteOutput, Option<u64>)> {
         self.with_sandbox_write(id, |l, cfg, dek| match dek {
-            Some(d) => enc_fs_write(l, d, path, data, append, mkdirs, mode, cfg.limits.storage_quota_bytes),
-            None => fs_ops::fs_write(l, path, data, append, mkdirs, mode, cfg.limits.storage_quota_bytes),
+            Some(d) => enc_fs_write_with_opts(l, d, path, data, append, create_new, mkdirs, mode, cfg.limits.storage_quota_bytes),
+            None => fs_ops::fs_write_with_opts(l, path, data, append, create_new, mkdirs, mode, cfg.limits.storage_quota_bytes),
         })
     }
     pub fn fs_rm(&self, id: &str, path: &str, recursive: bool) -> Result<(String, String, Option<u64>)> { dispatch_fs_write!(self, id, enc_fs_rm, fs_ops::fs_rm, path, recursive) }
@@ -894,6 +988,10 @@ impl SandboxManager {
             }
         }
         if !layout.config_path().is_file() { return Err(SandboxError::sbx_not_found(format!("sandbox '{name_or_id}' not found"))); }
+        if layout.needs_storage_recovery() {
+            if !holding_exclusive { drop(lock); lock = SandboxLock::exclusive_blocking(&lock_path)?; holding_exclusive = true; }
+            layout.recover_storage()?;
+        }
 
         let mut cfg = layout.load_config()?;
         if cfg.keychain_db.is_none() || cfg.image_digest.is_none() {

@@ -421,7 +421,7 @@ mod tests {
         st.sandboxes.insert(
             "orch_1".to_string(),
             SandboxInstance {
-                pending_shutdown: None, is_warm_provisioning: false, profile_updated_at: None, image_digest: None,
+                pending_shutdown: None, is_warm_provisioning: false, fork_pending_hibernate: false, requires_versioned_blobs: false, profile_updated_at: None, image_digest: None,
                 id: "orch_1".to_string(), name: Some("agent-1".to_string()), profile: "py".to_string(),
                 sandbox_type: None, state: SandboxState::Provisioning, rsandbox_id: Some("sbx_deadbeef0001".to_string()),
                 assigned_node: Some("worker-1".to_string()), last_node: None, lease_epoch: 2, sync_revision: Some(1),

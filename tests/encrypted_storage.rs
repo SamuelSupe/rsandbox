@@ -235,14 +235,23 @@ fn test_encrypted_storage_zero_plaintext_swap_defense_key_rotate_and_cross_node_
         &["snapshot", "create", "vault", "snap-enc"],
     );
     assert!(ok);
+    let snap_dir = bucket_dir
+        .path()
+        .join("sandboxes")
+        .join(&sbx_id)
+        .join("_snapshots/snap-enc");
+    let meta_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(snap_dir.join("meta.json")).unwrap()).unwrap();
+    let snap_gen = meta_json["generation"]
+        .as_str()
+        .expect("remote snapshot meta must record generational id");
     assert!(
-        bucket_dir
-            .path()
-            .join("sandboxes")
-            .join(&sbx_id)
-            .join("_snapshots/snap-enc/entries.enc")
-            .is_file(),
-        "snapshot index in object storage must be encrypted"
+        snap_dir.join("_gens").join(snap_gen).join("entries.enc").is_file(),
+        "snapshot index in object storage must be encrypted under generational prefix"
+    );
+    assert!(
+        !snap_dir.join("_gens").join(snap_gen).join("entries.json").exists(),
+        "encrypted snapshot must not write plaintext entries.json"
     );
 
     let (ok, rot_res) = run_enc_cli(

@@ -19,14 +19,15 @@ pub struct ForkOptions {
 
 pub fn copy_file_cow_or_stream(src: &Path, dst: &Path) -> Result<()> {
     let mut src_f = crate::storage::fs_ops::open_regular_file_nofollow(src, &src.display().to_string())?;
-    copy_opened_file_cow_or_stream(&mut src_f, dst)
+    copy_opened_file_cow_or_stream(&mut src_f, dst, None)
 }
 
-fn copy_opened_file_cow_or_stream(src_f: &mut File, dst: &Path) -> Result<()> {
+fn copy_opened_file_cow_or_stream(src_f: &mut File, dst: &Path, stage_dir: Option<&Path>) -> Result<()> {
     let mode = src_f.metadata()?.permissions().mode() & 0o0777;
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::Builder::new().prefix(".rsbx_fork_").tempfile_in(parent)?;
+    let tmp_dir = stage_dir.unwrap_or(parent);
+    let mut tmp = tempfile::Builder::new().prefix(".rsbx_fork_").tempfile_in(tmp_dir)?;
     #[allow(unused_mut)]
     let mut cloned = false;
     #[cfg(target_os = "linux")]
@@ -41,13 +42,22 @@ fn copy_opened_file_cow_or_stream(src_f: &mut File, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-const MAX_FORK_WALK_DEPTH: usize = 256;
-
 pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     fs::create_dir_all(dst_root)?;
+    let stage_parent = dst_root.parent().filter(|p| {
+        p.is_dir()
+            && fs::symlink_metadata(p).ok().map(|m| m.dev())
+                == fs::symlink_metadata(dst_root).ok().map(|m| m.dev())
+    });
     let (mut stack, mut dir_modes) = (vec![(PathBuf::new(), 0usize)], Vec::new());
     while let Some((rel, depth)) = stack.pop() {
-        if depth > MAX_FORK_WALK_DEPTH { continue; }
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "workspace directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
         let cur_dst = if rel.as_os_str().is_empty() { dst_root.to_path_buf() } else { dst_root.join(&rel) };
         fs::create_dir_all(&cur_dst)?;
         #[cfg(target_os = "linux")]
@@ -58,13 +68,8 @@ pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
         for entry in fs::read_dir(&cur_src)? {
             let entry = entry?;
             let fname = entry.file_name();
-            if fname.to_string_lossy().starts_with(".rsbx_") { continue; }
             let (sp, child_rel, dp) = (entry.path(), rel.join(&fname), cur_dst.join(&fname));
-            let meta = match fs::symlink_metadata(&sp) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
+            let meta = fs::symlink_metadata(&sp)?;
             let ft = meta.file_type();
             if ft.is_dir() {
                 dir_modes.push((dp, meta.permissions().mode() & 0o0777));
@@ -78,7 +83,7 @@ pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
                 }
             } else if ft.is_file() {
                 let mut src_f = crate::storage::fs_ops::open_confined_regular_file(src_root, &child_rel)?;
-                copy_opened_file_cow_or_stream(&mut src_f, &dp)?;
+                copy_opened_file_cow_or_stream(&mut src_f, &dp, stage_parent)?;
             }
         }
     }
@@ -111,6 +116,7 @@ pub struct ForkSourcePaths {
     pub upper_enc_path: PathBuf,
     pub vfs_rootfs_dir: Option<PathBuf>,
     pub snapshot_keychain_b64: Option<String>,
+    pub _snapshot_lock: Option<crate::storage::SandboxLock>,
 }
 
 pub fn resolve_fork_source(
@@ -119,9 +125,15 @@ pub fn resolve_fork_source(
     if let Some(snap_name) = from_snapshot {
         validate_identifier(snap_name, "snapshot name")?;
         let snap_dir = parent_layout.snapshots_dir().join(snap_name);
-        if !snap_dir.join("meta.json").is_file() && let Some(st) = store {
-            SyncEngine::pull_snapshot_to_local(parent_layout, snap_name, st, parent_dek)?;
-        }
+        let snap_lock = if let Some(st) = store {
+            let (present, lock) = SyncEngine::sync_snapshot_from_remote_locked(parent_layout, snap_name, st, parent_dek)?;
+            if !present {
+                return Err(SandboxError::snap_not_found(format!("snapshot '{snap_name}' not found for sandbox '{}'", parent_layout.id)));
+            }
+            lock
+        } else {
+            crate::storage::SandboxLock::shared(&parent_layout.snapshot_lock_path(snap_name))?
+        };
         if !snap_dir.join("meta.json").is_file() {
             return Err(SandboxError::snap_not_found(format!("snapshot '{snap_name}' not found for sandbox '{}'", parent_layout.id)));
         }
@@ -133,14 +145,16 @@ pub fn resolve_fork_source(
         Ok(ForkSourcePaths {
             workspace_dir: snap_dir.join("workspace"), encrypted_index_path: snap_dir.join(".encrypted_index.json"),
             upper_dir: snap_dir.join("upper"), upper_enc_path: snap_dir.join("upper.enc"),
-            vfs_rootfs_dir: None, snapshot_keychain_b64,
+            vfs_rootfs_dir: None, snapshot_keychain_b64, _snapshot_lock: Some(snap_lock),
         })
     } else {
+        parent_layout.recover_storage()?;
         if parent_dek.is_some() { recover_flush(parent_layout)?; }
+        else { let _ = crate::storage::vfs::sync_vfs_changes_to_upper_with_store(parent_layout, store)?; }
         Ok(ForkSourcePaths {
             workspace_dir: parent_layout.workspace_dir(), encrypted_index_path: parent_layout.encrypted_index_path(),
             upper_dir: parent_layout.upper_dir(), upper_enc_path: parent_layout.upper_enc_path(),
-            vfs_rootfs_dir: Some(parent_layout.vfs_rootfs_dir()), snapshot_keychain_b64: None,
+            vfs_rootfs_dir: Some(parent_layout.vfs_rootfs_dir()), snapshot_keychain_b64: None, _snapshot_lock: None,
         })
     }
 }

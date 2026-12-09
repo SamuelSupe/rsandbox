@@ -194,6 +194,7 @@ pub(crate) fn apply_complete_shutdown_ok(
     now: DateTime<Utc>,
 ) {
     s.pending_shutdown = None;
+    s.fork_pending_hibernate = false;
     s.last_error = None;
     s.sync_revision = new_rev.or(s.sync_revision);
     s.updated_at = now;
@@ -213,8 +214,10 @@ pub(crate) fn apply_offline_node_sandbox(
 ) -> bool {
     let terminated = sbx.state == SandboxState::WarmPooled;
     sbx.state = if terminated {
+        sbx.fork_pending_hibernate = false;
         SandboxState::Terminated
     } else if has_store && sbx.rsandbox_id.is_some() {
+        sbx.fork_pending_hibernate = false;
         SandboxState::Hibernated
     } else {
         SandboxState::Failed

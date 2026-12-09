@@ -11,7 +11,7 @@ use crate::mcp_schema;
 use crate::model::{
     ActiveExecInfo, AuditOutcome, AuditListQuery, AuditListResponse, CreateSandboxRequest, CreateSessionRequest,
     DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest, ExecResponse, ExecStreamEvent,
-    ForkSandboxRequest, FsGlobRequest, FsGrepRequest, FsMkdirRequest, FsPatchRequest,
+    ForkSandboxRequest, FsDownloadRequest, FsGlobRequest, FsGrepRequest, FsMkdirRequest, FsPatchRequest,
     FsPathRequest, FsReadRequest, FsWriteRequest, ImagePullStreamEvent, KeychainSetRequest,
     LeaseTicketRequest, LeaseTicketResponse, MetricsSnapshot, NetEventsQuery, NodeRecord,
     NodeState, PtyTicketRequest, PtyTicketResponse, PullImageRequest, ReadinessResponse,
@@ -20,11 +20,12 @@ use crate::model::{
     ShutdownMode, ShutdownSandboxRequest, SnapshotCreateRequest, StartSandboxRequest,
     StartServiceRequest, UpdateSandboxRequest, VolumeKind, VolumeMountRequest,
     WorkerCheckpointRpcRequest, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerForkRpcRequest,
-    WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerKeychainRpcRequest,
+    WorkerFsDownloadRpcRequest, WorkerFsRpcRequest, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerKeychainRpcRequest,
     WorkerKillExecRpcRequest, WorkerNetEventsRpcRequest, WorkerRegisterRequest,
     WorkerServiceListRpcRequest, WorkerServiceLogsRpcRequest, WorkerServiceStartRpcRequest,
     WorkerServiceStopRpcRequest, WorkerSessionControlRpcRequest, WorkerSessionCreateRpcRequest,
     WorkerSessionExecRpcRequest, WorkerSessionListRpcRequest, WorkerSnapshotRpcRequest,
+    WorkerWakeRequest,
 };
 use crate::pg_store::{MAX_IDLE_TTL_SECS, PgCreateOutcome, PgMetricsCounts, PgStore, PgWakeDecision};
 use crate::state::{AuditEvent, ClusterState, StateStore};
@@ -493,7 +494,7 @@ impl ControllerEngine {
     ) -> SandboxInstance {
         let now = Utc::now();
         SandboxInstance {
-            pending_shutdown: None, is_warm_provisioning: false, profile_updated_at: Some(profile.updated_at),
+            pending_shutdown: None, is_warm_provisioning: false, fork_pending_hibernate: false, requires_versioned_blobs: false, profile_updated_at: Some(profile.updated_at),
             image_digest: None, id, name, profile: profile.name.clone(), sandbox_type, state: SandboxState::Created,
             rsandbox_id: None, assigned_node: None, last_node: None, lease_epoch: 0, sync_revision: None,
             encrypted: profile.encrypted, sync_strategy: profile.sync_strategy, idle_ttl_secs, mounts, env,
@@ -1278,6 +1279,27 @@ impl ControllerEngine {
 
         let request_hash = idempotency_hash(idempotency_key, &serde_json::json!({ "op": "fork", "source_id": source.id, "req": req }))?;
 
+        let mut parent_requires_versioned = source.requires_versioned_blobs;
+        if !parent_requires_versioned
+            && let Some(node_id) = source.assigned_node.as_ref().or(source.last_node.as_ref())
+            && self.list_nodes().await.iter().any(|n| n.node_id == *node_id && n.capabilities.versioned_object_blobs)
+        {
+            parent_requires_versioned = true;
+        }
+        if !parent_requires_versioned
+            && let Some(store) = &self.store_backend
+        {
+            let (st_c, src_id_c) = (Arc::clone(store), source_rsbx_id.clone());
+            if let Ok(Ok(Some(rm))) = tokio::task::spawn_blocking(move || {
+                rsandbox::storage::object_store::sync::SyncEngine::fetch_remote_manifest(&src_id_c, st_c.as_ref())
+            })
+            .await
+                && !rm.blob_gens.is_empty()
+            {
+                parent_requires_versioned = true;
+            }
+        }
+
         let mut candidate = Self::new_sandbox_instance(
             self.next_sandbox_id(), req.name.clone(), &profile, resolved_type, idle_ttl,
             merged_mounts, merged_env.clone(), merged_selector,
@@ -1285,97 +1307,272 @@ impl ControllerEngine {
         candidate.image_digest = source.image_digest.clone();
         candidate.forked_from = Some(source.id.clone());
         candidate.forked_from_snapshot = req.from_snapshot.clone();
+        candidate.fork_pending_hibernate = !req.start;
+        candidate.requires_versioned_blobs = parent_requires_versioned;
 
         let outcome = self.backend_create_or_claim_sandbox(
             candidate, false, false, req.require_linux_exec, None, &profile, idempotency_key, &request_hash,
         ).await?;
-        let inserted = match outcome {
+        let ins_id = match outcome {
             PgCreateOutcome::Existing(existing) => {
-                if matches!(existing.state, SandboxState::Created | SandboxState::Provisioning) {
-                    return self.start_sandbox(&existing.id, StartSandboxRequest { mounts: None, target_node: None, require_linux_exec: req.require_linux_exec }).await;
+                if existing.rsandbox_id.is_some() {
+                    if req.start && matches!(existing.state, SandboxState::Created | SandboxState::Provisioning) {
+                        return self.start_sandbox(&existing.id, StartSandboxRequest { mounts: None, target_node: None, require_linux_exec: req.require_linux_exec }).await;
+                    }
+                    if !req.start && existing.fork_pending_hibernate {
+                        if existing.state == SandboxState::Provisioning {
+                            existing.id
+                        } else {
+                            return Self::finalize_fork_inactive(self, existing).await;
+                        }
+                    } else {
+                        return Ok(existing);
+                    }
+                } else if matches!(existing.state, SandboxState::Created | SandboxState::Provisioning | SandboxState::Failed) {
+                    existing.id
+                } else {
+                    return Ok(existing);
                 }
-                return Ok(existing);
             }
             PgCreateOutcome::ClaimedWarm(claimed) => return Ok(claimed),
-            PgCreateOutcome::Inserted(ins) => ins,
+            PgCreateOutcome::Inserted(ins) => ins.id,
         };
-        let ins_id = inserted.id.clone();
 
-        // Register child in `in_flight_wakes` BEFORE entering `spawn_traced` for singleflight safety.
-        let (leader_tx, leader_rx) = watch::channel::<Option<WakeOutcome>>(None);
-        lock_sync(&self.in_flight_wakes).insert(ins_id.clone(), leader_rx);
+        // Register child in `in_flight_wakes` (or coalesce with an existing in-flight fork on this controller).
+        let existing_rx = {
+            let mut wakes = lock_sync(&self.in_flight_wakes);
+            if let Some(rx) = wakes.get(&ins_id).cloned() { Err(rx) }
+            else { let (tx, rx) = watch::channel::<Option<WakeOutcome>>(None); wakes.insert(ins_id.clone(), rx); Ok(tx) }
+        };
+        let leader_tx = match existing_rx {
+            Ok(tx) => tx,
+            Err(mut rx) => {
+                self.metric_singleflight_coalesced.fetch_add(1, Ordering::Relaxed);
+                loop {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        match outcome {
+                            Ok(_) => break,
+                            Err((code, msg)) => return Err(OrchError::new(code, msg)),
+                        }
+                    }
+                    if rx.changed().await.is_err() { break; }
+                }
+                let sbx = self.get_sandbox(&ins_id).await?;
+                if sbx.rsandbox_id.is_some() {
+                    if !req.start && sbx.fork_pending_hibernate {
+                        return Self::finalize_fork_inactive(self, sbx).await;
+                    }
+                    if sbx.state == SandboxState::Running
+                        || (!req.start && matches!(sbx.state, SandboxState::Hibernated | SandboxState::Stopped))
+                    {
+                        return Ok(sbx);
+                    }
+                }
+                return Err(OrchError::conflict(format!(
+                    "sandbox '{}' finished fork in non-running state {:?}", sbx.id, sbx.state
+                )));
+            }
+        };
 
-        let prefer_node = if source.state == SandboxState::Running { source.assigned_node.clone() } else { source.last_node.clone() };
         let (ctrl_bg, ins_id_bg, idem_bg) = (Arc::clone(self), ins_id, idempotency_key.map(str::to_string));
         let handle = crate::telemetry::spawn_traced(async move {
             let wake_guard = InFlightWakeGuard::new(Arc::clone(&ctrl_bg), ins_id_bg.clone(), leader_tx, "fork leader task aborted unexpectedly");
             let mk_start = |target| StartSandboxRequest { mounts: None, target_node: target, require_linux_exec: req.require_linux_exec };
-            let begin_res = match prefer_node {
-                Some(ref preferred) => match ctrl_bg.backend_begin_wake(&ins_id_bg, &mk_start(Some(preferred.clone())), None, true, false).await {
-                    Err(e) if matches!(e.code, OrchErrorCode::NoCapacity | OrchErrorCode::WorkerUnavailable) => {
-                        ctrl_bg.backend_begin_wake(&ins_id_bg, &mk_start(None), None, true, false).await
+
+            for remote_attempt in 0..2 {
+                let cur_source = if remote_attempt == 0 {
+                    source.clone()
+                } else {
+                    match ctrl_bg.get_sandbox(&source.id).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = ctrl_bg.backend_rollback_created_sandbox(&ins_id_bg, idem_bg.as_deref()).await;
+                            wake_guard.finish(Err((e.code, e.message.clone())));
+                            return Err(e);
+                        }
                     }
-                    other => other,
-                },
-                None => ctrl_bg.backend_begin_wake(&ins_id_bg, &mk_start(None), None, true, false).await,
-            };
-
-            let plan = match begin_res {
-                Ok(PgWakeDecision::Leader(plan)) => *plan,
-                Ok(PgWakeDecision::AlreadyRunning(sbx)) => { wake_guard.finish(Ok(None)); return Ok(*sbx); }
-                Ok(PgWakeDecision::JoinRemoteWake) => {
-                    let _ = ctrl_bg.backend_rollback_created_sandbox(&ins_id_bg, idem_bg.as_deref()).await;
-                    let err = OrchError::conflict("unexpected concurrent wake on fresh fork");
-                    wake_guard.finish(Err((err.code, err.message.clone())));
-                    return Err(err);
-                }
-                Err(e) => {
-                    if e.code == OrchErrorCode::TooManyRequests { ctrl_bg.metric_rate_limited.fetch_add(1, Ordering::Relaxed); }
-                    let _ = ctrl_bg.backend_rollback_created_sandbox(&ins_id_bg, idem_bg.as_deref()).await;
-                    wake_guard.finish(Err((e.code, e.message.clone())));
-                    return Err(e);
-                }
-            };
-
-            let fork_rpc_res: Result<(String, Option<u64>, Option<String>, bool)> = async {
-                let same_node = source.assigned_node.as_deref() == Some(plan.chosen_node.node_id.as_str());
-                if source.state == SandboxState::Running && !same_node && req.from_snapshot.is_none() {
-                    if ctrl_bg.store_backend.is_none() {
-                        return Err(OrchError::conflict("cross-node fork of a running sandbox requires object storage configured"));
+                };
+                let cur_source_rsbx_id = if remote_attempt == 0 {
+                    source_rsbx_id.clone()
+                } else {
+                    match cur_source.rsandbox_id.clone() {
+                        Some(id) => id,
+                        None => {
+                            let err = OrchError::internal("source sandbox missing rsandbox_id");
+                            let _ = ctrl_bg.backend_rollback_created_sandbox(&ins_id_bg, idem_bg.as_deref()).await;
+                            wake_guard.finish(Err((err.code, err.message.clone())));
+                            return Err(err);
+                        }
                     }
-                    let _ = ctrl_bg.checkpoint_sandbox(&source.id).await?;
-                }
-                let kek_b64 = ctrl_bg.resolve_kek_from_profile(&plan.profile).await?;
-                let resp = ctrl_bg.transport_for_node(&plan.chosen_node).fork(WorkerForkRpcRequest {
-                    sandbox_id: ins_id_bg.clone(), lease_epoch: plan.new_epoch, source_sandbox_id: source.id.clone(),
-                    source_rsandbox_id: source_rsbx_id, source_lease_epoch: same_node.then_some(source.lease_epoch),
-                    from_snapshot: req.from_snapshot.clone(), copy_keychain: req.copy_keychain,
-                    profile: plan.profile.clone(), mounts: plan.mounts.clone(), env: merged_env, kek_b64,
-                }).await?;
-                Ok((resp.rsandbox_id, resp.sync_revision, resp.image_digest, resp.has_vault_keychain))
-            }.await;
+                };
+                let prefer_node = if cur_source.state == SandboxState::Running { cur_source.assigned_node.clone() } else { cur_source.last_node.clone() };
+                let begin_res = match prefer_node {
+                    Some(ref preferred) => match ctrl_bg.backend_begin_wake(&ins_id_bg, &mk_start(Some(preferred.clone())), None, true, false).await {
+                        Err(e) if matches!(e.code, OrchErrorCode::NoCapacity | OrchErrorCode::WorkerUnavailable) => {
+                            ctrl_bg.backend_begin_wake(&ins_id_bg, &mk_start(None), None, true, false).await
+                        }
+                        other => other,
+                    },
+                    None => ctrl_bg.backend_begin_wake(&ins_id_bg, &mk_start(None), None, true, false).await,
+                };
 
-            let running_child = match ctrl_bg.backend_complete_wake(
-                &ins_id_bg, plan.new_epoch, &plan.chosen_node.node_id, plan.profile.updated_at, fork_rpc_res, false,
-            ).await {
-                Ok(child) => child,
-                Err(e) => {
-                    let _ = ctrl_bg.backend_rollback_created_sandbox(&ins_id_bg, idem_bg.as_deref()).await;
-                    wake_guard.finish(Err((e.code, e.message.clone())));
-                    return Err(e);
-                }
-            };
-            wake_guard.finish(Ok(Some(plan.chosen_node.clone())));
+                let plan = match begin_res {
+                    Ok(PgWakeDecision::Leader(plan)) => *plan,
+                    Ok(PgWakeDecision::AlreadyRunning(sbx)) => {
+                        let out = if !req.start && sbx.fork_pending_hibernate {
+                            Self::finalize_fork_inactive(&ctrl_bg, *sbx).await
+                        } else {
+                            Ok(*sbx)
+                        };
+                        match out {
+                            Ok(final_sbx) => { wake_guard.finish(Ok(None)); return Ok(final_sbx); }
+                            Err(e) => { wake_guard.finish(Err((e.code, e.message.clone()))); return Err(e); }
+                        }
+                    }
+                    Ok(PgWakeDecision::JoinRemoteWake) => {
+                        let Some(ref pg) = ctrl_bg.pg else { unreachable!("JoinRemoteWake only in PG HA mode") };
+                        ctrl_bg.metric_singleflight_coalesced.fetch_add(1, Ordering::Relaxed);
+                        match pg.await_remote_wake(&ins_id_bg, std::time::Duration::from_secs(60)).await {
+                            Ok(sbx) => {
+                                let out = if !req.start && sbx.fork_pending_hibernate {
+                                    Self::finalize_fork_inactive(&ctrl_bg, sbx).await
+                                } else {
+                                    Ok(sbx)
+                                };
+                                match out {
+                                    Ok(final_sbx) => { wake_guard.finish(Ok(None)); return Ok(final_sbx); }
+                                    Err(e) => { wake_guard.finish(Err((e.code, e.message.clone()))); return Err(e); }
+                                }
+                            }
+                            Err(e) if remote_attempt == 0 && (e.message.contains("remote controller crashed mid-wake") || e.message.contains("owning controller crashed before Provisioning")) => {
+                                continue;
+                            }
+                            Err(e) => {
+                                // For `start=false`, the leader controller may have already moved
+                                // Running -> Hibernating/Hibernated before our remote wake poll ticked.
+                                if !req.start
+                                    && let Ok(cur) = ctrl_bg.get_sandbox(&ins_id_bg).await
+                                    && cur.rsandbox_id.is_some()
+                                    && matches!(
+                                        cur.state,
+                                        SandboxState::Running
+                                            | SandboxState::Hibernating
+                                            | SandboxState::Stopping
+                                            | SandboxState::Hibernated
+                                            | SandboxState::Stopped
+                                    )
+                                {
+                                    match Self::finalize_fork_inactive(&ctrl_bg, cur).await {
+                                        Ok(final_sbx) => { wake_guard.finish(Ok(None)); return Ok(final_sbx); }
+                                        Err(fe) => { wake_guard.finish(Err((fe.code, fe.message.clone()))); return Err(fe); }
+                                    }
+                                }
+                                wake_guard.finish(Err((e.code, e.message.clone())));
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if e.code == OrchErrorCode::TooManyRequests { ctrl_bg.metric_rate_limited.fetch_add(1, Ordering::Relaxed); }
+                        let _ = ctrl_bg.backend_rollback_created_sandbox(&ins_id_bg, idem_bg.as_deref()).await;
+                        wake_guard.finish(Err((e.code, e.message.clone())));
+                        return Err(e);
+                    }
+                };
 
-            ctrl_bg.audit("sandbox.fork", Some(&running_child.id), running_child.assigned_node.as_deref(),
-                format!("from={}, snapshot={:?}, copy_keychain={}", source.id, req.from_snapshot, req.copy_keychain));
-            if !req.start {
-                let mode = if ctrl_bg.store_backend.is_some() { ShutdownMode::Hibernate } else { ShutdownMode::Stop };
-                return ctrl_bg.shutdown_sandbox(&running_child.id, ShutdownSandboxRequest { mode, grace_ms: 2_000, keep_remote: true }).await;
+                let rpc_res: Result<(String, Option<u64>, Option<String>, bool)> = if let Some(existing_rsbx) = plan.sbx.rsandbox_id.clone() {
+                    async {
+                        let kek_b64 = ctrl_bg.resolve_kek_from_profile(&plan.profile).await?;
+                        if let Some(ref store) = ctrl_bg.store_backend {
+                            let (st_c, rid, nid, ep) = (Arc::clone(store), existing_rsbx.clone(), plan.chosen_node.node_id.clone(), plan.new_epoch);
+                            tokio::task::spawn_blocking(move || rsandbox::storage::object_store::sync::SyncEngine::write_fence(&rid, &nid, ep, st_c.as_ref()))
+                                .await.map_err(|e| OrchError::internal(format!("fence write join error: {e}")))??;
+                        }
+                        let resp = ctrl_bg.transport_for_node(&plan.chosen_node).wake(WorkerWakeRequest {
+                            sandbox_id: ins_id_bg.clone(), rsandbox_id: Some(existing_rsbx), profile: plan.profile.clone(),
+                            lease_epoch: plan.new_epoch, mounts: plan.mounts.clone(), env: plan.sbx.env.clone(), kek_b64,
+                        }).await?;
+                        Ok((resp.rsandbox_id, resp.sync_revision, resp.image_digest, resp.has_vault_keychain))
+                    }.await
+                } else {
+                    async {
+                        let same_node = cur_source.assigned_node.as_deref() == Some(plan.chosen_node.node_id.as_str());
+                        if cur_source.state == SandboxState::Running && !same_node && req.from_snapshot.is_none() {
+                            if ctrl_bg.store_backend.is_none() {
+                                return Err(OrchError::conflict("cross-node fork of a running sandbox requires object storage configured"));
+                            }
+                            let _ = ctrl_bg.checkpoint_sandbox(&cur_source.id).await?;
+                        }
+                        let kek_b64 = ctrl_bg.resolve_kek_from_profile(&plan.profile).await?;
+                        let resp = ctrl_bg.transport_for_node(&plan.chosen_node).fork(WorkerForkRpcRequest {
+                            sandbox_id: ins_id_bg.clone(), lease_epoch: plan.new_epoch, source_sandbox_id: cur_source.id.clone(),
+                            source_rsandbox_id: cur_source_rsbx_id, source_lease_epoch: same_node.then_some(cur_source.lease_epoch),
+                            from_snapshot: req.from_snapshot.clone(), copy_keychain: req.copy_keychain,
+                            profile: plan.profile.clone(), mounts: plan.mounts.clone(), env: merged_env.clone(), kek_b64,
+                        }).await?;
+                        Ok((resp.rsandbox_id, resp.sync_revision, resp.image_digest, resp.has_vault_keychain))
+                    }.await
+                };
+
+                let running_child = match ctrl_bg.backend_complete_wake(
+                    &ins_id_bg, plan.new_epoch, &plan.chosen_node.node_id, plan.profile.updated_at, rpc_res, false,
+                ).await {
+                    Ok(child) => child,
+                    Err(e) => {
+                        let _ = ctrl_bg.backend_rollback_created_sandbox(&ins_id_bg, idem_bg.as_deref()).await;
+                        wake_guard.finish(Err((e.code, e.message.clone())));
+                        return Err(e);
+                    }
+                };
+
+                ctrl_bg.audit("sandbox.fork", Some(&running_child.id), running_child.assigned_node.as_deref(),
+                    format!("from={}, snapshot={:?}, copy_keychain={}", cur_source.id, req.from_snapshot, req.copy_keychain));
+                if !req.start {
+                    match Self::finalize_fork_inactive(&ctrl_bg, running_child).await {
+                        Ok(inactive) => {
+                            wake_guard.finish(Ok(Some(plan.chosen_node.clone())));
+                            return Ok(inactive);
+                        }
+                        Err(e) => {
+                            wake_guard.finish(Err((e.code, e.message.clone())));
+                            return Err(e);
+                        }
+                    }
+                }
+                wake_guard.finish(Ok(Some(plan.chosen_node.clone())));
+                return Ok(running_child);
             }
-            Ok(running_child)
+            let err = OrchError::worker_unavailable("exhausted cross-replica fork takeover attempts");
+            wake_guard.finish(Err((err.code, err.message.clone())));
+            Err(err)
         });
         handle.await.map_err(|e| OrchError::internal(format!("fork task join error: {e}")))?
+    }
+
+    async fn finalize_fork_inactive(ctrl: &Arc<Self>, mut sbx: SandboxInstance) -> Result<SandboxInstance> {
+        let mode = if ctrl.store_backend.is_some() { ShutdownMode::Hibernate } else { ShutdownMode::Stop };
+        let is_done = |s: &SandboxInstance| {
+            !s.fork_pending_hibernate
+                || matches!(s.state, SandboxState::Hibernated | SandboxState::Stopped | SandboxState::Terminated)
+        };
+        if is_done(&sbx) {
+            return Ok(sbx);
+        }
+        let req = ShutdownSandboxRequest { mode, grace_ms: 2_000, keep_remote: true };
+        for attempt in 0..60usize {
+            if is_done(&sbx) {
+                return Ok(sbx);
+            }
+            match ctrl.shutdown_sandbox(&sbx.id, req.clone()).await {
+                Ok(done) => return Ok(done),
+                Err(e) if e.code == OrchErrorCode::Conflict && attempt + 1 < 60 => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    sbx = ctrl.get_sandbox(&sbx.id).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(sbx)
     }
 
     pub async fn try_list_sandboxes(&self) -> Result<Vec<SandboxInstance>> {
@@ -1629,9 +1826,24 @@ impl ControllerEngine {
         rpc.max_bytes = req.max_bytes;
         self.fs_val(id, req.auto_wake, rpc).await
     }
+    pub async fn fs_download(self: &Arc<Self>, id: &str, req: FsDownloadRequest) -> Result<crate::worker::WorkerFsDownloadStream> {
+        let path = req.path;
+        let (_, _, stream) = sandbox_rpc!(self, id, req.auto_wake, false, true, [path], |sbx, tr, rsbx, kek| {
+            tr.fs_download(WorkerFsDownloadRpcRequest {
+                sandbox_id: sbx.id, rsandbox_id: rsbx, lease_epoch: sbx.lease_epoch, path, kek_b64: kek,
+            })
+        })?;
+        Ok(stream)
+    }
     pub async fn fs_write(self: &Arc<Self>, id: &str, req: FsWriteRequest) -> Result<Value> {
-        let mut rpc = WorkerFsRpcRequest::new("write", req.path);
-        (rpc.content, rpc.encoding, rpc.append) = (Some(req.content), req.encoding, req.append);
+        if req.append && req.create_new {
+            return Err(OrchError::bad_request("cannot combine append and create_new"));
+        }
+        // Use a dedicated op name for `create_new` so older workers (which ignore the new
+        // `create_new` JSON field on `"write"`) fail closed rather than silently overwriting.
+        let op = if req.create_new { "create_new" } else { "write" };
+        let mut rpc = WorkerFsRpcRequest::new(op, req.path);
+        (rpc.content, rpc.encoding, rpc.append, rpc.create_new) = (Some(req.content), req.encoding, req.append, req.create_new);
         self.fs_val(id, req.auto_wake, rpc).await
     }
     pub async fn fs_patch(self: &Arc<Self>, id: &str, req: FsPatchRequest) -> Result<Value> {
@@ -1838,12 +2050,21 @@ impl ControllerEngine {
     ) -> Result<(Value, String)> {
         let is_ro = matches!(rpc.op.as_str(), "read" | "list" | "stat" | "glob" | "grep") || (rpc.op == "patch" && rpc.dry_run);
         let (mut content_slot, mut attempt) = (rpc.content.take(), 0usize);
-        let (_, node, val) = self.run_sandbox_rpc_with_recovery(id, preloaded, auto_wake, false, is_ro, move |sbx, _, tr, rsbx, kek| {
+        let (_, node, val) = self.run_sandbox_rpc_with_recovery(id, preloaded, auto_wake, false, is_ro, move |sbx, node, tr, rsbx, kek| {
             let mut req = rpc.clone();
             (req.sandbox_id, req.rsandbox_id, req.lease_epoch, req.kek_b64) = (sbx.id, rsbx, sbx.lease_epoch, kek);
             req.content = take_or_clone(&mut content_slot, !auto_wake || attempt > 0);
             attempt += 1;
-            async move { Ok((tr.fs_op(req).await?, None)) }
+            let supports_create_new = node.capabilities.fs_create_new;
+            let node_id = node.node_id;
+            async move {
+                if (req.create_new || req.op == "create_new") && !supports_create_new {
+                    return Err(OrchError::conflict(format!(
+                        "worker node '{node_id}' does not support atomic create_new writes; upgrade worker before retrying"
+                    )));
+                }
+                Ok((tr.fs_op(req).await?, None))
+            }
         }).await?;
         Ok((val, node.node_id))
     }

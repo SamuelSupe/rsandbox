@@ -4,13 +4,13 @@ use crate::mcp;
 use crate::model::{
     AuditListQuery, AuditOutcome, AuthMeResponse, AuthMethod, AuthUserInfo, ConsoleRole,
     CreateSandboxRequest, CreateSessionRequest, DbExecRequest, DbQueryRequest,
-    DbSchemaRequest, ExecRequest, ForkSandboxRequest, FsGlobRequest, FsGrepRequest, FsMkdirRequest,
+    DbSchemaRequest, ExecRequest, ForkSandboxRequest, FsDownloadRequest, FsGlobRequest, FsGrepRequest, FsMkdirRequest,
     FsPatchRequest, FsPathRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
     LeaseTicketRequest, LogoutResponse, MigrateSandboxRequest, NetEventsQuery, PtyTicketRequest, PtyWsQuery,
     PullImageRequest, SandboxProfile, SandboxType, ServiceLogsQuery, SessionExecRequest,
     ShutdownSandboxRequest, SnapshotCreateRequest, SnapshotOpQuery, StartSandboxRequest,
     StartServiceRequest, UiBootstrapResponse, UpdateSandboxRequest, WorkerCheckpointRpcRequest,
-    WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerForkRpcRequest, WorkerFsRpcRequest,
+    WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerForkRpcRequest, WorkerFsDownloadRpcRequest, WorkerFsRpcRequest,
     WorkerHeartbeatRequest, WorkerKeychainRpcRequest, WorkerKillExecRpcRequest,
     WorkerNetEventsRpcRequest, WorkerRegisterRequest, WorkerServiceListRpcRequest,
     WorkerServiceLogsRpcRequest, WorkerServiceStartRpcRequest, WorkerServiceStopRpcRequest,
@@ -126,6 +126,7 @@ pub fn build_controller_router_with_options(ctrl: Arc<ControllerEngine>, opts: C
         .route("/v1/sandboxes/{id}/execs", get(ctrl_list_execs))
         .route("/v1/sandboxes/{id}/execs/{exec_id}/kill", post(ctrl_kill_exec))
         .route("/v1/sandboxes/{id}/fs/read", post(ctrl_fs_read))
+        .route("/v1/sandboxes/{id}/fs/download", post(ctrl_fs_download))
         .route("/v1/sandboxes/{id}/fs/write", post(ctrl_fs_write).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)))
         .route("/v1/sandboxes/{id}/fs/list", post(ctrl_fs_list))
         .route("/v1/sandboxes/{id}/fs/delete", post(ctrl_fs_delete))
@@ -227,6 +228,7 @@ pub fn build_worker_router_with_shutdown(
         .route("/internal/v1/execs/{sandbox_id}", get(wk_internal_list_execs))
         .route("/internal/v1/exec/kill", post(wk_internal_kill_exec))
         .route("/internal/v1/fs", post(wk_internal_fs).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)))
+        .route("/internal/v1/fs/download", post(wk_internal_fs_download))
         .route("/internal/v1/db", post(wk_internal_db))
         .route("/internal/v1/keychain", post(wk_internal_keychain).layer(DefaultBodyLimit::max(KEYCHAIN_BODY_LIMIT)))
         .route("/internal/v1/snapshot", post(wk_internal_snapshot))
@@ -260,6 +262,7 @@ fn build_direct_worker_data_routes(st: WorkerAppState) -> Router {
         .route("/worker/v1/sandboxes/{id}/execs", get(wk_direct_list_execs))
         .route("/worker/v1/sandboxes/{id}/execs/{exec_id}/kill", post(wk_direct_kill_exec))
         .route("/worker/v1/sandboxes/{id}/fs/read", post(wk_direct_fs_read))
+        .route("/worker/v1/sandboxes/{id}/fs/download", post(wk_direct_fs_download))
         .route("/worker/v1/sandboxes/{id}/fs/write", post(wk_direct_fs_write).layer(DefaultBodyLimit::max(FS_WRITE_BODY_LIMIT)))
         .route("/worker/v1/sandboxes/{id}/fs/list", post(wk_direct_fs_list))
         .route("/worker/v1/sandboxes/{id}/fs/delete", post(wk_direct_fs_delete))
@@ -461,6 +464,7 @@ pub fn required_role_for_route(method: &Method, route: &str) -> ConsoleRole {
         | (
             &Method::POST,
             "/v1/sandboxes/{id}/fs/read"
+            | "/v1/sandboxes/{id}/fs/download"
             | "/v1/sandboxes/{id}/fs/list"
             | "/v1/sandboxes/{id}/fs/glob"
             | "/v1/sandboxes/{id}/fs/grep"
@@ -1166,10 +1170,49 @@ async fn ctrl_exec_stream(State(ctrl): State<Arc<ControllerEngine>>, AxumPath(id
     Ok(ndjson_stream_response(ctrl.exec_sandbox_stream(&id, req).await?, ctrl.subscribe_shutdown(), "exec_ndjson"))
 }
 
+fn fs_download_response(stream: crate::worker::WorkerFsDownloadStream, shutdown_rx: watch::Receiver<bool>) -> Response {
+    let crate::worker::WorkerFsDownloadStream { path, size, rx } = stream;
+    let guard = crate::telemetry::track_active_stream("fs_download");
+    let body_stream = stream::unfold((rx, shutdown_rx, guard), |(mut rx, mut sd, guard)| async move {
+        let chunk = loop {
+            if *sd.borrow() { return None; }
+            tokio::select! {
+                biased;
+                changed = sd.changed() => if changed.is_err() || *sd.borrow() { return None; },
+                maybe_chunk = rx.recv() => break maybe_chunk?,
+            }
+        };
+        Some((chunk, (rx, sd, guard)))
+    });
+    let mut resp = Response::new(Body::from_stream(body_stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(len) = size && let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, v);
+    }
+    let raw_name = path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("file");
+    let safe_name: String = raw_name.chars().map(|c| if c.is_ascii_graphic() && !matches!(c, '"' | '\\' | ';') { c } else { '_' }).collect();
+    let cd = format!("attachment; filename=\"{}\"", if safe_name.is_empty() { "file" } else { &safe_name });
+    if let Ok(v) = HeaderValue::from_str(&cd) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&path) {
+        resp.headers_mut().insert(header::HeaderName::from_static("x-rsandbox-file-path"), v);
+    }
+    resp
+}
+
 async fn ctrl_fs_read(State(ctrl): State<Arc<ControllerEngine>>, AxumPath(id): AxumPath<String>, Json(mut req): Json<FsReadRequest>) -> Result<impl IntoResponse> {
     req.path = validate_fs_path(&req.path)?;
     req.max_bytes = validate_fs_read_max_bytes(req.max_bytes)?;
     Ok(Json(ctrl.fs_read(&id, req).await?))
+}
+
+async fn ctrl_fs_download(State(ctrl): State<Arc<ControllerEngine>>, AxumPath(id): AxumPath<String>, Json(mut req): Json<FsDownloadRequest>) -> Result<Response> {
+    req.path = validate_fs_path(&req.path)?;
+    let stream = ctrl.fs_download(&id, req).await?;
+    Ok(fs_download_response(stream, ctrl.subscribe_shutdown()))
 }
 
 async fn ctrl_session_list(State(ctrl): State<Arc<ControllerEngine>>, AxumPath(id): AxumPath<String>) -> Result<impl IntoResponse> {
@@ -1376,11 +1419,29 @@ async fn wk_direct_kill_exec(State(st): State<WorkerAppState>, DirectTicket(c): 
     Ok(Json(json!({ "ok": true, "exec_id": exec_id, "killed": killed })))
 }
 
+async fn wk_internal_fs_download(State(st): State<WorkerAppState>, Json(mut req): Json<WorkerFsDownloadRpcRequest>) -> Result<Response> {
+    req.path = validate_fs_path(&req.path)?;
+    crate::telemetry::record_span_context(Some(&req.sandbox_id), Some(&st.worker.cfg.node_id), Some(req.lease_epoch));
+    let stream = st.worker.fs_download(req).await?;
+    Ok(fs_download_response(stream, st.shutdown_rx.clone()))
+}
+
 async fn wk_direct_fs_read(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsReadRequest>) -> Result<impl IntoResponse> {
     direct_fs(&st, c, WorkerFsRpcRequest { max_bytes: validate_fs_read_max_bytes(r.max_bytes)?, ..WorkerFsRpcRequest::new("read", r.path) }).await
 }
+async fn wk_direct_fs_download(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsDownloadRequest>) -> Result<Response> {
+    let path = validate_fs_path(&r.path)?;
+    let stream = st.worker.fs_download(WorkerFsDownloadRpcRequest {
+        sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, path, kek_b64: None,
+    }).await?;
+    Ok(fs_download_response(stream, st.shutdown_rx.clone()))
+}
 async fn wk_direct_fs_write(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsWriteRequest>) -> Result<impl IntoResponse> {
-    direct_fs(&st, c, WorkerFsRpcRequest { content: Some(r.content), encoding: r.encoding, append: r.append, ..WorkerFsRpcRequest::new("write", r.path) }).await
+    if r.append && r.create_new {
+        return Err(OrchError::bad_request("cannot combine append and create_new"));
+    }
+    let op = if r.create_new { "create_new" } else { "write" };
+    direct_fs(&st, c, WorkerFsRpcRequest { content: Some(r.content), encoding: r.encoding, append: r.append, create_new: r.create_new, ..WorkerFsRpcRequest::new(op, r.path) }).await
 }
 async fn wk_direct_fs_list(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsPathRequest>) -> Result<impl IntoResponse> {
     direct_fs(&st, c, WorkerFsRpcRequest::new("list", r.path)).await

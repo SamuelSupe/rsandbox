@@ -263,8 +263,29 @@ export const api = {
     post<FsEntryInfo[]>(sbx(id, '/fs/list'), { path, auto_wake }, { signal }),
   fsRead: (id: string, path: string, max_bytes = 2 * 1024 * 1024, auto_wake = true, signal?: AbortSignal) =>
     post<FsReadOutput>(sbx(id, '/fs/read'), { path, max_bytes, auto_wake }, { signal }),
-  fsWrite: (id: string, path: string, content: string, append = false, auto_wake = true, encoding: 'utf-8' | 'base64' = 'utf-8') =>
-    post<FsWriteOutput>(sbx(id, '/fs/write'), { path, content, encoding, append, auto_wake }),
+  fsDownload: async (id: string, path: string, auto_wake = true, signal?: AbortSignal): Promise<{ blob: Blob; path: string; size: number }> => {
+    const resp = await rawFetch(sbx(id, '/fs/download'), {
+      method: 'POST',
+      body: { path, auto_wake },
+      headers: { Accept: 'application/octet-stream' },
+      signal,
+      timeoutMs: 0,
+    });
+    const blob = await resp.blob();
+    const resolvedPath = resp.headers.get('x-rsandbox-file-path') || path;
+    const rawLen = resp.headers.get('content-length');
+    const size = rawLen !== null && /^\d+$/.test(rawLen) ? Number(rawLen) : blob.size;
+    return { blob, path: resolvedPath, size };
+  },
+  fsWrite: (id: string, path: string, content: string, append = false, auto_wake = true, encoding: 'utf-8' | 'base64' = 'utf-8', create_new = false) =>
+    post<FsWriteOutput>(sbx(id, '/fs/write'), {
+      path,
+      content,
+      encoding,
+      append,
+      ...(create_new ? { create_new: true } : {}),
+      auto_wake,
+    }),
   fsPatch: (id: string, req: FsPatchRequest) => post<FsPatchOutput>(sbx(id, '/fs/patch'), req),
   fsGlob: (id: string, pattern: string, opts?: { base_path?: string; include_dirs?: boolean; max_results?: number; auto_wake?: boolean }) =>
     post<FsGlobOutput>(sbx(id, '/fs/glob'), { pattern, auto_wake: true, ...opts }),

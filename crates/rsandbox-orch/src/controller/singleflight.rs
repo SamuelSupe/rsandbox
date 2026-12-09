@@ -202,6 +202,14 @@ impl ControllerEngine {
                 }
                 PgWakeDecision::Leader(plan) => {
                     let PgWakeLeaderPlan { sbx, profile, chosen_node, new_epoch, mounts } = *plan;
+                    if sbx.rsandbox_id.is_none() && sbx.forked_from.is_some() {
+                        let err = OrchError::conflict(format!(
+                            "sandbox '{}' is an incomplete fork of '{}' and cannot be started before fork completes; retry the fork request",
+                            sbx.id, sbx.forked_from.as_deref().unwrap_or("")
+                        ));
+                        let _ = self.backend_complete_wake(sbx_id, new_epoch, &chosen_node.node_id, profile.updated_at, Err(err.clone()), target_warm_pool).await;
+                        return Err(err);
+                    }
                     let rpc_res = async {
                         let kek_b64 = self.resolve_kek_from_profile(&profile).await?;
                         if let (Some(store), Some(rsbx_id)) = (&self.store_backend, &sbx.rsandbox_id) {
@@ -255,8 +263,36 @@ impl ControllerEngine {
                 (id.clone(), c)
             }).collect()
         };
-        if let Some(node) = req.target_node.as_ref().and_then(|id| nodes_map.get(id)) && !node.capabilities.supports_current_protocol() {
-            return Err(OrchError::conflict("migration target requires a worker upgrade"));
+        let mut require_versioned_blobs = sbx.requires_versioned_blobs
+            || old_node
+                .as_ref()
+                .or(sbx.last_node.as_ref())
+                .and_then(|id| nodes_map.get(id))
+                .is_some_and(|n| n.capabilities.versioned_object_blobs);
+        if !require_versioned_blobs
+            && let (Some(store), Some(rsbx_id)) = (&self.store_backend, sbx.rsandbox_id.clone())
+        {
+            let st_c = Arc::clone(store);
+            if let Ok(Ok(Some(rm))) = tokio::task::spawn_blocking(move || {
+                rsandbox::storage::object_store::sync::SyncEngine::fetch_remote_manifest(&rsbx_id, st_c.as_ref())
+            })
+            .await
+                && !rm.blob_gens.is_empty()
+            {
+                require_versioned_blobs = true;
+            }
+        }
+        if let Some(target_id) = req.target_node.as_deref()
+            && let Some(node) = nodes_map.get(target_id)
+        {
+            if !node.capabilities.supports_current_protocol() {
+                return Err(OrchError::conflict("migration target requires a worker upgrade"));
+            }
+            if require_versioned_blobs && !node.capabilities.versioned_object_blobs {
+                return Err(OrchError::conflict(format!(
+                    "migration target node '{target_id}' does not support versioned object blobs written by newer workers; upgrade worker before migrating"
+                )));
+            }
         }
         let profile = self.get_profile(&sbx.profile).await?;
         let expected_digest = self.published_image_digest(&profile.image).await.ok().flatten();
@@ -265,6 +301,7 @@ impl ControllerEngine {
             sandbox_id: &sbx.id, rsandbox_id: sbx.rsandbox_id.as_deref(), image: &profile.image,
             expected_image_digest: expected_digest.as_deref().or(sbx.image_digest.as_deref()),
             node_selector: &sbx.node_selector, mounts: &sbx.mounts, require_linux_exec: false,
+            require_versioned_blobs,
             require_cgroup_v2: profile.limits.cgroup_mode == rsandbox::config::CgroupMode::Required,
             required_cgroup_controllers: &req_cg, preferred_node: req.target_node.as_deref(),
             soft_preferred_node: None, exclude_node: old_node.as_deref(),

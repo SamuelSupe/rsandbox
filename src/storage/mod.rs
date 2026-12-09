@@ -41,24 +41,515 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, mode: Option<u32>, fsync: bool) 
     write_tmp_atomic(dst, mode, fsync, |f| std::io::copy(&mut src_f, f).map(|_| ()))
 }
 
+pub const MAX_WORKSPACE_DEPTH: usize = 1024;
+pub const RESTORE_TXN_FILE: &str = ".rsbx_restore_txn.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RestoreTxn {
+    old_ws_ino: Option<u64>,
+    new_ws_ino: u64,
+    ws_stage_name: String,
+    ws_bak_name: String,
+    idx_stage_name: Option<String>,
+    idx_old_name: Option<String>,
+    want_index: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TxnDirOp {
+    target_name: String,
+    stage_name: Option<String>,
+    bak_name: String,
+    old_ino: Option<u64>,
+    new_ino: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TxnFileOp {
+    target_name: String,
+    stage_name: Option<String>,
+    bak_name: Option<String>,
+    old_ino: Option<u64>,
+    want_present: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SandboxCommitTxn {
+    version: u32,
+    commit_pending_name: String,
+    commit_done_name: String,
+    dirs: Vec<TxnDirOp>,
+    files: Vec<TxnFileOp>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum StoredRestoreTxn {
+    V2(SandboxCommitTxn),
+    V1(RestoreTxn),
+}
+
+pub(crate) struct StagedDirCommit {
+    pub target_name: &'static str,
+    pub stage: Option<tempfile::TempDir>,
+}
+
+pub(crate) enum StagedFileContent {
+    Bytes(Vec<u8>),
+    FilePath(PathBuf),
+    Remove,
+}
+
+pub(crate) struct StagedFileCommit {
+    pub target_name: &'static str,
+    pub content: StagedFileContent,
+    pub mode: Option<u32>,
+    pub fsync: bool,
+}
+
+pub fn swap_backup_path(dst_dir: &Path) -> PathBuf {
+    let parent = dst_dir.parent().unwrap_or_else(|| Path::new("."));
+    let name = dst_dir.file_name().map_or_else(|| "dir".to_string(), |s| s.to_string_lossy().into_owned());
+    parent.join(format!(".{name}.rsbx_swap_bak"))
+}
+
+pub fn recover_dir_swap(dst_dir: &Path) -> Result<()> {
+    let backup_path = swap_backup_path(dst_dir);
+    if fs::symlink_metadata(&backup_path).is_ok() {
+        if fs::symlink_metadata(dst_dir).is_err() {
+            fs::rename(&backup_path, dst_dir)?;
+        } else {
+            let _ = force_remove_dir_all(&backup_path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn try_atomic_dir_exchange(stage_dir: &Path, dst_dir: &Path) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_stage = CString::new(stage_dir.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in stage_dir"))?;
+    let c_dst = CString::new(dst_dir.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dst_dir"))?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_stage.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 { return Ok(true); }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) { Ok(false) } else { Err(err) }
+}
+
+#[cfg(target_os = "macos")]
+fn try_atomic_dir_exchange(stage_dir: &Path, dst_dir: &Path) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_stage = CString::new(stage_dir.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in stage_dir"))?;
+    let c_dst = CString::new(dst_dir.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dst_dir"))?;
+    let rc = unsafe { libc::renamex_np(c_stage.as_ptr(), c_dst.as_ptr(), libc::RENAME_SWAP) };
+    if rc == 0 { return Ok(true); }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)) { Ok(false) } else { Err(err) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn try_atomic_dir_exchange(_stage_dir: &Path, _dst_dir: &Path) -> std::io::Result<bool> { Ok(false) }
+
 pub fn swap_dir_atomic(stage_dir: &Path, dst_dir: &Path) -> Result<()> {
     let parent = dst_dir.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let backup_path = tempfile::Builder::new().prefix(".rsbx_swap_bak_").tempdir_in(parent)?.keep();
-    let _ = fs::remove_dir(&backup_path);
+    recover_dir_swap(dst_dir)?;
     let had_old = fs::symlink_metadata(dst_dir).is_ok();
-    if had_old { fs::rename(dst_dir, &backup_path)?; }
+    if !had_old {
+        fs::rename(stage_dir, dst_dir)?;
+        return Ok(());
+    }
+    if try_atomic_dir_exchange(stage_dir, dst_dir)? {
+        let _ = force_remove_dir_all(stage_dir);
+        return Ok(());
+    }
+    let backup_path = swap_backup_path(dst_dir);
+    if fs::symlink_metadata(&backup_path).is_ok() { force_remove_dir_all(&backup_path)?; }
+    fs::rename(dst_dir, &backup_path)?;
     if let Err(e) = fs::rename(stage_dir, dst_dir) {
-        if had_old { let _ = fs::rename(&backup_path, dst_dir); }
+        let _ = fs::rename(&backup_path, dst_dir);
         return Err(e.into());
     }
-    if had_old { let _ = force_remove_dir_all(&backup_path); }
+    let _ = force_remove_dir_all(&backup_path);
     Ok(())
 }
 
 pub(crate) fn swap_tempdir_atomic(stage: tempfile::TempDir, dst_dir: &Path) -> Result<()> {
     let kept = stage.keep();
     if let Err(e) = swap_dir_atomic(&kept, dst_dir) { let _ = force_remove_dir_all(&kept); return Err(e); }
+    Ok(())
+}
+
+fn dir_ino(path: &Path) -> Option<u64> {
+    fs::symlink_metadata(path).ok().map(|m| m.ino())
+}
+
+fn restore_dir_to_target(src: &Path, dst: &Path) -> Result<()> {
+    if fs::symlink_metadata(dst).is_err() {
+        fs::rename(src, dst)?;
+        return Ok(());
+    }
+    if try_atomic_dir_exchange(src, dst)? {
+        let _ = force_remove_dir_all(src);
+        return Ok(());
+    }
+    let name = dst.file_name().map_or_else(|| "dir".to_string(), |s| s.to_string_lossy().into_owned());
+    let tmp = dst.parent().unwrap_or_else(|| Path::new(".")).join(format!(".{name}.rsbx_rb_discard"));
+    if fs::symlink_metadata(&tmp).is_ok() { let _ = force_remove_dir_all(&tmp); }
+    fs::rename(dst, &tmp)?;
+    fs::rename(src, dst)?;
+    let _ = force_remove_dir_all(&tmp);
+    Ok(())
+}
+
+fn recover_restore_txn_v1(layout: &SandboxLayout, txn: &RestoreTxn) -> Result<()> {
+    let (ws, ws_stage, ws_bak) = (layout.workspace_dir(), layout.root.join(&txn.ws_stage_name), layout.root.join(&txn.ws_bak_name));
+    let idx_path = layout.encrypted_index_path();
+    let idx_stage = txn.idx_stage_name.as_ref().map(|n| layout.root.join(n));
+    let idx_old = txn.idx_old_name.as_ref().map(|n| layout.root.join(n));
+
+    let commit_done = if txn.want_index {
+        idx_stage.as_ref().is_none_or(|p| !p.exists())
+    } else {
+        !idx_path.exists()
+    };
+
+    if commit_done {
+        if dir_ino(&ws) != Some(txn.new_ws_ino) {
+            if dir_ino(&ws_stage) == Some(txn.new_ws_ino) {
+                restore_dir_to_target(&ws_stage, &ws)?;
+            } else if dir_ino(&ws_bak) == Some(txn.new_ws_ino) {
+                restore_dir_to_target(&ws_bak, &ws)?;
+            }
+        }
+    } else {
+        if let Some(old_ino) = txn.old_ws_ino {
+            if dir_ino(&ws) != Some(old_ino) {
+                if dir_ino(&ws_stage) == Some(old_ino) {
+                    restore_dir_to_target(&ws_stage, &ws)?;
+                } else if dir_ino(&ws_bak) == Some(old_ino) {
+                    restore_dir_to_target(&ws_bak, &ws)?;
+                }
+            }
+        } else if dir_ino(&ws) == Some(txn.new_ws_ino) {
+            let _ = force_remove_dir_all(&ws);
+        }
+        if !idx_path.exists() && let Some(ref old_p) = idx_old && old_p.is_file() {
+            fs::rename(old_p, &idx_path)?;
+        }
+    }
+
+    let _ = fs::remove_file(layout.restore_txn_path());
+    if fs::symlink_metadata(&ws_stage).is_ok() { let _ = force_remove_dir_all(&ws_stage); }
+    if fs::symlink_metadata(&ws_bak).is_ok() { let _ = force_remove_dir_all(&ws_bak); }
+    if let Some(ref p) = idx_stage && p.exists() { let _ = fs::remove_file(p); }
+    if let Some(ref p) = idx_old && p.exists() { let _ = fs::remove_file(p); }
+    Ok(())
+}
+
+fn recover_restore_txn_v2(layout: &SandboxLayout, txn: &SandboxCommitTxn) -> Result<()> {
+    let done_path = layout.root.join(&txn.commit_done_name);
+    let pending_path = layout.root.join(&txn.commit_pending_name);
+    let commit_done = done_path.exists();
+
+    if commit_done {
+        // Commit marker exists: roll forward any remaining dir/file moves, then purge backups.
+        for d in &txn.dirs {
+            let target = layout.root.join(&d.target_name);
+            let stage = d.stage_name.as_ref().map(|n| layout.root.join(n));
+            let bak = layout.root.join(&d.bak_name);
+            if let Some(new_ino) = d.new_ino {
+                if dir_ino(&target) != Some(new_ino) {
+                    if let Some(ref sp) = stage && dir_ino(sp) == Some(new_ino) {
+                        restore_dir_to_target(sp, &target)?;
+                    } else if dir_ino(&bak) == Some(new_ino) {
+                        restore_dir_to_target(&bak, &target)?;
+                    }
+                }
+            } else if d.old_ino.is_some() && dir_ino(&target) == d.old_ino {
+                let _ = force_remove_dir_all(&target);
+            }
+        }
+        for f in &txn.files {
+            let target = layout.root.join(&f.target_name);
+            if f.want_present {
+                if let Some(ref st_name) = f.stage_name {
+                    let st_p = layout.root.join(st_name);
+                    if st_p.exists() {
+                        fs::rename(&st_p, &target)?;
+                    }
+                }
+            } else if target.exists() {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    } else {
+        // Commit marker does NOT exist: roll back EVERY directory and file to pre-transaction state.
+        for d in txn.dirs.iter().rev() {
+            let target = layout.root.join(&d.target_name);
+            let stage = d.stage_name.as_ref().map(|n| layout.root.join(n));
+            let bak = layout.root.join(&d.bak_name);
+            if let Some(old_ino) = d.old_ino {
+                if dir_ino(&target) != Some(old_ino) {
+                    if let Some(ref sp) = stage && dir_ino(sp) == Some(old_ino) {
+                        restore_dir_to_target(sp, &target)?;
+                    } else if dir_ino(&bak) == Some(old_ino) {
+                        restore_dir_to_target(&bak, &target)?;
+                    }
+                }
+            } else if let Some(new_ino) = d.new_ino && dir_ino(&target) == Some(new_ino) {
+                let _ = force_remove_dir_all(&target);
+            }
+        }
+        for f in txn.files.iter().rev() {
+            let target = layout.root.join(&f.target_name);
+            if let Some(old_ino) = f.old_ino {
+                if dir_ino(&target) != Some(old_ino)
+                    && let Some(ref bak_name) = f.bak_name
+                {
+                    let bak_p = layout.root.join(bak_name);
+                    if bak_p.exists() {
+                        fs::rename(&bak_p, &target)?;
+                    }
+                }
+            } else if target.exists() {
+                // File did not exist before the transaction; remove it on rollback.
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+
+    let _ = fs::remove_file(layout.restore_txn_path());
+    if done_path.exists() { let _ = fs::remove_file(&done_path); }
+    if pending_path.exists() { let _ = fs::remove_file(&pending_path); }
+    for d in &txn.dirs {
+        if let Some(ref st_name) = d.stage_name {
+            let p = layout.root.join(st_name);
+            if fs::symlink_metadata(&p).is_ok() { let _ = force_remove_dir_all(&p); }
+        }
+        let bak = layout.root.join(&d.bak_name);
+        if fs::symlink_metadata(&bak).is_ok() { let _ = force_remove_dir_all(&bak); }
+    }
+    for f in &txn.files {
+        if let Some(ref st_name) = f.stage_name {
+            let p = layout.root.join(st_name);
+            if p.exists() { let _ = fs::remove_file(&p); }
+        }
+        if let Some(ref bak_name) = f.bak_name {
+            let p = layout.root.join(bak_name);
+            if p.exists() { let _ = fs::remove_file(&p); }
+        }
+    }
+    Ok(())
+}
+
+/// Recovers an interrupted multi-layer sandbox commit transaction (`.rsbx_restore_txn.json`).
+pub(crate) fn recover_restore_txn(layout: &SandboxLayout) -> Result<()> {
+    let txn_path = layout.restore_txn_path();
+    let Ok(raw) = fs::read_to_string(&txn_path) else { return Ok(()) };
+    let stored: StoredRestoreTxn = match serde_json::from_str(&raw) {
+        Ok(t) => t,
+        Err(_) => { let _ = fs::remove_file(&txn_path); return Ok(()); }
+    };
+    match stored {
+        StoredRestoreTxn::V2(v2) => recover_restore_txn_v2(layout, &v2),
+        StoredRestoreTxn::V1(v1) => recover_restore_txn_v1(layout, &v1),
+    }
+}
+
+/// Atomically commits a set of staged sandbox directories (e.g. `workspace`, `upper`, `sealed_bins`)
+/// and files (e.g. `.encrypted_index.json`, `upper.enc`, `config.json`) under a single persistent
+/// journaled commit marker. If any directory swap or file rename fails (e.g. `EIO`) or crashes
+/// before the commit marker is published, ALL directories and files roll back cleanly to their
+/// pre-transaction state.
+pub(crate) fn commit_sandbox_state_atomic(
+    layout: &SandboxLayout,
+    dir_updates: Vec<StagedDirCommit>,
+    file_updates: Vec<StagedFileCommit>,
+) -> Result<()> {
+    layout.recover_storage()?;
+    if dir_updates.is_empty() && file_updates.is_empty() {
+        return Ok(());
+    }
+
+    let commit_pending_name = ".rsbx_txn_commit_pending".to_string();
+    let commit_done_name = ".rsbx_txn_commit_done".to_string();
+    let pending_path = layout.root.join(&commit_pending_name);
+    let done_path = layout.root.join(&commit_done_name);
+    if done_path.exists() { let _ = fs::remove_file(&done_path); }
+
+    let mut dir_ops = Vec::with_capacity(dir_updates.len());
+    let mut file_ops = Vec::with_capacity(file_updates.len());
+
+    // Phase 0: Stage all directories, files, and pre-transaction backups without modifying any live path.
+    let stage_res: Result<()> = (|| {
+        for upd in dir_updates {
+            let safe = upd.target_name.replace('.', "_");
+            let target = layout.root.join(upd.target_name);
+            let bak_name = format!(".rsbx_txn_bak_{safe}");
+            let bak_path = layout.root.join(&bak_name);
+            if fs::symlink_metadata(&bak_path).is_ok() { force_remove_dir_all(&bak_path)?; }
+            let old_ino = dir_ino(&target);
+            let (stage_name, new_ino) = if let Some(td) = upd.stage {
+                let st_name = format!(".rsbx_txn_stage_{safe}");
+                let st_path = layout.root.join(&st_name);
+                if fs::symlink_metadata(&st_path).is_ok() { force_remove_dir_all(&st_path)?; }
+                let kept = td.keep();
+                if let Err(e) = fs::rename(&kept, &st_path) {
+                    let _ = force_remove_dir_all(&kept);
+                    return Err(e.into());
+                }
+                let ino = dir_ino(&st_path).ok_or_else(|| SandboxError::io_err(format!("staged dir '{}' disappeared", upd.target_name)))?;
+                (Some(st_name), Some(ino))
+            } else {
+                (None, None)
+            };
+            dir_ops.push(TxnDirOp {
+                target_name: upd.target_name.to_string(),
+                stage_name,
+                bak_name,
+                old_ino,
+                new_ino,
+            });
+        }
+
+        for upd in file_updates {
+            let safe = upd.target_name.replace('.', "_");
+            let target = layout.root.join(upd.target_name);
+            let old_ino = dir_ino(&target);
+            let bak_name = if old_ino.is_some() && target.is_file() {
+                let name = format!(".rsbx_txn_bak_{safe}");
+                let dst = layout.root.join(&name);
+                if dst.exists() { let _ = fs::remove_file(&dst); }
+                if fs::hard_link(&target, &dst).is_err() {
+                    copy_file_atomic(&target, &dst, None, true)?;
+                }
+                Some(name)
+            } else {
+                None
+            };
+            let (stage_name, want_present) = match upd.content {
+                StagedFileContent::Bytes(bytes) => {
+                    let name = format!(".rsbx_txn_stage_{safe}");
+                    atomic_write_file(&layout.root.join(&name), &bytes, upd.mode, upd.fsync)?;
+                    (Some(name), true)
+                }
+                StagedFileContent::FilePath(src) => {
+                    let name = format!(".rsbx_txn_stage_{safe}");
+                    let dst = layout.root.join(&name);
+                    if dst.exists() { let _ = fs::remove_file(&dst); }
+                    if fs::rename(&src, &dst).is_err() {
+                        copy_file_atomic(&src, &dst, upd.mode, upd.fsync)?;
+                    }
+                    (Some(name), true)
+                }
+                StagedFileContent::Remove => (None, false),
+            };
+            file_ops.push(TxnFileOp {
+                target_name: upd.target_name.to_string(),
+                stage_name,
+                bak_name,
+                old_ino,
+                want_present,
+            });
+        }
+        atomic_write_file(&pending_path, b"commit\n", None, true)?;
+        Ok(())
+    })();
+
+    if let Err(e) = stage_res {
+        if pending_path.exists() { let _ = fs::remove_file(&pending_path); }
+        for d in &dir_ops {
+            if let Some(ref n) = d.stage_name { let _ = force_remove_dir_all(&layout.root.join(n)); }
+        }
+        for f in &file_ops {
+            if let Some(ref n) = f.stage_name { let _ = fs::remove_file(layout.root.join(n)); }
+            if let Some(ref n) = f.bak_name { let _ = fs::remove_file(layout.root.join(n)); }
+        }
+        return Err(e);
+    }
+
+    let txn = SandboxCommitTxn {
+        version: 2,
+        commit_pending_name: commit_pending_name.clone(),
+        commit_done_name: commit_done_name.clone(),
+        dirs: dir_ops,
+        files: file_ops,
+    };
+    atomic_write_file(&layout.restore_txn_path(), &serde_json::to_vec(&txn)?, None, true)?;
+
+    // Phase 1: Apply all directory swaps and file renames while retaining EVERY backup on disk.
+    let apply_res: Result<()> = (|| {
+        for d in &txn.dirs {
+            let target = layout.root.join(&d.target_name);
+            let bak = layout.root.join(&d.bak_name);
+            match (&d.stage_name, d.old_ino) {
+                (Some(st_name), None) => {
+                    fs::rename(layout.root.join(st_name), &target)?;
+                }
+                (Some(st_name), Some(_)) => {
+                    let st_path = layout.root.join(st_name);
+                    if !try_atomic_dir_exchange(&st_path, &target)? {
+                        fs::rename(&target, &bak)?;
+                        fs::rename(&st_path, &target)?;
+                    }
+                }
+                (None, Some(_)) => {
+                    fs::rename(&target, &bak)?;
+                }
+                (None, None) => {}
+            }
+        }
+        for f in &txn.files {
+            let target = layout.root.join(&f.target_name);
+            if let Some(ref st_name) = f.stage_name {
+                fs::rename(layout.root.join(st_name), &target)?;
+            } else if target.exists() {
+                fs::remove_file(&target)?;
+            }
+        }
+        // Phase 2: Single atomic commit point — publish `.rsbx_txn_commit_done`.
+        fs::rename(&pending_path, &done_path)?;
+        Ok(())
+    })();
+
+    if let Err(e) = apply_res {
+        let _ = recover_restore_txn(layout);
+        return Err(e);
+    }
+
+    // Phase 3: Commit succeeded; discard journal and all backup artifacts.
+    let _ = fs::remove_file(layout.restore_txn_path());
+    if done_path.exists() { let _ = fs::remove_file(&done_path); }
+    for d in &txn.dirs {
+        if let Some(ref st_name) = d.stage_name {
+            let p = layout.root.join(st_name);
+            if fs::symlink_metadata(&p).is_ok() { let _ = force_remove_dir_all(&p); }
+        }
+        let bak = layout.root.join(&d.bak_name);
+        if fs::symlink_metadata(&bak).is_ok() { let _ = force_remove_dir_all(&bak); }
+    }
+    for f in &txn.files {
+        if let Some(ref bak_name) = f.bak_name {
+            let p = layout.root.join(bak_name);
+            if p.exists() { let _ = fs::remove_file(&p); }
+        }
+    }
     Ok(())
 }
 
@@ -125,22 +616,64 @@ macro_rules! layout_paths {
 impl SandboxLayout {
     pub fn new(ctx: &AppContext, id: &str) -> Self { Self { id: id.to_string(), root: ctx.sandboxes_dir().join(id) } }
     pub fn lock_path(&self) -> PathBuf { self.root.parent().unwrap_or_else(|| Path::new(".")).join(".locks").join(format!("{}.lock", self.id)) }
+    pub fn snapshot_lock_path(&self, snap_name: &str) -> PathBuf {
+        self.root.parent().unwrap_or_else(|| Path::new(".")).join(".locks").join(format!("{}.snap.{snap_name}.lock", self.id))
+    }
     pub fn vol_tmpfs_dir(&self, idx: usize) -> PathBuf { self.root.join(format!(".vol_mnt_{idx}")) }
     pub fn invalidate_usage_cache(&self) { let _ = fs::remove_file(self.usage_cache_path()); }
 
     layout_paths! {
         config_path => "config.json", sync_state_path => ".sync_state.json", sync_meta_path => ".sync_meta.json",
-        encrypted_index_path => ".encrypted_index.json", usage_cache_path => ".usage_cache.json", net_events_path => "net_events.jsonl",
+        encrypted_index_path => ".encrypted_index.json", restore_txn_path => ".rsbx_restore_txn.json",
+        usage_cache_path => ".usage_cache.json", net_events_path => "net_events.jsonl",
         plain_tmpfs_dir => ".plain_mnt", upper_tmpfs_dir => ".upper_mnt", upper_enc_path => "upper.enc",
         workspace_dir => "workspace", upper_dir => "upper", work_dir => "work", merged_dir => "merged",
         cmd_base_dir => "cmd_base", sealed_bins_dir => "sealed_bins", vfs_rootfs_dir => "vfs_rootfs", snapshots_dir => "snapshots",
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
+        self.recover_storage()?;
         for d in [
             &self.root, &self.workspace_dir(), &self.upper_dir(), &self.work_dir(),
             &self.merged_dir(), &self.sealed_bins_dir(), &self.snapshots_dir(), &self.plain_tmpfs_dir(),
         ] { fs::create_dir_all(d)?; }
+        Ok(())
+    }
+
+    pub fn needs_storage_recovery(&self) -> bool {
+        if fs::symlink_metadata(self.restore_txn_path()).is_ok() { return true; }
+        if crate::storage::encrypted_ws::has_pending_flush(self) { return true; }
+        let dirs = [self.workspace_dir(), self.upper_dir(), self.sealed_bins_dir(), self.cmd_base_dir(), self.vfs_rootfs_dir()];
+        if dirs.iter().any(|d| fs::symlink_metadata(swap_backup_path(d)).is_ok()) {
+            return true;
+        }
+        if let Ok(rd) = fs::read_dir(self.snapshots_dir()) {
+            for entry in rd.flatten() {
+                if entry.file_name().to_str().is_some_and(|n| n.starts_with('.') && n.ends_with(".rsbx_swap_bak")) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn recover_storage(&self) -> Result<()> {
+        recover_restore_txn(self)?;
+        for d in [self.workspace_dir(), self.upper_dir(), self.sealed_bins_dir(), self.cmd_base_dir(), self.vfs_rootfs_dir()] {
+            recover_dir_swap(&d)?;
+        }
+        let snaps = self.snapshots_dir();
+        if let Ok(rd) = fs::read_dir(&snaps) {
+            for entry in rd.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && let Some(target_name) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".rsbx_swap_bak"))
+                    && !target_name.is_empty()
+                {
+                    recover_dir_swap(&snaps.join(target_name))?;
+                }
+            }
+        }
+        crate::storage::encrypted_ws::recover_flush(self)?;
         Ok(())
     }
 

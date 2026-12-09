@@ -207,6 +207,7 @@ fn bench_all_core() {
                 encrypted: false,
                 ciphertext_manifest_b64: None,
                 entries,
+                blob_gens: Default::default(),
             },
             file_cache,
         };

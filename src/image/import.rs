@@ -49,12 +49,20 @@ pub fn unpack_archive_rootless(archive_path: &Path, dest_rootfs: &Path) -> Resul
     Ok(())
 }
 
-pub(crate) fn unpack_overlay_upper_targz(archive_path: &Path, dest_upper: &Path) -> Result<Vec<String>> {
+#[derive(Debug, Default)]
+pub(crate) struct OverlayUnpackSkipped {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub whiteouts: Vec<String>,
+    #[allow(dead_code)]
+    pub opaque_dirs: Vec<String>,
+}
+
+pub(crate) fn unpack_overlay_upper_targz(archive_path: &Path, dest_upper: &Path) -> Result<OverlayUnpackSkipped> {
     let mut budget = OciUnpackBudget { entries_used: 0, max_entries: MAX_OVERLAY_UPPER_ENTRIES, bytes_used: 0, max_bytes: MAX_OVERLAY_UPPER_BYTES };
     unpack_archive_with_opts(archive_path, dest_upper, TarUnpackMode::OverlayUpper, &mut budget)
 }
 
-fn unpack_archive_with_opts(archive_path: &Path, dest_rootfs: &Path, mode: TarUnpackMode, budget: &mut OciUnpackBudget) -> Result<Vec<String>> {
+fn unpack_archive_with_opts(archive_path: &Path, dest_rootfs: &Path, mode: TarUnpackMode, budget: &mut OciUnpackBudget) -> Result<OverlayUnpackSkipped> {
     fs::create_dir_all(dest_rootfs)?;
     let mut reader = BufReader::with_capacity(64 * 1024, fs::File::open(archive_path)?);
     let is_gz = { let p = reader.fill_buf()?; p.len() >= 2 && p[0] == 0x1f && p[1] == 0x8b };
@@ -96,12 +104,59 @@ pub(crate) fn unpack_tar_reader<R: Read>(reader: R, dest_rootfs: &Path) -> Resul
     Ok(())
 }
 
+pub(crate) fn unpack_overlay_upper_tar_reader<R: Read>(reader: R, dest_upper: &Path) -> Result<OverlayUnpackSkipped> {
+    let mut budget = OciUnpackBudget { entries_used: 0, max_entries: MAX_OVERLAY_UPPER_ENTRIES, bytes_used: 0, max_bytes: MAX_OVERLAY_UPPER_BYTES };
+    unpack_tar_stream(reader, dest_upper, TarUnpackMode::OverlayUpper, &mut budget)
+}
+
 pub fn unpack_oci_layer_reader<R: Read>(reader: R, dest_rootfs: &Path, budget: &mut OciUnpackBudget) -> Result<()> {
     unpack_tar_stream(reader, dest_rootfs, TarUnpackMode::OciLayer, budget)?;
     Ok(())
 }
 
-fn try_create_overlay_whiteout(target_path: &Path) -> std::io::Result<bool> {
+pub(crate) fn is_overlay_opaque_dir(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+        for attr in [c"user.overlay.opaque", c"trusted.overlay.opaque"] {
+            let mut buf = [0u8; 8];
+            let n = unsafe { libc::lgetxattr(cpath.as_ptr(), attr.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n == 1 && buf[0] == b'y' { return true; }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = path; false }
+}
+
+pub(crate) fn try_set_overlay_opaque_dir(path: &Path) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+        let val = b"y";
+        let mut set_any = false;
+        let mut last_err = None;
+        for attr in [c"user.overlay.opaque", c"trusted.overlay.opaque"] {
+            let rc = unsafe { libc::lsetxattr(cpath.as_ptr(), attr.as_ptr(), val.as_ptr().cast(), val.len(), 0) };
+            if rc == 0 {
+                set_any = true;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if !matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES | libc::EOPNOTSUPP)) {
+                    last_err = Some(err);
+                }
+            }
+        }
+        if set_any { Ok(true) }
+        else if let Some(err) = last_err { Err(err) }
+        else { Ok(false) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = path; Ok(false) }
+}
+
+pub(crate) fn try_create_overlay_whiteout(target_path: &Path) -> std::io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         let cpath = std::ffi::CString::new(target_path.as_os_str().as_bytes())
@@ -133,11 +188,12 @@ impl<R: Read> Read for BudgetedTarReader<R> {
     }
 }
 
-fn unpack_tar_stream<R: Read>(reader: R, dest_rootfs: &Path, mode: TarUnpackMode, budget: &mut OciUnpackBudget) -> Result<Vec<String>> {
+fn unpack_tar_stream<R: Read>(reader: R, dest_rootfs: &Path, mode: TarUnpackMode, budget: &mut OciUnpackBudget) -> Result<OverlayUnpackSkipped> {
     fs::create_dir_all(dest_rootfs)?;
     let stream_cap = budget.remaining_bytes().saturating_add((budget.max_entries as u64).saturating_mul(2048)).saturating_add(64 * 1024 * 1024);
     let mut archive = Archive::new(BudgetedTarReader { inner: reader, remaining: stream_cap, max_bytes: budget.max_bytes });
-    let (mut deferred_hardlinks, mut unmaterializable_whiteouts, mut current_layer_paths) = (Vec::new(), Vec::new(), HashSet::new());
+    #[cfg_attr(target_os = "linux", allow(unused_mut))]
+    let (mut deferred_hardlinks, mut skipped, mut current_layer_paths) = (Vec::new(), OverlayUnpackSkipped::default(), HashSet::new());
     let is_oci = mode == TarUnpackMode::OciLayer;
 
     for entry_res in archive.entries()? {
@@ -157,7 +213,15 @@ fn unpack_tar_stream<R: Read>(reader: R, dest_rootfs: &Path, mode: TarUnpackMode
                 ensure_no_symlink_ancestors(dest_rootfs, &clean_rel)?;
                 let target_path = dest_rootfs.join(&clean_rel);
                 remove_existing_path(&target_path)?;
-                if !try_create_overlay_whiteout(&target_path)? { unmaterializable_whiteouts.push(crate::storage::rel_to_str(&clean_rel)?); }
+                if !try_create_overlay_whiteout(&target_path)? {
+                    #[cfg(target_os = "linux")]
+                    return Err(SandboxError::io_err(format!(
+                        "cannot preserve overlay whiteout '{}': target filesystem disallowed mknod(0,0)",
+                        clean_rel.display()
+                    )));
+                    #[cfg(not(target_os = "linux"))]
+                    skipped.whiteouts.push(crate::storage::rel_to_str(&clean_rel)?);
+                }
             }
             continue;
         }
@@ -179,6 +243,13 @@ fn unpack_tar_stream<R: Read>(reader: R, dest_rootfs: &Path, mode: TarUnpackMode
         let (resolved_rel, target_path, raw_mode) = (parent_rel.join(&file_name), parent_abs.join(&file_name), entry.header().mode().unwrap_or(0o644) & 0o0777);
         match entry_type {
             EntryType::Directory => {
+                let is_opaque = mode == TarUnpackMode::OverlayUpper
+                    && entry.pax_extensions().ok().flatten().is_some_and(|exts| {
+                        exts.flatten().any(|ext| {
+                            matches!(ext.key(), Ok("SCHILY.xattr.user.overlay.opaque" | "SCHILY.xattr.trusted.overlay.opaque"))
+                                && ext.value_bytes() == b"y"
+                        })
+                    });
                 let mut extra_record: Option<PathBuf> = None;
                 match fs::symlink_metadata(&target_path) {
                     Ok(m) if m.file_type().is_symlink() => {
@@ -198,6 +269,15 @@ fn unpack_tar_stream<R: Read>(reader: R, dest_rootfs: &Path, mode: TarUnpackMode
                     Ok(_) => { fs::remove_file(&target_path)?; fs::create_dir(&target_path)?; let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(raw_mode | 0o700)); }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => { fs::create_dir(&target_path)?; let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(raw_mode | 0o700)); }
                     Err(e) => return Err(e.into()),
+                }
+                if is_opaque && !try_set_overlay_opaque_dir(&target_path)? {
+                    #[cfg(target_os = "linux")]
+                    return Err(SandboxError::io_err(format!(
+                        "cannot preserve overlay opaque directory '{}': target filesystem does not support user.overlay.opaque extended attributes",
+                        clean_rel.display()
+                    )));
+                    #[cfg(not(target_os = "linux"))]
+                    skipped.opaque_dirs.push(crate::storage::rel_to_str(&resolved_rel)?);
                 }
                 if is_oci {
                     record_current_layer_ancestors(&mut current_layer_paths, &resolved_rel);
@@ -241,7 +321,7 @@ fn unpack_tar_stream<R: Read>(reader: R, dest_rootfs: &Path, mode: TarUnpackMode
         }
     }
     for (src_rel, dst_rel) in deferred_hardlinks { let _ = try_apply_hardlink(dest_rootfs, &src_rel, &dst_rel, is_oci, budget)?; }
-    Ok(unmaterializable_whiteouts)
+    Ok(skipped)
 }
 
 fn handle_oci_whiteout(
@@ -405,6 +485,13 @@ fn copy_dir_rootless_opts(src: &Path, dst: &Path, preserve_whiteouts: bool) -> R
         let ft = meta.file_type();
         if ft.is_dir() {
             copy_dir_rootless_opts(&sp, &dp, preserve_whiteouts)?;
+            if preserve_whiteouts && is_overlay_opaque_dir(&sp) && !try_set_overlay_opaque_dir(&dp)? {
+                #[cfg(target_os = "linux")]
+                return Err(SandboxError::io_err(format!(
+                    "cannot preserve overlay opaque directory '{}': target filesystem does not support user.overlay.opaque extended attributes",
+                    dp.display()
+                )));
+            }
             let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o700));
         } else if ft.is_symlink() {
             remove_existing_path(&dp)?;
@@ -415,7 +502,13 @@ fn copy_dir_rootless_opts(src: &Path, dst: &Path, preserve_whiteouts: bool) -> R
             fs::set_permissions(&dp, fs::Permissions::from_mode(((meta.permissions().mode() & 0o0777) | 0o600) & 0o0777))?;
         } else if preserve_whiteouts && ft.is_char_device() && meta.rdev() == 0 {
             remove_existing_path(&dp)?;
-            let _ = try_create_overlay_whiteout(&dp)?;
+            if !try_create_overlay_whiteout(&dp)? {
+                #[cfg(target_os = "linux")]
+                return Err(SandboxError::io_err(format!(
+                    "cannot preserve overlay whiteout '{}': target filesystem disallowed mknod(0,0)",
+                    dp.display()
+                )));
+            }
         }
     }
     Ok(())

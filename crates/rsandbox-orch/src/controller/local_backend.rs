@@ -200,8 +200,13 @@ impl ControllerEngine {
         if let Some(ref pg) = self.pg { pg.abort_migrate_tx(sbx_id, revert_state).await; return; }
         let changed = {
             let mut st = self.state.write().await;
-            if let Some(s) = st.sandboxes.get_mut(sbx_id) && s.state == SandboxState::Migrating {
-                (s.state, s.updated_at) = (revert_state, Utc::now());
+            if let Some(s) = st.sandboxes.get_mut(sbx_id)
+                && (s.state == SandboxState::Migrating
+                    || (s.state == SandboxState::Failed && revert_state == SandboxState::Hibernated && s.rsandbox_id.is_some()))
+            {
+                s.state = revert_state;
+                if revert_state == SandboxState::Hibernated { s.assigned_node = None; }
+                s.updated_at = Utc::now();
                 true
             } else { false }
         };
@@ -247,10 +252,21 @@ impl ControllerEngine {
             let (preferred, soft_preferred) = resolve_wake_node_preferences(&sbx, req, has_store)?;
             let cached_digest = self.peek_cached_image_digest(&profile.image);
             let req_cg = profile.limits.required_controllers();
+            let require_versioned_blobs = sbx.requires_versioned_blobs
+                || sbx.assigned_node.as_ref().or(sbx.last_node.as_ref())
+                    .and_then(|id| st.nodes.get(id))
+                    .is_some_and(|n| n.capabilities.versioned_object_blobs)
+                || sbx.forked_from.as_deref()
+                    .and_then(|pid| st.sandboxes.get(pid))
+                    .is_some_and(|p| p.requires_versioned_blobs
+                        || p.assigned_node.as_ref().or(p.last_node.as_ref())
+                            .and_then(|id| st.nodes.get(id))
+                            .is_some_and(|n| n.capabilities.versioned_object_blobs));
             let picked = Scheduler::select_node_with_active_counts(&st.nodes, &live_counts, &PlacementRequest {
                 sandbox_id: &sbx.id, rsandbox_id: sbx.rsandbox_id.as_deref(), image: &profile.image,
                 expected_image_digest: cached_digest.as_deref().or(sbx.image_digest.as_deref()),
                 node_selector: &sbx.node_selector, mounts: &mounts, require_linux_exec: req.require_linux_exec,
+                require_versioned_blobs,
                 require_cgroup_v2: profile.limits.cgroup_mode == rsandbox::config::CgroupMode::Required,
                 required_cgroup_controllers: &req_cg, preferred_node: preferred, soft_preferred_node: soft_preferred, exclude_node,
             })?.clone();
@@ -292,12 +308,14 @@ impl ControllerEngine {
             let now = Utc::now();
             match wake_ok {
                 Ok((rsandbox_id, sync_rev, image_digest, has_vault_keychain)) => {
+                    let node_uses_versioned = st.nodes.get(chosen_node_id).is_some_and(|n| n.capabilities.versioned_object_blobs);
                     let sbx = st.sandboxes.get_mut(sbx_id).ok_or_else(|| OrchError::not_found(format!("sandbox '{sbx_id}' disappeared during wake")))?;
                     if sbx.state != SandboxState::Provisioning || sbx.lease_epoch != expected_epoch {
                         return Err(OrchError::lease_fenced(format!("sandbox '{sbx_id}' wake ownership lost (state={:?}, epoch={} != expected {expected_epoch})", sbx.state, sbx.lease_epoch)));
                     }
                     sbx.state = if target_warm_pool { SandboxState::WarmPooled } else { SandboxState::Running };
                     sbx.is_warm_provisioning = false;
+                    if node_uses_versioned { sbx.requires_versioned_blobs = true; }
                     if image_digest.is_some() { sbx.image_digest = image_digest; }
                     sbx.has_vault_keychain = has_vault_keychain;
                     sbx.profile_updated_at = Some(profile_updated_at);

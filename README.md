@@ -8,7 +8,7 @@
 
 1. **独立的存储 + 1:1 对象存储直映（Isolated Storage Mapped 1:1 to Object Storage）**：
    - 本地执行层：每个沙箱拥有独立的本地 POSIX 缓存层（Rootless OverlayFS `userxattr` + 独立 `/workspace` 数据卷 + `vfs` 自动降级驱动），执行期享受原生磁盘 I/O 与完整 POSIX 语义。
-   - 远端持久层同时维护可浏览的 1:1 路径与按摘要保存的恢复对象。工作区、配置和选配的根层准备完成后，通过 ETag 条件写提交 `_meta/workspace_manifest.json`。拉取始终读取已提交版本。提交后更新可浏览路径，遇到中断由下一次推送补齐。S3 兼容后端须支持 ETag、条件 PUT 和可写数据卷使用的条件 DELETE。
+   - 远端持久层同时维护可浏览的 1:1 路径与按世代版本化的内容寻址恢复对象（`_objects/{category}/{sha256}.r{rev}_{rand}`）。工作区、SQLite 热日志受控回滚/WAL 检查点、配置和选配的可写根层（OverlayFS 与 VFS 差异提取）准备完成后，通过 ETag 条件写提交 `_meta/workspace_manifest.json`；拉取与快照恢复以单事务日志原子切换全部目录、加密索引、VFS 缓存与本地同步修订号，并按严格世代隔离回收无引用对象。可写根层的 OverlayFS whiteout 与 `user.overlay.opaque` 扩展属性在目标文件系统不支持时 Fail-Closed 拒绝提交。S3 兼容后端须支持 ETag、条件 PUT 和可写数据卷使用的条件 DELETE。
    - 新沙箱在配置中记录镜像归档的 SHA-256。重新导入同名镜像会影响后续创建的实例，已有实例继续使用固定版本。旧配置在首次迁移时固定当时可获得的版本。
 2. **独立的命令（Independent Sealed Command Layer）**：
    - 通过 `pivot_root(".", ".")` + `MNT_DETACH` 彻底剥离宿主机根文件系统，宿主机 `/bin`、`/usr` 对沙箱完全不可见。
@@ -212,7 +212,7 @@ rsandboxd standalone \
 
 使用同一个数据目录重启 `standalone` 时，服务会在接收请求前恢复本地节点上运行中和预热的沙箱，并沿用现有租约。已有本地缓存且租约仍有效时，待写回的工作区和已挂载可写卷可继续使用。正常退出会尝试提交待写数据。主机或本地数据目录丢失后，从对象存储恢复到最近一次成功提交的检查点。
 
-控制台默认位于 `/ui/`。配置管理 API 令牌后，使用该令牌登录；也支持通过 **OIDC（授权码 + PKCE）** 登录控制台并按角色划分权限（`admin` 读写 / `viewer` 只读）。首次部署时，按[快速上手](https://samuelsupe.github.io/rsandbox/getting-started.html)准备 Worker 的基础镜像和 `default` 配置。可用 `--ui-enabled=false` 关闭页面，或用 `--ui-dir` 指定外部静态资源目录。工作台支持文件、SQLite、快照和交互式终端。新建或重置沙箱会初始化默认数据库 `/workspace/data.db`。唤醒旧沙箱时，Worker 会在工作区配额允许且默认数据库缺失时补建它。
+控制台默认位于 `/ui/`。配置管理 API 令牌后，使用该令牌登录；也支持通过 **OIDC（授权码 + PKCE）** 登录控制台并按角色划分权限（`admin` 读写 / `viewer` 只读）。首次部署时，按[快速上手](https://samuelsupe.github.io/rsandbox/getting-started.html)准备 Worker 的基础镜像和 `default` 配置。可用 `--ui-enabled=false` 关闭页面，或用 `--ui-dir` 指定外部静态资源目录。工作台支持文件（含原子防覆盖新建 `create_new` 与完整流式下载 `/fs/download`）、SQLite、快照（恢复时自动失效旧持久化会话与后台服务，避免视图错代）和交互式终端。新建或重置沙箱会初始化默认数据库 `/workspace/data.db`。唤醒旧沙箱时，Worker 会在工作区配额允许且默认数据库缺失时补建它。
 
 #### 控制台 OIDC 登录与基础 RBAC
 
@@ -286,7 +286,7 @@ Controller 和 Worker 默认只监听回环地址。对外提供服务时须设�
 
 ### 滚动升级与对象存储验收
 
-使用共享对象存储的集群应先升级 Controller，保留原状态目录与主密钥，然后启动至少一个新版 Worker。升级前仍在旧节点上的实例可以继续读写。新建、唤醒和迁移的目标必须支持 Worker 协议 2。指定旧节点作为迁移目标会在源实例停服前返回冲突。旧节点不能执行带 Keychain 范围的命令，也不能领取新的直连票据。
+使用共享对象存储的集群应先升级 Controller，保留原状态目录与主密钥，然后启动至少一个新版 Worker。升级前仍在旧节点上的实例可以继续读写。新建、唤醒、迁移以及分叉（`fork`）均自动识别版本化对象能力（`versioned_object_blobs`）与 Worker 协议 2：将已写入新版版本化对象的沙箱迁回旧节点会在源实例停服前返回 `409 Conflict`，混部 `fork` 也会自动跳过不支持版本化对象的旧节点并调度到兼容的新节点；针对控制台原子新建文件（`create_new`），控制器通过独立能力/操作路由避免旧 Worker 静默覆盖已有文件。旧节点不能执行带 Keychain 范围的命令，也不能领取新的直连票据。
 
 从旧节点逐个迁移实例，或执行节点 drain 并确认成功后再替换该节点的一对 `rsandboxd` 和 `rsandbox`，然后 uncordon。旧节点失联期间需恢复其连接，完成休眠确认后才能交接。升级期间运行中的 Controller 必须唯一。此流程支持从旧版向新版迁移；回滚控制面应使用升级前一致的状态与存储备份。
 
@@ -564,4 +564,4 @@ rsandboxd ctl sandbox keychain-set agent-01 github/token \
 rsandboxd ctl sandbox keychain-get agent-01 github/token --raw-ref
 ```
 
-完整安全不变量证明（`I-01 .. I-40`）与架构边界说明请参阅 [docs/INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)，全功能端到端验收清单与实机证据请参阅 [docs/E2E_TEST_CHECKLIST.md](docs/E2E_TEST_CHECKLIST.md)。
+完整安全不变量证明（`I-01 .. I-42`）与架构边界说明请参阅 [docs/INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)，全功能端到端验收清单与实机证据请参阅 [docs/E2E_TEST_CHECKLIST.md](docs/E2E_TEST_CHECKLIST.md)。

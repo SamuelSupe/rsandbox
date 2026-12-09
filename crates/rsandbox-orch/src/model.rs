@@ -515,6 +515,8 @@ pub struct SandboxInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub forked_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub forked_from_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")] pub fork_pending_hibernate: bool,
+    #[serde(default, skip_serializing_if = "is_false")] pub requires_versioned_blobs: bool,
     #[serde(default, skip_serializing_if = "is_false")] pub has_vault_keychain: bool,
 }
 
@@ -533,6 +535,8 @@ pub struct NodeCapabilities {
     pub rootless_overlay: bool,
     #[serde(default)] pub cgroup_v2: bool,
     #[serde(default)] pub cgroup_controllers: Vec<String>,
+    #[serde(default)] pub fs_create_new: bool,
+    #[serde(default)] pub versioned_object_blobs: bool,
 }
 
 impl NodeCapabilities {
@@ -545,6 +549,7 @@ impl NodeCapabilities {
             os: std::env::consts::OS.to_string(), arch: std::env::consts::ARCH.to_string(),
             worker_protocol: WORKER_PROTOCOL, linux_namespaces, rootless_overlay: linux_namespaces,
             cgroup_v2: cg.available, cgroup_controllers: cg.controllers,
+            fs_create_new: true, versioned_object_blobs: true,
         }
     }
 }
@@ -682,10 +687,17 @@ pub struct FsReadRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsDownloadRequest {
+    pub path: String,
+    #[serde(default = "default_true")] pub auto_wake: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsWriteRequest {
     pub path: String, pub content: String,
     #[serde(default)] pub encoding: rsandbox::storage::patch::FsContentEncoding,
     #[serde(default)] pub append: bool,
+    #[serde(default)] pub create_new: bool,
     #[serde(default = "default_true")] pub auto_wake: bool,
 }
 
@@ -861,6 +873,7 @@ worker_kek_rpc!(WorkerFsRpcRequest; debug: [op, path]; redact_opt: []; {
     #[serde(default)] content: Option<String>,
     #[serde(default)] encoding: rsandbox::storage::patch::FsContentEncoding,
     #[serde(default)] append: bool,
+    #[serde(default)] create_new: bool,
     #[serde(default)] recursive: bool,
     #[serde(default = "default_fs_max_bytes")] max_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")] patch_spec: Option<rsandbox::storage::patch::FsPatchSpec>,
@@ -869,12 +882,16 @@ worker_kek_rpc!(WorkerFsRpcRequest; debug: [op, path]; redact_opt: []; {
     #[serde(default, skip_serializing_if = "Option::is_none")] grep_opts: Option<rsandbox::storage::patch::FsGrepOptions>,
 });
 
+worker_kek_rpc!(WorkerFsDownloadRpcRequest; debug: [path]; redact_opt: []; {
+    path: String,
+});
+
 impl Default for WorkerFsRpcRequest {
     fn default() -> Self {
         Self {
             sandbox_id: String::new(), rsandbox_id: String::new(), lease_epoch: 0,
             op: String::new(), path: String::new(), content: None, encoding: Default::default(),
-            append: false, recursive: false, max_bytes: default_fs_max_bytes(),
+            append: false, create_new: false, recursive: false, max_bytes: default_fs_max_bytes(),
             patch_spec: None, dry_run: false, glob_opts: None, grep_opts: None, kek_b64: None,
         }
     }

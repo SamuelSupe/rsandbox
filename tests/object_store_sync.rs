@@ -130,7 +130,7 @@ fn handle_s3_conn(
 
     // Verify AWS Signature V4 (`AWS4-HMAC-SHA256`) and payload hash!
     if !verify_sigv4(method, raw_path, raw_query, &headers, &body) {
-        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 15\r\n\r\nSignatureDenied");
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 15\r\nConnection: close\r\n\r\nSignatureDenied");
         return;
     }
 
@@ -717,13 +717,19 @@ fn test_s3_sigv4_1_to_1_plain_mapping_evict_and_cross_node_hydration() {
     assert_eq!(push_batch["data"]["uploaded_files"], 16);
 
     // Tamper with `file_07.txt` directly inside the S3 bucket without updating manifest SHA-256!
-    s3.objects.lock().unwrap().insert(
-        format!(
+    {
+        let prefix = format!(
             "agent-bucket/prod-prefix/sandboxes/{sbx_id}/_objects/files/{}",
             hex::encode(Sha256::digest(b"payload-7"))
-        ),
-        b"CORRUPTED_BY_MITM".to_vec(),
-    );
+        );
+        let mut objs = s3.objects.lock().unwrap();
+        let target_key = objs
+            .keys()
+            .find(|k| k.starts_with(&prefix))
+            .cloned()
+            .expect("uploaded file_07.txt blob must exist in S3 bucket");
+        objs.insert(target_key, b"CORRUPTED_BY_MITM".to_vec());
+    }
 
     let node_c = TempDir::new().unwrap();
     let (ok_tamper, tamper_err) = run_s3_cli(

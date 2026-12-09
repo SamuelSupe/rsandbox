@@ -13,6 +13,7 @@ pub struct PlacementRequest<'a> {
     pub node_selector: &'a BTreeMap<String, String>,
     pub mounts: &'a [VolumeMountRequest],
     pub require_linux_exec: bool,
+    pub require_versioned_blobs: bool,
     pub require_cgroup_v2: bool,
     pub required_cgroup_controllers: &'a [&'static str],
     pub preferred_node: Option<&'a str>,
@@ -76,6 +77,7 @@ impl Scheduler {
             && req.exclude_node != Some(node.node_id.as_str())
             && active < node.max_sandboxes
             && (!req.require_linux_exec || node.capabilities.linux_namespaces)
+            && (!req.require_versioned_blobs || node.capabilities.versioned_object_blobs)
             && (!req.require_cgroup_v2 || has_required_cgroup_controllers(node, req.required_cgroup_controllers))
             && req.node_selector.iter().all(|(k, v)| node.labels.get(k).map(String::as_str) == Some(v.as_str()))
     }
@@ -146,6 +148,8 @@ mod tests {
                 rootless_overlay: linux,
                 cgroup_v2: false,
                 cgroup_controllers: Vec::new(),
+                fs_create_new: true,
+                versioned_object_blobs: true,
             },
             max_sandboxes: max,
             active_sandboxes: active,
@@ -169,6 +173,7 @@ mod tests {
             node_selector: empty,
             mounts: &[],
             require_linux_exec: true,
+            require_versioned_blobs: false,
             require_cgroup_v2: false,
             required_cgroup_controllers: &[],
             preferred_node: None,

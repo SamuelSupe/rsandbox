@@ -374,6 +374,7 @@ async fn test_observability_prometheus_metrics_toggle_request_id_and_otlp_propag
                 content: "observability-ok".to_string(),
                 encoding: Default::default(),
                 append: false,
+                create_new: false,
                 auto_wake: true,
             })
             .unwrap(),

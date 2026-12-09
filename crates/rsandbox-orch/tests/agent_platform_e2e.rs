@@ -312,6 +312,7 @@ async fn rest_fs_patch_glob_grep_base64_and_fork_plain_and_encrypted() {
                 content: "def hello():\n    return 'v1'\n".to_string(),
                 encoding: rsandbox::storage::patch::FsContentEncoding::Utf8,
                 append: false,
+                create_new: false,
                 auto_wake: true,
             })
             .unwrap(),
@@ -328,6 +329,7 @@ async fn rest_fs_patch_glob_grep_base64_and_fork_plain_and_encrypted() {
                 content: base64::engine::general_purpose::STANDARD.encode(&png),
                 encoding: rsandbox::storage::patch::FsContentEncoding::Base64,
                 append: false,
+                create_new: false,
                 auto_wake: true,
             })
             .unwrap(),
@@ -624,6 +626,7 @@ async fn linux_persistent_shell_session_encrypted_sync_and_managed_service() {
                 content: "from-host-sync".to_string(),
                 encoding: rsandbox::storage::patch::FsContentEncoding::Utf8,
                 append: false,
+                create_new: false,
                 auto_wake: true,
             })
             .unwrap(),

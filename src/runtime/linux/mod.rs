@@ -20,7 +20,7 @@ mod imp {
     };
     use crate::crypto::{DecryptReader, Dek, EncryptWriter, upper_domain_aad};
     use crate::error::{ErrorCode, Result, SandboxError};
-    use crate::image::{pack_dir_targz_to_writer, unpack_targz_from_reader};
+    use crate::image::pack_dir_targz_to_writer;
     use crate::runtime::ExecResultData;
     use crate::runtime::keychain_srv::{KeychainServerContext, start_keychain_http_server};
     use crate::runtime::linux::mount::ResolvedDataMount;
@@ -433,7 +433,7 @@ mod imp {
 
         let sync_ctrl_owned = sync_ctrl_fd.filter(|&fd| fd > 2).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
         let quota_opts = format!("size={},mode=0700", cfg.limits.storage_quota_bytes.max(1024 * 1024));
-        let (mut prev_enc_index, mut mounted_upper_tmpfs) = (None, false);
+        let (mut prev_enc_index, mut mounted_upper_tmpfs, mut upper_flush_state) = (None, false, UpperFlushState::default());
         if let Some(ref dek) = encryption_dek {
             let _hydrate_lock = sync_ctrl_owned.is_some().then(|| SandboxLock::exclusive_blocking(&layout.lock_path())).transpose()?;
             let plain_mnt = layout.plain_tmpfs_dir();
@@ -447,10 +447,13 @@ mod imp {
                 std::fs::create_dir_all(&wk_sub)?;
                 mounted_upper_tmpfs = true;
                 if layout.upper_enc_path().is_file() {
+                    let disk_sha = crate::image::sha256_file(&layout.upper_enc_path())?;
                     let mut dec = DecryptReader::new(dek, &upper_domain_aad(&layout.id), std::fs::File::open(layout.upper_enc_path())?)?;
-                    unpack_targz_from_reader(&mut dec, &up_sub)?;
+                    crate::image::unpack_overlay_upper_targz_from_reader(&mut dec, &up_sub)?;
                     dec.finish_auth()?;
+                    upper_flush_state.last_disk_sha256 = Some(disk_sha);
                 }
+                upper_flush_state.baseline = scan_upper_baseline(&up_sub)?;
             }
         }
 
@@ -511,19 +514,20 @@ mod imp {
                 let final_status = if net_s1_fd.is_some() || sync_ctrl_owned.is_some() {
                     wait_stage2_with_controls(
                         stage2_pid, net_s1_fd.as_ref(), sync_ctrl_owned.as_ref(), layout,
-                        encryption_dek.as_ref(), &mut prev_enc_index, mounted_upper_tmpfs, &mut stage1_enc_vols,
+                        encryption_dek.as_ref(), &mut prev_enc_index, mounted_upper_tmpfs, &mut upper_flush_state, &mut stage1_enc_vols,
                     )
                 } else { waitpid_retry(stage2_pid) };
 
                 let mut persistence_error = None;
+                let _final_lock = (sync_ctrl_owned.is_some() && (encryption_dek.is_some() || !stage1_enc_vols.is_empty()))
+                    .then(|| SandboxLock::exclusive_blocking(&layout.lock_path())).transpose()?;
                 if let (Some(dek), Some(prev_idx)) = (encryption_dek.as_mut(), prev_enc_index.as_ref()) {
-                    let _final_lock = sync_ctrl_owned.is_some().then(|| SandboxLock::exclusive_blocking(&layout.lock_path())).transpose()?;
                     let plain_mnt = layout.plain_tmpfs_dir();
                     let flush_res = flush_tmpfs_to_encrypted_cache(layout, dek, &plain_mnt, prev_idx);
                     let _ = umount2(&plain_mnt, MntFlags::MNT_DETACH);
                     if mounted_upper_tmpfs {
                         let up_base = layout.upper_tmpfs_dir();
-                        if let Err(e) = persist_stage1_upper_tmpfs(layout, dek, &up_base, None) { persistence_error = Some(e); }
+                        if let Err(e) = persist_stage1_upper_tmpfs(layout, dek, &up_base, &mut upper_flush_state) { persistence_error = Some(e); }
                         let _ = umount2(&up_base, MntFlags::MNT_DETACH);
                     }
                     dek.zeroize_now();
@@ -539,6 +543,7 @@ mod imp {
                     let _ = std::fs::remove_dir(&ev.tmpfs_dir);
                     ev.vol_dek.zeroize_now();
                 }
+                drop(_final_lock);
                 if let Some(err) = persistence_error { return Err(err); }
 
                 let (exit_code, sig) = match final_status {
@@ -555,50 +560,174 @@ mod imp {
         }
     }
 
-    fn compute_upper_tmpfs_fingerprint(dir: &Path) -> Result<Option<u64>> {
-        use std::hash::{Hash, Hasher};
-        use std::os::unix::fs::MetadataExt;
-        let (mut hasher, mut count, mut stack) = (std::collections::hash_map::DefaultHasher::new(), 0u64, vec![dir.to_path_buf()]);
-        while let Some(cur) = stack.pop() {
-            let mut entries: Vec<_> = std::fs::read_dir(&cur)?.filter_map(|e| e.ok()).collect();
-            entries.sort_by_key(|e| e.file_name());
-            for ent in entries {
-                let p = ent.path();
-                let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-                count += 1;
-                p.strip_prefix(dir).unwrap_or(&p).hash(&mut hasher);
-                (m.ino(), m.len(), m.mode(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()).hash(&mut hasher);
-                if m.file_type().is_dir() { stack.push(p); }
-            }
-        }
-        if count == 0 { Ok(None) } else { count.hash(&mut hasher); Ok(Some(hasher.finish())) }
+    #[derive(Clone, PartialEq, Eq)]
+    enum UpperEntrySig {
+        File { len: u64, sha256: String, mode: u32 },
+        Dir { mode: u32, opaque: bool },
+        Symlink { target: String },
+        Whiteout,
     }
 
+    #[derive(Default)]
+    struct UpperFlushState {
+        baseline: BTreeMap<String, UpperEntrySig>,
+        last_disk_sha256: Option<String>,
+    }
+
+    fn scan_upper_baseline(dir: &Path) -> Result<BTreeMap<String, UpperEntrySig>> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+        let mut out = BTreeMap::new();
+        if !dir.is_dir() { return Ok(out); }
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            for ent in std::fs::read_dir(&cur)? {
+                let ent = ent?;
+                let p = ent.path();
+                let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+                let rel = crate::storage::rel_to_str(p.strip_prefix(dir).unwrap_or(&p))?;
+                let ft = m.file_type();
+                let mode = m.permissions().mode() & 0o0777;
+                if ft.is_dir() {
+                    let opaque = crate::image::import::is_overlay_opaque_dir(&p);
+                    out.insert(rel, UpperEntrySig::Dir { mode, opaque });
+                    stack.push(p);
+                } else if ft.is_symlink() {
+                    let target = std::fs::read_link(&p)?.to_string_lossy().into_owned();
+                    out.insert(rel, UpperEntrySig::Symlink { target });
+                } else if ft.is_file() {
+                    let sha256 = crate::image::sha256_file(&p)?;
+                    out.insert(rel, UpperEntrySig::File { len: m.len(), sha256, mode });
+                } else if ft.is_char_device() && m.rdev() == 0 {
+                    out.insert(rel, UpperEntrySig::Whiteout);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_encrypted_upper_archive(layout: &SandboxLayout, dek: &Dek, src_dir: &Path) -> Result<Option<String>> {
+        use std::io::Write as _;
+        let has_entries = src_dir.is_dir() && std::fs::read_dir(src_dir)?.next().is_some();
+        if !has_entries {
+            if layout.upper_enc_path().exists() { std::fs::remove_file(layout.upper_enc_path())?; }
+            return Ok(None);
+        }
+        let tmp = tempfile::Builder::new().prefix(".upper_enc_").tempfile_in(&layout.root)?;
+        let bw = std::io::BufWriter::with_capacity(64 * 1024, tmp.as_file());
+        let enc = EncryptWriter::new(dek, &upper_domain_aad(&layout.id), bw)?;
+        let mut bw = pack_dir_targz_to_writer(src_dir, enc)?.finish()?;
+        bw.flush()?;
+        drop(bw);
+        tmp.as_file().sync_data()?;
+        let new_sha = crate::image::sha256_file(tmp.path())?;
+        tmp.persist(layout.upper_enc_path()).map_err(|e| e.error)?;
+        Ok(Some(new_sha))
+    }
+
+    fn remove_merge_path(path: &Path, dir_only_if_empty: bool) {
+        if let Ok(m) = std::fs::symlink_metadata(path) {
+            if m.file_type().is_dir() && !m.file_type().is_symlink() {
+                if dir_only_if_empty { let _ = std::fs::remove_dir(path); }
+                else { let _ = crate::image::force_remove_dir_all(path); }
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn ensure_merge_parents(root: &Path, rel: &str) -> Result<()> {
+        let mut cur = root.to_path_buf();
+        let parts: Vec<&str> = rel.split('/').collect();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {}
+                Ok(_) => { remove_merge_path(&cur, false); std::fs::create_dir(&cur)?; }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&cur)?,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists Stage 1 writable rootfs `upper` tmpfs into `layout.upper_enc_path()` using
+    /// a 3-way merge against on-disk `upper.enc` whenever another concurrent session/service
+    /// has updated `upper.enc` since this child hydrated or last flushed.
     fn persist_stage1_upper_tmpfs(
         layout: &SandboxLayout,
         dek: &Dek,
         up_base: &Path,
-        last_fingerprint: Option<&mut Option<u64>>,
+        state: &mut UpperFlushState,
     ) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         let up_sub = up_base.join("upper");
-        let fp = compute_upper_tmpfs_fingerprint(&up_sub)?;
-        if let Some(prev_fp) = last_fingerprint.as_ref() && **prev_fp == fp && (fp.is_none() || layout.upper_enc_path().is_file()) {
+        let cur_baseline = scan_upper_baseline(&up_sub)?;
+        if cur_baseline == state.baseline && (cur_baseline.is_empty() || layout.upper_enc_path().is_file()) {
             return Ok(());
         }
-        if fp.is_some() {
-            use std::io::Write as _;
-            let tmp = tempfile::Builder::new().prefix(".upper_enc_").tempfile_in(&layout.root)?;
-            let bw = std::io::BufWriter::with_capacity(64 * 1024, tmp.as_file());
-            let enc = EncryptWriter::new(dek, &upper_domain_aad(&layout.id), bw)?;
-            let mut bw = pack_dir_targz_to_writer(&up_sub, enc)?.finish()?;
-            bw.flush()?;
-            drop(bw);
-            tmp.as_file().sync_data()?;
-            tmp.persist(layout.upper_enc_path()).map_err(|e| e.error)?;
-        } else if layout.upper_enc_path().exists() {
-            std::fs::remove_file(layout.upper_enc_path())?;
-        }
-        if let Some(prev_fp) = last_fingerprint { *prev_fp = fp; }
+
+        let disk_sha = layout.upper_enc_path().is_file()
+            .then(|| crate::image::sha256_file(&layout.upper_enc_path()))
+            .transpose()?;
+        let new_disk_sha = if disk_sha == state.last_disk_sha256 {
+            // Fast path: no sibling touched `upper.enc` concurrently.
+            write_encrypted_upper_archive(layout, dek, &up_sub)?
+        } else {
+            // 3-way merge inside private in-memory `up_base` tmpfs (zero plaintext on host disk!).
+            let merge_stage = tempfile::Builder::new().prefix(".upper_merge_").tempdir_in(up_base)?;
+            if layout.upper_enc_path().is_file() {
+                let mut dec = DecryptReader::new(dek, &upper_domain_aad(&layout.id), std::fs::File::open(layout.upper_enc_path())?)?;
+                crate::image::unpack_overlay_upper_targz_from_reader(&mut dec, merge_stage.path())?;
+                dec.finish_auth()?;
+            }
+            // Apply deletions from this service's view (deepest-first; preserve dirs containing sibling files).
+            let mut deleted: Vec<&String> = state.baseline.keys().filter(|k| !cur_baseline.contains_key(*k)).collect();
+            deleted.sort_by(|a, b| b.matches('/').count().cmp(&a.matches('/').count()).then_with(|| b.cmp(a)));
+            for rel in deleted {
+                remove_merge_path(&merge_stage.path().join(rel), true);
+            }
+            // Apply additions/modifications from this service's view (shallowest-first).
+            let mut changed: Vec<(&String, &UpperEntrySig)> = cur_baseline.iter()
+                .filter(|(k, v)| state.baseline.get(*k) != Some(*v))
+                .collect();
+            changed.sort_by(|(a, _), (b, _)| a.matches('/').count().cmp(&b.matches('/').count()).then_with(|| a.cmp(b)));
+            for (rel, sig) in changed {
+                ensure_merge_parents(merge_stage.path(), rel)?;
+                let dst = merge_stage.path().join(rel);
+                match sig {
+                    UpperEntrySig::Dir { mode, opaque } => {
+                        match std::fs::symlink_metadata(&dst) {
+                            Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {}
+                            Ok(_) => { remove_merge_path(&dst, false); std::fs::create_dir(&dst)?; }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&dst)?,
+                            Err(e) => return Err(e.into()),
+                        }
+                        if *opaque && !crate::image::import::try_set_overlay_opaque_dir(&dst)? {
+                            return Err(SandboxError::io_err(format!("failed to preserve opaque xattr during upper merge on '{rel}'")));
+                        }
+                        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode((*mode | 0o700) & 0o0777));
+                    }
+                    UpperEntrySig::File { mode, .. } => {
+                        remove_merge_path(&dst, false);
+                        std::fs::copy(up_sub.join(rel), &dst)?;
+                        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode((*mode | 0o600) & 0o0777))?;
+                    }
+                    UpperEntrySig::Symlink { target } => {
+                        remove_merge_path(&dst, false);
+                        std::os::unix::fs::symlink(target, &dst)?;
+                    }
+                    UpperEntrySig::Whiteout => {
+                        remove_merge_path(&dst, false);
+                        if !crate::image::import::try_create_overlay_whiteout(&dst)? {
+                            return Err(SandboxError::io_err(format!("failed to preserve overlay whiteout during upper merge on '{rel}'")));
+                        }
+                    }
+                }
+            }
+            write_encrypted_upper_archive(layout, dek, merge_stage.path())?
+        };
+        state.baseline = cur_baseline;
+        state.last_disk_sha256 = new_disk_sha;
         Ok(())
     }
 
@@ -629,10 +758,11 @@ mod imp {
         dek: Option<&Dek>,
         prev_enc_index: &mut Option<EncryptedWorkspaceIndex>,
         mounted_upper_tmpfs: bool,
+        upper_flush_state: &mut UpperFlushState,
         stage1_enc_vols: &mut [Stage1EncryptedVolume],
     ) -> Option<WaitStatus> {
         let pidfd_opt = open_pidfd(stage2_pid);
-        let (mut helper_active, mut ctrl_active, mut last_upper_fp) = (helper_fd.is_some(), sync_ctrl_fd.is_some(), None);
+        let (mut helper_active, mut ctrl_active) = (helper_fd.is_some(), sync_ctrl_fd.is_some());
         loop {
             match waitpid(stage2_pid, Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) => {}
@@ -669,7 +799,7 @@ mod imp {
                                 Ok(1) => {
                                     let reply = handle_ctrl_cmd(
                                         cmd[0], stage2_pid, layout, dek, prev_enc_index,
-                                        mounted_upper_tmpfs, &mut last_upper_fp, stage1_enc_vols,
+                                        mounted_upper_tmpfs, upper_flush_state, stage1_enc_vols,
                                     );
                                     if !write_all_fd(cfd, &[reply]) { ctrl_active = false; }
                                 }
@@ -691,7 +821,7 @@ mod imp {
         dek: Option<&Dek>,
         prev_enc_index: &mut Option<EncryptedWorkspaceIndex>,
         mounted_upper_tmpfs: bool,
-        last_upper_fp: &mut Option<u64>,
+        upper_flush_state: &mut UpperFlushState,
         stage1_enc_vols: &mut [Stage1EncryptedVolume],
     ) -> u8 {
         match cmd {
@@ -703,7 +833,7 @@ mod imp {
                     )?;
                     // Update `prev_enc_index` immediately after workspace flush commits before upper/vol flush.
                     *prev_enc_index = Some(next_idx);
-                    if mounted_upper_tmpfs { persist_stage1_upper_tmpfs(layout, d, &layout.upper_tmpfs_dir(), Some(last_upper_fp))?; }
+                    if mounted_upper_tmpfs { persist_stage1_upper_tmpfs(layout, d, &layout.upper_tmpfs_dir(), upper_flush_state)?; }
                     for ev in stage1_enc_vols.iter_mut().filter(|e| e.mode == MountAccessMode::Rw) {
                         ev.prev_index = flush_tmpfs_to_encrypted_dir_returning_index(
                             &ev.scope_id, &ev.ct_root, &ev.index_path, &ev.vol_dek, &ev.tmpfs_dir, &ev.prev_index,

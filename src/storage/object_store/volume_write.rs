@@ -104,13 +104,36 @@ pub fn publish(id: &str, epoch: u64, uploads: &[(String, PathBuf)], deletes: &[S
     let hash = hex::encode(Sha256::digest(&bytes));
     let plan_key = object(id, "volume-plans", &hash);
     store.put(&plan_key, &bytes, Some("application/json"))?;
+    let plan_hash = hash.clone();
     doc["volume_write"] = serde_json::Value::String(hash);
-    let reserved = match store.put_conditional(&key, &serde_json::to_vec(&doc)?, tag.as_deref()) {
-        Ok(meta) => meta,
-        Err(e) => { let _ = store.delete(&plan_key); cleanup_staged_blobs(id, &batch_id, &stored_plan.changes, store); return Err(e); }
+    let (committed_doc, committed_etag) = match store.put_conditional(&key, &serde_json::to_vec(&doc)?, tag.as_deref()) {
+        Ok(meta) => (doc, meta.etag),
+        Err(e) => {
+            // Read back the manifest before cleaning up: if our conditional put actually committed
+            // despite a lost response, deleting the plan would wedge recovery and lease handoff.
+            match store.get_with_etag(&key) {
+                Ok(Some((cur_bytes, cur_etag))) => match serde_json::from_slice::<serde_json::Value>(&cur_bytes) {
+                    Ok(cur_doc) if cur_doc["volume_write"].as_str() == Some(plan_hash.as_str()) => {
+                        (cur_doc, cur_etag)
+                    }
+                    Ok(_) => {
+                        let _ = store.delete(&plan_key);
+                        cleanup_staged_blobs(id, &batch_id, &stored_plan.changes, store);
+                        return Err(e);
+                    }
+                    Err(_) => return Err(e),
+                },
+                Ok(None) => {
+                    let _ = store.delete(&plan_key);
+                    cleanup_staged_blobs(id, &batch_id, &stored_plan.changes, store);
+                    return Err(e);
+                }
+                Err(_) => return Err(e),
+            }
+        }
     };
     let local_map = local_by_digest.into_inner().unwrap_or_else(|e| e.into_inner());
-    let res = apply(id, doc, reserved.etag, Some(&local_map), store);
+    let res = apply(id, committed_doc, committed_etag, Some(&local_map), store);
     drop(staged_files);
     res
 }
@@ -190,8 +213,15 @@ fn apply(id: &str, mut doc: serde_json::Value, tag: Option<String>, local_by_dig
 
     doc.as_object_mut().ok_or_else(|| SandboxError::obj_store("RW volume lease manifest root must be a JSON object"))?.remove("volume_write");
     let nonce = random_token_hex(8).unwrap_or_else(|_| "0".to_string());
-    doc["last_volume_write"] = serde_json::json!(format!("{hash}:{nonce}"));
-    store.put_conditional(&key, &serde_json::to_vec(&doc)?, tag.as_deref())?;
+    let marker = format!("{hash}:{nonce}");
+    doc["last_volume_write"] = serde_json::json!(&marker);
+    if let Err(e) = store.put_conditional(&key, &serde_json::to_vec(&doc)?, tag.as_deref()) {
+        // Check if our finalization commit actually succeeded despite a lost response.
+        let committed = store.get(&key).ok().flatten()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|cur| cur["last_volume_write"].as_str() == Some(marker.as_str()));
+        if !committed { return Err(e); }
+    }
     let _ = store.delete(&plan_key);
     if let Some(bid) = batch_id.as_deref() { cleanup_staged_blobs(id, bid, &plan, store); }
     if externally_modified.load(Ordering::Relaxed) {

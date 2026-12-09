@@ -1,6 +1,6 @@
 # Formal Specification, Proofs, and Counterexamples of Implicit Invariants in `rsandbox`
 
-> **Scope**: Exhaustive formal analysis of **38 implicit safety, security, concurrency, cryptographic, and algorithmic invariants** across `rsandbox` (`src/`), `rsandbox-orch` (`crates/rsandbox-orch/src/`), the Vault/OpenBao secret subsystem (`src/secret/`), the TypeScript/Python SDKs (`sdks/`), and the Web UI (`ui/`).
+> **Scope**: Exhaustive formal analysis of **42 implicit safety, security, concurrency, crash-recovery, cryptographic, and algorithmic invariants** across `rsandbox` (`src/`), `rsandbox-orch` (`crates/rsandbox-orch/src/`), the Vault/OpenBao secret subsystem (`src/secret/`), the TypeScript/Python SDKs (`sdks/`), and the Web UI (`ui/`).
 >
 > **Status Taxonomy**:
 > - **PROVEN**: Holds in the codebase; accompanied by a formal proof and property-based verification.
@@ -51,6 +51,10 @@
 | **I-36** | Vault/FS | TOCTOU-Free Single-FD File Secret Reading, Symlink Rotation & Dotenv/JSON Equivalence | Violated (V-BUG-6) | **RESTORED & PROVEN** | `tests/vault_property_tests.rs::prop_vbug6_file_secret_store_dotenv_json_raw_and_symlink_rotation` |
 | **I-37** | Vault/Orch | `RSBKV1` AEAD Domain Separation & Exact `has_vault_keychain` State-Machine Invariant | Violated (V-BUG-7) | **RESTORED & PROVEN** | `crates/rsandbox-orch/tests/property_tests.rs::prop_vbug7_controller_has_vault_keychain_flag_exact_invariant_and_no_wire_leak` |
 | **I-38** | Vault/S3 | S3 Live Credential Cache Freshness, Outage Backoff, Singleflight & SigV4 Equivalence | Violated (V-BUG-8) | **RESTORED & PROVEN** | `tests/vault_property_tests.rs::prop_vbug8_s3_auth_cache_sigv4_equivalence_backoff_singleflight_and_403_refresh` |
+| **I-39** | OIDC/Crypto | OIDC BFF PKCE/Nonce Integrity, Pure-`ring` JWS/JWKS & HKDF Stateless Cookies | N/A (`v0.5.0`) | **PROVEN** | `crates/rsandbox-orch/tests/oidc_e2e.rs`, `oidc::tests::*` |
+| **I-40** | OIDC/RBAC | Fail-Closed Console RBAC, Strict Same-Origin/CSRF & Auth-Header Precedence | N/A (`v0.5.0`) | **PROVEN** | `crates/rsandbox-orch/tests/oidc_e2e.rs::oidc_hardened_origin_auth_headers_cooldown_concurrency_and_cli_validation` |
+| **I-41** | Storage/Sync | Crash-Atomic Multi-Layer Commits, Versioned Object GC, Snapshot Generation Isolation & Fail-Closed Deletion Markers | Violated (`v0.5.0` audits R1–R4) | **RESTORED & PROVEN** | `tests/p1_audit_regressions.rs`, `tests/p1_round2_regressions.rs`, `tests/p1_round3_regressions.rs`, `tests/p1_round4_regressions.rs` |
+| **I-42** | Orch/Sessions | Mixed-Version Compatibility, Idempotent Fork Recovery, Snapshot Session Invalidation & Causal REPL Output Draining | Violated (`v0.5.0` audits R1–R4) | **RESTORED & PROVEN** | `crates/rsandbox-orch/tests/p1_orch_regressions.rs`, `crates/rsandbox-orch/tests/pg_ha_e2e.rs` |
 
 ---
 
@@ -679,9 +683,36 @@ Covered by `oidc::tests::same_origin_blocks_loopback_bypass_and_scheme_downgrade
 
 ---
 
+### I-41: Crash-Atomic Multi-Layer Commits, Versioned Object GC, Snapshot Generation Isolation & Fail-Closed Deletion Markers — **RESTORED & PROVEN (`v0.5.1`)**
+
+**Formal Specification**:
+1. *(Single-Journal Atomic Multi-Layer State Commit)* Every `sync pull` and `snapshot restore` commits `workspace/`, `upper/`, `work/`, `vfs_rootfs/` removal (and `.rsbx_vfs_*` metadata), `config.json`, `upper.enc`, `.encrypted_index.json`, and `.sync_state.json` under one persistent journal (`.rsbx_restore_txn.json` + `.rsbx_txn_commit_done`). Any crash or `EIO` strictly before `.rsbx_txn_commit_done` rolls back **all** layers and preserves pre-existing file permissions (permission-only changes copy to a fresh inode instead of `chmod`ing a shared hardlink); any crash after `.rsbx_txn_commit_done` rolls forward cleanly with zero `vfs_rootfs` or revision skew.
+2. *(Non-Destructive Encrypted Delta Rollback)* `recover_flush_paths` propagates all I/O errors during `.delta_bak` / `.delta_added.json` restoration and never deletes `.delta_bak` or `.pending` unless rollback completes cleanly, guaranteeing repeated recovery attempts once transient `EIO` clears.
+3. *(SQLite Hot-Journal Rollback & Strict Namespace Hygiene)* Pre-sync SQLite preparation opens databases cleanly to roll back uncommitted hot `-journal` transactions and checkpoint WAL before uploading; user files prefixed with `.rsbx_` are preserved distinctly from internal staging files; deep directory scans (`MAX_WORKSPACE_DEPTH`) fail closed instead of publishing truncated indices.
+4. *(Versioned Blob GC, Safe Snapshot Generations & Force-Rebuild Completeness)* Content blobs allocate unique `.r{rev}_{rand}` generation keys so concurrent writers never collide with delayed GC of superseded revisions; snapshots publish into per-generation `_gens/{gen_id}` prefixes, verify remote `meta.json` authority (never restoring a remotely deleted snapshot even if local cache eviction hits `EIO`), serialize cache refresh against concurrent `fork --from-snapshot` via lock upgrade, and forbid resurrection of remotely destroyed sandboxes without `--force` (while `--force` rebuilds all browsable `sandboxes/{id}/workspace/*` public paths).
+5. *(Fail-Closed Overlay & VFS Deletion Semantics)* On Linux, both `mknod(S_IFCHR, 0)` whiteout creation and `user.overlay.opaque` xattr application fail closed across tar unpack, local snapshot/fork copy, VFS diff export, and encrypted upper merge; unpersisted markers never satisfy remote layer tree digests.
+
+**Verification**:
+Covered by `tests/p1_audit_regressions.rs`, `tests/p1_round2_regressions.rs`, `tests/p1_round3_regressions.rs`, and `tests/p1_round4_regressions.rs` (including real `LD_PRELOAD` `EIO` / `EPERM` / post-commit crash injection, concurrent upload/delete/fork schedules, and SQLite hot-journal rollback). $\square$
+
+---
+
+### I-42: Mixed-Version Compatibility, Idempotent Fork Recovery, Snapshot Session Invalidation & Causal REPL Output Draining — **RESTORED & PROVEN (`v0.5.1`)**
+
+**Formal Specification**:
+1. *(Mixed-Version Worker Capability Fencing)* Migrations targeting legacy workers lacking `versioned_object_blobs` fail in preflight (`409 Conflict`) before stopping the source sandbox; `fork` inherits parent versioned-blob requirements (from parent state, node capabilities, and remote manifest `blob_gens`) so fallback scheduling skips legacy workers; atomic file creation (`create_new=true`) routes via capability-checked op dispatch so legacy workers cannot silently truncate existing files.
+2. *(Idempotent Fork Crash Recovery & Encrypted Multi-Service Coalescing)* Controller crash recovery on idempotent `fork` resumes the original fork (preserving parent data and honoring `fork_pending_hibernate` when `start=false`). Concurrent encrypted background services merge both workspace delta indices and writable-rootfs upper trees, preserve periodic checkpoints across continued writes, and record final exit flushes so naturally exited services never block subsequent checkpoints.
+3. *(Snapshot Restore Session & Service Invalidation)* On `snapshot restore` success, `WorkerEngine` atomically terminates and discards all live persistent sessions and background services under the exclusive slot lock (without triggering encrypted Stage 1 exit flushes), guaranteeing no session ever observes an unlinked pre-restore workspace inode or overwrites the restored snapshot.
+4. *(Process-Group Timeout Isolation & Causal Subprocess Output Barrier)* Python and Node persistent REPL drivers isolate execution in a detached inner child process group (reaping delayed timers/threads on timeout/`SIGINT`) and flush raw FD 1/2 through per-child random `RSBX_EOT` sentinel barriers using unbuffered reads before emitting `done`, ensuring synchronous child subprocess output always belongs to its originating command and never leaks into subsequent commands.
+
+**Verification**:
+Covered by `crates/rsandbox-orch/tests/p1_orch_regressions.rs` (13 end-to-end tests covering plaintext & encrypted snapshots, mixed-version migrate/fork/create_new, concurrent encrypted services, and Python/Node REPL timeout + subprocess draining) and `crates/rsandbox-orch/tests/pg_ha_e2e.rs` (7 real PostgreSQL HA tests including crash-interrupted `fork` with `start=true` and `start=false`). $\square$
+
+---
+
 ## Summary of Remaining Architectural & Operational Boundaries (Honest Inventory)
 
-Beyond the 36 proven / restored invariants above, the formal audit surfaced **7 structural boundaries (`C1..C7`)** that represent genuine OS, protocol, or availability-vs-freshness tradeoffs rather than localized bugs:
+Beyond the 40 proven / restored invariants above, the formal audit surfaced **7 structural boundaries (`C1..C7`)** that represent genuine OS, protocol, or availability-vs-freshness tradeoffs rather than localized bugs:
 
 1. **C1 (`SCM_RIGHTS` FD Hiding in `CallerVerifier`)**: Requires Linux `seccomp_unotify` / eBPF socket-cgroup tagging or seccomp filtering of `sendmsg` ancillary control messages in `CliBound` mode.
 2. **C2 (S3 Non-Conditional-DELETE & Per-Key ABA in `volume_write.rs`)**: Cluster-level `ObjectStoreRw` prefix exclusion is enforced in both local & PG backends, protecting against concurrent orchestrator-managed sandboxes; full storage-level fencing against external/partitioned writers requires S3 backends with conditional `DELETE If-Match` + CAS-versioned volume manifests.

@@ -4,7 +4,7 @@ use crate::model::{
     ActiveExecInfo, ExecResponse, ExecStreamEvent, ServiceInfo, ServiceLogsResponse,
     SessionExecResponse, SessionInfo, SessionStreamEvent, WorkerCheckpointRpcRequest,
     WorkerCheckpointRpcResponse, WorkerDbRpcRequest, WorkerExecRpcRequest, WorkerForkRpcRequest,
-    WorkerFsRpcRequest, WorkerKeychainRpcRequest, WorkerKillExecRpcRequest,
+    WorkerFsDownloadRpcRequest, WorkerFsRpcRequest, WorkerKeychainRpcRequest, WorkerKillExecRpcRequest,
     WorkerNetEventsRpcRequest, WorkerServiceListRpcRequest, WorkerServiceLogsRpcRequest,
     WorkerServiceStartRpcRequest, WorkerServiceStopRpcRequest, WorkerSessionControlRpcRequest,
     WorkerSessionCreateRpcRequest, WorkerSessionExecRpcRequest, WorkerSessionListRpcRequest,
@@ -288,6 +288,52 @@ impl WorkerTransport {
                 let cancel = StreamCancel::Session { sandbox_id: req.sandbox_id, session_id: req.session_id, lease_epoch: req.lease_epoch };
                 spawn_ndjson_stream(rpc_url.clone(), cluster_token.clone(), body, timeout_s, cancel, tx);
                 Ok(rx)
+            }
+        }
+    }
+
+    pub async fn fs_download(&self, req: WorkerFsDownloadRpcRequest) -> Result<crate::worker::WorkerFsDownloadStream> {
+        match self {
+            Self::InProcess(w) => w.fs_download(req).await,
+            Self::Http { rpc_url, cluster_token } => {
+                let url = format!("{}/internal/v1/fs/download", rpc_url.trim_end_matches('/'));
+                let body = serde_json::to_string(&req)?;
+                let fallback_path = req.path.clone();
+                let token = cluster_token.clone();
+                let trace_headers = collect_outbound_trace_headers();
+                let (path, size, mut reader) = tokio::task::spawn_blocking(move || -> Result<(String, Option<u64>, Box<dyn Read + Send + Sync>)> {
+                    let mut r = shared_rpc_agent().post(&url)
+                        .timeout(Duration::from_secs(300))
+                        .set("Content-Type", "application/json")
+                        .set("X-Cluster-Token", &token);
+                    for (hk, hv) in &trace_headers { r = r.set(hk, hv); }
+                    let resp = r.send_string(&body).map_err(|e| decode_ureq_err(e, &url))?;
+                    let path = resp.header("x-rsandbox-file-path")
+                        .map(|s| s.to_string())
+                        .unwrap_or(fallback_path);
+                    let size = resp.header("content-length").and_then(|s| s.parse::<u64>().ok());
+                    Ok((path, size, resp.into_reader()))
+                }).await.map_err(|e| OrchError::internal(format!("worker fs_download join error: {e}")))??;
+
+                let (tx, rx) = mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(16);
+                tokio::task::spawn_blocking(move || {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tx.blocking_send(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.blocking_send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+                Ok(crate::worker::WorkerFsDownloadStream { path, size, rx })
             }
         }
     }

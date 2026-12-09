@@ -397,7 +397,7 @@ pub fn validate_and_materialize(spec: &SandboxToolSpec, raw_args: &Value) -> Res
                 },
                 Some((ep, _)) => return Err(OrchError::bad_request(format!("encoding parameter '{ep}' must be a string"))),
             };
-            Ok(MaterializedAction::FsWrite(FsWriteRequest { path, content, encoding, append: eff_append, auto_wake: true }))
+            Ok(MaterializedAction::FsWrite(FsWriteRequest { path, content, encoding, append: eff_append, create_new: false, auto_wake: true }))
         }
         ToolBinding::FsList { base_dir, path_template, allow_subpaths } => Ok(MaterializedAction::FsList(FsPathRequest {
             path: render_confined_path_opts(base_dir, path_template, args_obj, *allow_subpaths, *allow_subpaths, false)?,

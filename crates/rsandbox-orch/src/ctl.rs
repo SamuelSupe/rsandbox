@@ -566,7 +566,7 @@ pub fn run_ctl_with_resolver(args: CtlArgs, resolver: &SecretResolver) -> Result
             }
             CtlSandboxCmd::FsWrite { sandbox, path, content } => {
                 client.post_mut(&sbx_path(&sandbox, "/fs/write"), &FsWriteRequest {
-                    path, content, encoding: rsandbox::storage::patch::FsContentEncoding::Utf8, append: false, auto_wake: true,
+                    path, content, encoding: rsandbox::storage::patch::FsContentEncoding::Utf8, append: false, create_new: false, auto_wake: true,
                 }, None)?
             }
             CtlSandboxCmd::DbQuery { sandbox, sql, db, params, max_rows } => {

@@ -6,10 +6,10 @@ title: 安装与快速上手
 
 ## 安装 Linux 二进制
 
-在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。下面的命令按主机架构下载 `v0.5.0`，核对 SHA-256 后，将两个程序安装到当前用户的 `~/.local/bin`。
+在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。下面的命令按主机架构下载 `v0.5.1`，核对 SHA-256 后，将两个程序安装到当前用户的 `~/.local/bin`。
 
 ```sh
-version=v0.5.0
+version=v0.5.1
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
   aarch64) arch=arm64 ;;
@@ -63,12 +63,12 @@ rsandboxd ctl profile apply --name default --image default
 
 ## 安装 SDK
 
-在 [同一版本的 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.0) 下载所需包，并用附带的 `SHA256SUMS` 核对。
+在 [同一版本的 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.1) 下载所需包，并用附带的 `SHA256SUMS` 核对。
 
 | SDK | 本地安装 |
 | --- | --- |
-| [Python 3.10+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/python) | `python -m pip install ./rsandbox-0.5.0-py3-none-any.whl` |
-| [Node.js 20+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/typescript) | `npm install ./rsandbox-sdk-0.5.0.tgz` |
+| [Python 3.10+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/python) | `python -m pip install ./rsandbox-0.5.1-py3-none-any.whl` |
+| [Node.js 20+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/typescript) | `npm install ./rsandbox-sdk-0.5.1.tgz` |
 
 ## 为控制台启用 OIDC 登录与 RBAC
 

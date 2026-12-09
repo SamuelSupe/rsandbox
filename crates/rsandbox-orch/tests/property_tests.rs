@@ -78,6 +78,8 @@ fn dummy_sandbox(id: &str, state: SandboxState, mounts: Vec<VolumeMountRequest>)
     SandboxInstance {
         pending_shutdown: None,
         is_warm_provisioning: false,
+        fork_pending_hibernate: false,
+        requires_versioned_blobs: false,
         profile_updated_at: None,
         image_digest: None,
         id: id.to_string(),
@@ -558,6 +560,8 @@ async fn prop_controller_uncordon_heartbeat_pin_warm_claim_and_fork_profile() {
                 rootless_overlay: false,
                 cgroup_v2: false,
                 cgroup_controllers: Vec::new(),
+                fs_create_new: true,
+                versioned_object_blobs: true,
             },
             max_sandboxes: 8,
             cache_budget_bytes: 1024 * 1024 * 1024,

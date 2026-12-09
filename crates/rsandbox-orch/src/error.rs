@@ -80,7 +80,7 @@ impl From<rsandbox::error::SandboxError> for OrchError {
         let code = match e.code {
             Sc::InvalidArgument | Sc::NetRuleInvalid | Sc::UnsupportedPlatform => OrchErrorCode::BadRequest,
             Sc::SandboxNotFound | Sc::ImageNotFound | Sc::FileNotFound | Sc::SnapshotNotFound | Sc::CliBinaryNotFound => OrchErrorCode::NotFound,
-            Sc::SandboxAlreadyExists | Sc::ImageAlreadyExists | Sc::SandboxBusy | Sc::SyncConflict | Sc::LocalChangesUnsynced | Sc::PatchConflict => OrchErrorCode::Conflict,
+            Sc::SandboxAlreadyExists | Sc::ImageAlreadyExists | Sc::FileAlreadyExists | Sc::SandboxBusy | Sc::SyncConflict | Sc::LocalChangesUnsynced | Sc::PatchConflict => OrchErrorCode::Conflict,
             Sc::LeaseFenced => OrchErrorCode::LeaseFenced,
             Sc::PathEscapeDenied | Sc::CliTampered | Sc::CliNetDenied | Sc::CommandNotAllowed | Sc::CryptoKeyRequired | Sc::CryptoAuthFailed | Sc::QuotaExceeded => OrchErrorCode::Forbidden,
             Sc::ExecTimeout => OrchErrorCode::Timeout,

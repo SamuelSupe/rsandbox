@@ -1302,11 +1302,29 @@ impl PgStore {
 
                 let (preferred, soft_preferred) = resolve_wake_node_preferences(&sbx, req, has_store)?;
                 let req_cg = profile.limits.required_controllers();
+                let mut require_versioned_blobs = sbx.requires_versioned_blobs
+                    || sbx.assigned_node.as_ref().or(sbx.last_node.as_ref())
+                        .and_then(|id| nodes_map.get(id))
+                        .is_some_and(|n| n.capabilities.versioned_object_blobs);
+                if !require_versioned_blobs
+                    && let Some(ref pid) = sbx.forked_from
+                    && let Some(prow) = tx.qopt("SELECT spec FROM orch_sandboxes WHERE id = $1", &[pid]).await?
+                {
+                    let parent: SandboxInstance = prow.get::<_, Json<SandboxInstance>>(0).0;
+                    if parent.requires_versioned_blobs
+                        || parent.assigned_node.as_ref().or(parent.last_node.as_ref())
+                            .and_then(|id| nodes_map.get(id))
+                            .is_some_and(|n| n.capabilities.versioned_object_blobs)
+                    {
+                        require_versioned_blobs = true;
+                    }
+                }
                 let picked = Scheduler::select_node(&nodes_map, &PlacementRequest {
                     sandbox_id: &sbx.id, rsandbox_id: sbx.rsandbox_id.as_deref(), image: &profile.image,
                     expected_image_digest: expected_image_digest.or(sbx.image_digest.as_deref()),
                     node_selector: &sbx.node_selector, mounts: &mounts,
                     require_linux_exec: req.require_linux_exec,
+                    require_versioned_blobs,
                     require_cgroup_v2: profile.limits.cgroup_mode == rsandbox::config::CgroupMode::Required,
                     required_cgroup_controllers: &req_cg, preferred_node: preferred, soft_preferred_node: soft_preferred, exclude_node,
                 })?.clone();
@@ -1338,10 +1356,16 @@ impl PgStore {
             let (out, bus_ev) = run_tx!(self.pool, tx, {
                 let now = tx.now().await?;
                 // Lock `orch_nodes` BEFORE `orch_sandboxes` to match `heartbeat_node` & `reconcile_housekeeping_tx`.
-                let node_is_offline = if wake_ok.is_ok() {
-                    tx.qopt("SELECT state FROM orch_nodes WHERE node_id = $1 FOR KEY SHARE", &[&chosen_node_id]).await?
-                        .is_none_or(|r| r.get::<_, String>(0) == "offline")
-                } else { false };
+                let (node_is_offline, node_uses_versioned) = if wake_ok.is_ok() {
+                    match tx.qopt("SELECT state, spec FROM orch_nodes WHERE node_id = $1 FOR KEY SHARE", &[&chosen_node_id]).await? {
+                        Some(r) => {
+                            let offline = r.get::<_, String>(0) == "offline";
+                            let node: NodeRecord = r.get::<_, Json<NodeRecord>>(1).0;
+                            (offline, node.capabilities.versioned_object_blobs)
+                        }
+                        None => (true, false),
+                    }
+                } else { (false, false) };
                 let row = tx.qopt("SELECT spec, transition_owner FROM orch_sandboxes WHERE id = $1 FOR UPDATE", &[&sbx_id]).await?
                     .ok_or_else(|| OrchError::not_found(format!("sandbox '{sbx_id}' disappeared")))?;
                 let mut sbx: SandboxInstance = row.get::<_, Json<SandboxInstance>>(0).0;
@@ -1364,6 +1388,7 @@ impl PgStore {
                         sbx.profile_updated_at = Some(profile_updated_at);
                         if let Some(d) = image_digest { sbx.image_digest = Some(d.clone()); }
                         sbx.has_vault_keychain = *has_vault_keychain;
+                        if node_uses_versioned { sbx.requires_versioned_blobs = true; }
                         sbx.is_warm_provisioning = false;
                         sbx.updated_at = now;
                         let (ev, res) = if node_is_offline {
@@ -1540,8 +1565,11 @@ impl PgStore {
                 return Ok(TxAction::Rollback(()));
             };
             let (mut s, owner): (SandboxInstance, Option<String>) = (row.get::<_, Json<SandboxInstance>>(0).0, row.get(1));
-            if s.state == SandboxState::Migrating && owner.as_deref() == Some(self.controller_id.as_str()) {
+            let can_revert = (s.state == SandboxState::Migrating && owner.as_deref() == Some(self.controller_id.as_str()))
+                || (s.state == SandboxState::Failed && revert_state == SandboxState::Hibernated && s.rsandbox_id.is_some());
+            if can_revert {
                 s.state = revert_state;
+                if revert_state == SandboxState::Hibernated { s.assigned_node = None; }
                 s.updated_at = now;
                 upsert_sandbox_in_tx(&tx, &s, false, None, None).await?;
                 Ok(TxAction::Commit(()))
