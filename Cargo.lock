@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "rsandbox"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "rsandbox-orch"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "axum",
  "base64 0.22.1",

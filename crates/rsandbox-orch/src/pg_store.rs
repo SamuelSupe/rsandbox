@@ -1,8 +1,8 @@
 use crate::controller::transitions::{
     apply_begin_shutdown, apply_complete_shutdown_ok, apply_offline_node_sandbox, apply_warm_claim,
-    classify_drain_sandbox, heartbeat_lease_valid_state, maybe_reap_missing_heartbeat_lease,
-    resolve_wake_node_preferences, shutdown_transitional_state, validate_begin_migrate,
-    warm_candidate_matches,
+    classify_drain_sandbox, heartbeat_lease_valid_state, is_offline_node_evacuatable,
+    maybe_reap_missing_heartbeat_lease, resolve_wake_node_preferences, shutdown_transitional_state,
+    validate_begin_migrate, warm_candidate_matches,
 };
 use crate::error::{OrchError, OrchErrorCode, Result};
 use crate::model::{
@@ -31,6 +31,15 @@ use zeroize::Zeroizing;
 const MIGRATION_ADVISORY_LOCK: i64 = 72_819_000;
 const SCHEDULER_ADVISORY_LOCK: i64 = 72_819_001;
 const SECRETS_ADVISORY_LOCK: i64 = 72_819_002;
+
+fn idempotency_advisory_lock_key(key: &str) -> i64 {
+    let digest = Sha256::digest([b"rsbx-idem-v1:".as_slice(), key.as_bytes()].concat());
+    let mut raw = i64::from_le_bytes(digest[..8].try_into().unwrap());
+    if matches!(raw, MIGRATION_ADVISORY_LOCK | SCHEDULER_ADVISORY_LOCK | SECRETS_ADVISORY_LOCK) {
+        raw ^= 0x5a5a_5a5a_5a5a_5a5a;
+    }
+    raw
+}
 const PG_EVENT_CHANNEL: &str = "rsandbox_events";
 const PG_POOL_MAX_IDLE_AGE: Duration = Duration::from_secs(60);
 const PG_AUDIT_QUEUE_CAP: usize = 1024;
@@ -461,18 +470,22 @@ where Fut: std::future::Future<Output = Result<T>> {
 
 async fn retry_internal<T, F, Fut>(mut f: F, label: &str) -> Result<T>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = Result<T>> {
+    const BACKOFF_MS: [u64; 5] = [50, 100, 200, 400, 800];
     let mut last_err = None;
-    for attempt in 0..3u64 {
+    for &delay_ms in &BACKOFF_MS {
         match f().await {
             Ok(v) => return Ok(v),
-            Err(e) if e.code == OrchErrorCode::Internal && attempt < 2 => {
+            Err(e) if e.code == OrchErrorCode::Internal => {
                 last_err = Some(e);
-                tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             Err(e) => return Err(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| OrchError::internal(label)))
+    match f().await {
+        Ok(v) => Ok(v),
+        Err(e) => Err(last_err.map(|_| e).unwrap_or_else(|| OrchError::internal(label))),
+    }
 }
 
 type PendingTouchMap = HashMap<String, (Instant, Option<u64>)>;
@@ -671,13 +684,14 @@ impl PgStore {
     }
 
     async fn recover_own_crashed_transitions(&self) -> Result<()> {
-        run_tx_commit!(self.pool, tx, {
+        let events = run_tx_commit!(self.pool, tx, {
             let now = tx.now().await?;
             let rows = tx.q(
                 "SELECT spec, is_warm_provisioning FROM orch_sandboxes WHERE transition_owner = $1 \
                  AND state IN ('created', 'provisioning', 'hibernating', 'stopping', 'terminating', 'migrating') ORDER BY id ASC FOR UPDATE",
                 &[&self.controller_id],
             ).await?;
+            let mut events = Vec::new();
             for r in rows {
                 let mut sbx: SandboxInstance = r.get::<_, Json<SandboxInstance>>(0).0;
                 if r.get::<_, bool>(1) || sbx.is_warm_provisioning {
@@ -690,8 +704,22 @@ impl PgStore {
                 sbx.last_error = Some(format!("owning controller '{}' restarted before {prev:?} completed", self.controller_id));
                 sbx.updated_at = now;
                 upsert_sandbox_in_tx(&tx, &sbx, false, None, None).await?;
+                if prev == SandboxState::Provisioning {
+                    let ev = PgBusEvent::WakeFinished {
+                        sandbox_id: sbx.id.clone(),
+                        ok: false,
+                        err_code: Some(OrchErrorCode::WorkerUnavailable),
+                        err_msg: Some(format!("owning controller '{}' restarted before Provisioning completed", self.controller_id)),
+                        origin_controller_id: self.controller_id.clone(),
+                    };
+                    emit_pg_notify_in_tx(&tx, &ev).await?;
+                    events.push(ev);
+                }
             }
-        })
+            events
+        })?;
+        for ev in events { let _ = self.bus_tx.send(ev); }
+        Ok(())
     }
 
     fn spawn_event_listener(self: &Arc<Self>, mcp_notify_tx: broadcast::Sender<String>) {
@@ -1075,6 +1103,7 @@ impl PgStore {
             "SELECT n.spec, COALESCE(c.live_cnt, 0) FROM orch_nodes n \
              LEFT JOIN (SELECT assigned_node, COUNT(*) AS live_cnt FROM orch_sandboxes \
                         WHERE state IN ('running', 'provisioning', 'warm_pooled', 'migrating', 'hibernating', 'stopping', 'terminating') \
+                           OR (state = 'failed' AND spec->'pending_shutdown' IS NOT NULL AND spec->>'pending_shutdown' <> 'null') \
                         GROUP BY assigned_node) c ON c.assigned_node = n.node_id ORDER BY n.node_id ASC",
         ).await?;
         let rows = client.query(&stmt, &[]).await.map_err(map_pg_err)?;
@@ -1151,7 +1180,11 @@ impl PgStore {
         observe_pg_op("create_or_claim_sandbox", span, async {
             validate_idle_ttl(candidate.idle_ttl_secs)?;
             run_tx!(self.pool, tx, {
-                if auto_start || can_claim_warm { tx.lock_advisory(SCHEDULER_ADVISORY_LOCK).await?; }
+                if auto_start || can_claim_warm {
+                    tx.lock_advisory(SCHEDULER_ADVISORY_LOCK).await?;
+                } else if let Some(ik) = idempotency_key {
+                    tx.lock_advisory(idempotency_advisory_lock_key(ik)).await?;
+                }
                 let now = tx.now().await?;
                 if let Some(ik) = idempotency_key && let Some(existing) = lookup_idempotency_in_tx(&tx, ik, request_hash).await? {
                     return Ok(TxAction::Commit(PgCreateOutcome::Existing(existing)));
@@ -1283,7 +1316,9 @@ impl PgStore {
                 let node_rows = tx.q(
                     "SELECT n.spec, COALESCE(c.live_cnt, 0) FROM orch_nodes n \
                      LEFT JOIN (SELECT assigned_node, COUNT(*) AS live_cnt FROM orch_sandboxes \
-                                WHERE state IN ('running', 'provisioning', 'warm_pooled', 'migrating', 'hibernating', 'stopping', 'terminating') AND id <> $2 \
+                                WHERE (state IN ('running', 'provisioning', 'warm_pooled', 'migrating', 'hibernating', 'stopping', 'terminating') \
+                                       OR (state = 'failed' AND spec->'pending_shutdown' IS NOT NULL AND spec->>'pending_shutdown' <> 'null')) \
+                                  AND id <> $2 \
                                 GROUP BY assigned_node) c ON c.assigned_node = n.node_id \
                      WHERE n.state = 'ready' OR n.node_id = $1",
                     &[&sbx.assigned_node, &sbx_id],
@@ -1376,7 +1411,8 @@ impl PgStore {
                 match &wake_ok {
                     Ok((rsandbox_id, sync_rev, image_digest, has_vault_keychain)) => {
                         if !owns {
-                            if sbx.state == SandboxState::Running && sbx.lease_epoch == expected_epoch {
+                            let expected_state = if target_warm_pool { SandboxState::WarmPooled } else { SandboxState::Running };
+                            if sbx.state == expected_state && sbx.lease_epoch == expected_epoch {
                                 return Ok(TxAction::Rollback((Ok(sbx), None)));
                             }
                             return Err(OrchError::lease_fenced(format!(
@@ -1509,19 +1545,47 @@ impl PgStore {
         }).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn complete_shutdown_tx(
-        &self, sbx_id: &str, mode: ShutdownMode, new_rev: Option<u64>,
-        err_opt: Option<&OrchError>, into_migrating: bool,
+        &self, sbx_id: &str, mode: ShutdownMode, expected_epoch: u64, expected_shutdown_gen: u64,
+        new_rev: Option<u64>, err_opt: Option<&OrchError>, into_migrating: bool,
     ) -> Result<SandboxInstance> {
         let span = tracing::debug_span!("pg.tx", op = "complete_shutdown", sandbox_id = %sbx_id);
         observe_pg_op("complete_shutdown", span, retry_internal(|| async {
-            run_tx_commit!(self.pool, tx, {
+            run_tx!(self.pool, tx, {
                 let now = tx.now().await?;
                 let row = tx.qopt("SELECT spec, transition_owner FROM orch_sandboxes WHERE id = $1 FOR UPDATE", &[&sbx_id]).await?
                     .ok_or_else(|| OrchError::not_found(format!("sandbox '{sbx_id}' disappeared")))?;
                 let (mut s, owner): (SandboxInstance, Option<String>) = (row.get::<_, Json<SandboxInstance>>(0).0, row.get(1));
-                if s.state != shutdown_transitional_state(mode) || owner.as_deref() != Some(self.controller_id.as_str()) {
-                    return Err(OrchError::lease_fenced(format!("shutdown transition ownership lost for sandbox '{sbx_id}' (state={:?}, owner={:?})", s.state, owner)));
+                let owns = s.state == shutdown_transitional_state(mode)
+                    && s.lease_epoch == expected_epoch
+                    && s.shutdown_generation == expected_shutdown_gen
+                    && owner.as_deref() == Some(self.controller_id.as_str());
+                if !owns {
+                    let expected_final = if err_opt.is_some() {
+                        SandboxState::Failed
+                    } else if mode == ShutdownMode::Hibernate && into_migrating {
+                        SandboxState::Migrating
+                    } else {
+                        match mode {
+                            ShutdownMode::Stop => SandboxState::Stopped,
+                            ShutdownMode::Hibernate => SandboxState::Hibernated,
+                            ShutdownMode::Destroy => SandboxState::Terminated,
+                        }
+                    };
+                    let migration_owner_ok = !(mode == ShutdownMode::Hibernate && into_migrating && err_opt.is_none())
+                        || owner.as_deref() == Some(self.controller_id.as_str());
+                    if s.state == expected_final
+                        && s.lease_epoch == expected_epoch
+                        && s.shutdown_generation == expected_shutdown_gen
+                        && migration_owner_ok
+                    {
+                        return Ok(TxAction::Rollback(s));
+                    }
+                    return Err(OrchError::lease_fenced(format!(
+                        "shutdown transition ownership lost for sandbox '{sbx_id}' (state={:?}, epoch={}, expected_epoch={expected_epoch}, gen={}, expected_gen={expected_shutdown_gen}, owner={:?})",
+                        s.state, s.lease_epoch, s.shutdown_generation, owner
+                    )));
                 }
                 if let Some(err) = err_opt {
                     s.state = SandboxState::Failed;
@@ -1536,7 +1600,7 @@ impl PgStore {
                     (Some(self.controller_id.as_str()), Some(now))
                 } else { (None, None) };
                 upsert_sandbox_in_tx(&tx, &s, false, next_owner, next_started).await?;
-                s
+                Ok(TxAction::Commit(s))
             })
         }, "complete_shutdown_tx failed")).await
     }
@@ -1559,22 +1623,27 @@ impl PgStore {
     }
 
     pub async fn abort_migrate_tx(&self, sbx_id: &str, revert_state: SandboxState) {
-        let _: Result<()> = run_tx!(self.pool, tx, {
-            let now = tx.now().await?;
-            let Some(row) = tx.qopt("SELECT spec, transition_owner FROM orch_sandboxes WHERE id = $1 FOR UPDATE", &[&sbx_id]).await? else {
-                return Ok(TxAction::Rollback(()));
-            };
-            let (mut s, owner): (SandboxInstance, Option<String>) = (row.get::<_, Json<SandboxInstance>>(0).0, row.get(1));
-            let can_revert = (s.state == SandboxState::Migrating && owner.as_deref() == Some(self.controller_id.as_str()))
-                || (s.state == SandboxState::Failed && revert_state == SandboxState::Hibernated && s.rsandbox_id.is_some());
-            if can_revert {
-                s.state = revert_state;
-                if revert_state == SandboxState::Hibernated { s.assigned_node = None; }
-                s.updated_at = now;
-                upsert_sandbox_in_tx(&tx, &s, false, None, None).await?;
-                Ok(TxAction::Commit(()))
-            } else { Ok(TxAction::Rollback(())) }
-        });
+        let _ = retry_internal(|| async {
+            run_tx!(self.pool, tx, {
+                let now = tx.now().await?;
+                let Some(row) = tx.qopt("SELECT spec, transition_owner FROM orch_sandboxes WHERE id = $1 FOR UPDATE", &[&sbx_id]).await? else {
+                    return Ok(TxAction::Rollback(()));
+                };
+                let (mut s, owner): (SandboxInstance, Option<String>) = (row.get::<_, Json<SandboxInstance>>(0).0, row.get(1));
+                let can_revert = (s.state == SandboxState::Migrating && owner.as_deref() == Some(self.controller_id.as_str()))
+                    || (s.state == SandboxState::Failed
+                        && revert_state == SandboxState::Hibernated
+                        && s.rsandbox_id.is_some()
+                        && s.pending_shutdown.is_none());
+                if can_revert {
+                    s.state = revert_state;
+                    if revert_state == SandboxState::Hibernated { s.assigned_node = None; }
+                    s.updated_at = now;
+                    upsert_sandbox_in_tx(&tx, &s, false, None, None).await?;
+                    Ok(TxAction::Commit(()))
+                } else { Ok(TxAction::Rollback(())) }
+            })
+        }, "abort_migrate_tx failed").await;
     }
 
     pub async fn mark_stale_for_rewake(&self, sandbox_id: &str, failed_epoch: u64, has_store: bool) {
@@ -1731,7 +1800,12 @@ impl PgStore {
                 let rows = tx.q(
                     "SELECT n.spec FROM orch_nodes n \
                      WHERE (n.state <> 'offline' AND n.last_heartbeat_at < now() - make_interval(secs => $1)) \
-                        OR (n.state = 'offline' AND EXISTS (SELECT 1 FROM orch_sandboxes s WHERE s.assigned_node = n.node_id AND s.state IN ('running', 'stopped', 'warm_pooled'))) \
+                        OR (n.state = 'offline' AND EXISTS ( \
+                            SELECT 1 FROM orch_sandboxes s \
+                            WHERE s.assigned_node = n.node_id \
+                              AND (s.state IN ('running', 'stopped', 'warm_pooled') \
+                                   OR (s.state = 'failed' AND COALESCE(s.spec->'pending_shutdown'->>'mode', '') <> 'destroy')) \
+                        )) \
                      ORDER BY n.node_id ASC FOR UPDATE", &[&timeout_f64],
                 ).await?;
                 let mut offline_nodes = Vec::new();
@@ -1747,13 +1821,19 @@ impl PgStore {
                 }
                 if !offline_nodes.is_empty() {
                     let affected = tx.q(
-                        "SELECT spec FROM orch_sandboxes WHERE assigned_node = ANY($1) AND state IN ('running', 'stopped', 'warm_pooled') ORDER BY id ASC FOR UPDATE",
+                        "SELECT spec FROM orch_sandboxes \
+                         WHERE assigned_node = ANY($1) \
+                           AND (state IN ('running', 'stopped', 'warm_pooled') \
+                                OR (state = 'failed' AND COALESCE(spec->'pending_shutdown'->>'mode', '') <> 'destroy')) \
+                         ORDER BY id ASC FOR UPDATE",
                         &[&offline_nodes],
                     ).await?;
                     for r in affected {
                         let mut sbx: SandboxInstance = r.get::<_, Json<SandboxInstance>>(0).0;
-                        apply_offline_node_sandbox(&mut sbx, has_store, now);
-                        upsert_sandbox_in_tx(&tx, &sbx, false, None, None).await?;
+                        if is_offline_node_evacuatable(&sbx) {
+                            apply_offline_node_sandbox(&mut sbx, has_store, now);
+                            upsert_sandbox_in_tx(&tx, &sbx, false, None, None).await?;
+                        }
                     }
                 }
             })
@@ -1873,8 +1953,18 @@ async fn upsert_or_get_kv(tx: &PgTx<'_>, k: &str, v: &str) -> Result<String> {
 async fn check_rw_volume_conflicts_in_tx(tx: &PgTx<'_>, mounts: &[VolumeMountRequest], exclude_id: Option<&str>) -> Result<()> {
     if !mounts.iter().any(|m| m.kind == crate::model::VolumeKind::ObjectStoreRw) { return Ok(()); }
     let rows = match exclude_id {
-        Some(ex) => tx.q("SELECT spec FROM orch_sandboxes WHERE id <> $1 AND state IN ('running', 'provisioning', 'migrating', 'hibernating', 'stopping', 'warm_pooled')", &[&ex]).await?,
-        None => tx.q("SELECT spec FROM orch_sandboxes WHERE state IN ('running', 'provisioning', 'migrating', 'hibernating', 'stopping', 'warm_pooled')", &[]).await?,
+        Some(ex) => tx.q(
+            "SELECT spec FROM orch_sandboxes WHERE id <> $1 \
+             AND (state IN ('running', 'provisioning', 'migrating', 'hibernating', 'stopping', 'terminating', 'warm_pooled') \
+                  OR (state = 'failed' AND spec->'pending_shutdown' IS NOT NULL AND spec->>'pending_shutdown' <> 'null'))",
+            &[&ex],
+        ).await?,
+        None => tx.q(
+            "SELECT spec FROM orch_sandboxes \
+             WHERE state IN ('running', 'provisioning', 'migrating', 'hibernating', 'stopping', 'terminating', 'warm_pooled') \
+                OR (state = 'failed' AND spec->'pending_shutdown' IS NOT NULL AND spec->>'pending_shutdown' <> 'null')",
+            &[],
+        ).await?,
     };
     let active: Vec<SandboxInstance> = rows.into_iter().map(|r| r.get::<_, Json<SandboxInstance>>(0).0).collect();
     crate::controller::check_rw_volume_conflicts(mounts, &active, exclude_id)

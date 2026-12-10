@@ -1,7 +1,7 @@
 use crate::config::{S3ConnectionConfig, S3Credentials, S3CredentialsProvider};
 use crate::error::{ErrorCode, Result, SandboxError};
 use crate::image::sha256_file;
-use crate::storage::object_store::{ObjectMeta, ObjectStore, normalize_list_prefix, normalize_object_key, strip_store_prefix};
+use crate::storage::object_store::{ObjectMeta, ObjectStore, normalize_list_prefix, normalize_s3_object_key, strip_store_prefix};
 use crate::util::lock_unpoisoned;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -25,6 +25,8 @@ const S3_CREDS_ERROR_BACKOFF_SECS: u64 = 15;
 struct CachedS3Auth {
     creds: S3Credentials,
     next_refresh_at: Instant,
+    last_attempt_at: Option<Instant>,
+    generation: u64,
     signing_date: String,
     signing_key: Zeroizing<[u8; 32]>,
 }
@@ -84,6 +86,8 @@ impl S3ObjectStore {
         let auth = Arc::new(CachedS3Auth {
             creds: initial_creds,
             next_refresh_at: Instant::now() + creds_refresh_interval,
+            last_attempt_at: None,
+            generation: 0,
             signing_date: today,
             signing_key,
         });
@@ -102,41 +106,71 @@ impl S3ObjectStore {
     }
 
     /// V-BUG-8 fix: O(1) `RwLock::read()` fast path returning cached credentials + pre-derived SigV4 key
-    /// (~15 ns/op), with singleflight TTL refresh, 403 forced refresh, and 15s outage backoff.
+    /// (~15 ns/op), with singleflight TTL refresh, deduplicated 403 forced refresh, and 15s outage backoff.
     fn current_auth(&self, date_stamp: &str, force_refresh: bool) -> Arc<CachedS3Auth> {
+        self.current_auth_inner(date_stamp, force_refresh, None).0
+    }
+
+    /// Returns `(auth, credentials_refreshed_or_advanced)`.
+    /// When `force_from_gen` is `Some(seen_gen)` (403 retry path), concurrent callers deduplicate
+    /// against `cur.generation != seen_gen` and honor `S3_CREDS_ERROR_BACKOFF_SECS` backoff.
+    fn current_auth_inner(&self, date_stamp: &str, force_refresh: bool, force_from_gen: Option<u64>) -> (Arc<CachedS3Auth>, bool) {
         let now = Instant::now();
         {
             let cur = self.auth_cache.read().unwrap_or_else(|e| e.into_inner());
-            let fresh_creds = self.creds_provider.is_none() || (!force_refresh && now < cur.next_refresh_at);
+            if let Some(seen_gen) = force_from_gen && cur.generation != seen_gen && cur.signing_date == date_stamp {
+                return (Arc::clone(&cur), true);
+            }
+            let fresh_creds = self.creds_provider.is_none() || (!force_refresh && force_from_gen.is_none() && now < cur.next_refresh_at);
             if fresh_creds && cur.signing_date == date_stamp {
-                return Arc::clone(&cur);
+                return (Arc::clone(&cur), false);
             }
         }
         let _guard = lock_unpoisoned(&self.auth_refresh_lock);
         let now = Instant::now();
         let cur = Arc::clone(&self.auth_cache.read().unwrap_or_else(|e| e.into_inner()));
-        let needs_creds = self.creds_provider.is_some() && (force_refresh || now >= cur.next_refresh_at);
-        if !needs_creds && cur.signing_date == date_stamp {
-            return cur;
+        let backoff = Duration::from_secs(S3_CREDS_ERROR_BACKOFF_SECS).min(self.creds_refresh_interval.max(Duration::from_millis(50)));
+        if let Some(seen_gen) = force_from_gen {
+            if cur.generation != seen_gen {
+                if cur.signing_date == date_stamp { return (cur, true); }
+                let signing_key = derive_sigv4_key_array(&cur.creds.secret_key, date_stamp, &self.cfg.region, "s3");
+                let updated = Arc::new(CachedS3Auth {
+                    creds: cur.creds.clone(), next_refresh_at: cur.next_refresh_at,
+                    last_attempt_at: cur.last_attempt_at, generation: cur.generation,
+                    signing_date: date_stamp.to_string(), signing_key,
+                });
+                *self.auth_cache.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&updated);
+                return (updated, true);
+            }
+            if cur.last_attempt_at.is_some_and(|t| now.saturating_duration_since(t) < backoff) {
+                return (cur, false);
+            }
         }
-        let (next_creds, next_refresh_at) = if needs_creds {
+        let needs_creds = self.creds_provider.is_some() && (force_refresh || force_from_gen.is_some() || now >= cur.next_refresh_at);
+        if !needs_creds && cur.signing_date == date_stamp {
+            return (cur, false);
+        }
+        let (next_creds, next_refresh_at, next_gen, next_attempt, advanced) = if needs_creds {
             let res = (self.creds_provider.as_ref().unwrap())();
             let done_at = Instant::now();
             match res {
                 Ok(fresh) if !fresh.access_key.is_empty() && !fresh.secret_key.is_empty() => {
-                    (fresh, done_at + self.creds_refresh_interval)
+                    let changed = fresh.access_key != cur.creds.access_key
+                        || fresh.secret_key != cur.creds.secret_key
+                        || fresh.session_token != cur.creds.session_token;
+                    (fresh, done_at + self.creds_refresh_interval, cur.generation.wrapping_add(1), Some(done_at), changed)
                 }
                 Ok(_) => {
                     tracing::warn!("S3 credentials provider returned empty credentials; backing off");
-                    (cur.creds.clone(), done_at + Duration::from_secs(S3_CREDS_ERROR_BACKOFF_SECS).min(self.creds_refresh_interval.max(Duration::from_millis(50))))
+                    (cur.creds.clone(), done_at + backoff, cur.generation, Some(done_at), false)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "S3 credentials refresh failed; keeping previous credentials with backoff");
-                    (cur.creds.clone(), done_at + Duration::from_secs(S3_CREDS_ERROR_BACKOFF_SECS).min(self.creds_refresh_interval.max(Duration::from_millis(50))))
+                    (cur.creds.clone(), done_at + backoff, cur.generation, Some(done_at), false)
                 }
             }
         } else {
-            (cur.creds.clone(), cur.next_refresh_at)
+            (cur.creds.clone(), cur.next_refresh_at, cur.generation, cur.last_attempt_at, false)
         };
         let signing_key = if cur.signing_date == date_stamp && cur.creds.secret_key == next_creds.secret_key {
             Zeroizing::new(*cur.signing_key)
@@ -146,11 +180,13 @@ impl S3ObjectStore {
         let updated = Arc::new(CachedS3Auth {
             creds: next_creds,
             next_refresh_at,
+            last_attempt_at: next_attempt,
+            generation: next_gen,
             signing_date: date_stamp.to_string(),
             signing_key,
         });
         *self.auth_cache.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&updated);
-        updated
+        (updated, advanced)
     }
 
     /// Returns a fast cached snapshot of current S3 credentials and pre-derived SigV4 signing key.
@@ -163,8 +199,10 @@ impl S3ObjectStore {
         let host_header = if self.cfg.path_style { self.authority.clone() } else { format!("{}.{}", self.cfg.bucket, self.authority) };
         let mut segments: Vec<String> = self.base_path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(|s| aws_uri_encode(s, true)).collect();
         if self.cfg.path_style { segments.push(aws_uri_encode(&self.cfg.bucket, true)); }
-        if let Some(k) = full_object_key {
-            segments.extend(k.split('/').filter(|s| !s.is_empty()).map(|s| aws_uri_encode(s, true)));
+        if let Some(k) = full_object_key && !k.is_empty() {
+            // Preserve empty segments so folder markers (`dir/`) and consecutive slashes (`a//b`)
+            // remain distinct S3 object URIs instead of aliasing to another key.
+            segments.extend(k.split('/').map(|s| aws_uri_encode(s, true)));
         }
         let canonical_uri = if segments.is_empty() { "/".to_string() } else { format!("/{}", segments.join("/")) };
         (format!("{}://{}{}", self.scheme, host_header, canonical_uri), host_header, canonical_uri)
@@ -178,10 +216,11 @@ impl S3ObjectStore {
         query: &BTreeMap<String, String>,
         host: &str,
         payload_hash: &str,
-    ) -> ureq::Request {
+    ) -> (ureq::Request, u64) {
         let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = &amz_date[..8];
         let auth_snap = self.current_auth(date_stamp, false);
+        let auth_gen = auth_snap.generation;
         let creds = &auth_snap.creds;
         let mut canonical_hdrs = BTreeMap::from([
             ("host", host.trim().to_string()),
@@ -205,23 +244,23 @@ impl S3ObjectStore {
             .set("x-amz-content-sha256", payload_hash)
             .set("Authorization", &auth);
         if let Some(tok) = &creds.session_token { req = req.set("x-amz-security-token", tok); }
-        req
+        (req, auth_gen)
     }
 
-    fn refresh_denied_credentials(&self, err: &ureq::Error, attempt: usize) -> bool {
+    fn refresh_denied_credentials(&self, err: &ureq::Error, attempt: usize, seen_gen: u64) -> bool {
         if attempt != 0 || self.creds_provider.is_none() || !matches!(err, ureq::Error::Status(403, _)) {
             return false;
         }
-        self.current_auth(&Utc::now().format("%Y%m%d").to_string(), true);
-        true
+        self.current_auth_inner(&Utc::now().format("%Y%m%d").to_string(), false, Some(seen_gen)).1
     }
 
     fn with_s3_retry<F>(&self, idempotent_retry: bool, mut f: F) -> std::result::Result<ureq::Response, Box<ureq::Error>>
-    where F: FnMut() -> std::result::Result<ureq::Response, Box<ureq::Error>> {
+    where F: FnMut() -> (std::result::Result<ureq::Response, Box<ureq::Error>>, u64) {
         for attempt in 0..S3_MAX_ATTEMPTS {
-            match f() {
+            let (res, seen_gen) = f();
+            match res {
                 Ok(resp) => return Ok(resp),
-                Err(e) if self.refresh_denied_credentials(&e, attempt) => continue,
+                Err(e) if self.refresh_denied_credentials(&e, attempt, seen_gen) => continue,
                 Err(e) if attempt + 1 < S3_MAX_ATTEMPTS && is_retryable_ureq_err(&e, idempotent_retry) => s3_retry_backoff(attempt),
                 Err(e) => return Err(e),
             }
@@ -244,7 +283,8 @@ impl S3ObjectStore {
         F: FnMut(ureq::Response) -> std::result::Result<T, GetConsumeError>,
     {
         for attempt in 0..S3_MAX_ATTEMPTS {
-            match self.signed_request("GET", url, canonical_uri, query, host, EMPTY_SHA256).call() {
+            let (req, seen_gen) = self.signed_request("GET", url, canonical_uri, query, host, EMPTY_SHA256);
+            match req.call() {
                 Ok(resp) => match consume(resp) {
                     Ok(val) => return Ok(Some(val)),
                     Err(GetConsumeError::Fatal(err)) => return Err(err),
@@ -252,7 +292,7 @@ impl S3ObjectStore {
                     Err(GetConsumeError::Retryable(msg)) => return Err(SandboxError::obj_store(msg)),
                 },
                 Err(ureq::Error::Status(404, _)) if not_found_ok => return Ok(None),
-                Err(e) if self.refresh_denied_credentials(&e, attempt) => continue,
+                Err(e) if self.refresh_denied_credentials(&e, attempt, seen_gen) => continue,
                 Err(e) if attempt + 1 < S3_MAX_ATTEMPTS && is_retryable_ureq_err(&e, true) => s3_retry_backoff(attempt),
                 Err(e) => return Err(map_ureq_err(op, err_key, e)),
             }
@@ -264,37 +304,36 @@ impl S3ObjectStore {
     where
         F: FnMut(ureq::Response, &str) -> std::result::Result<T, GetConsumeError>,
     {
-        let full_key = normalize_object_key(&self.cfg.prefix, key)?;
+        let full_key = normalize_s3_object_key(&self.cfg.prefix, key)?;
         let (url, host, canonical_uri) = self.build_target(Some(&full_key));
         self.call_get_and_consume(op, &full_key, &url, &canonical_uri, &BTreeMap::new(), &host, true, |r| consume(r, &full_key))
     }
 
     fn put_bytes(&self, key: &str, body: &[u8], content_type: Option<&str>, condition: Option<Option<&str>>) -> Result<ObjectMeta> {
-        let full_key = normalize_object_key(&self.cfg.prefix, key)?;
+        let full_key = normalize_s3_object_key(&self.cfg.prefix, key)?;
         let (url, host, canonical_uri) = self.build_target(Some(&full_key));
         let (payload_hash, query, ct) = (hex::encode(Sha256::digest(body)), BTreeMap::new(), content_type.unwrap_or("application/octet-stream"));
         let resp = self.with_s3_retry(condition.is_none(), || {
-            let req = self.signed_request("PUT", &url, &canonical_uri, &query, &host, &payload_hash).set("Content-Type", ct);
-            set_condition(req, condition).send_bytes(body).map_err(Box::new)
+            let (req, seen_gen) = self.signed_request("PUT", &url, &canonical_uri, &query, &host, &payload_hash);
+            (set_condition(req.set("Content-Type", ct), condition).send_bytes(body).map_err(Box::new), seen_gen)
         })
         .map_err(|e| mutation_error("S3 PUT", &full_key, condition, *e))?;
-        Ok(ObjectMeta { key: key.trim_matches('/').to_string(), size: body.len() as u64, etag: resp_etag(&resp) })
+        Ok(ObjectMeta { key: key.trim_start_matches('/').to_string(), size: body.len() as u64, etag: resp_etag(&resp) })
     }
 
     fn send_file(&self, key: &str, local_path: &Path, condition: Option<Option<&str>>, known_sha256: Option<&str>) -> Result<ObjectMeta> {
-        let full_key = normalize_object_key(&self.cfg.prefix, key)?;
+        let full_key = normalize_s3_object_key(&self.cfg.prefix, key)?;
         let size = fs::metadata(local_path)?.len();
         let payload_hash = match known_sha256 { Some(s) => s.to_string(), None => sha256_file(local_path)? };
         let (url, host, canonical_uri) = self.build_target(Some(&full_key));
         let (query, content_len) = (BTreeMap::new(), size.to_string());
         for attempt in 0..S3_MAX_ATTEMPTS {
             let file = fs::File::open(local_path)?;
-            let req = self.signed_request("PUT", &url, &canonical_uri, &query, &host, &payload_hash)
-                .set("Content-Length", &content_len)
-                .set("Content-Type", "application/octet-stream");
+            let (req, seen_gen) = self.signed_request("PUT", &url, &canonical_uri, &query, &host, &payload_hash);
+            let req = req.set("Content-Length", &content_len).set("Content-Type", "application/octet-stream");
             match set_condition(req, condition).send(file) {
-                Ok(resp) => return Ok(ObjectMeta { key: key.trim_matches('/').to_string(), size, etag: resp_etag(&resp) }),
-                Err(e) if self.refresh_denied_credentials(&e, attempt) => continue,
+                Ok(resp) => return Ok(ObjectMeta { key: key.trim_start_matches('/').to_string(), size, etag: resp_etag(&resp) }),
+                Err(e) if self.refresh_denied_credentials(&e, attempt, seen_gen) => continue,
                 Err(e) if attempt + 1 < S3_MAX_ATTEMPTS && is_retryable_ureq_err(&e, condition.is_none()) => s3_retry_backoff(attempt),
                 Err(e) => return Err(mutation_error("S3 PUT_FILE", &full_key, condition, e)),
             }
@@ -303,11 +342,12 @@ impl S3ObjectStore {
     }
 
     fn send_delete(&self, key: &str, condition: Option<Option<&str>>) -> Result<()> {
-        let full_key = normalize_object_key(&self.cfg.prefix, key)?;
+        let full_key = normalize_s3_object_key(&self.cfg.prefix, key)?;
         let (url, host, canonical_uri) = self.build_target(Some(&full_key));
         let query = BTreeMap::new();
         match self.with_s3_retry(condition.is_none(), || {
-            set_condition(self.signed_request("DELETE", &url, &canonical_uri, &query, &host, EMPTY_SHA256), condition).call().map_err(Box::new)
+            let (req, seen_gen) = self.signed_request("DELETE", &url, &canonical_uri, &query, &host, EMPTY_SHA256);
+            (set_condition(req, condition).call().map_err(Box::new), seen_gen)
         }) {
             Ok(_) => Ok(()),
             Err(e) if matches!(*e, ureq::Error::Status(404, _)) && condition.is_none() => Ok(()),
@@ -350,7 +390,10 @@ impl S3ObjectStore {
             if pages.len() >= MAX_LIST_PAGES {
                 return Err(SandboxError::obj_store(format!("{op_name} '{full_prefix}' exceeded maximum pagination limit ({MAX_LIST_PAGES} pages)")));
             }
-            let mut query = BTreeMap::from([("list-type".to_string(), "2".to_string())]);
+            let mut query = BTreeMap::from([
+                ("list-type".to_string(), "2".to_string()),
+                ("encoding-type".to_string(), "url".to_string()),
+            ]);
             if !full_prefix.is_empty() { query.insert("prefix".to_string(), full_prefix.to_string()); }
             if let Some(d) = delimiter.filter(|d| !d.is_empty()) { query.insert("delimiter".to_string(), d.to_string()); }
             if let Some(tok) = &continuation_token { query.insert("continuation-token".to_string(), tok.clone()); }
@@ -447,11 +490,14 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {
-        let full_key = normalize_object_key(&self.cfg.prefix, key)?;
+        let full_key = normalize_s3_object_key(&self.cfg.prefix, key)?;
         let (url, host, canonical_uri) = self.build_target(Some(&full_key));
         let query = BTreeMap::new();
-        match self.with_s3_retry(true, || self.signed_request("HEAD", &url, &canonical_uri, &query, &host, EMPTY_SHA256).call().map_err(Box::new)) {
-            Ok(resp) => Ok(Some(ObjectMeta { key: key.trim_matches('/').to_string(), size: resp_content_len(&resp).unwrap_or(0), etag: resp_etag(&resp) })),
+        match self.with_s3_retry(true, || {
+            let (req, seen_gen) = self.signed_request("HEAD", &url, &canonical_uri, &query, &host, EMPTY_SHA256);
+            (req.call().map_err(Box::new), seen_gen)
+        }) {
+            Ok(resp) => Ok(Some(ObjectMeta { key: key.trim_start_matches('/').to_string(), size: resp_content_len(&resp).unwrap_or(0), etag: resp_etag(&resp) })),
             Err(e) if matches!(*e, ureq::Error::Status(404, _)) => Ok(None),
             Err(e) => Err(map_ureq_err("S3 HEAD", &full_key, *e)),
         }
@@ -511,7 +557,8 @@ struct ListV2Page { items: Vec<ObjectMeta>, common_prefixes: Vec<String>, is_tru
 #[derive(Default)]
 struct ListXmlState {
     in_contents: bool, in_common_prefixes: bool, cur_tag: String, cur_key: String,
-    cur_size: String, cur_etag: String, saw_etag: bool, cur_prefix: String, is_truncated: String, next_token: String,
+    cur_size: String, cur_etag: String, saw_etag: bool, cur_prefix: String,
+    is_truncated: String, next_token: String, encoding_type: String,
 }
 
 impl ListXmlState {
@@ -523,9 +570,40 @@ impl ListXmlState {
             (false, true, "Prefix") => self.cur_prefix.push_str(val),
             (false, false, "IsTruncated") => self.is_truncated.push_str(val),
             (false, false, "NextContinuationToken") => self.next_token.push_str(val),
+            (false, false, "EncodingType") => self.encoding_type.push_str(val),
             _ => {}
         }
     }
+}
+
+fn s3_url_decode(raw: &str) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => { out.push(b' '); i += 1; }
+            b'%' if i + 2 < bytes.len() => {
+                let hex_val = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => { out.push(b); i += 1; }
+        }
+    }
+    String::from_utf8(out).map_err(|e| SandboxError::obj_store(format!("invalid UTF-8 in S3 URL-encoded key: {e}")))
 }
 
 fn parse_list_objects_v2_xml(xml: &str) -> Result<ListV2Page> {
@@ -542,6 +620,7 @@ fn parse_list_objects_v2_xml(xml: &str) -> Result<ListV2Page> {
                         if !st.in_contents && !st.in_common_prefixes {
                             if tag == "IsTruncated" { st.is_truncated.clear(); }
                             else if tag == "NextContinuationToken" { st.next_token.clear(); }
+                            else if tag == "EncodingType" { st.encoding_type.clear(); }
                         } else if st.in_contents && tag == "ETag" { st.saw_etag = true; }
                         else if st.in_common_prefixes && tag == "Prefix" { st.cur_prefix.clear(); }
                         st.cur_tag = tag;
@@ -577,6 +656,14 @@ fn parse_list_objects_v2_xml(xml: &str) -> Result<ListV2Page> {
     }
     if !saw_root_close || st.in_contents || st.in_common_prefixes {
         return Err(SandboxError::obj_store("truncated or incomplete S3 ListObjectsV2 XML (missing </ListBucketResult>)"));
+    }
+    if st.encoding_type.trim().eq_ignore_ascii_case("url") {
+        for item in &mut items {
+            item.key = s3_url_decode(&item.key)?;
+        }
+        for cp in &mut common_prefixes {
+            *cp = s3_url_decode(cp)?;
+        }
     }
     let next_token = { let t = st.next_token.trim(); (!t.is_empty()).then(|| t.to_string()) };
     Ok(ListV2Page { items, common_prefixes, is_truncated: st.is_truncated.trim().eq_ignore_ascii_case("true"), next_token })

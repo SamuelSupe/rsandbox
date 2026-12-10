@@ -5,7 +5,7 @@ use crate::storage::SandboxLayout;
 use crate::storage::encrypted_ws::{
     EncryptedEntryMeta, EncryptedWorkspaceIndex, enc_entry_exists_with_index,
     enc_read_bytes_with_index, enc_read_file_bytes, enc_remaining_quota_bytes,
-    enc_write_bytes_with_index, save_encrypted_index,
+    enc_write_bytes_with_index,
 };
 #[cfg(target_os = "linux")]
 use crate::storage::fs_ops::open_confined_regular_file;
@@ -296,7 +296,20 @@ pub fn db_schema(layout: &SandboxLayout, dek: Option<&Dek>, db_path: &str) -> Re
 fn open_in_memory_from_bytes(plain: &[u8], read_only: bool) -> Result<Connection> {
     let mut conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
     if !plain.is_empty() {
-        conn.deserialize(DatabaseName::Main, bytes_to_sqlite_owned_data(plain)?, read_only).map_err(map_sqlite_err)?;
+        // Cleanly-closed WAL-mode DBs have no `-wal` sidecar but retain format version 2 in
+        // header bytes [18..20]. SQLite's in-memory `memdb` VFS used by `sqlite3_deserialize`
+        // does not support WAL (`xShmMap == NULL`) and rejects version 2 with `SQLITE_CANTOPEN`.
+        // Normalize version 2 -> 1 in an owned buffer before deserializing.
+        if plain.len() >= 100 && &plain[..16] == b"SQLite format 3\0" && (plain[18] == 2 || plain[19] == 2) {
+            let mut normalized = Zeroizing::new(plain.to_vec());
+            normalized[18] = 1;
+            normalized[19] = 1;
+            conn.deserialize(DatabaseName::Main, bytes_to_sqlite_owned_data(&normalized)?, read_only)
+                .map_err(map_sqlite_err)?;
+        } else {
+            conn.deserialize(DatabaseName::Main, bytes_to_sqlite_owned_data(plain)?, read_only)
+                .map_err(map_sqlite_err)?;
+        }
     }
     Ok(conn)
 }
@@ -374,9 +387,51 @@ pub(crate) fn checkpoint_sqlite_wals_in_dir(root: &Path) {
     }
 }
 
+fn recover_staged_sqlite_db(stage_db: &Path, display_path: &str) -> Result<()> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(stage_db, flags).map_err(map_sqlite_err)?;
+    harden_sqlite_engine(&conn)?;
+    let _timeout = ProgressTimeoutGuard::start(&conn, Duration::from_secs(5));
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 2000; \
+         SELECT 1 FROM sqlite_master LIMIT 1; \
+         PRAGMA wal_checkpoint(TRUNCATE); \
+         PRAGMA journal_mode = DELETE;",
+    )
+    .map_err(|e| SandboxError::io_err(format!("failed to recover sqlite sidecar for '{display_path}': {e}")))?;
+    drop(_timeout);
+    drop(conn);
+    for suffix in ["-wal", "-journal"] {
+        let side_stage = sidecar_path(stage_db, suffix);
+        if fs::symlink_metadata(&side_stage).is_ok_and(|m| m.len() > 0) {
+            return Err(SandboxError::io_err(format!(
+                "failed to recover sqlite sidecar '{display_path}{suffix}' before read"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn create_ram_sql_stage_dir() -> Result<tempfile::TempDir> {
+    #[cfg(target_os = "linux")]
+    {
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir()
+            && let Ok(td) = tempfile::Builder::new().prefix(".rsbx_enc_sql_").tempdir_in(shm)
+        {
+            let _ = fs::set_permissions(td.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700));
+            return Ok(td);
+        }
+    }
+    let td = tempfile::Builder::new().prefix(".rsbx_enc_sql_").tempdir()?;
+    let _ = fs::set_permissions(td.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    Ok(td)
+}
+
 /// Recovers any hot SQLite rollback journals (`-journal`) or WAL sidecars (`-wal`) present
-/// in an encrypted workspace cache by staging only those DB + sidecar files in a temporary
-/// directory, running SQLite's built-in recovery/checkpoint, and re-encrypting the clean DB.
+/// in an encrypted workspace cache by staging only those DB + sidecar files in RAM-backed
+/// `/dev/shm` (fallback tempdir), running SQLite's built-in recovery/checkpoint, and atomically
+/// committing updated ciphertexts + sidecar removals together with `.encrypted_index.json`.
 pub(crate) fn checkpoint_encrypted_sqlite_in_cache(
     layout: &SandboxLayout,
     dek: &Dek,
@@ -392,23 +447,30 @@ pub(crate) fn checkpoint_encrypted_sqlite_in_cache(
     }
     if base_rels.is_empty() { return Ok(false); }
 
+    let ct_stage = tempfile::Builder::new().prefix(".rsbx_enc_sql_ct_").tempdir_in(&layout.root)?;
+    let mut next_index = enc_index.clone();
+    let mut updated_rels = Vec::new();
+    let mut deleted_rels = Vec::new();
     let mut changed = false;
+
     for base_rel in base_rels {
         let base_sbx = format!("/workspace/{base_rel}");
-        let Some((_, base_bytes)) = enc_read_file_bytes(layout, dek, &base_sbx)? else { continue };
+        let Some((_, base_raw)) = enc_read_file_bytes(layout, dek, &base_sbx)? else { continue };
+        let base_bytes = Zeroizing::new(base_raw);
         if base_bytes.len() < 16 || &base_bytes[..16] != b"SQLite format 3\0" { continue; }
 
-        let stage = tempfile::Builder::new().prefix(".rsbx_enc_sql_").tempdir()?;
+        let stage = create_ram_sql_stage_dir()?;
         let stage_db = stage.path().join("db.sqlite");
-        fs::write(&stage_db, &base_bytes)?;
+        fs::write(&stage_db, &*base_bytes)?;
 
         let mut present_sidecars = Vec::new();
         for suffix in ["-wal", "-shm", "-journal"] {
             let side_rel = format!("{base_rel}{suffix}");
-            if matches!(enc_index.entries.get(&side_rel), Some(EncryptedEntryMeta::File { .. }))
-                && let Some((_, side_bytes)) = enc_read_file_bytes(layout, dek, &format!("/workspace/{side_rel}"))?
+            if matches!(next_index.entries.get(&side_rel), Some(EncryptedEntryMeta::File { .. }))
+                && let Some((_, side_raw)) = enc_read_file_bytes(layout, dek, &format!("/workspace/{side_rel}"))?
             {
-                fs::write(stage.path().join(format!("db.sqlite{suffix}")), &side_bytes)?;
+                let side_bytes = Zeroizing::new(side_raw);
+                fs::write(stage.path().join(format!("db.sqlite{suffix}")), &*side_bytes)?;
                 present_sidecars.push((suffix, side_rel));
             }
         }
@@ -417,7 +479,15 @@ pub(crate) fn checkpoint_encrypted_sqlite_in_cache(
 
         let recovered_bytes = Zeroizing::new(fs::read(&stage_db)?);
         if recovered_bytes.as_slice() != base_bytes.as_slice() {
-            enc_write_bytes_with_index(layout, dek, enc_index, &base_sbx, &recovered_bytes, u64::MAX)?;
+            let mode = match next_index.entries.get(&base_rel) {
+                Some(EncryptedEntryMeta::File { mode, .. }) => *mode,
+                _ => 0o600,
+            };
+            let (plain_size, plain_sha256, cipher_sha256) = crate::storage::encrypted_ws::stage_encrypted_bytes_to_dir(
+                &layout.id, ct_stage.path(), dek, &base_rel, &recovered_bytes,
+            )?;
+            next_index.entries.insert(base_rel.clone(), EncryptedEntryMeta::File { plain_size, plain_sha256, cipher_sha256, mode });
+            updated_rels.push(base_rel.clone());
             changed = true;
         }
         for (suffix, side_rel) in present_sidecars {
@@ -428,18 +498,29 @@ pub(crate) fn checkpoint_encrypted_sqlite_in_cache(
                 Some(m) => suffix == "-shm" || m.len() == 0,
             };
             if remove_sidecar {
-                let _ = fs::remove_file(layout.workspace_dir().join(&side_rel));
-                enc_index.entries.remove(&side_rel);
+                next_index.entries.remove(&side_rel);
+                deleted_rels.push(side_rel);
                 changed = true;
             } else {
                 let updated = Zeroizing::new(fs::read(&side_stage)?);
-                enc_write_bytes_with_index(layout, dek, enc_index, &format!("/workspace/{side_rel}"), &updated, u64::MAX)?;
+                let mode = match next_index.entries.get(&side_rel) {
+                    Some(EncryptedEntryMeta::File { mode, .. }) => *mode,
+                    _ => 0o600,
+                };
+                let (plain_size, plain_sha256, cipher_sha256) = crate::storage::encrypted_ws::stage_encrypted_bytes_to_dir(
+                    &layout.id, ct_stage.path(), dek, &side_rel, &updated,
+                )?;
+                next_index.entries.insert(side_rel.clone(), EncryptedEntryMeta::File { plain_size, plain_sha256, cipher_sha256, mode });
+                updated_rels.push(side_rel);
                 changed = true;
             }
         }
     }
     if changed {
-        save_encrypted_index(layout, dek, enc_index)?;
+        crate::storage::encrypted_ws::commit_encrypted_delta_with_deletes(
+            layout, dek, ct_stage.path(), &updated_rels, &deleted_rels, &next_index,
+        )?;
+        *enc_index = next_index;
     }
     Ok(changed)
 }
@@ -455,8 +536,31 @@ fn open_ro_conn(layout: &SandboxLayout, dek: Option<&Dek>, sbx_path: &str, rel: 
     }
 
     let conn = if let Some(dek) = dek {
-        let Some((_, plain_bytes)) = enc_read_file_bytes(layout, dek, sbx_path)? else { return Ok(None) };
-        open_in_memory_from_bytes(&Zeroizing::new(plain_bytes), true)?
+        let (index, existing) = enc_read_bytes_with_index(layout, dek, sbx_path)?;
+        let Some(plain_bytes) = existing else { return Ok(None) };
+        let rel_str = crate::storage::rel_to_str(rel)?;
+        let has_sidecar = ["-wal", "-journal"].iter().any(|suf| {
+            matches!(index.entries.get(&format!("{rel_str}{suf}")), Some(EncryptedEntryMeta::File { .. }))
+        });
+        let effective = if has_sidecar && plain_bytes.len() >= 16 && &plain_bytes[..16] == b"SQLite format 3\0" {
+            let stage = create_ram_sql_stage_dir()?;
+            let stage_db = stage.path().join("db.sqlite");
+            fs::write(&stage_db, &*plain_bytes)?;
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let side_rel = format!("{rel_str}{suffix}");
+                if matches!(index.entries.get(&side_rel), Some(EncryptedEntryMeta::File { .. }))
+                    && let Some((_, side_raw)) = enc_read_file_bytes(layout, dek, &format!("/workspace/{side_rel}"))?
+                {
+                    let side_bytes = Zeroizing::new(side_raw);
+                    fs::write(stage.path().join(format!("db.sqlite{suffix}")), &*side_bytes)?;
+                }
+            }
+            recover_staged_sqlite_db(&stage_db, sbx_path)?;
+            Zeroizing::new(fs::read(&stage_db)?)
+        } else {
+            plain_bytes
+        };
+        open_in_memory_from_bytes(&effective, true)?
     } else {
         #[cfg(target_os = "linux")]
         {
@@ -555,7 +659,28 @@ where
     }
 
     if let Some(dek) = dek {
-        let (mut index, existing) = enc_read_bytes_with_index(layout, dek, sbx_path)?;
+        let (mut index, mut existing) = enc_read_bytes_with_index(layout, dek, sbx_path)?;
+        let rel_str = crate::storage::rel_to_str(rel)?;
+        let has_sidecar = ["-wal", "-journal"].iter().any(|suf| {
+            matches!(index.entries.get(&format!("{rel_str}{suf}")), Some(EncryptedEntryMeta::File { .. }))
+        });
+        if has_sidecar {
+            if checkpoint_encrypted_sqlite_in_cache(layout, dek, &mut index)? {
+                let (refreshed_idx, refreshed_bytes) = enc_read_bytes_with_index(layout, dek, sbx_path)?;
+                index = refreshed_idx;
+                existing = refreshed_bytes;
+            }
+            for suffix in ["-wal", "-journal"] {
+                if matches!(
+                    index.entries.get(&format!("{rel_str}{suffix}")),
+                    Some(EncryptedEntryMeta::File { plain_size, .. }) if *plain_size > 0
+                ) {
+                    return Err(SandboxError::io_err(format!(
+                        "failed to recover sqlite sidecar '{sbx_path}{suffix}' before write"
+                    )));
+                }
+            }
+        }
         if existing.is_none() && !create_if_missing { return Ok(None); }
         let existing_len = existing.as_ref().map_or(0, |b| b.len() as u64);
         let mut conn = match existing {

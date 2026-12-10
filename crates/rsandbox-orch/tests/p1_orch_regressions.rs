@@ -171,7 +171,7 @@ async fn spawn_test_cluster(tmp: &TempDir, encrypted_key: Option<&str>) -> TestC
     let ctrl = ControllerEngine::new(
         ControllerConfig {
             state_dir: tmp.path().join("ctrl_state"),
-            store_url: Some(store_url),
+            store_url: Some(store_url.clone()),
             s3_endpoint: None,
             s3_region: "us-east-1".to_string(),
             s3_access_key: None,
@@ -898,7 +898,7 @@ async fn r2_p1_04_rolling_upgrade_legacy_worker_rejects_create_new_without_trunc
     let ctrl = ControllerEngine::new(
         ControllerConfig {
             state_dir: tmp.path().join("ctrl_state"),
-            store_url: Some(store_url),
+            store_url: Some(store_url.clone()),
             s3_endpoint: None,
             s3_region: "us-east-1".to_string(),
             s3_access_key: None,
@@ -1405,7 +1405,7 @@ async fn r2_p1_12_node_session_async_timeout_kills_late_writes_and_isolates_outp
     let ctrl = ControllerEngine::new(
         ControllerConfig {
             state_dir: tmp.path().join("ctrl_state"),
-            store_url: Some(store_url),
+            store_url: Some(store_url.clone()),
             s3_endpoint: None,
             s3_region: "us-east-1".to_string(),
             s3_access_key: None,
@@ -1836,7 +1836,7 @@ async fn r3_p1_09_python_session_timeout_kills_background_timer_and_isolates_out
     let ctrl = ControllerEngine::new(
         ControllerConfig {
             state_dir: tmp.path().join("ctrl_state"),
-            store_url: Some(store_url),
+            store_url: Some(store_url.clone()),
             s3_endpoint: None,
             s3_region: "us-east-1".to_string(),
             s3_access_key: None,
@@ -2362,7 +2362,7 @@ async fn r4_p1_06_mixed_version_fork_skips_legacy_worker_and_uses_compatible_new
     let ctrl = ControllerEngine::new(
         ControllerConfig {
             state_dir: tmp.path().join("ctrl_state"),
-            store_url: Some(store_url),
+            store_url: Some(store_url.clone()),
             s3_endpoint: None,
             s3_region: "us-east-1".to_string(),
             s3_access_key: None,
@@ -2609,7 +2609,7 @@ async fn r4_p1_10_python_and_node_subprocess_output_does_not_leak_to_next_comman
     let ctrl = ControllerEngine::new(
         ControllerConfig {
             state_dir: tmp.path().join("ctrl_state"),
-            store_url: Some(store_url),
+            store_url: Some(store_url.clone()),
             s3_endpoint: None,
             s3_region: "us-east-1".to_string(),
             s3_access_key: None,
@@ -2788,4 +2788,1660 @@ async fn r4_p1_10_python_and_node_subprocess_output_does_not_leak_to_next_comman
 
     wk_task.abort();
     ctrl_task.abort();
+}
+
+fn import_r5_tiny_image(home: &std::path::Path, bucket: &std::path::Path) {
+    let rootfs = home.join("_r5_tiny_rootfs");
+    std::fs::create_dir_all(rootfs.join("bin")).unwrap();
+    let sh = rootfs.join("bin/sh");
+    std::fs::write(&sh, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ctx = rsandbox::config::AppContext {
+        home_dir: home.to_path_buf(),
+        sync_mode: rsandbox::config::SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    let st = rsandbox::storage::object_store::local_bucket::LocalBucketStore::new(bucket.to_path_buf(), String::new()).unwrap();
+    import_image(&ctx, "p1-img", &rootfs, true, Some(&st)).unwrap();
+}
+
+/// R5-ORCH-1: Verifies offline-node evacuation of `Failed + pending_shutdown` sandboxes,
+/// clock-skew-safe heartbeat lease reaping, and `ObjectStoreRw` warm-pool / extra_mounts /
+/// `Terminating` / `Failed + pending_shutdown` exclusivity enforcement.
+#[tokio::test]
+async fn r5_orch_failed_pending_shutdown_evacuated_and_clock_skew_safe_and_rw_guards() {
+    use chrono::Utc;
+    use rsandbox_orch::error::OrchErrorCode;
+    use rsandbox_orch::model::{
+        NodeRecord, NodeState, ShutdownMode, ShutdownSandboxRequest, StartSandboxRequest,
+        VolumeKind, VolumeMountRequest, WorkerHeartbeatRequest,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let bucket = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let store_url = format!("file://{}", bucket.display());
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl_state"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: "r5-tok".to_string(),
+            node_timeout_secs: 60,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-r5".to_string()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        None,
+    )
+    .unwrap();
+
+    // 1) Profile with `min_warm_pool > 0` + `ObjectStoreRw` default_mounts MUST be rejected (400).
+    let mut bad_prof = make_profile("bad-warm-rw", false, 0);
+    bad_prof.min_warm_pool = 1;
+    bad_prof.default_mounts = vec![VolumeMountRequest {
+        name: "shared".into(),
+        kind: VolumeKind::ObjectStoreRw,
+        source: "datasets/rw1".into(),
+        target: Some("/data/shared".into()),
+        mode: None,
+        plaintext: false,
+        allow_exec: false,
+    }];
+    let err_warm = ctrl.upsert_profile(bad_prof).await.unwrap_err();
+    assert_eq!(err_warm.code, OrchErrorCode::BadRequest);
+
+    let prof = make_profile("r5-prof", false, 0);
+    ctrl.upsert_profile(prof).await.unwrap();
+    ctrl.register_node(WorkerRegisterRequest {
+        node_id: "node-live".into(),
+        rpc_url: "http://127.0.0.1:19991".into(),
+        direct_url: None,
+        capabilities: NodeCapabilities::detect_local(),
+        max_sandboxes: 8,
+        cache_budget_bytes: 512 * 1024 * 1024,
+        labels: BTreeMap::new(),
+        images: vec!["p1-img".into()],
+        image_digests: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+
+    let rw_mount = VolumeMountRequest {
+        name: "rwvol".into(),
+        kind: VolumeKind::ObjectStoreRw,
+        source: "datasets/exclusive".into(),
+        target: Some("/data/rwvol".into()),
+        mode: None,
+        plaintext: false,
+        allow_exec: false,
+    };
+
+    // 2) `ObjectStoreRw` in `ExecRequest.extra_mounts` MUST be rejected at controller (400).
+    let sbx_plain = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "r5-prof".into(),
+                sandbox_type: None,
+                name: None,
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: false,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let err_extra = ctrl
+        .exec_sandbox(
+            &sbx_plain.id,
+            rsandbox_orch::model::ExecRequest {
+                command: vec!["/bin/true".into()],
+                workdir: "/workspace".into(),
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_ms: Some(5_000),
+                max_output_bytes: None,
+                auto_wake: false,
+                extra_mounts: vec![rw_mount.clone()],
+                keychain_keys: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_extra.code, OrchErrorCode::BadRequest);
+
+    // 3) `ObjectStoreRw` conflict guard MUST block when holder is `Terminating` or `Failed + pending_shutdown`.
+    let sbx_holder = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "r5-prof".into(),
+                sandbox_type: None,
+                name: None,
+                mounts: vec![rw_mount.clone()],
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: false,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let sbx_rival = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "r5-prof".into(),
+                sandbox_type: None,
+                name: None,
+                mounts: vec![rw_mount.clone()],
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: false,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    for (st_kind, pend) in [
+        (SandboxState::Terminating, Some(ShutdownSandboxRequest { mode: ShutdownMode::Destroy, grace_ms: 0, keep_remote: false })),
+        (SandboxState::Failed, Some(ShutdownSandboxRequest { mode: ShutdownMode::Hibernate, grace_ms: 0, keep_remote: false })),
+    ] {
+        {
+            let mut st = ctrl.local_state().write().await;
+            let h = st.sandboxes.get_mut(&sbx_holder.id).unwrap();
+            h.state = st_kind;
+            h.assigned_node = Some("node-live".into());
+            h.pending_shutdown = pend;
+        }
+        let err_conf = ctrl
+            .start_sandbox(&sbx_rival.id, StartSandboxRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_conf.code,
+            OrchErrorCode::Conflict,
+            "RW volume overlap must conflict when holder is {st_kind:?}, got: {err_conf:?}"
+        );
+    }
+
+    // 4) Clock-skew-safe heartbeat: worker clock +2s ahead reporting empty `held_leases` for a
+    //    sandbox updated right now MUST NOT reap it!
+    {
+        let mut st = ctrl.local_state().write().await;
+        let s = st.sandboxes.get_mut(&sbx_plain.id).unwrap();
+        s.state = SandboxState::Running;
+        s.assigned_node = Some("node-live".into());
+        s.rsandbox_id = Some("sbx_fresh_skew".into());
+        s.lease_epoch = 3;
+        s.updated_at = Utc::now();
+    }
+    let _ = ctrl
+        .heartbeat_node(WorkerHeartbeatRequest {
+            node_id: "node-live".into(),
+            active_sandboxes: 0,
+            cache_used_bytes: 0,
+            images: vec!["p1-img".into()],
+            image_digests: BTreeMap::new(),
+            cached_sandboxes: Vec::new(),
+            cached_datasets: Vec::new(),
+            held_leases: BTreeMap::new(),
+            lease_activity: BTreeMap::new(),
+            busy_sandboxes: Vec::new(),
+            observed_at: Some(Utc::now() + chrono::Duration::seconds(2)),
+        })
+        .await
+        .unwrap();
+    let after_skew = ctrl.get_sandbox(&sbx_plain.id).await.unwrap();
+    assert_eq!(
+        after_skew.state,
+        SandboxState::Running,
+        "+2s skewed worker heartbeat must NOT reap freshly woken sandbox"
+    );
+
+    // 5) `Failed + pending_shutdown = Hibernate` on an `Offline` node MUST be evacuated cleanly by
+    //    reconcile housekeeping (clearing `assigned_node` & `pending_shutdown`, moving to `Hibernated`).
+    {
+        let mut st = ctrl.local_state().write().await;
+        let mut dead_node: NodeRecord = st.nodes.get("node-live").unwrap().clone();
+        dead_node.node_id = "node-dead".into();
+        dead_node.state = NodeState::Offline;
+        dead_node.last_heartbeat_at = Utc::now() - chrono::Duration::seconds(600);
+        st.nodes.insert("node-dead".into(), dead_node);
+
+        let h = st.sandboxes.get_mut(&sbx_holder.id).unwrap();
+        h.state = SandboxState::Failed;
+        h.rsandbox_id = Some("sbx_dead_hib".into());
+        h.assigned_node = Some("node-dead".into());
+        h.pending_shutdown = Some(ShutdownSandboxRequest {
+            mode: ShutdownMode::Hibernate,
+            grace_ms: 1_000,
+            keep_remote: false,
+        });
+    }
+    ctrl.run_reconcile_tick().await;
+    let evacuated = ctrl.get_sandbox(&sbx_holder.id).await.unwrap();
+    assert_eq!(evacuated.state, SandboxState::Hibernated);
+    assert!(evacuated.assigned_node.is_none());
+    assert!(evacuated.pending_shutdown.is_none());
+}
+
+/// R5-ORCH-2: A stalled `fs_download` stream (receiver never drained) MUST NOT hold `op_lock`
+/// or deadlock concurrent `fs_write` / `shutdown_sandbox`.
+#[tokio::test]
+async fn r5_orch_fs_download_stalled_client_does_not_deadlock_shutdown() {
+    use rsandbox_orch::model::{ShutdownMode, ShutdownSandboxRequest, WorkerFsDownloadRpcRequest};
+
+    let tmp = TempDir::new().unwrap();
+    let bucket = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let store_url = format!("file://{}", bucket.display());
+    let worker_home = tmp.path().join("wk_home");
+    import_r5_tiny_image(&worker_home, &bucket);
+
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "node-dl".into(),
+            home_dir: worker_home,
+            rsandbox_bin: bin_path("rsandbox"),
+            store: Some(WorkerStoreConfig {
+                store_url: store_url.clone(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".into(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes: 8,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            cache_budget_bytes: 512 * 1024 * 1024,
+            lease_ttl_secs: 60,
+            cgroup_root: None,
+            cgroup_mode: CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl_state"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: "r5-dl-tok".into(),
+            node_timeout_secs: 60,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-dl".into()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        Some(Arc::clone(&worker)),
+    )
+    .unwrap();
+
+    ctrl.upsert_profile(make_profile("dl-prof", false, 0)).await.unwrap();
+    let sbx = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "dl-prof".into(),
+                sandbox_type: None,
+                name: None,
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Write a 2.5 MiB file (> 16 * 64 KiB channel buffer) so the download task blocks on `tx.send`.
+    let big_b64 = base64::engine::general_purpose::STANDARD.encode(vec![b'Z'; 2_500_000]);
+    ctrl.fs_write(
+        &sbx.id,
+        FsWriteRequest {
+            path: "/workspace/big.bin".into(),
+            content: big_b64,
+            encoding: FsContentEncoding::Base64,
+            append: false,
+            create_new: false,
+            auto_wake: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Open download stream and intentionally DO NOT read from `stalled_stream.rx`.
+    let _stalled_stream = worker
+        .fs_download(WorkerFsDownloadRpcRequest {
+            sandbox_id: sbx.id.clone(),
+            rsandbox_id: sbx.rsandbox_id.clone().unwrap(),
+            lease_epoch: sbx.lease_epoch,
+            path: "/workspace/big.bin".into(),
+            kek_b64: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Concurrent fs_write AND hibernate shutdown MUST complete immediately without deadlocking!
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        ctrl.fs_write(
+            &sbx.id,
+            FsWriteRequest {
+                path: "/workspace/after_dl.txt".into(),
+                content: "no-deadlock".into(),
+                encoding: FsContentEncoding::Utf8,
+                append: false,
+                create_new: false,
+                auto_wake: true,
+            },
+        ),
+    )
+    .await
+    .expect("fs_write deadlocked behind stalled fs_download")
+    .unwrap();
+
+    let hib = tokio::time::timeout(
+        Duration::from_secs(10),
+        ctrl.shutdown_sandbox(
+            &sbx.id,
+            ShutdownSandboxRequest { mode: ShutdownMode::Hibernate, grace_ms: 1_000, keep_remote: false },
+        ),
+    )
+    .await
+    .expect("shutdown_sandbox deadlocked behind stalled fs_download")
+    .unwrap();
+    assert_eq!(hib.state, SandboxState::Hibernated);
+}
+
+/// R5-ORCH-3: A read-only RPC hitting a self-fenced live worker MUST NOT call
+/// `mark_stale_for_rewake` or hijack/fence the live worker's lease.
+#[tokio::test]
+async fn r5_orch_readonly_rpc_does_not_fence_self_fenced_worker() {
+    use rsandbox_orch::error::OrchErrorCode;
+
+    let tmp = TempDir::new().unwrap();
+    let bucket = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let store_url = format!("file://{}", bucket.display());
+    let worker_home = tmp.path().join("wk_home");
+    import_r5_tiny_image(&worker_home, &bucket);
+
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "node-sf".into(),
+            home_dir: worker_home,
+            rsandbox_bin: bin_path("rsandbox"),
+            store: Some(WorkerStoreConfig {
+                store_url: store_url.clone(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".into(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes: 8,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            cache_budget_bytes: 512 * 1024 * 1024,
+            lease_ttl_secs: 1,
+            cgroup_root: None,
+            cgroup_mode: CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl_state"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: "r5-sf-tok".into(),
+            node_timeout_secs: 60,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-sf".into()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        Some(Arc::clone(&worker)),
+    )
+    .unwrap();
+    ctrl.upsert_profile(make_profile("sf-prof", false, 0)).await.unwrap();
+    let sbx = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "sf-prof".into(),
+                sandbox_type: None,
+                name: None,
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let orig_epoch = sbx.lease_epoch;
+    ctrl.fs_write(
+        &sbx.id,
+        FsWriteRequest {
+            path: "/workspace/a.txt".into(),
+            content: "hello".into(),
+            encoding: FsContentEncoding::Utf8,
+            append: false,
+            create_new: false,
+            auto_wake: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Let worker self-fence (`lease_ttl_secs = 1`).
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    assert!(worker.check_self_fence().await, "worker must be self-fenced");
+
+    let err = ctrl
+        .fs_read(
+            &sbx.id,
+            FsReadRequest { path: "/workspace/a.txt".into(), max_bytes: 4096, auto_wake: true },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, OrchErrorCode::LeaseFenced);
+    assert!(err.message.contains("is self-fenced"));
+
+    // Sandbox MUST remain Running at the exact same lease_epoch (never prematurely fenced/hibernated!).
+    let after = ctrl.get_sandbox(&sbx.id).await.unwrap();
+    assert_eq!(after.state, SandboxState::Running);
+    assert_eq!(after.lease_epoch, orig_epoch);
+    assert_eq!(after.assigned_node.as_deref(), Some("node-sf"));
+}
+
+/// R5-ORCH-4: Verifies (a) idle-dead encrypted session does NOT brick checkpoint/fs ops,
+/// (b) shell session survives syntax error via `command eval`, and (c) Python REPL handles
+/// >4 MiB `print()` without JSON framing corruption and clears stale idle `SIGINT`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r5_orch_idle_dead_encrypted_session_and_repl_stability() {
+    let tmp = TempDir::new().unwrap();
+    let bucket = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let store_url = format!("file://{}", bucket.display());
+    let worker_home = tmp.path().join("wk_home");
+
+    let rootfs = tmp.path().join("r5_repl_rootfs");
+    build_minimal_linux_rootfs(&rootfs);
+    let py_bin = ["/usr/bin/python3", "/bin/python3"].iter().map(std::path::Path::new).find(|p| p.is_file());
+    if let Some(pb) = py_bin {
+        copy_linux_elf_with_libs(pb, &rootfs);
+        if let Ok(rd) = std::fs::read_dir("/usr/lib") {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("python3.") && entry.path().is_dir() {
+                    let dst = rootfs.join("usr/lib").join(&name);
+                    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                    rsandbox::image::import::copy_dir_rootless(&entry.path(), &dst).unwrap();
+                }
+            }
+        }
+    }
+    let img_ctx = rsandbox::config::AppContext {
+        home_dir: worker_home.clone(),
+        sync_mode: rsandbox::config::SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    let st_backend = rsandbox::storage::object_store::local_bucket::LocalBucketStore::new(bucket.clone(), String::new()).unwrap();
+    import_image(&img_ctx, "r5-repl", &rootfs, true, Some(&st_backend)).unwrap();
+
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "node-r5-repl".into(),
+            home_dir: worker_home,
+            rsandbox_bin: bin_path("rsandbox"),
+            store: Some(WorkerStoreConfig {
+                store_url: store_url.clone(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".into(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes: 8,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            cache_budget_bytes: 512 * 1024 * 1024,
+            lease_ttl_secs: 60,
+            cgroup_root: None,
+            cgroup_mode: CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+    let key_file = tmp.path().join("r5_master.key");
+    std::fs::write(&key_file, b"r5-master-key-passphrase").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let kms = Arc::new(LocalKeyProvider::from_sources(Some(&key_file), None).unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl_state"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: "r5-repl-tok".into(),
+            node_timeout_secs: 60,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-r5-repl".into()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        Some(Arc::clone(&worker)),
+    )
+    .unwrap();
+
+    // --- Part A: Idle-dead encrypted session MUST NOT brick checkpoint or fs_read ---
+    let mut enc_prof = make_profile("r5-enc-sess", true, 0);
+    enc_prof.image = "r5-repl".into();
+    ctrl.upsert_profile(enc_prof).await.unwrap();
+    let enc_sbx = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "r5-enc-sess".into(),
+                sandbox_type: None,
+                name: None,
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let sh_sess = ctrl
+        .session_create(
+            &enc_sbx.id,
+            CreateSessionRequest {
+                kind: SessionKind::Shell,
+                workdir: "/workspace".into(),
+                env: BTreeMap::new(),
+                keychain_keys: None,
+                idle_timeout_secs: Some(300),
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    // Write a file, then schedule the shell process to self-terminate shortly AFTER eval returns!
+    let r_sh = ctrl
+        .session_exec(
+            &enc_sbx.id,
+            &sh_sess.session_id,
+            SessionExecRequest {
+                code: "echo saved_before_death > /workspace/survived.txt\n(sleep 0.2; kill -9 $$) >/dev/null 2>&1 &".into(),
+                timeout_ms: Some(5_000),
+                max_output_bytes: None,
+                auto_attach_images: false,
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sh.exit_code, 0);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // Checkpoint and fs_read MUST succeed (auto-reaping the dead session instead of 500 FLUSH_NOW failed)!
+    let _ = ctrl.checkpoint_sandbox(&enc_sbx.id).await.unwrap();
+    let rd = ctrl
+        .fs_read(
+            &enc_sbx.id,
+            FsReadRequest { path: "/workspace/survived.txt".into(), max_bytes: 4096, auto_wake: true },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rd["content"], "saved_before_death\n");
+
+    // --- Part B: Shell session survives syntax error via `command eval` ---
+    let sh2 = ctrl
+        .session_create(
+            &enc_sbx.id,
+            CreateSessionRequest {
+                kind: SessionKind::Shell,
+                workdir: "/workspace".into(),
+                env: BTreeMap::new(),
+                keychain_keys: None,
+                idle_timeout_secs: Some(300),
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    let bad_syn = ctrl
+        .session_exec(
+            &enc_sbx.id,
+            &sh2.session_id,
+            SessionExecRequest {
+                code: "if".into(),
+                timeout_ms: Some(5_000),
+                max_output_bytes: None,
+                auto_attach_images: false,
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(bad_syn.exit_code, 0);
+    let still_alive = ctrl
+        .session_exec(
+            &enc_sbx.id,
+            &sh2.session_id,
+            SessionExecRequest {
+                code: "echo shell_survived_syntax_err".into(),
+                timeout_ms: Some(5_000),
+                max_output_bytes: None,
+                auto_attach_images: false,
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(still_alive.exit_code, 0);
+    assert_eq!(still_alive.stdout.trim(), "shell_survived_syntax_err");
+    let _ = ctrl.session_close(&enc_sbx.id, &sh2.session_id).await;
+
+    // --- Part C: Python REPL >4 MiB print() chunking + stale idle SIGINT immunity ---
+    if py_bin.is_some() {
+        let py_sess = ctrl
+            .session_create(
+                &enc_sbx.id,
+                CreateSessionRequest {
+                    kind: SessionKind::Python,
+                    workdir: "/workspace".into(),
+                    env: BTreeMap::new(),
+                    keychain_keys: None,
+                    idle_timeout_secs: Some(300),
+                    auto_wake: true,
+                },
+            )
+            .await
+            .unwrap();
+        let big_out = ctrl
+            .session_exec(
+                &enc_sbx.id,
+                &py_sess.session_id,
+                SessionExecRequest {
+                    code: "print('A' * 5_000_000)".into(),
+                    timeout_ms: Some(15_000),
+                    max_output_bytes: Some(32 * 1024),
+                    auto_attach_images: false,
+                    auto_wake: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(big_out.exit_code, 0);
+        assert!(big_out.stdout_truncated, "expected stdout_truncated=true for 5 MiB print");
+        assert!(!big_out.stdout.contains("_proto"), "protocol token must never leak into stdout");
+
+        // Send interrupt while IDLE, then verify next command executes cleanly!
+        let _ = ctrl.session_interrupt(&enc_sbx.id, &py_sess.session_id).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let next_py = ctrl
+            .session_exec(
+                &enc_sbx.id,
+                &py_sess.session_id,
+                SessionExecRequest {
+                    code: "2 + 3".into(),
+                    timeout_ms: Some(5_000),
+                    max_output_bytes: None,
+                    auto_attach_images: false,
+                    auto_wake: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(next_py.exit_code, 0, "stale idle SIGINT aborted next Python eval: {next_py:?}");
+        assert_eq!(next_py.stdout.trim(), "5");
+        let _ = ctrl.session_close(&enc_sbx.id, &py_sess.session_id).await;
+    }
+}
+
+/// R6-ORCH-1: RW volume incarnation tokens must prevent a stale rollback from deleting a newer
+/// lease's RW volume directory, and a `.previous_sync_<vol>.json` crash marker must prevent
+/// `restore_existing` from blindly reusing a torn local directory.
+#[tokio::test]
+async fn r6_orch_rw_volume_incarnation_and_crash_marker_recovery() {
+    use rsandbox::storage::object_store::local_bucket::LocalBucketStore;
+    use rsandbox::storage::object_store::ObjectStore;
+    use rsandbox_orch::model::{VolumeKind, VolumeMountRequest};
+    use rsandbox_orch::volume::VolumeManager;
+
+    let tmp = TempDir::new().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let worker_home = tmp.path().join("worker_home");
+    let vol_dir = worker_home.join("volumes");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalBucketStore::new(bucket, String::new()).unwrap());
+    store.put("vols/shared/data.txt", b"remote-v1", None).unwrap();
+
+    let vm = VolumeManager::new(&worker_home, Vec::new(), 64 * 1024 * 1024).unwrap();
+    let mount = VolumeMountRequest {
+        name: "shared".into(),
+        kind: VolumeKind::ObjectStoreRw,
+        source: "vols/shared".into(),
+        target: Some("/data/shared".into()),
+        mode: Some(rsandbox::config::MountAccessMode::Rw),
+        allow_exec: false,
+        plaintext: false,
+    };
+
+    // Hydrate incarnation #1 and read its incarnation token.
+    let res1 = vm
+        .prepare_mounts_for_lease("sbx-vol", "holder-1", false, std::slice::from_ref(&mount), Some(Arc::clone(&store)), false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(res1[0].host_source.join("data.txt")).unwrap(), "remote-v1");
+    let inc_path = vol_dir.join("sbx-vol").join(".incarnation_shared");
+    let inc1 = std::fs::read_to_string(&inc_path).unwrap().trim().to_string();
+    assert!(!inc1.is_empty());
+
+    // Simulate a newer lease hydrating incarnation #2 with updated remote content.
+    store.put("vols/shared/data.txt", b"remote-v2", None).unwrap();
+    let res2 = vm
+        .prepare_mounts_for_lease("sbx-vol", "holder-2", false, std::slice::from_ref(&mount), Some(Arc::clone(&store)), false)
+        .await
+        .unwrap();
+    let inc2 = std::fs::read_to_string(&inc_path).unwrap().trim().to_string();
+    assert_ne!(inc1, inc2, "new hydration must mint a fresh incarnation token");
+    assert_eq!(std::fs::read_to_string(res2[0].host_source.join("data.txt")).unwrap(), "remote-v2");
+
+    // A stale rollback holding incarnation #1 MUST NOT delete incarnation #2's volume directory!
+    vm.evict_rw_volume_dirs_if_matching("sbx-vol", &[(mount.clone(), inc1)]).await;
+    assert!(
+        res2[0].host_source.join("data.txt").is_file(),
+        "stale rollback must not delete a newer incarnation's RW volume"
+    );
+    assert_eq!(std::fs::read_to_string(res2[0].host_source.join("data.txt")).unwrap(), "remote-v2");
+
+    // Simulate a crash mid-swap leaving `.previous_sync_shared.json` behind with stale local file.
+    std::fs::write(res2[0].host_source.join("data.txt"), b"stale-local-dirty").unwrap();
+    let prev_marker = vol_dir.join("sbx-vol").join(".previous_sync_shared.json");
+    std::fs::write(&prev_marker, b"{}").unwrap();
+
+    // `restore_existing = true` must notice the crash marker and re-hydrate cleanly from remote!
+    let res3 = vm
+        .prepare_mounts_for_lease("sbx-vol", "holder-3", false, std::slice::from_ref(&mount), Some(Arc::clone(&store)), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(res3[0].host_source.join("data.txt")).unwrap(),
+        "remote-v2",
+        "crash marker must force clean re-hydration instead of reusing torn state"
+    );
+    assert!(!prev_marker.exists(), "crash marker should be cleaned after successful re-hydration");
+}
+
+/// R6-ORCH-2: PTY tickets issued via `POST /v1/sandboxes/{id}/pty/ticket` embed the validated
+/// `Origin` header in `allowed_origin` so direct-to-worker WebSocket upgrades enforce same-origin
+/// even on multi-node topologies where the worker's `Host` differs from the controller's `Origin`.
+#[tokio::test]
+async fn r6_orch_pty_ticket_embeds_allowed_origin() {
+    let signer = TicketSigner::new("test-cluster-secret-r6");
+    let (tok, _) = signer
+        .sign_pty_with_origin(
+            "sbx-1",
+            "rsbx-1",
+            "node-1",
+            1,
+            60,
+            Some("https://console.example.com".to_string()),
+        )
+        .unwrap();
+    let claims = signer.verify_pty(&tok).unwrap();
+    assert_eq!(claims.allowed_origin.as_deref(), Some("https://console.example.com"));
+    assert_eq!(claims.sandbox_id, "sbx-1");
+    assert_eq!(claims.lease_epoch, 1);
+}
+
+/// R6-ORCH-3: `load_or_init_keychain_kek_b64` persists a `0600` KEK atomically and returns
+/// the identical key across concurrent initializations.
+#[test]
+fn r6_orch_kms_local_key_provider_atomic_load_or_generate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let key_path = tmp.path().join("master.kek");
+    let p1 = Arc::new(key_path.clone());
+    let p2 = Arc::new(key_path.clone());
+    let t1 = std::thread::spawn(move || rsandbox_orch::kms::load_or_init_keychain_kek_b64(&p1).unwrap());
+    let t2 = std::thread::spawn(move || rsandbox_orch::kms::load_or_init_keychain_kek_b64(&p2).unwrap());
+    let k1 = t1.join().unwrap();
+    let k2 = t2.join().unwrap();
+    assert_eq!(k1.as_str(), k2.as_str());
+    let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+/// R6-ORCH-4: Worker-side `require_keychain_isolated` fails closed (`403 Forbidden`) for
+/// non-isolated sessions and services without modifying/killing them, and allows isolated ones;
+/// plus `session_close` escalates past SIGINT-ignoring commands cleanly without hanging.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r6_orch_keychain_isolation_and_session_close_escalation() {
+    use rsandbox_orch::error::OrchErrorCode;
+    use rsandbox_orch::model::{
+        WorkerServiceLogsRpcRequest, WorkerServiceStopRpcRequest, WorkerSessionControlRpcRequest,
+        WorkerSessionExecRpcRequest,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let cluster = spawn_test_cluster(&tmp, None).await;
+    cluster
+        .ctrl
+        .upsert_profile(make_profile("default", false, 0))
+        .await
+        .unwrap();
+    let sbx = cluster
+        .ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                name: Some("r6-iso-close".into()),
+                profile: "default".into(),
+                sandbox_type: None,
+                auto_start: true,
+                idle_ttl_secs: Some(600),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                node_selector: BTreeMap::new(),
+                require_linux_exec: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rsbx_id = sbx.rsandbox_id.clone().unwrap();
+
+    // Create one non-isolated session (keychain_keys: None) and one isolated session (Some(vec![])).
+    let priv_sess = cluster
+        .ctrl
+        .session_create(
+            &sbx.id,
+            CreateSessionRequest {
+                kind: SessionKind::Shell,
+                workdir: "/workspace".into(),
+                env: BTreeMap::new(),
+                keychain_keys: None,
+                idle_timeout_secs: Some(300),
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    let iso_sess = cluster
+        .ctrl
+        .session_create(
+            &sbx.id,
+            CreateSessionRequest {
+                kind: SessionKind::Shell,
+                workdir: "/workspace".into(),
+                env: BTreeMap::new(),
+                keychain_keys: Some(Vec::new()),
+                idle_timeout_secs: Some(300),
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Non-isolated session MUST be rejected with Forbidden when require_keychain_isolated=true.
+    let exec_err = cluster
+        .worker
+        .session_exec(WorkerSessionExecRpcRequest {
+            sandbox_id: sbx.id.clone(),
+            rsandbox_id: rsbx_id.clone(),
+            lease_epoch: sbx.lease_epoch,
+            session_id: priv_sess.session_id.clone(),
+            req: SessionExecRequest {
+                code: "echo nope".into(),
+                timeout_ms: Some(5_000),
+                max_output_bytes: None,
+                auto_attach_images: false,
+                auto_wake: true,
+            },
+            kek_b64: None,
+            require_keychain_isolated: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(exec_err.code, OrchErrorCode::Forbidden);
+
+    let close_err = cluster
+        .worker
+        .session_close(WorkerSessionControlRpcRequest {
+            sandbox_id: sbx.id.clone(),
+            lease_epoch: sbx.lease_epoch,
+            session_id: priv_sess.session_id.clone(),
+            require_keychain_isolated: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(close_err.code, OrchErrorCode::Forbidden);
+
+    // Non-isolated session must still exist and remain usable by non-MCP callers!
+    let still_ok = cluster
+        .ctrl
+        .session_exec(
+            &sbx.id,
+            &priv_sess.session_id,
+            SessionExecRequest {
+                code: "echo still_alive".into(),
+                timeout_ms: Some(5_000),
+                max_output_bytes: None,
+                auto_attach_images: false,
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(still_ok.stdout.trim(), "still_alive");
+
+    // Isolated session MUST succeed with require_keychain_isolated=true.
+    let iso_ok = cluster
+        .worker
+        .session_exec(WorkerSessionExecRpcRequest {
+            sandbox_id: sbx.id.clone(),
+            rsandbox_id: rsbx_id.clone(),
+            lease_epoch: sbx.lease_epoch,
+            session_id: iso_sess.session_id.clone(),
+            req: SessionExecRequest {
+                code: "echo iso_ok".into(),
+                timeout_ms: Some(5_000),
+                max_output_bytes: None,
+                auto_attach_images: false,
+                auto_wake: true,
+            },
+            kek_b64: None,
+            require_keychain_isolated: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(iso_ok.stdout.trim(), "iso_ok");
+
+    // Same isolation enforcement for managed background services.
+    let _priv_svc = cluster
+        .ctrl
+        .service_start(
+            &sbx.id,
+            StartServiceRequest {
+                name: "priv-svc".into(),
+                command: vec!["/bin/sh".into(), "-c".into(), "echo priv; sleep 60".into()],
+                workdir: "/workspace".into(),
+                env: BTreeMap::new(),
+                keychain_keys: None,
+                ready_regex: Some("priv".into()),
+                wait_ready_ms: Some(5_000),
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    let logs_err = cluster
+        .worker
+        .service_logs(WorkerServiceLogsRpcRequest {
+            sandbox_id: sbx.id.clone(),
+            lease_epoch: sbx.lease_epoch,
+            name: "priv-svc".into(),
+            tail: Some(20),
+            since_seq: None,
+            require_keychain_isolated: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(logs_err.code, OrchErrorCode::Forbidden);
+
+    let stop_err = cluster
+        .worker
+        .service_stop(WorkerServiceStopRpcRequest {
+            sandbox_id: sbx.id.clone(),
+            lease_epoch: sbx.lease_epoch,
+            name: "priv-svc".into(),
+            require_keychain_isolated: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stop_err.code, OrchErrorCode::Forbidden);
+
+    // Part B: session_close must escalate past SIGINT-ignoring commands promptly (<15s vs 60s).
+    let ctrl_bg = Arc::clone(&cluster.ctrl);
+    let sbx_id_bg = sbx.id.clone();
+    let sess_id_bg = iso_sess.session_id.clone();
+    let busy_task = tokio::spawn(async move {
+        let _ = ctrl_bg
+            .session_exec(
+                &sbx_id_bg,
+                &sess_id_bg,
+                SessionExecRequest {
+                    code: "trap '' INT; sleep 60".into(),
+                    timeout_ms: Some(60_000),
+                    max_output_bytes: None,
+                    auto_attach_images: false,
+                    auto_wake: true,
+                },
+            )
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let close_start = std::time::Instant::now();
+    let closed = cluster
+        .ctrl
+        .session_close(&sbx.id, &iso_sess.session_id)
+        .await
+        .unwrap();
+    assert!(closed, "session_close should close the SIGINT-ignoring session");
+    assert!(
+        close_start.elapsed() < Duration::from_secs(15),
+        "session_close took {:?}, should have escalated past SIGINT",
+        close_start.elapsed()
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(5), busy_task).await;
+
+    // Clean up remaining handles + verify graceful_drain_all succeeds cleanly.
+    let _ = cluster.ctrl.session_close(&sbx.id, &priv_sess.session_id).await;
+    let _ = cluster.ctrl.service_stop(&sbx.id, "priv-svc").await;
+    cluster.worker.graceful_drain_all().await.unwrap();
+}
+
+/// R7-ORCH-1: Offline `ShutdownMode::Hibernate` evacuation without worker RPC must be refused for
+/// legacy workers (`worker_protocol < WORKER_PROTOCOL`) that lack protocol-v2 fencing, while
+/// succeeding for protocol-v2 workers once offline.
+#[tokio::test]
+async fn r7_orch_offline_legacy_worker_hibernate_fenced() {
+    use rsandbox_orch::error::OrchErrorCode;
+    use rsandbox_orch::model::{ShutdownMode, ShutdownSandboxRequest};
+
+    let tmp = TempDir::new().unwrap();
+    let bucket_dir = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket_dir).unwrap();
+    let store_url = format!("file://{}", bucket_dir.display());
+    let home = tmp.path().join("worker_home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let rootfs = tmp.path().join("rootfs_src");
+    build_minimal_linux_rootfs(&rootfs);
+    let ctx = rsandbox::config::AppContext {
+        home_dir: home.clone(),
+        sync_mode: rsandbox::config::SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    let parsed_store = rsandbox::storage::object_store::parse_object_store_config(
+        &store_url,
+        None,
+        "us-east-1".to_string(),
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    let obj_store = rsandbox::storage::object_store::build_object_store(&parsed_store).unwrap();
+    import_image(&ctx, "p1-img", &rootfs, true, Some(obj_store.as_ref())).unwrap();
+
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "node-r7-legacy".to_string(),
+            rsandbox_bin: bin_path("rsandbox"),
+            home_dir: home,
+            store: Some(WorkerStoreConfig {
+                store_url: store_url.clone(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".to_string(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes: 4,
+            cache_budget_bytes: 256 * 1024 * 1024,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            lease_ttl_secs: 60,
+            cgroup_root: None,
+            cgroup_mode: CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+    let ticket_signer = TicketSigner::new("cluster-tok");
+    let wk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_url = format!("http://{}", wk_listener.local_addr().unwrap());
+    let wk_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            wk_listener,
+            build_worker_router(Arc::clone(&worker), "cluster-tok".into(), ticket_signer),
+        )
+        .await;
+    });
+
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl_state"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: Some("p1-api-tok".to_string()),
+            mcp_token: None,
+            cluster_token: "cluster-tok".to_string(),
+            node_timeout_secs: 1,
+            standalone_direct_url: Some(worker_url.clone()),
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: Some(0),
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-r7-legacy".to_string()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        None,
+    )
+    .unwrap();
+
+    ctrl.upsert_profile(make_profile("r7-prof", false, 0)).await.unwrap();
+    for (nid, tier) in [("node-r7-legacy", "legacy"), ("node-r7-v2", "v2")] {
+        ctrl.register_node(WorkerRegisterRequest {
+            node_id: nid.to_string(),
+            rpc_url: worker_url.clone(),
+            direct_url: Some(worker_url.clone()),
+            capabilities: NodeCapabilities::detect_local(),
+            max_sandboxes: 4,
+            cache_budget_bytes: 256 * 1024 * 1024,
+            labels: BTreeMap::from([("tier".into(), tier.into())]),
+            images: vec!["p1-img".to_string()],
+            image_digests: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    }
+
+    let sbx_legacy = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "r7-prof".to_string(),
+                sandbox_type: None,
+                name: Some("r7-offline-legacy".to_string()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::from([("tier".into(), "legacy".into())]),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sbx_legacy.state, SandboxState::Running);
+
+    let sbx_v2 = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "r7-prof".to_string(),
+                sandbox_type: None,
+                name: Some("r7-offline-v2".to_string()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::from([("tier".into(), "v2".into())]),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sbx_v2.state, SandboxState::Running);
+
+    // Simulate persisted controller state across an upgrade where `node-r7-legacy` is an
+    // offline legacy (protocol v1) worker and `node-r7-v2` is an offline protocol-v2 worker.
+    let state_path = tmp.path().join("ctrl_state").join("state.json");
+    let mut state_doc: Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    state_doc["nodes"]["node-r7-legacy"]["capabilities"]["worker_protocol"] = serde_json::json!(1);
+    state_doc["nodes"]["node-r7-legacy"]["state"] = serde_json::json!("offline");
+    state_doc["nodes"]["node-r7-v2"]["state"] = serde_json::json!("offline");
+    std::fs::write(&state_path, serde_json::to_vec_pretty(&state_doc).unwrap()).unwrap();
+    drop(ctrl);
+
+    let kms2 = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let ctrl2 = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl_state"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: Some("p1-api-tok".to_string()),
+            mcp_token: None,
+            cluster_token: "cluster-tok".to_string(),
+            node_timeout_secs: 60,
+            standalone_direct_url: Some(worker_url),
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: Some(0),
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-r7-legacy".to_string()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms2,
+        None,
+    )
+    .unwrap();
+
+    // 1) Offline hibernate on legacy worker MUST fail with Conflict (no blind offline evacuation).
+    let err = ctrl2
+        .shutdown_sandbox(
+            &sbx_legacy.id,
+            ShutdownSandboxRequest {
+                mode: ShutdownMode::Hibernate,
+                grace_ms: 500,
+                keep_remote: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        OrchErrorCode::Conflict,
+        "expected Conflict for legacy offline worker, got {err:?}"
+    );
+    assert!(
+        err.message.contains("offline legacy worker"),
+        "unexpected error message: {}",
+        err.message
+    );
+
+    // 2) Offline hibernate on protocol-v2 worker MUST succeed via offline evacuation.
+    let hib = ctrl2
+        .shutdown_sandbox(
+            &sbx_v2.id,
+            ShutdownSandboxRequest {
+                mode: ShutdownMode::Hibernate,
+                grace_ms: 500,
+                keep_remote: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hib.state, SandboxState::Hibernated);
+    wk_task.abort();
+}
+
+/// R7-ORCH-2 (Linux): An open interactive PTY must NOT hold `op_lock` across its lifetime or
+/// starve concurrent `fs_write`/`fs_read`, `exec`, or `checkpoint` operations on the same sandbox.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r7_orch_pty_does_not_starve_concurrent_ops() {
+    let tmp = TempDir::new().unwrap();
+    let cluster = spawn_test_cluster(&tmp, None).await;
+    cluster
+        .ctrl
+        .upsert_profile(make_profile("r7-pty-prof", false, 0))
+        .await
+        .unwrap();
+
+    let sbx = cluster
+        .ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "r7-pty-prof".to_string(),
+                sandbox_type: None,
+                name: Some("r7-pty-box".to_string()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rsbx_id = sbx.rsandbox_id.clone().unwrap();
+
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (master_fd, slave_fd) = unsafe {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0,
+            "openpty failed: {}",
+            std::io::Error::last_os_error()
+        );
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let _master_keepalive = master_fd;
+    let pty = cluster
+        .worker
+        .spawn_pty_session(
+            &sbx.id,
+            &rsbx_id,
+            sbx.lease_epoch,
+            "/bin/sh",
+            "/workspace",
+            slave_fd,
+        )
+        .await
+        .unwrap();
+
+    // While the interactive PTY shell is open and alive, fs_write, fs_read, exec, and checkpoint
+    // MUST all complete promptly (<8s) without blocking on op_lock.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        cluster
+            .ctrl
+            .fs_write(
+                &sbx.id,
+                FsWriteRequest {
+                    path: "/workspace/during_pty.txt".into(),
+                    content: "written-while-pty-open".into(),
+                    encoding: FsContentEncoding::Utf8,
+                    append: false,
+                    create_new: false,
+                    auto_wake: true,
+                },
+            )
+            .await
+            .unwrap();
+        let read_val = cluster
+            .ctrl
+            .fs_read(
+                &sbx.id,
+                FsReadRequest {
+                    path: "/workspace/during_pty.txt".into(),
+                    max_bytes: 1024,
+                    auto_wake: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_val["content"].as_str(), Some("written-while-pty-open"));
+
+        let exec_res = cluster
+            .ctrl
+            .exec_sandbox(
+                &sbx.id,
+                ExecRequest {
+                    command: vec!["/bin/sh".into(), "-c".into(), "cat /workspace/during_pty.txt".into()],
+                    workdir: "/workspace".into(),
+                    env: BTreeMap::new(),
+                    extra_mounts: Vec::new(),
+                    keychain_keys: None,
+                    timeout_ms: Some(5_000),
+                    max_output_bytes: None,
+                    stdin: None,
+                    auto_wake: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_res.exit_code, Some(0));
+        assert_eq!(exec_res.stdout.trim(), "written-while-pty-open");
+
+        let _cp = cluster.ctrl.checkpoint_sandbox(&sbx.id).await.unwrap();
+    })
+    .await
+    .expect("concurrent ops must not starve while PTY is open");
+
+    let _ = pty.terminate_and_finish(&cluster.worker).await;
+    cluster.worker.graceful_drain_all().await.unwrap();
+}
+
+/// R7-ORCH-3 (Linux): Persistent Python session eval payloads > 64 KiB must be written completely
+/// to the child's unbuffered stdin pipe without short-write truncation or deadlock.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn r7_orch_python_session_eval_over_64kib_succeeds() {
+    let py_bin = std::path::Path::new("/usr/bin/python3");
+    assert!(py_bin.is_file(), "/usr/bin/python3 must be installed in OrbStack Linux");
+
+    let tmp = TempDir::new().unwrap();
+    let bucket_dir = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket_dir).unwrap();
+    let store_url = format!("file://{}", bucket_dir.display());
+    let home = tmp.path().join("worker_home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let rootfs = tmp.path().join("py_rootfs");
+    build_minimal_linux_rootfs(&rootfs);
+    copy_linux_elf_with_libs(py_bin, &rootfs);
+    if let Ok(rd) = std::fs::read_dir("/usr/lib") {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("python3.") && entry.path().is_dir() {
+                let dst = rootfs.join("usr/lib").join(&name);
+                std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                rsandbox::image::import::copy_dir_rootless(&entry.path(), &dst).unwrap();
+            }
+        }
+    }
+
+    let ctx = rsandbox::config::AppContext {
+        home_dir: home.clone(),
+        sync_mode: rsandbox::config::SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    import_image(&ctx, "py-r7-img", &rootfs, true, None).unwrap();
+
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "node-py-r7".to_string(),
+            rsandbox_bin: bin_path("rsandbox"),
+            home_dir: home,
+            store: Some(WorkerStoreConfig {
+                store_url: store_url.clone(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".to_string(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes: 4,
+            cache_budget_bytes: 256 * 1024 * 1024,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            lease_ttl_secs: 60,
+            cgroup_root: None,
+            cgroup_mode: CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+    let ticket_signer = TicketSigner::new("cluster-tok");
+    let wk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_url = format!("http://{}", wk_listener.local_addr().unwrap());
+    let wk_worker = Arc::clone(&worker);
+    let wk_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            wk_listener,
+            build_worker_router(wk_worker, "cluster-tok".into(), ticket_signer),
+        )
+        .await;
+    });
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl_state"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".to_string(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: Some("p1-api-tok".to_string()),
+            mcp_token: None,
+            cluster_token: "cluster-tok".to_string(),
+            node_timeout_secs: 60,
+            standalone_direct_url: Some(worker_url.clone()),
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: Some(0),
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-py-r7".to_string()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        None,
+    )
+    .unwrap();
+    let mut prof = make_profile("py-r7-prof", false, 0);
+    prof.image = "py-r7-img".to_string();
+    ctrl.upsert_profile(prof).await.unwrap();
+    ctrl.register_node(WorkerRegisterRequest {
+        node_id: "node-py-r7".to_string(),
+        rpc_url: worker_url.clone(),
+        direct_url: Some(worker_url),
+        capabilities: NodeCapabilities::detect_local(),
+        max_sandboxes: 4,
+        cache_budget_bytes: 256 * 1024 * 1024,
+        labels: BTreeMap::new(),
+        images: vec!["py-r7-img".to_string()],
+        image_digests: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+
+    let sbx = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "py-r7-prof".to_string(),
+                sandbox_type: None,
+                name: Some("py-large-eval".to_string()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let sess = ctrl
+        .session_create(
+            &sbx.id,
+            CreateSessionRequest {
+                kind: SessionKind::Python,
+                workdir: "/workspace".to_string(),
+                env: BTreeMap::new(),
+                keychain_keys: None,
+                idle_timeout_secs: Some(120),
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Build a >100 KiB Python payload (>64 KiB Linux pipe buffer) that verifies its exact length.
+    let big_str = "x".repeat(110_000);
+    let code = format!("s = '{big_str}'\nprint('LEN=' + str(len(s)))");
+    assert!(code.len() > 100_000);
+
+    let eval_res = ctrl
+        .session_exec(
+            &sbx.id,
+            &sess.session_id,
+            SessionExecRequest {
+                code,
+                timeout_ms: Some(15_000),
+                max_output_bytes: None,
+                auto_attach_images: false,
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(eval_res.exit_code, 0, "stderr={}", eval_res.stderr);
+    assert_eq!(eval_res.stdout.trim(), "LEN=110000");
+
+    let _ = ctrl.session_close(&sbx.id, &sess.session_id).await;
+    worker.graceful_drain_all().await.unwrap();
+    wk_task.abort();
 }

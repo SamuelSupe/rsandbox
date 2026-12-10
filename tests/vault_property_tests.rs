@@ -182,7 +182,7 @@ fn prop_vbug2_allowlist_kv1_vs_kv2_data_confinement_and_compiled_equivalence() {
             let mut s = pm.to_string();
             for _ in 0..k {
                 s.push('/');
-                s.push_str(rng.pick(&segs_pool));
+                s.push_str(rng.pick::<&str>(&segs_pool));
             }
             if rng.bool() { s.push('/'); }
             prefixes.push(s);
@@ -196,7 +196,7 @@ fn prop_vbug2_allowlist_kv1_vs_kv2_data_confinement_and_compiled_equivalence() {
             let mut target = tm.to_string();
             for _ in 0..k {
                 target.push('/');
-                target.push_str(rng.pick(&segs_pool));
+                target.push_str(rng.pick::<&str>(&segs_pool));
             }
             let oracle = naive_allowlist_oracle(&target, kv, explicit_mount, &prefixes);
             let direct = vault_ref_matches_allowed_prefixes(&target, kv, explicit_mount, &prefixes);

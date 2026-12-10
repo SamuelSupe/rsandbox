@@ -16,6 +16,7 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::{Zeroize, Zeroizing};
@@ -566,7 +567,8 @@ pub struct SecretResolver {
     vault_client: Mutex<Option<Arc<VaultClient>>>, file_store: FileSecretStore,
     kv_cache: RwLock<HashMap<KvCacheKey, CachedKvDoc, FxBuildHasher>>,
     uri_cache: RwLock<HashMap<String, (Arc<Zeroizing<String>>, Instant), FxBuildHasher>>,
-    in_flight: Mutex<HashMap<KvCacheKey, InFlightSlot>>,
+    in_flight: Mutex<HashMap<(KvCacheKey, u64), InFlightSlot>>,
+    cache_epoch: AtomicU64,
     cache_ttl: Duration, secret_path: Option<String>, secret_file: Option<PathBuf>,
     keychain_allowed_prefixes: Vec<String>, compiled_kc_allowlist: CompiledVaultAllowlist,
 }
@@ -584,7 +586,7 @@ impl SecretResolver {
             vault_cfg: cfg.vault_client_cfg, vault_config_error: cfg.vault_config_error,
             vault_client: Mutex::new(None), file_store: FileSecretStore::new(),
             kv_cache: RwLock::new(HashMap::with_hasher(FxBuildHasher)), uri_cache: RwLock::new(HashMap::with_hasher(FxBuildHasher)),
-            in_flight: Mutex::new(HashMap::new()), cache_ttl: cfg.cache_ttl, secret_path: cfg.secret_path, secret_file: cfg.secret_file,
+            in_flight: Mutex::new(HashMap::new()), cache_epoch: AtomicU64::new(0), cache_ttl: cfg.cache_ttl, secret_path: cfg.secret_path, secret_file: cfg.secret_file,
             keychain_allowed_prefixes: cfg.keychain_allowed_prefixes, compiled_kc_allowlist,
         })
     }
@@ -600,7 +602,12 @@ impl SecretResolver {
     pub fn explicit_kv_mount(&self) -> Option<&str> { self.vault_cfg.as_ref().and_then(|c| c.explicit_kv_mount.as_deref()) }
     pub fn warm_auth(&self) -> Result<()> { self.get_or_init_vault_client()?.warm_auth() }
     pub fn maintain_auth(&self) -> Result<()> { if let Some(c) = lock_unpoisoned(&self.vault_client).clone() { c.maintain_auth()?; } Ok(()) }
-    pub fn invalidate_cache(&self) { rw_write(&self.kv_cache).clear(); rw_write(&self.uri_cache).clear(); self.file_store.invalidate(); }
+    pub fn invalidate_cache(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        rw_write(&self.kv_cache).clear();
+        rw_write(&self.uri_cache).clear();
+        self.file_store.invalidate();
+    }
     pub fn get_or_init_vault_client(&self) -> Result<Arc<VaultClient>> {
         let mut g = lock_unpoisoned(&self.vault_client);
         if let Some(ref c) = *g { return Ok(Arc::clone(c)); }
@@ -623,11 +630,13 @@ impl SecretResolver {
             }
             if !stale_grace.is_zero() && age < self.cache_ttl.saturating_add(stale_grace) { stale_candidate = Some((Arc::clone(&ent.doc), ent.fetched_at)); }
         }
+        let start_epoch = self.cache_epoch.load(Ordering::Acquire);
+        let flight_key = (key.clone(), start_epoch);
         let (slot, is_leader) = {
             let mut m = lock_unpoisoned(&self.in_flight);
-            if let Some(s) = m.get(&key) { (Arc::clone(s), false) } else {
+            if let Some(s) = m.get(&flight_key) { (Arc::clone(s), false) } else {
                 let s: InFlightSlot = Arc::new((Mutex::new(None), Condvar::new()));
-                m.insert(key.clone(), Arc::clone(&s));
+                m.insert(flight_key.clone(), Arc::clone(&s));
                 (s, true)
             }
         };
@@ -640,26 +649,30 @@ impl SecretResolver {
                 Err(msg) => stale_candidate.ok_or_else(|| SandboxError::vault(msg.clone())),
             };
         }
-        struct FlightGuard<'a> { map: &'a Mutex<HashMap<KvCacheKey, InFlightSlot>>, key: KvCacheKey, slot: InFlightSlot, done: bool }
+        struct FlightGuard<'a> { map: &'a Mutex<HashMap<(KvCacheKey, u64), InFlightSlot>>, key: (KvCacheKey, u64), slot: InFlightSlot, done: bool }
         impl Drop for FlightGuard<'_> {
             fn drop(&mut self) {
                 lock_unpoisoned(self.map).remove(&self.key);
                 if !self.done { *lock_unpoisoned(&self.slot.0) = Some(Err("Vault singleflight leader aborted".into())); self.slot.1.notify_all(); }
             }
         }
-        let mut guard = FlightGuard { map: &self.in_flight, key: key.clone(), slot: Arc::clone(&slot), done: false };
+        let mut guard = FlightGuard { map: &self.in_flight, key: flight_key, slot: Arc::clone(&slot), done: false };
         metrics::counter!("rsandbox_vault_cache_events_total", "result" => "miss", "source" => "vault").increment(1);
         match self.get_or_init_vault_client().and_then(|c| c.read_kv_secret(&clean, kv_version, version)).map(|v| Arc::new(ZeroizingDoc::new(v))) {
             Ok(doc) => {
                 let ts = Instant::now();
-                if !self.cache_ttl.is_zero() || !stale_grace.is_zero() {
+                if (!self.cache_ttl.is_zero() || !stale_grace.is_zero())
+                    && self.cache_epoch.load(Ordering::Acquire) == start_epoch
+                {
                     let mut w = rw_write(&self.kv_cache);
-                    if w.len() >= MAX_VAULT_CACHE_ENTRIES && !w.contains_key(&key) {
-                        let mut by_age: Vec<_> = w.iter().map(|(k, v)| (k.clone(), v.fetched_at)).collect();
-                        by_age.sort_by_key(|(_, t)| *t);
-                        for (ok, _) in by_age.into_iter().take((MAX_VAULT_CACHE_ENTRIES / 4).max(1)) { w.remove(&ok); }
+                    if self.cache_epoch.load(Ordering::Acquire) == start_epoch {
+                        if w.len() >= MAX_VAULT_CACHE_ENTRIES && !w.contains_key(&key) {
+                            let mut by_age: Vec<_> = w.iter().map(|(k, v)| (k.clone(), v.fetched_at)).collect();
+                            by_age.sort_by_key(|(_, t)| *t);
+                            for (ok, _) in by_age.into_iter().take((MAX_VAULT_CACHE_ENTRIES / 4).max(1)) { w.remove(&ok); }
+                        }
+                        w.insert(key, CachedKvDoc { doc: Arc::clone(&doc), fetched_at: ts });
                     }
-                    w.insert(key, CachedKvDoc { doc: Arc::clone(&doc), fetched_at: ts });
                 }
                 *lock_unpoisoned(&slot.0) = Some(Ok(Arc::clone(&doc)));
                 guard.done = true; slot.1.notify_all();
@@ -696,14 +709,17 @@ impl SecretResolver {
         match SecretRef::parse(raw)? {
             SecretRef::Literal(s) => Ok(Arc::new(s)),
             SecretRef::Vault(vref) => {
+                let start_epoch = self.cache_epoch.load(Ordering::Acquire);
                 let (out, ts) = self.resolve_vref_str_arc(&vref, Duration::ZERO)?;
-                if !self.cache_ttl.is_zero() {
+                if !self.cache_ttl.is_zero() && self.cache_epoch.load(Ordering::Acquire) == start_epoch {
                     let mut w = rw_write(&self.uri_cache);
-                    if w.len() >= MAX_URI_FAST_CACHE_ENTRIES && !w.contains_key(raw) {
-                        w.retain(|_, (_, exp)| ts < *exp);
-                        if w.len() >= MAX_URI_FAST_CACHE_ENTRIES { w.clear(); }
+                    if self.cache_epoch.load(Ordering::Acquire) == start_epoch {
+                        if w.len() >= MAX_URI_FAST_CACHE_ENTRIES && !w.contains_key(raw) {
+                            w.retain(|_, (_, exp)| ts < *exp);
+                            if w.len() >= MAX_URI_FAST_CACHE_ENTRIES { w.clear(); }
+                        }
+                        w.insert(raw.to_string(), (Arc::clone(&out), ts + self.cache_ttl));
                     }
-                    w.insert(raw.to_string(), (Arc::clone(&out), ts + self.cache_ttl));
                 }
                 Ok(out)
             }

@@ -6,10 +6,14 @@ mod imp {
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::{Pid, read, write};
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, SyncSender, TrySendError};
     use std::time::{Duration, Instant};
 
     const MAX_TIMEOUT_MS: u64 = 365 * 86_400 * 1000;
     const STREAM_DRAIN_BUDGET_BYTES: usize = 64 * 1024;
+    const MIRROR_QUEUE_CHUNKS: usize = 4;
     const STAGE1_FLUSH_GRACE_MS: u64 = 2_000;
     const STAGE1_ENCRYPTED_FLUSH_GRACE_MS: u64 = 30_000;
 
@@ -40,10 +44,171 @@ mod imp {
         let _ = kill(stage2_pid, Signal::SIGKILL);
     }
 
-    struct StreamSink { fd: OwnedFd, open: bool, buf: Vec<u8>, truncated: bool, mirror_fd: Option<i32> }
+    /// Dedicated non-blocking mirror pump for `--stream-stdio` so blocking inherited FDs
+    /// (such as a PTY under XOFF flow control) never block the supervisor `poll()` loop
+    /// or defeat `timeout_ms` / `flush_deadline`.
+    struct AsyncMirror {
+        tx: Option<SyncSender<Vec<u8>>>,
+        wake_r: OwnedFd,
+        closed: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        in_flight: Arc<AtomicUsize>,
+        pending: Option<Vec<u8>>,
+    }
+
+    impl AsyncMirror {
+        fn spawn(mfd: i32) -> Option<Self> {
+            let mut fds = [0i32; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+                return None;
+            }
+            let wake_r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let wake_w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(MIRROR_QUEUE_CHUNKS);
+            let closed = Arc::new(AtomicBool::new(false));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let closed_bg = Arc::clone(&closed);
+            let cancelled_bg = Arc::clone(&cancelled);
+            let in_flight_bg = Arc::clone(&in_flight);
+            let _ = std::thread::Builder::new().name("rsbx-stdio-mirror".into()).spawn(move || {
+                let notify = |fd: i32| {
+                    let b = [1u8];
+                    unsafe { let _ = libc::write(fd, b.as_ptr() as *const libc::c_void, 1); }
+                };
+                while let Ok(chunk) = rx.recv() {
+                    let mut off = 0usize;
+                    let mut failed = false;
+                    while off < chunk.len() && !cancelled_bg.load(Ordering::Acquire) {
+                        let end = (off + 4096).min(chunk.len());
+                        let w = unsafe { libc::write(mfd, chunk[off..end].as_ptr() as *const libc::c_void, end - off) };
+                        if w > 0 {
+                            off += w as usize;
+                        } else if w < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted { continue; }
+                            failed = true;
+                            break;
+                        } else {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    in_flight_bg.fetch_sub(1, Ordering::AcqRel);
+                    if failed || cancelled_bg.load(Ordering::Acquire) {
+                        closed_bg.store(true, Ordering::Release);
+                        notify(wake_w.as_raw_fd());
+                        break;
+                    }
+                    notify(wake_w.as_raw_fd());
+                }
+                closed_bg.store(true, Ordering::Release);
+                notify(wake_w.as_raw_fd());
+                drop(wake_w);
+            });
+            Some(Self { tx: Some(tx), wake_r, closed, cancelled, in_flight, pending: None })
+        }
+
+        fn is_backpressured(&self) -> bool {
+            !self.closed.load(Ordering::Acquire)
+                && (self.pending.is_some() || self.in_flight.load(Ordering::Acquire) >= MIRROR_QUEUE_CHUNKS)
+        }
+
+        fn has_pending(&self) -> bool {
+            !self.closed.load(Ordering::Acquire)
+                && (self.pending.is_some() || self.in_flight.load(Ordering::Acquire) > 0)
+        }
+
+        fn drain_wake(&self) {
+            let mut buf = [0u8; 64];
+            loop {
+                let r = unsafe { libc::read(self.wake_r.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if r <= 0 { break; }
+            }
+        }
+
+        fn push_chunk(&mut self, data: &[u8]) {
+            if data.is_empty() || self.closed.load(Ordering::Acquire) { return; }
+            self.flush_pending();
+            if self.pending.is_some() {
+                if let Some(ref mut p) = self.pending { p.extend_from_slice(data); }
+                return;
+            }
+            let Some(ref tx) = self.tx else { return };
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            match tx.try_send(data.to_vec()) {
+                Ok(()) => {}
+                Err(TrySendError::Full(v)) => {
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    self.pending = Some(v);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    self.closed.store(true, Ordering::Release);
+                    self.tx = None;
+                }
+            }
+        }
+
+        fn flush_pending(&mut self) {
+            self.drain_wake();
+            if self.closed.load(Ordering::Acquire) {
+                self.pending = None;
+                self.tx = None;
+                return;
+            }
+            let Some(chunk) = self.pending.take() else { return };
+            let Some(ref tx) = self.tx else { return };
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            match tx.try_send(chunk) {
+                Ok(()) => {}
+                Err(TrySendError::Full(v)) => {
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    self.pending = Some(v);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    self.closed.store(true, Ordering::Release);
+                    self.tx = None;
+                }
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.cancelled.store(true, Ordering::Release);
+            self.closed.store(true, Ordering::Release);
+            self.pending = None;
+            self.tx = None;
+        }
+    }
+
+    impl Drop for AsyncMirror {
+        fn drop(&mut self) {
+            self.cancelled.store(true, Ordering::Release);
+            self.tx = None;
+        }
+    }
+
+    struct StreamSink {
+        fd: OwnedFd,
+        open: bool,
+        buf: Vec<u8>,
+        truncated: bool,
+        mirror: Option<AsyncMirror>,
+    }
     impl StreamSink {
-        fn new(fd: OwnedFd, mirror: Option<i32>) -> Self {
-            Self { fd, open: true, buf: Vec::new(), truncated: false, mirror_fd: mirror }
+        fn new(fd: OwnedFd, mirror_fd: Option<i32>) -> Self {
+            Self { fd, open: true, buf: Vec::new(), truncated: false, mirror: mirror_fd.and_then(AsyncMirror::spawn) }
+        }
+        fn is_mirror_backpressured(&self) -> bool {
+            self.mirror.as_ref().is_some_and(AsyncMirror::is_backpressured)
+        }
+        fn has_pending_mirror(&self) -> bool {
+            self.mirror.as_ref().is_some_and(AsyncMirror::has_pending)
+        }
+        fn clear_mirror(&mut self) {
+            if let Some(ref mut m) = self.mirror { m.cancel(); }
+            self.mirror = None;
         }
     }
 
@@ -80,10 +245,20 @@ mod imp {
         let (mut status_buf, mut scratch, mut status_open, mut timed_out, mut flush_deadline) =
             (Vec::with_capacity(8), vec![0u8; 64 * 1024], true, false, None::<Instant>);
 
-        while streams[0].open || streams[1].open || status_open {
+        while streams[0].open || streams[1].open || streams[0].has_pending_mirror() || streams[1].has_pending_mirror() || status_open {
             let now = Instant::now();
+            if !streams[0].open && !streams[1].open && !status_open && flush_deadline.is_none() {
+                flush_deadline = Some(now + Duration::from_millis(2_000).min(deadline.saturating_duration_since(now)));
+            }
             if let Some(fdead) = flush_deadline {
-                if now >= fdead { let _ = kill(stage1_pid, Signal::SIGKILL); break; }
+                if now >= fdead {
+                    if streams[0].open || streams[1].open || status_open {
+                        let _ = kill(stage1_pid, Signal::SIGKILL);
+                    }
+                    streams[0].clear_mirror();
+                    streams[1].clear_mirror();
+                    break;
+                }
             } else if now >= deadline {
                 if status_open { drain_status_fd(status_r.as_raw_fd(), &mut status_buf, &mut status_open); }
                 let stage2_exited = effective_pidfd.is_some_and(|pfd| {
@@ -106,19 +281,31 @@ mod imp {
 
             let active_deadline = flush_deadline.unwrap_or(deadline);
             let wait_ms = (active_deadline.saturating_duration_since(now).as_millis().min(u16::MAX as u128) as u16).max(1);
-            let (mut slots, mut pfd_count, mut revents) = ([0u8; 5], 0usize, [PollFlags::empty(); 5]);
+            let (mut slots, mut pfd_count, mut revents) = ([0u8; 7], 0usize, [PollFlags::empty(); 7]);
             {
-                let mut pfds = [PollFd::new(status_r.as_fd(), PollFlags::empty()); 5];
+                let mut pfds = [PollFd::new(status_r.as_fd(), PollFlags::empty()); 7];
                 let mut push = |fd, flags, tag| {
                     pfds[pfd_count] = PollFd::new(fd, flags);
                     slots[pfd_count] = tag;
                     pfd_count += 1;
                 };
                 if let Some(ref wfd) = stdin_w { push(wfd.as_fd(), PollFlags::POLLOUT, 1); }
-                if streams[0].open { push(streams[0].fd.as_fd(), PollFlags::POLLIN, 2); }
-                if streams[1].open { push(streams[1].fd.as_fd(), PollFlags::POLLIN, 3); }
+                // Apply backpressure to child stdout/stderr reads while downstream mirror queue is full
+                // so slow consumers never cause silent chunk drops, without ever blocking the poll loop.
+                if streams[0].open && !streams[0].is_mirror_backpressured() {
+                    push(streams[0].fd.as_fd(), PollFlags::POLLIN, 2);
+                }
+                if streams[1].open && !streams[1].is_mirror_backpressured() {
+                    push(streams[1].fd.as_fd(), PollFlags::POLLIN, 3);
+                }
                 if status_open { push(status_r.as_fd(), PollFlags::POLLIN, 4); }
                 if flush_deadline.is_none() && let Some(pfd) = effective_pidfd { push(pfd.as_fd(), PollFlags::POLLIN, 5); }
+                if streams[0].has_pending_mirror() && let Some(ref m) = streams[0].mirror {
+                    push(m.wake_r.as_fd(), PollFlags::POLLIN, 6);
+                }
+                if streams[1].has_pending_mirror() && let Some(ref m) = streams[1].mirror {
+                    push(m.wake_r.as_fd(), PollFlags::POLLIN, 7);
+                }
                 if pfd_count == 0 { break; }
                 match poll(&mut pfds[..pfd_count], PollTimeout::from(wait_ms)) {
                     Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
@@ -147,12 +334,16 @@ mod imp {
                     },
                     2 | 3 => {
                         let s = &mut streams[usize::from(slots[i] - 2)];
-                        s.open = drain_stream_capped(s.fd.as_raw_fd(), &mut scratch, &mut s.buf, max_output_bytes, &mut s.truncated, &mut s.mirror_fd, active_deadline);
+                        s.open = drain_stream_capped(s, &mut scratch, max_output_bytes);
                     }
                     4 => drain_status_fd(status_r.as_raw_fd(), &mut status_buf, &mut status_open),
                     5 if flush_deadline.is_none() => {
                         drop(stdin_w.take());
                         flush_deadline = Some(Instant::now() + flush_grace);
+                    }
+                    6 | 7 => {
+                        let s = &mut streams[usize::from(slots[i] - 6)];
+                        if let Some(ref mut m) = s.mirror { m.flush_pending(); }
                     }
                     _ => {}
                 }
@@ -201,51 +392,18 @@ mod imp {
         Ok(())
     }
 
-    fn mirror_chunk_bounded(mirror_fd: &mut Option<i32>, data: &[u8], deadline: Instant) {
-        let Some(mfd) = *mirror_fd else { return };
-        let mut off = 0;
-        while off < data.len() {
-            let now = Instant::now();
-            if now >= deadline { break; }
-            let rem_ms = (deadline.duration_since(now).as_millis().min(50) as i32).max(1);
-            let mut pfd = libc::pollfd { fd: mfd, events: libc::POLLOUT, revents: 0 };
-            let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
-            if prc < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-                break;
-            }
-            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 { *mirror_fd = None; break; }
-            if prc == 0 || (pfd.revents & libc::POLLOUT) == 0 { break; }
-            let chunk = &data[off..(off + 4096).min(data.len())];
-            let w = unsafe { libc::write(mfd, chunk.as_ptr() as *const libc::c_void, chunk.len()) };
-            if w > 0 { off += w as usize; }
-            else if w < 0 {
-                let err = std::io::Error::last_os_error();
-                if matches!(err.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) { continue; }
-                if matches!(err.raw_os_error(), Some(libc::EPIPE | libc::EBADF)) { *mirror_fd = None; }
-                break;
-            } else { break; }
-        }
-    }
-
-    fn drain_stream_capped(
-        fd: i32,
-        scratch: &mut [u8],
-        buf: &mut Vec<u8>,
-        cap: usize,
-        truncated: &mut bool,
-        mirror_fd: &mut Option<i32>,
-        outer_deadline: Instant,
-    ) -> bool {
-        let (mut drained_pass, pass_mirror_deadline) = (0usize, (Instant::now() + Duration::from_millis(50)).min(outer_deadline));
-        while drained_pass < STREAM_DRAIN_BUDGET_BYTES {
-            match read(fd, scratch) {
+    fn drain_stream_capped(s: &mut StreamSink, scratch: &mut [u8], cap: usize) -> bool {
+        let mut drained_pass = 0usize;
+        while drained_pass < STREAM_DRAIN_BUDGET_BYTES && !s.is_mirror_backpressured() {
+            match read(s.fd.as_raw_fd(), scratch) {
                 Ok(n) if n > 0 => {
                     drained_pass += n;
-                    mirror_chunk_bounded(mirror_fd, &scratch[..n], pass_mirror_deadline);
-                    let take = cap.saturating_sub(buf.len()).min(n);
-                    if take > 0 { buf.extend_from_slice(&scratch[..take]); }
-                    if n > take { *truncated = true; }
+                    if let Some(ref mut m) = s.mirror {
+                        m.push_chunk(&scratch[..n]);
+                    }
+                    let take = cap.saturating_sub(s.buf.len()).min(n);
+                    if take > 0 { s.buf.extend_from_slice(&scratch[..take]); }
+                    if n > take { s.truncated = true; }
                 }
                 Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => return true,
                 Ok(_) | Err(_) => return false,

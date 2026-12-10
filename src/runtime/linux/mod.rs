@@ -434,8 +434,11 @@ mod imp {
         let sync_ctrl_owned = sync_ctrl_fd.filter(|&fd| fd > 2).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
         let quota_opts = format!("size={},mode=0700", cfg.limits.storage_quota_bytes.max(1024 * 1024));
         let (mut prev_enc_index, mut mounted_upper_tmpfs, mut upper_flush_state) = (None, false, UpperFlushState::default());
+        let has_enc_vols = data_mounts.iter().any(|dm| dm.encrypted);
+        let _hydrate_lock = (sync_ctrl_owned.is_some() && (encryption_dek.is_some() || has_enc_vols))
+            .then(|| SandboxLock::exclusive_blocking(&layout.lock_path()))
+            .transpose()?;
         if let Some(ref dek) = encryption_dek {
-            let _hydrate_lock = sync_ctrl_owned.is_some().then(|| SandboxLock::exclusive_blocking(&layout.lock_path())).transpose()?;
             let plain_mnt = layout.plain_tmpfs_dir();
             mount_private_tmpfs(&plain_mnt, &quota_opts, "private encrypted workspace tmpfs")?;
             prev_enc_index = Some(populate_tmpfs_from_encrypted_cache(layout, dek, &plain_mnt)?);
@@ -477,6 +480,7 @@ mod imp {
                 resolved_data_mounts.push(ResolvedDataMount { spec: dm.clone(), effective_host_source: dm.host_source.clone() });
             }
         }
+        drop(_hydrate_lock);
 
         match unsafe { fork() }.map_err(|e| SandboxError::isolation(format!("fork Stage 2 (PID 1) failed: {e}")))? {
             ForkResult::Child => {
@@ -484,8 +488,7 @@ mod imp {
                 if let Some(ref mut d) = encryption_dek { d.zeroize_now(); }
                 drop(encryption_dek);
                 for mut ev in stage1_enc_vols { ev.vol_dek.zeroize_now(); }
-                drop((prev_enc_index, net_s1_fd, status_w));
-                if let Some(ctrl_fd) = sync_ctrl_fd.filter(|&fd| fd > 2) { unsafe { let _ = libc::close(ctrl_fd); } }
+                drop((prev_enc_index, net_s1_fd, status_w, sync_ctrl_owned));
                 unsafe { let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL); }
                 if has_stage1_tmpfs && let Err(e) = unshare(CloneFlags::CLONE_NEWNS) {
                     let _ = write_all_fd(err_w, format!("Stage 2 unshare(CLONE_NEWNS) failed: {e}").as_bytes());
@@ -513,8 +516,9 @@ mod imp {
 
                 let final_status = if net_s1_fd.is_some() || sync_ctrl_owned.is_some() {
                     wait_stage2_with_controls(
-                        stage2_pid, net_s1_fd.as_ref(), sync_ctrl_owned.as_ref(), layout,
-                        encryption_dek.as_ref(), &mut prev_enc_index, mounted_upper_tmpfs, &mut upper_flush_state, &mut stage1_enc_vols,
+                        stage2_pid, net_s1_fd, sync_ctrl_owned.as_ref(), layout,
+                        encryption_dek.as_ref(), &mut prev_enc_index, mounted_upper_tmpfs,
+                        &mut upper_flush_state, &mut stage1_enc_vols, cfg.limits.storage_quota_bytes,
                     )
                 } else { waitpid_retry(stage2_pid) };
 
@@ -527,7 +531,7 @@ mod imp {
                     let _ = umount2(&plain_mnt, MntFlags::MNT_DETACH);
                     if mounted_upper_tmpfs {
                         let up_base = layout.upper_tmpfs_dir();
-                        if let Err(e) = persist_stage1_upper_tmpfs(layout, dek, &up_base, &mut upper_flush_state) { persistence_error = Some(e); }
+                        if let Err(e) = persist_stage1_upper_tmpfs(layout, dek, &up_base, &mut upper_flush_state, cfg.limits.storage_quota_bytes) { persistence_error = Some(e); }
                         let _ = umount2(&up_base, MntFlags::MNT_DETACH);
                     }
                     dek.zeroize_now();
@@ -539,8 +543,9 @@ mod imp {
                     {
                         persistence_error.get_or_insert(e);
                     }
+                    // Do NOT rmdir(&ev.tmpfs_dir): removing the shared host mountpoint directory
+                    // detaches concurrent sibling Stage 1 mount namespaces on Linux (>= 3.18).
                     let _ = umount2(&ev.tmpfs_dir, MntFlags::MNT_DETACH);
-                    let _ = std::fs::remove_dir(&ev.tmpfs_dir);
                     ev.vol_dek.zeroize_now();
                 }
                 drop(_final_lock);
@@ -572,34 +577,114 @@ mod imp {
     struct UpperFlushState {
         baseline: BTreeMap<String, UpperEntrySig>,
         last_disk_sha256: Option<String>,
+        /// Set once a 3-way merge runs: `up_sub` lacks sibling sessions' entries, so all
+        /// subsequent flushes from this Stage 1 MUST stay on the 3-way merge path.
+        diverged_from_disk: bool,
+    }
+
+    fn sha256_open_file(f: &mut std::fs::File) -> Result<(u64, String)> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read as _;
+        let (mut hasher, mut buf, mut total) = (Sha256::new(), [0u8; 64 * 1024], 0u64);
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 { break; }
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        Ok((total, hex::encode(hasher.finalize())))
     }
 
     fn scan_upper_baseline(dir: &Path) -> Result<BTreeMap<String, UpperEntrySig>> {
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
         let mut out = BTreeMap::new();
         if !dir.is_dir() { return Ok(out); }
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(cur) = stack.pop() {
-            for ent in std::fs::read_dir(&cur)? {
-                let ent = ent?;
-                let p = ent.path();
-                let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-                let rel = crate::storage::rel_to_str(p.strip_prefix(dir).unwrap_or(&p))?;
+        let root_c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| SandboxError::invalid_arg("NUL in upper dir path"))?;
+        let root_raw = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if root_raw < 0 { return Err(std::io::Error::last_os_error().into()); }
+        let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+        fn is_benign_walk_err(err: &std::io::Error) -> bool {
+            matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP))
+        }
+        struct Frame {
+            fd: OwnedFd,
+            pending_dirs: Vec<(std::ffi::OsString, String)>,
+        }
+        fn scan_dir_frame(fd: OwnedFd, cur_rel: String, out: &mut BTreeMap<String, UpperEntrySig>) -> Result<Frame> {
+            let fd_dir_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+            let mut entries = Vec::new();
+            match std::fs::read_dir(&fd_dir_path) {
+                Ok(rd) => {
+                    for ent in rd {
+                        entries.push(ent?.file_name());
+                    }
+                }
+                Err(e) if is_benign_walk_err(&e) => {
+                    return Ok(Frame { fd, pending_dirs: Vec::new() });
+                }
+                Err(e) => return Err(e.into()),
+            }
+            // `read_dir` FD is now closed before opening any child file/dir FDs,
+            // bounding peak open FDs strictly to tree depth rather than sibling breadth.
+            let mut pending_dirs = Vec::new();
+            for fname in entries {
+                let Some(name_str) = fname.to_str() else { continue };
+                if name_str == "." || name_str == ".." { continue; }
+                let rel = if cur_rel.is_empty() { name_str.to_string() } else { format!("{cur_rel}/{name_str}") };
+                let p = format!("{fd_dir_path}/{name_str}");
+                let m = match std::fs::symlink_metadata(&p) {
+                    Ok(m) => m,
+                    Err(e) if is_benign_walk_err(&e) => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 let ft = m.file_type();
                 let mode = m.permissions().mode() & 0o0777;
                 if ft.is_dir() {
-                    let opaque = crate::image::import::is_overlay_opaque_dir(&p);
-                    out.insert(rel, UpperEntrySig::Dir { mode, opaque });
-                    stack.push(p);
+                    let opaque = crate::image::import::is_overlay_opaque_dir(Path::new(&p));
+                    out.insert(rel.clone(), UpperEntrySig::Dir { mode, opaque });
+                    pending_dirs.push((fname, rel));
                 } else if ft.is_symlink() {
                     let target = std::fs::read_link(&p)?.to_string_lossy().into_owned();
                     out.insert(rel, UpperEntrySig::Symlink { target });
                 } else if ft.is_file() {
-                    let sha256 = crate::image::sha256_file(&p)?;
-                    out.insert(rel, UpperEntrySig::File { len: m.len(), sha256, mode });
+                    let Ok(cname) = std::ffi::CString::new(fname.as_bytes()) else { continue };
+                    let fraw = unsafe {
+                        libc::openat(fd.as_raw_fd(), cname.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    };
+                    if fraw < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if is_benign_walk_err(&err) { continue; }
+                        return Err(err.into());
+                    }
+                    let mut f = unsafe { std::fs::File::from_raw_fd(fraw) };
+                    if !f.metadata().is_ok_and(|fm| fm.file_type().is_file()) { continue; }
+                    let (len, sha256) = sha256_open_file(&mut f)?;
+                    out.insert(rel, UpperEntrySig::File { len, sha256, mode });
                 } else if ft.is_char_device() && m.rdev() == 0 {
                     out.insert(rel, UpperEntrySig::Whiteout);
                 }
+            }
+            Ok(Frame { fd, pending_dirs })
+        }
+        let mut stack: Vec<Frame> = vec![scan_dir_frame(root_fd, String::new(), &mut out)?];
+        while let Some(top) = stack.last_mut() {
+            if let Some((fname, child_rel)) = top.pending_dirs.pop() {
+                let Ok(cname) = std::ffi::CString::new(fname.as_bytes()) else { continue };
+                let sub = unsafe {
+                    libc::openat(top.fd.as_raw_fd(), cname.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                };
+                if sub < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if is_benign_walk_err(&err) { continue; }
+                    return Err(err.into());
+                }
+                let sub_fd = unsafe { OwnedFd::from_raw_fd(sub) };
+                let child_frame = scan_dir_frame(sub_fd, child_rel, &mut out)?;
+                stack.push(child_frame);
+            } else {
+                stack.pop();
             }
         }
         Ok(out)
@@ -635,6 +720,76 @@ mod imp {
         }
     }
 
+    fn remove_dir_contents_confined(dir_fd: std::os::fd::RawFd, depth: usize) {
+        use std::os::unix::ffi::OsStrExt;
+        if depth > 512 { return; }
+        let dir_p = format!("/proc/self/fd/{dir_fd}");
+        let entries: Vec<std::ffi::OsString> = match std::fs::read_dir(&dir_p) {
+            Ok(rd) => rd.flatten().map(|e| e.file_name()).collect(),
+            Err(_) => return,
+        };
+        for fname in entries {
+            if fname == "." || fname == ".." { continue; }
+            let Ok(cname) = std::ffi::CString::new(fname.as_bytes()) else { continue };
+            let rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) {
+                    let sub = unsafe {
+                        libc::openat(dir_fd, cname.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    };
+                    if sub >= 0 {
+                        let sub_fd = unsafe { OwnedFd::from_raw_fd(sub) };
+                        remove_dir_contents_confined(sub_fd.as_raw_fd(), depth + 1);
+                        drop(sub_fd);
+                    }
+                    unsafe { let _ = libc::unlinkat(dir_fd, cname.as_ptr(), libc::AT_REMOVEDIR); }
+                }
+            }
+        }
+    }
+
+    /// Confined dirfd-anchored removal inside `root`: walks every ancestor with
+    /// `O_DIRECTORY | O_NOFOLLOW` so symlinks unpacked into `merge_stage` can NEVER redirect
+    /// `unlink`/`rmdir` onto the host filesystem.
+    fn remove_merge_rel_confined(root: &Path, rel: &str, dir_only_if_empty: bool) {
+        use std::os::unix::ffi::OsStrExt;
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() || parts.iter().any(|&p| p == "." || p == "..") { return; }
+        let Ok(root_c) = std::ffi::CString::new(root.as_os_str().as_bytes()) else { return };
+        let root_raw = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if root_raw < 0 { return; }
+        let mut parent_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+        for &seg in &parts[..parts.len() - 1] {
+            let Ok(cseg) = std::ffi::CString::new(seg) else { return };
+            let next = unsafe {
+                libc::openat(parent_fd.as_raw_fd(), cseg.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            };
+            if next < 0 { return; }
+            parent_fd = unsafe { OwnedFd::from_raw_fd(next) };
+        }
+        let Ok(cleaf) = std::ffi::CString::new(parts[parts.len() - 1]) else { return };
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), cleaf.as_ptr(), 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) {
+                if dir_only_if_empty {
+                    unsafe { let _ = libc::unlinkat(parent_fd.as_raw_fd(), cleaf.as_ptr(), libc::AT_REMOVEDIR); }
+                } else {
+                    let sub = unsafe {
+                        libc::openat(parent_fd.as_raw_fd(), cleaf.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    };
+                    if sub >= 0 {
+                        let sub_fd = unsafe { OwnedFd::from_raw_fd(sub) };
+                        remove_dir_contents_confined(sub_fd.as_raw_fd(), 0);
+                        drop(sub_fd);
+                        unsafe { let _ = libc::unlinkat(parent_fd.as_raw_fd(), cleaf.as_ptr(), libc::AT_REMOVEDIR); }
+                    }
+                }
+            }
+        }
+    }
+
     fn ensure_merge_parents(root: &Path, rel: &str) -> Result<()> {
         let mut cur = root.to_path_buf();
         let parts: Vec<&str> = rel.split('/').collect();
@@ -658,8 +813,16 @@ mod imp {
         dek: &Dek,
         up_base: &Path,
         state: &mut UpperFlushState,
+        storage_quota_bytes: u64,
     ) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        struct TempTmpfsGuard(PathBuf);
+        impl Drop for TempTmpfsGuard {
+            fn drop(&mut self) {
+                // Only detach the private mount; never rmdir the host mountpoint directory.
+                let _ = umount2(&self.0, MntFlags::MNT_DETACH);
+            }
+        }
         let up_sub = up_base.join("upper");
         let cur_baseline = scan_upper_baseline(&up_sub)?;
         if cur_baseline == state.baseline && (cur_baseline.is_empty() || layout.upper_enc_path().is_file()) {
@@ -669,22 +832,29 @@ mod imp {
         let disk_sha = layout.upper_enc_path().is_file()
             .then(|| crate::image::sha256_file(&layout.upper_enc_path()))
             .transpose()?;
-        let new_disk_sha = if disk_sha == state.last_disk_sha256 {
-            // Fast path: no sibling touched `upper.enc` concurrently.
+        let new_disk_sha = if !state.diverged_from_disk && disk_sha == state.last_disk_sha256 {
+            // Fast path: no sibling has ever diverged `upper.enc` from our `up_sub`.
             write_encrypted_upper_archive(layout, dek, &up_sub)?
         } else {
-            // 3-way merge inside private in-memory `up_base` tmpfs (zero plaintext on host disk!).
-            let merge_stage = tempfile::Builder::new().prefix(".upper_merge_").tempdir_in(up_base)?;
+            // 3-way merge inside a dedicated private in-memory tmpfs outside the quota-capped
+            // `up_base` tmpfs so merging >50% quota usage never hits ENOSPC (zero plaintext on host disk!).
+            state.diverged_from_disk = true;
+            let merge_mnt = layout.upper_merge_tmpfs_dir();
+            let merge_opts = format!("size={},mode=0700", storage_quota_bytes.saturating_mul(2).max(2 * 1024 * 1024));
+            mount_private_tmpfs(&merge_mnt, &merge_opts, "private encrypted upper 3-way merge tmpfs")?;
+            let _merge_guard = TempTmpfsGuard(merge_mnt.clone());
+            let merge_stage = tempfile::Builder::new().prefix(".upper_merge_").tempdir_in(&merge_mnt)?;
             if layout.upper_enc_path().is_file() {
                 let mut dec = DecryptReader::new(dek, &upper_domain_aad(&layout.id), std::fs::File::open(layout.upper_enc_path())?)?;
                 crate::image::unpack_overlay_upper_targz_from_reader(&mut dec, merge_stage.path())?;
                 dec.finish_auth()?;
             }
-            // Apply deletions from this service's view (deepest-first; preserve dirs containing sibling files).
+            // Apply deletions from this service's view (deepest-first; dirfd-confined so symlinks
+            // inside `merge_stage` can NEVER redirect deletion onto the host filesystem).
             let mut deleted: Vec<&String> = state.baseline.keys().filter(|k| !cur_baseline.contains_key(*k)).collect();
             deleted.sort_by(|a, b| b.matches('/').count().cmp(&a.matches('/').count()).then_with(|| b.cmp(a)));
             for rel in deleted {
-                remove_merge_path(&merge_stage.path().join(rel), true);
+                remove_merge_rel_confined(merge_stage.path(), rel, true);
             }
             // Apply additions/modifications from this service's view (shallowest-first).
             let mut changed: Vec<(&String, &UpperEntrySig)> = cur_baseline.iter()
@@ -709,8 +879,15 @@ mod imp {
                     }
                     UpperEntrySig::File { mode, .. } => {
                         remove_merge_path(&dst, false);
-                        std::fs::copy(up_sub.join(rel), &dst)?;
-                        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode((*mode | 0o600) & 0o0777))?;
+                        match crate::storage::fs_ops::open_confined_regular_file(&up_sub, Path::new(rel)) {
+                            Ok(mut src_f) => {
+                                let mut dst_f = std::fs::File::create(&dst)?;
+                                std::io::copy(&mut src_f, &mut dst_f)?;
+                                std::fs::set_permissions(&dst, std::fs::Permissions::from_mode((*mode | 0o600) & 0o0777))?;
+                            }
+                            Err(e) if e.code == ErrorCode::FileNotFound => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                     UpperEntrySig::Symlink { target } => {
                         remove_merge_path(&dst, false);
@@ -749,10 +926,37 @@ mod imp {
         let _ = kill(stage2_pid, sig);
     }
 
+    fn spawn_stage1_net_helper_thread(helper_fd: OwnedFd) -> Option<(OwnedFd, std::thread::JoinHandle<()>)> {
+        let (stop_r, stop_w) = pipe2(OFlag::O_CLOEXEC).ok()?;
+        let handle = std::thread::Builder::new().name("stage1-net-bind".into()).spawn(move || {
+            loop {
+                let mut pfds = [
+                    PollFd::new(helper_fd.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(stop_r.as_fd(), PollFlags::POLLIN),
+                ];
+                match poll(&mut pfds, PollTimeout::NONE) {
+                    Ok(n) if n > 0 => {
+                        if pfds[1].revents().is_some_and(|r| !r.is_empty()) { break; }
+                        if let Some(rev) = pfds[0].revents().filter(|r| !r.is_empty()) {
+                            if rev.contains(PollFlags::POLLIN) {
+                                if !net::handle_stage1_dynamic_bind(helper_fd.as_raw_fd()) { break; }
+                            } else if rev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) {
+                                break;
+                            }
+                        }
+                    }
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    _ => break,
+                }
+            }
+        }).ok()?;
+        Some((stop_w, handle))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn wait_stage2_with_controls(
         stage2_pid: Pid,
-        helper_fd: Option<&OwnedFd>,
+        mut helper_fd: Option<OwnedFd>,
         sync_ctrl_fd: Option<&OwnedFd>,
         layout: &SandboxLayout,
         dek: Option<&Dek>,
@@ -760,19 +964,28 @@ mod imp {
         mounted_upper_tmpfs: bool,
         upper_flush_state: &mut UpperFlushState,
         stage1_enc_vols: &mut [Stage1EncryptedVolume],
+        storage_quota_bytes: u64,
     ) -> Option<WaitStatus> {
+        // When both `helper_fd` (cli_bound dynamic binds) and `sync_ctrl_fd` (encrypted flush/sync)
+        // are active, service `helper_fd` on a dedicated thread so blocking disk/lock flushes never
+        // stall DNS/TCP dynamic bind RPCs past their 2s timeout.
+        let helper_thread = if sync_ctrl_fd.is_some() {
+            helper_fd.take().and_then(spawn_stage1_net_helper_thread)
+        } else {
+            None
+        };
         let pidfd_opt = open_pidfd(stage2_pid);
         let (mut helper_active, mut ctrl_active) = (helper_fd.is_some(), sync_ctrl_fd.is_some());
-        loop {
+        let status = loop {
             match waitpid(stage2_pid, Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) => {}
-                Ok(ws) => return Some(ws),
+                Ok(ws) => break Some(ws),
                 Err(nix::errno::Errno::EINTR) => continue,
-                Err(_) => return None,
+                Err(_) => break None,
             }
-            if !helper_active && !ctrl_active { return waitpid_retry(stage2_pid); }
+            if !helper_active && !ctrl_active { break waitpid_retry(stage2_pid); }
             let (mut pfds, mut roles) = (Vec::with_capacity(3), Vec::with_capacity(3));
-            if helper_active && let Some(hfd) = helper_fd { pfds.push(PollFd::new(hfd.as_fd(), PollFlags::POLLIN)); roles.push(1); }
+            if helper_active && let Some(ref hfd) = helper_fd { pfds.push(PollFd::new(hfd.as_fd(), PollFlags::POLLIN)); roles.push(1); }
             if ctrl_active && let Some(cfd) = sync_ctrl_fd { pfds.push(PollFd::new(cfd.as_fd(), PollFlags::POLLIN)); roles.push(2); }
             let timeout = match pidfd_opt.as_ref() {
                 Some(pidfd) => { pfds.push(PollFd::new(pidfd.as_fd(), PollFlags::POLLIN)); roles.push(3); PollTimeout::NONE }
@@ -782,7 +995,7 @@ mod imp {
             for (pfd, &role) in pfds.iter().zip(roles.iter()) {
                 let Some(rev) = pfd.revents().filter(|r| !r.is_empty()) else { continue };
                 match role {
-                    1 => if let Some(hfd) = helper_fd {
+                    1 => if let Some(ref hfd) = helper_fd {
                         if rev.contains(PollFlags::POLLIN) { if !net::handle_stage1_dynamic_bind(hfd.as_raw_fd()) { helper_active = false; } }
                         else if rev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) { helper_active = false; }
                     },
@@ -799,7 +1012,7 @@ mod imp {
                                 Ok(1) => {
                                     let reply = handle_ctrl_cmd(
                                         cmd[0], stage2_pid, layout, dek, prev_enc_index,
-                                        mounted_upper_tmpfs, upper_flush_state, stage1_enc_vols,
+                                        mounted_upper_tmpfs, upper_flush_state, stage1_enc_vols, storage_quota_bytes,
                                     );
                                     if !write_all_fd(cfd, &[reply]) { ctrl_active = false; }
                                 }
@@ -810,7 +1023,12 @@ mod imp {
                     _ => {}
                 }
             }
+        };
+        if let Some((stop_w, handle)) = helper_thread {
+            drop(stop_w);
+            let _ = handle.join();
         }
+        status
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -823,6 +1041,7 @@ mod imp {
         mounted_upper_tmpfs: bool,
         upper_flush_state: &mut UpperFlushState,
         stage1_enc_vols: &mut [Stage1EncryptedVolume],
+        storage_quota_bytes: u64,
     ) -> u8 {
         match cmd {
             b'F' => if let Some(d) = dek && prev_enc_index.is_some() {
@@ -833,7 +1052,7 @@ mod imp {
                     )?;
                     // Update `prev_enc_index` immediately after workspace flush commits before upper/vol flush.
                     *prev_enc_index = Some(next_idx);
-                    if mounted_upper_tmpfs { persist_stage1_upper_tmpfs(layout, d, &layout.upper_tmpfs_dir(), upper_flush_state)?; }
+                    if mounted_upper_tmpfs { persist_stage1_upper_tmpfs(layout, d, &layout.upper_tmpfs_dir(), upper_flush_state, storage_quota_bytes)?; }
                     for ev in stage1_enc_vols.iter_mut().filter(|e| e.mode == MountAccessMode::Rw) {
                         ev.prev_index = flush_tmpfs_to_encrypted_dir_returning_index(
                             &ev.scope_id, &ev.ct_root, &ev.index_path, &ev.vol_dek, &ev.tmpfs_dir, &ev.prev_index,
@@ -885,6 +1104,22 @@ mod imp {
         } else if interactive {
             drop((stdin_r, stdout_w, stderr_w));
         } else {
+            // Relocate any pipe FD allocated in 0..=2 (when invoked with closed stdio) to >= 3
+            // so dup2 never collides and OwnedFd::drop never closes 0/1/2.
+            let relocate_above_stdio = |fd: OwnedFd, name: &str| -> Result<OwnedFd> {
+                if fd.as_raw_fd() <= 2 {
+                    let moved = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+                    if moved < 0 {
+                        return Err(SandboxError::isolation(format!("fcntl F_DUPFD_CLOEXEC {name} failed: {}", std::io::Error::last_os_error())));
+                    }
+                    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
+                } else {
+                    Ok(fd)
+                }
+            };
+            let stdin_r = relocate_above_stdio(stdin_r, "stdin")?;
+            let stdout_w = relocate_above_stdio(stdout_w, "stdout")?;
+            let stderr_w = relocate_above_stdio(stderr_w, "stderr")?;
             for (src, dst, name) in [(stdin_r.as_raw_fd(), 0, "stdin"), (stdout_w.as_raw_fd(), 1, "stdout"), (stderr_w.as_raw_fd(), 2, "stderr")] {
                 dup2(src, dst).map_err(|e| SandboxError::isolation(format!("dup2 {name} failed: {e}")))?;
             }

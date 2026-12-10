@@ -91,7 +91,9 @@ class _StreamProxy(io.TextIOBase):
             cur = threading.current_thread()
             req = _main_req if cur.ident == _main_tid else getattr(cur, "_rsbx_req", None)
             if req is not None and req["active"]:
-                _emit({"event": self._name, "id": req["id"], "_proto": req["proto"], "data": str(s)})
+                text = str(s)
+                for i in range(0, len(text), 16384):
+                    _emit({"event": self._name, "id": req["id"], "_proto": req["proto"], "data": text[i:i + 16384]})
         return len(s)
     def flush(self):
         pass
@@ -178,6 +180,7 @@ class _ChildProc:
         self.ready_ok = False
         self.closed_ev = threading.Event()
         self.rc = None
+        self.threads = []
 
 def _kill_child_now(c):
     if c is None:
@@ -200,6 +203,13 @@ def _kill_and_reap(c):
             _child = None
     _kill_child_now(c)
     c.closed_ev.wait(timeout=2.0)
+    cur_t = threading.current_thread()
+    for t in getattr(c, "threads", ()):
+        if t is not cur_t:
+            try:
+                t.join(timeout=0.5)
+            except Exception:
+                pass
     for stream in (c.proc.stdin, c.proc.stdout, c.proc.stderr, c.proto_file):
         try:
             if stream is not None:
@@ -395,6 +405,7 @@ def _spawn_inner():
         (_waiter, ()),
     ):
         t = threading.Thread(target=fn, args=args, daemon=True)
+        c.threads.append(t)
         t.start()
 
     c.ready_ev.wait(timeout=15.0)
@@ -433,7 +444,6 @@ _outer_emit({"event": "ready", "cwd": _last_cwd})
 
 try:
     while True:
-        _sigint_flag = False
         _raw = sys.stdin.readline()
         if not _raw:
             break
@@ -447,6 +457,7 @@ try:
             continue
         if _req.get("op") == "close":
             break
+        _sigint_flag = False
         _rid = str(_req.get("id", ""))
         _ptok = str(_req.get("_proto", ""))
         _code = str(_req.get("code", ""))
@@ -474,7 +485,12 @@ try:
 
         try:
             _payload = (json.dumps({"id": _rid, "_proto": _ptok, "code": _code}) + "\n").encode("utf-8")
-            _c.proc.stdin.write(_payload)
+            _mv = memoryview(_payload)
+            while _mv:
+                _n = _c.proc.stdin.write(_mv)
+                if not _n:
+                    raise BrokenPipeError("short write to inner worker stdin")
+                _mv = _mv[_n:]
             _c.proc.stdin.flush()
         except Exception as _e:
             _trigger_abort(_req_obj, 1, False, f"{_e}\n")
@@ -543,22 +559,45 @@ const { AsyncLocalStorage } = require('async_hooks');
 const syncTok = String(process.env._RSBX_SYNC_TOK || '');
 delete process.env._RSBX_SYNC_TOK;
 const als = new AsyncLocalStorage();
-const protoWrite = (obj) => { try { fs.writeSync(3, JSON.stringify(obj) + '\\n'); } catch {} };
+const _sleepBuf = new Int32Array(new SharedArrayBuffer(4));
 const writeAllFd = (fd, buf) => {
-  let off = 0;
+  let off = 0, retries = 0;
   while (off < buf.length) {
     try {
       const n = fs.writeSync(fd, buf, off, buf.length - off);
       if (n <= 0) break;
       off += n;
-    } catch { break; }
+      retries = 0;
+    } catch (e) {
+      if (e && (e.code === 'EAGAIN' || e.code === 'EWOULDBLOCK' || e.code === 'EINTR')) {
+        if (++retries > 10000) break;
+        Atomics.wait(_sleepBuf, 0, 0, 1);
+        continue;
+      }
+      break;
+    }
+  }
+};
+const protoWrite = (obj) => { writeAllFd(3, Buffer.from(JSON.stringify(obj) + '\\n', 'utf8')); };
+const emitChunked = (stream, id, proto, text) => {
+  const MAX_CHUNK = 16384;
+  let i = 0;
+  while (i < text.length) {
+    let end = Math.min(i + MAX_CHUNK, text.length);
+    if (end < text.length) {
+      const ch = text.charCodeAt(end - 1);
+      if (ch >= 0xD800 && ch <= 0xDBFF) end -= 1;
+    }
+    if (end <= i) end = Math.min(i + MAX_CHUNK, text.length);
+    protoWrite({ event: stream, id, _proto: proto, data: text.slice(i, end) });
+    i = end;
   }
 };
 const emitRaw = (stream, chunk) => {
   const st = als.getStore();
   if (!st || !st.active) return;
   const data = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : (typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
-  if (data.length > 0) protoWrite({ event: stream, id: st.id, _proto: st.proto, data });
+  if (data.length > 0) emitChunked(stream, st.id, st.proto, data);
 };
 process.stdout.write = (chunk, enc, cb) => {
   const fn = typeof enc === 'function' ? enc : cb;
@@ -575,7 +614,7 @@ process.stderr.write = (chunk, enc, cb) => {
 const emitStream = (stream, args) => {
   const st = als.getStore();
   if (!st || !st.active) return;
-  protoWrite({ event: stream, id: st.id, _proto: st.proto, data: util.format(...args) + '\\n' });
+  emitChunked(stream, st.id, st.proto, util.format(...args) + '\\n');
 };
 const customConsole = {
   log: (...a) => emitStream('stdout', a), info: (...a) => emitStream('stdout', a), debug: (...a) => emitStream('stdout', a),
@@ -583,11 +622,11 @@ const customConsole = {
 };
 process.on('uncaughtException', (e) => {
   const st = als.getStore();
-  if (st && st.active) protoWrite({ event: 'stderr', id: st.id, _proto: st.proto, data: (e && e.stack ? e.stack : String(e)) + '\\n' });
+  if (st && st.active) emitChunked('stderr', st.id, st.proto, (e && e.stack ? e.stack : String(e)) + '\\n');
 });
 process.on('unhandledRejection', (e) => {
   const st = als.getStore();
-  if (st && st.active) protoWrite({ event: 'stderr', id: st.id, _proto: st.proto, data: (e && e.stack ? e.stack : String(e)) + '\\n' });
+  if (st && st.active) emitChunked('stderr', st.id, st.proto, (e && e.stack ? e.stack : String(e)) + '\\n');
 });
 const ctx = vm.createContext({
   console: customConsole, process, Buffer, require, setTimeout, clearTimeout, setInterval, clearInterval,
@@ -616,7 +655,7 @@ async function drain() {
           ? await vm.runInContext('(async () => {\\n' + code + '\\n})()', ctx, vmOpts)
           : vm.runInContext(code, ctx, vmOpts);
         if (result !== undefined && reqState.active) {
-          protoWrite({ event: 'stdout', id, _proto: proto, data: util.inspect(result) + '\\n' });
+          emitChunked('stdout', id, proto, util.inspect(result) + '\\n');
         }
       } catch (e) {
         if (e && e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') {
@@ -624,7 +663,7 @@ async function drain() {
           timeoutErrMsg = (e && e.stack ? e.stack : 'Error: Execution timed out') + '\\n';
         } else {
           exitCode = 1;
-          if (reqState.active) protoWrite({ event: 'stderr', id, _proto: proto, data: (e && e.stack ? e.stack : String(e)) + '\\n' });
+          if (reqState.active) emitChunked('stderr', id, proto, (e && e.stack ? e.stack : String(e)) + '\\n');
         }
       } finally {
         reqState.active = false;
@@ -644,7 +683,26 @@ async function drain() {
 rl.on('line', (line) => { queue.push(line); void drain(); });
 `;
 
-const outerWrite = (obj) => { try { fs.writeSync(1, JSON.stringify(obj) + '\n'); } catch {} };
+const _outerSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+const outerWrite = (obj) => {
+  const buf = Buffer.from(JSON.stringify(obj) + '\n', 'utf8');
+  let off = 0, retries = 0;
+  while (off < buf.length) {
+    try {
+      const n = fs.writeSync(1, buf, off, buf.length - off);
+      if (n <= 0) break;
+      off += n;
+      retries = 0;
+    } catch (e) {
+      if (e && (e.code === 'EAGAIN' || e.code === 'EWOULDBLOCK' || e.code === 'EINTR')) {
+        if (++retries > 10000) break;
+        Atomics.wait(_outerSleepBuf, 0, 0, 1);
+        continue;
+      }
+      break;
+    }
+  }
+};
 let child = null, lastCwd = process.cwd(), activeReq = null, shuttingDown = false, stdinClosed = false;
 
 function killChildSync(c) {
@@ -708,7 +766,9 @@ function spawnInner() {
         const text = final ? (dec.write(slice) + dec.end()) : dec.write(slice);
         if (final) dec = new StringDecoder('utf8');
         if (text && child === c && activeReq && !activeReq.settled && activeReq.child === c) {
-          outerWrite({ event: evName, id: activeReq.id, _proto: activeReq.proto, data: text });
+          for (let i = 0; i < text.length; i += 16384) {
+            outerWrite({ event: evName, id: activeReq.id, _proto: activeReq.proto, data: text.slice(i, i + 16384) });
+          }
         }
       };
       stream.on('data', (chunk) => {
@@ -961,6 +1021,41 @@ impl Stage1SyncCtrl {
         { let _ = (cmd, timeout); Ok(false) }
     }
 
+    pub async fn wait_eof(&self, timeout: Duration) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd_mtx = Arc::clone(&self.fd);
+            tokio::task::spawn_blocking(move || {
+                let guard = fd_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(ref owned) = *guard else { return true };
+                let raw_fd = owned.as_raw_fd();
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
+                    let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLIN | libc::POLLHUP, revents: 0 };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                    if rc < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                        return true;
+                    }
+                    if rc == 0 { return false; }
+                    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 { return true; }
+                    if (pfd.revents & libc::POLLIN) != 0 {
+                        let mut b = [0u8; 1];
+                        let n = unsafe { libc::recv(raw_fd, b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+                        if n <= 0 { return true; }
+                    }
+                    if rem.is_zero() { return false; }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }).await.unwrap_or(true)
+        }
+        #[cfg(not(unix))]
+        { let _ = timeout; true }
+    }
+
     pub fn close(&self) {
         #[cfg(unix)]
         match self.fd.try_lock() {
@@ -1104,36 +1199,99 @@ pub struct PersistentSessionHandle {
     pub cgroup_mgr: Option<WorkerCgroupManager>,
     pub cgroup_leaf: Option<PathBuf>,
     pub encrypted: bool,
+    pub tearing_down: Arc<AtomicBool>,
 }
 
 impl PersistentSessionHandle {
     pub async fn info(&self) -> SessionInfo { self.meta.lock().await.to_info() }
 
-    pub async fn try_claim_for_reap(&self) -> bool {
-        let mut m = self.meta.lock().await;
-        match m.status {
-            SessionStatus::Busy => false,
-            SessionStatus::Exited | SessionStatus::Failed => true,
-            SessionStatus::Running if (Utc::now() - m.last_active_at).num_seconds().max(0) as u64 >= m.idle_timeout_secs => {
-                m.status = SessionStatus::Exited;
-                true
+    async fn reap_if_exited(&self) -> bool {
+        let exited_status = {
+            let Ok(mut guard) = self.io.try_lock() else { return false };
+            let Some(io) = guard.as_mut() else { return true };
+            match io.child.try_wait() {
+                Ok(Some(st)) => {
+                    let _ = guard.take();
+                    Some(st)
+                }
+                _ => None,
             }
-            SessionStatus::Running => false,
+        };
+        let Some(st) = exited_status else { return false };
+        let code = st.code();
+        {
+            let mut m = self.meta.lock().await;
+            m.exit_code = code;
+            if m.status != SessionStatus::Failed {
+                m.status = if code == Some(0) { SessionStatus::Exited } else { SessionStatus::Failed };
+            }
+            m.last_active_at = Utc::now();
         }
+        self.sync_ctrl.close();
+        remove_cgroup_leaf(self.cgroup_mgr.clone(), self.cgroup_leaf.clone()).await;
+        true
+    }
+
+    pub async fn try_claim_for_reap(&self) -> bool {
+        {
+            let mut m = self.meta.lock().await;
+            match m.status {
+                SessionStatus::Busy => return false,
+                SessionStatus::Exited | SessionStatus::Failed => return true,
+                SessionStatus::Running if (Utc::now() - m.last_active_at).num_seconds().max(0) as u64 >= m.idle_timeout_secs => {
+                    m.status = SessionStatus::Exited;
+                    return true;
+                }
+                SessionStatus::Running => {}
+            }
+        }
+        self.reap_if_exited().await
     }
 
     pub async fn flush_encrypted(&self) -> Result<()> {
         if !self.encrypted || matches!(self.meta.lock().await.status, SessionStatus::Exited | SessionStatus::Failed) {
             return Ok(());
         }
+        if self.reap_if_exited().await {
+            return Ok(());
+        }
         match send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'F', "session FLUSH_NOW").await {
             Ok(()) => Ok(()),
             Err(err) => {
-                if matches!(self.meta.lock().await.status, SessionStatus::Exited | SessionStatus::Failed) {
-                    Ok(())
-                } else {
-                    Err(err)
+                if matches!(self.meta.lock().await.status, SessionStatus::Exited | SessionStatus::Failed)
+                    || self.reap_if_exited().await
+                {
+                    return Ok(());
                 }
+                // Wait briefly in case Stage 1 closed the control socket as it began its normal exit flush.
+                if let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(5), self.io.lock()).await {
+                    let exited = match guard.as_mut() {
+                        None => Some(None),
+                        Some(io) => match tokio::time::timeout(Duration::from_secs(5), io.child.wait()).await {
+                            Ok(Ok(st)) => {
+                                let _ = guard.take();
+                                Some(Some(st))
+                            }
+                            _ => None,
+                        },
+                    };
+                    drop(guard);
+                    if let Some(st_opt) = exited {
+                        if let Some(st) = st_opt {
+                            let code = st.code();
+                            let mut m = self.meta.lock().await;
+                            m.exit_code = code;
+                            if m.status != SessionStatus::Failed {
+                                m.status = if code == Some(0) { SessionStatus::Exited } else { SessionStatus::Failed };
+                            }
+                            m.last_active_at = Utc::now();
+                        }
+                        self.sync_ctrl.close();
+                        remove_cgroup_leaf(self.cgroup_mgr.clone(), self.cgroup_leaf.clone()).await;
+                        return Ok(());
+                    }
+                }
+                Err(err)
             }
         }
     }
@@ -1164,13 +1322,17 @@ impl PersistentSessionHandle {
         // RAII guard: if dropped mid-eval, mark Failed and tear down I/O so session never stays Busy.
         struct BusyCancelGuard {
             meta: Arc<Mutex<SessionMeta>>, io: Arc<Mutex<Option<SessionIo>>>,
-            sync_ctrl: Stage1SyncCtrl, cgroup_leaf: Option<PathBuf>, pid: Option<u32>, armed: bool,
+            sync_ctrl: Stage1SyncCtrl, cgroup_mgr: Option<WorkerCgroupManager>,
+            cgroup_leaf: Option<PathBuf>, pid: Option<u32>, encrypted: bool,
+            tearing_down: Arc<AtomicBool>, armed: bool,
         }
         impl Drop for BusyCancelGuard {
             fn drop(&mut self) {
                 if !self.armed { return; }
-                let (meta, io, sync_ctrl, leaf, pid) = (
-                    Arc::clone(&self.meta), Arc::clone(&self.io), self.sync_ctrl.clone(), self.cgroup_leaf.clone(), self.pid,
+                let (meta, io, sync_ctrl, cg_mgr, leaf, pid, encrypted, tearing_down) = (
+                    Arc::clone(&self.meta), Arc::clone(&self.io), self.sync_ctrl.clone(),
+                    self.cgroup_mgr.clone(), self.cgroup_leaf.clone(), self.pid, self.encrypted,
+                    Arc::clone(&self.tearing_down),
                 );
                 let mark_failed = |m: &mut SessionMeta| {
                     if m.status == SessionStatus::Busy {
@@ -1182,18 +1344,26 @@ impl PersistentSessionHandle {
                 if let Ok(mut m) = meta.try_lock() { mark_failed(&mut m); }
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     rt.spawn(async move {
+                        tearing_down.store(true, Ordering::Release);
                         mark_failed(&mut *meta.lock().await);
-                        if let Some(mut session_io) = io.lock().await.take() {
+                        let mut guard = io.lock().await;
+                        if let Some(mut session_io) = guard.take() {
                             drop(session_io.stdin);
-                            let _ = kill_and_wait_child(&mut session_io.child, &sync_ctrl, leaf.as_ref(), pid, b'K', 2, 2).await;
+                            let kill_wait = if encrypted { 15 } else { 3 };
+                            let _ = kill_and_wait_child(&mut session_io.child, &sync_ctrl, leaf.as_ref(), pid, b'K', 2, kill_wait).await;
                         }
+                        sync_ctrl.close();
+                        remove_cgroup_leaf(cg_mgr, leaf).await;
+                        drop(guard);
+                        tearing_down.store(false, Ordering::Release);
                     });
                 }
             }
         }
         let mut busy_guard = BusyCancelGuard {
             meta: Arc::clone(&self.meta), io: Arc::clone(&self.io), sync_ctrl: self.sync_ctrl.clone(),
-            cgroup_leaf: self.cgroup_leaf.clone(), pid: self.pid, armed: true,
+            cgroup_mgr: self.cgroup_mgr.clone(), cgroup_leaf: self.cgroup_leaf.clone(),
+            pid: self.pid, encrypted: self.encrypted, tearing_down: Arc::clone(&self.tearing_down), armed: true,
         };
 
         if let Some(ref tx) = stream_tx {
@@ -1218,10 +1388,14 @@ impl PersistentSessionHandle {
             Ok(out) => {
                 drop(io_guard);
                 if let Err(err) = self.flush_encrypted().await {
-                    let broken = self.io.lock().await.take();
+                    let mut guard = self.io.lock().await;
+                    let broken = guard.take();
                     self.mark_failed(&err.message).await;
                     busy_guard.armed = false;
-                    self.teardown_taken_io(broken).await;
+                    self.tearing_down.store(true, Ordering::Release);
+                    self.teardown_taken_io(broken, 0).await;
+                    self.tearing_down.store(false, Ordering::Release);
+                    drop(guard);
                     return Err(err);
                 }
                 {
@@ -1240,10 +1414,14 @@ impl PersistentSessionHandle {
             }
             Err(err) => {
                 let broken = io_guard.take();
-                drop(io_guard);
                 self.mark_failed(&err.message).await;
                 busy_guard.armed = false;
-                self.teardown_taken_io(broken).await;
+                // Keep `io_guard` held across child teardown so a concurrent `close_gracefully`
+                // waits for Stage 1 to finish flushing instead of SIGKILLing mid-flush.
+                self.tearing_down.store(true, Ordering::Release);
+                self.teardown_taken_io(broken, 0).await;
+                self.tearing_down.store(false, Ordering::Release);
+                drop(io_guard);
                 Err(err)
             }
         }
@@ -1254,11 +1432,22 @@ impl PersistentSessionHandle {
         (m.status, m.error, m.last_active_at) = (SessionStatus::Failed, Some(msg.to_string()), Utc::now());
     }
 
-    async fn teardown_taken_io(&self, taken: Option<SessionIo>) {
+    async fn teardown_taken_io(&self, taken: Option<SessionIo>, graceful_wait_secs: u64) {
         if let Some(mut io) = taken {
             drop(io.stdin);
-            let exit_code = kill_and_wait_child(&mut io.child, &self.sync_ctrl, self.cgroup_leaf.as_ref(), self.pid, b'K', 2, 3)
-                .await.and_then(|s| s.code());
+            let exit_status = if graceful_wait_secs > 0 {
+                match tokio::time::timeout(Duration::from_secs(graceful_wait_secs), io.child.wait()).await {
+                    Ok(Ok(st)) => Some(st),
+                    _ => {
+                        let kill_wait = if self.encrypted { 15 } else { 3 };
+                        kill_and_wait_child(&mut io.child, &self.sync_ctrl, self.cgroup_leaf.as_ref(), self.pid, b'K', 2, kill_wait).await
+                    }
+                }
+            } else {
+                let kill_wait = if self.encrypted { 15 } else { 3 };
+                kill_and_wait_child(&mut io.child, &self.sync_ctrl, self.cgroup_leaf.as_ref(), self.pid, b'K', 2, kill_wait).await
+            };
+            let exit_code = exit_status.and_then(|s| s.code());
             let mut m = self.meta.lock().await;
             if m.status != SessionStatus::Failed { m.status = SessionStatus::Exited; }
             (m.exit_code, m.last_active_at) = (exit_code, Utc::now());
@@ -1269,37 +1458,60 @@ impl PersistentSessionHandle {
 
     async fn try_close_with_cmd(&self, cmd: u8) -> bool {
         let _ = self.sync_ctrl.send_cmd(cmd, Duration::from_secs(2)).await;
-        if let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(2), self.io.lock()).await {
+        let lock_wait_secs = if cmd == b'T' {
+            if self.encrypted { 16 } else { 4 }
+        } else if self.encrypted {
+            20
+        } else {
+            5
+        };
+        if let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(lock_wait_secs), self.io.lock()).await {
             let taken = guard.take();
+            let graceful_secs = if cmd == b'T' { if self.encrypted { 15 } else { 3 } } else { 0 };
+            self.tearing_down.store(true, Ordering::Release);
+            self.teardown_taken_io(taken, graceful_secs).await;
+            self.tearing_down.store(false, Ordering::Release);
             drop(guard);
-            self.teardown_taken_io(taken).await;
             return true;
         }
         false
     }
 
     pub async fn close_gracefully(&self) {
+        if self.tearing_down.load(Ordering::Acquire) {
+            let wait_secs = if self.encrypted { 22 } else { 6 };
+            if let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(wait_secs), self.io.lock()).await {
+                let taken = guard.take();
+                if taken.is_some() {
+                    self.teardown_taken_io(taken, 0).await;
+                }
+                drop(guard);
+                return;
+            }
+        }
         if self.try_close_with_cmd(b'T').await || self.try_close_with_cmd(b'K').await { return; }
-        if let Some(ref leaf) = self.cgroup_leaf { kill_cgroup_dir(leaf); }
         force_kill_pid(self.pid);
+        if let Some(ref leaf) = self.cgroup_leaf { kill_cgroup_dir(leaf); }
         self.sync_ctrl.close();
         remove_cgroup_leaf(self.cgroup_mgr.clone(), self.cgroup_leaf.clone()).await;
     }
 
     /// Terminates Stage 1 immediately without triggering its graceful exit flush.
-    /// Used after `snapshot restore` so encrypted sessions do not flush stale pre-restore tmpfs
-    /// back over the newly restored snapshot, and plaintext sessions cannot observe an unlinked workspace.
+    /// Used before `snapshot restore` and during quarantine so encrypted sessions do not flush
+    /// stale pre-restore tmpfs back over the restored snapshot or live cache.
     pub async fn close_discarding_state(&self) {
-        if let Some(ref leaf) = self.cgroup_leaf { kill_cgroup_dir(leaf); }
+        // Kill Stage 1 FIRST before killing Stage 2's cgroup so Stage 1 cannot wake up from
+        // `waitpid(stage2)` and run its graceful exit flush.
         force_kill_pid(self.pid);
+        if let Some(ref leaf) = self.cgroup_leaf { kill_cgroup_dir(leaf); }
         if let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(2), self.io.lock()).await
             && let Some(mut io) = guard.take()
         {
-            drop(guard);
             drop(io.stdin);
             let _ = io.child.kill().await;
             let exit_code = tokio::time::timeout(Duration::from_secs(3), io.child.wait())
                 .await.ok().and_then(std::result::Result::ok).and_then(|s| s.code());
+            drop(guard);
             let mut m = self.meta.lock().await;
             if m.status != SessionStatus::Failed { m.status = SessionStatus::Exited; }
             (m.exit_code, m.last_active_at) = (exit_code, Utc::now());
@@ -1383,7 +1595,7 @@ async fn eval_shell(
     let (eof_marker, out_sentinel, err_sentinel) = (format!("__RSBX_EOF_{tok}__"), format!("__RSBX_OUT_END_{tok}__:"), format!("__RSBX_ERR_END_{tok}__"));
     let nl = if code.ends_with('\n') { "" } else { "\n" };
     let script = format!(
-        "eval \"$(cat <<'{eof_marker}'\n{code}{nl}{eof_marker}\n)\"\n__rsbx_ec=$?\n\
+        "command eval \"$(cat <<'{eof_marker}'\n{code}{nl}{eof_marker}\n)\"\n__rsbx_ec=$?\n\
          printf '\\n{out_sentinel}%d:%s\\n' \"$__rsbx_ec\" \"$PWD\"\nprintf '\\n{err_sentinel}\\n' >&2\n"
     );
     write_stdin_all(&mut io.stdin, script.as_bytes()).await?;
@@ -1649,7 +1861,9 @@ impl ManagedServiceHandle {
     pub async fn stop_gracefully(&self) {
         if let Some(tx) = self.stop_tx.lock().await.take() { let _ = tx.send(false); }
         if let Some(handle) = self.supervisor_task.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(9), handle).await;
+            // Exceeds the supervisor's worst-case SIGTERM -> SIGKILL -> encrypted flush wait (31s).
+            let wait_secs = if self.encrypted { 36 } else { 14 };
+            let _ = tokio::time::timeout(Duration::from_secs(wait_secs), handle).await;
         }
         self.sync_ctrl.close();
     }
@@ -1721,15 +1935,22 @@ pub fn spawn_managed_service_supervisor(
                 requested_stop = true;
                 let discard = stop_mode.unwrap_or(false);
                 if discard {
-                    if let Some(ref lp) = leaf_bg { kill_cgroup_dir(lp); }
+                    // Kill Stage 1 FIRST before killing Stage 2's cgroup so Stage 1 cannot wake up
+                    // from `waitpid(stage2)` and flush stale tmpfs back to disk.
                     force_kill_pid(child.id());
+                    if let Some(ref lp) = leaf_bg { kill_cgroup_dir(lp); }
                     let _ = child.kill().await;
                     tokio::time::timeout(Duration::from_secs(3), child.wait()).await.ok().and_then(std::result::Result::ok)
                 } else {
                     let _ = ctrl_bg.send_cmd(b'T', Duration::from_secs(2)).await;
-                    match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                    let grace_secs = if encrypted { 15 } else { 3 };
+                    match tokio::time::timeout(Duration::from_secs(grace_secs), child.wait()).await {
                         Ok(Ok(st)) => Some(st),
-                        _ => kill_and_wait_child(&mut child, &ctrl_bg, leaf_bg.as_ref(), None, b'K', 1, 2).await,
+                        _ => {
+                            let pid = child.id();
+                            let kill_wait = if encrypted { 10 } else { 2 };
+                            kill_and_wait_child(&mut child, &ctrl_bg, leaf_bg.as_ref(), pid, b'K', 2, kill_wait).await
+                        }
                     }
                 }
             }

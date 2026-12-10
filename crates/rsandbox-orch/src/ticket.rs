@@ -28,6 +28,8 @@ pub struct PtyTicketClaims {
     pub node_id: String,
     pub lease_epoch: u64,
     pub exp_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_origin: Option<String>,
 }
 
 #[derive(Clone)]
@@ -111,11 +113,18 @@ impl TicketSigner {
     pub fn sign_pty(
         &self, sandbox_id: &str, rsandbox_id: &str, node_id: &str, lease_epoch: u64, ttl_secs: u64,
     ) -> Result<(String, DateTime<Utc>)> {
+        self.sign_pty_with_origin(sandbox_id, rsandbox_id, node_id, lease_epoch, ttl_secs, None)
+    }
+
+    pub fn sign_pty_with_origin(
+        &self, sandbox_id: &str, rsandbox_id: &str, node_id: &str, lease_epoch: u64, ttl_secs: u64,
+        allowed_origin: Option<String>,
+    ) -> Result<(String, DateTime<Utc>)> {
         let exp = Utc::now() + Duration::seconds(ttl_secs.clamp(5, 120) as i64);
         let claims = PtyTicketClaims {
             purpose: "pty".to_string(), sandbox_id: sandbox_id.to_string(),
             rsandbox_id: rsandbox_id.to_string(), node_id: node_id.to_string(),
-            lease_epoch, exp_unix: exp.timestamp(),
+            lease_epoch, exp_unix: exp.timestamp(), allowed_origin,
         };
         Ok((self.sign_claims(PTY_TICKET_DOMAIN_PREFIX, &claims)?, exp))
     }

@@ -166,12 +166,18 @@ pub fn validate_and_normalize_vault_addr(raw: &str) -> Result<String> {
     Ok(format!("{sc}://{auth}{clean_path}"))
 }
 
+const MAX_VAULT_LEASE_SECS: u64 = 10 * 365 * 86_400;
+
 pub fn compute_renew_after(now: Instant, lease: Duration) -> Instant {
-    if lease <= Duration::from_secs(2) { return now + (lease / 2).max(Duration::from_millis(1)); }
+    let clamped = lease.min(Duration::from_secs(MAX_VAULT_LEASE_SECS));
+    if clamped <= Duration::from_secs(2) {
+        return now.checked_add((clamped / 2).max(Duration::from_millis(1))).unwrap_or(now);
+    }
     let pct = 60 + (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) % 16) as u64;
-    let margin = if lease >= Duration::from_secs(60) { Duration::from_secs(15) } else { Duration::from_secs(1) };
-    let delay = Duration::from_millis((lease.as_millis() as u64).saturating_mul(pct) / 100);
-    now + delay.min(lease.saturating_sub(margin).max(Duration::from_secs(1)))
+    let margin = if clamped >= Duration::from_secs(60) { Duration::from_secs(15) } else { Duration::from_secs(1) };
+    let delay = Duration::from_millis((clamped.as_millis() as u64).saturating_mul(pct) / 100);
+    let step = delay.min(clamped.saturating_sub(margin).max(Duration::from_secs(1)));
+    now.checked_add(step).unwrap_or(now)
 }
 
 pub fn is_lease_decayed_near_max_ttl(initial: Option<Duration>, renewed: Duration) -> bool {
@@ -200,12 +206,12 @@ fn parse_auth_envelope(body: &[u8], method: &str, generation: u64, fallback_toke
         Some(t) => Arc::new(Zeroizing::new(t.to_string())),
         None => fallback_token.cloned().ok_or_else(|| SandboxError::vault(format!("Vault {method} missing 'auth.client_token'")))?,
     };
-    let lease_secs = auth.get("lease_duration").and_then(Value::as_u64).unwrap_or(0);
+    let lease_secs = auth.get("lease_duration").and_then(Value::as_u64).unwrap_or(0).min(MAX_VAULT_LEASE_SECS);
     let renewable = auth.get("renewable").and_then(Value::as_bool).unwrap_or(false);
     let now = Instant::now();
     let (lease, exp, renew) = if lease_secs > 0 {
         let d = Duration::from_secs(lease_secs);
-        (Some(d), Some(now + d), Some(compute_renew_after(now, d)))
+        (Some(d), now.checked_add(d), Some(compute_renew_after(now, d)))
     } else { (None, None, None) };
     Ok(TokenState { token, generation, initial_lease: lease, last_lease: lease, expires_at: exp, renew_after: renew, renewable })
 }
@@ -230,7 +236,7 @@ impl VaultClient {
             other => other,
         };
         if cfg.tls.client_cert.is_some() != cfg.tls.client_key.is_some() { return Err(SandboxError::invalid_arg("VAULT_CLIENT_CERT and VAULT_CLIENT_KEY must both be set")); }
-        let mut ab = ureq::AgentBuilder::new().timeout_connect(cfg.timeout).timeout_read(cfg.timeout).timeout_write(cfg.timeout)
+        let mut ab = ureq::AgentBuilder::new().timeout(cfg.timeout).timeout_connect(cfg.timeout).timeout_read(cfg.timeout).timeout_write(cfg.timeout)
             .redirects(0).try_proxy_from_env(true).max_idle_connections(16).max_idle_connections_per_host(8);
         if base_url.starts_with("https://") {
             let tls_cfg = build_rustls_cfg(&cfg.tls)?;
@@ -292,12 +298,12 @@ impl VaultClient {
                 && let Some(d) = v.get("data").and_then(Value::as_object)
                 && let Some(ttl) = d.get("ttl").and_then(Value::as_u64).filter(|&t| t > 0)
             {
-                let dur = Duration::from_secs(ttl);
+                let dur = Duration::from_secs(ttl.min(MAX_VAULT_LEASE_SECS));
                 renewable = d.get("renewable").and_then(Value::as_bool).unwrap_or(false);
-                (initial_lease, last_lease, expires_at) = (Some(dur), Some(dur), Some(now + dur));
+                (initial_lease, last_lease, expires_at) = (Some(dur), Some(dur), now.checked_add(dur));
                 renew_after = (renewable || self.auth.supports_relogin()).then(|| compute_renew_after(now, dur));
             },
-            Err((st, _)) => renew_after = (st != 403 && self.auth.supports_relogin()).then(|| now + Duration::from_secs(30)),
+            Err((st, _)) => renew_after = (st != 403).then(|| now.checked_add(Duration::from_secs(30)).unwrap_or(now)),
         }
         TokenState { token, generation, initial_lease, last_lease, expires_at, renew_after, renewable }
     }
@@ -367,7 +373,7 @@ impl VaultClient {
                     Err(e) if !self.auth.supports_relogin() => return Err(e),
                     Err(e) => tracing::warn!(auth_method = self.auth.method_label(), error = %e, "Vault renew-self failed; re-authenticating"),
                 }
-            } else if !force_relogin && !expired && !self.auth.supports_relogin() {
+            } else if !force_relogin && !expired && !self.auth.supports_relogin() && cur.expires_at.is_some() {
                 return Ok((Arc::clone(&cur.token), cur.generation));
             }
         }

@@ -86,12 +86,12 @@ impl ClusterState {
         let mut live_counts: HashMap<&str, usize> = HashMap::new();
         for s in self.sandboxes.values() {
             if exclude_id != Some(s.id.as_str())
-                && matches!(
+                && (matches!(
                     s.state,
                     SandboxState::Running | SandboxState::Provisioning | SandboxState::WarmPooled
                         | SandboxState::Migrating | SandboxState::Hibernating
                         | SandboxState::Stopping | SandboxState::Terminating
-                )
+                ) || (s.state == SandboxState::Failed && s.pending_shutdown.is_some()))
                 && let Some(ref nid) = s.assigned_node
             {
                 *live_counts.entry(nid.as_str()).or_insert(0) += 1;
@@ -421,7 +421,7 @@ mod tests {
         st.sandboxes.insert(
             "orch_1".to_string(),
             SandboxInstance {
-                pending_shutdown: None, is_warm_provisioning: false, fork_pending_hibernate: false, requires_versioned_blobs: false, profile_updated_at: None, image_digest: None,
+                pending_shutdown: None, shutdown_generation: 0, is_warm_provisioning: false, fork_pending_hibernate: false, requires_versioned_blobs: false, profile_updated_at: None, image_digest: None,
                 id: "orch_1".to_string(), name: Some("agent-1".to_string()), profile: "py".to_string(),
                 sandbox_type: None, state: SandboxState::Provisioning, rsandbox_id: Some("sbx_deadbeef0001".to_string()),
                 assigned_node: Some("worker-1".to_string()), last_node: None, lease_epoch: 2, sync_revision: Some(1),

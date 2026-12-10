@@ -309,6 +309,26 @@ pub fn compile_grep_regex(opts: &FsGrepOptions) -> Result<Regex> {
 
 pub fn is_likely_binary(bytes: &[u8]) -> bool { bytes[..bytes.len().min(8192)].contains(&0) }
 
+pub const MAX_GREP_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GREP_LINE_DISPLAY_BYTES: usize = 8 * 1024;
+
+fn truncate_grep_line(s: &str) -> String {
+    if s.len() <= MAX_GREP_LINE_DISPLAY_BYTES {
+        return s.to_string();
+    }
+    let mut end = MAX_GREP_LINE_DISPLAY_BYTES;
+    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+    s[..end].to_string()
+}
+
+fn grep_match_bytes(m: &FsGrepMatch) -> usize {
+    m.path.len()
+        .saturating_add(m.text.len())
+        .saturating_add(m.context_before.iter().map(String::len).sum::<usize>())
+        .saturating_add(m.context_after.iter().map(String::len).sum::<usize>())
+        .saturating_add(64)
+}
+
 pub fn grep_text_bytes(sbx_path: &str, bytes: &[u8], regex: &Regex, context_before: usize, context_after: usize, max_matches: usize, out: &mut Vec<FsGrepMatch>) -> bool {
     if is_likely_binary(bytes) { return false; }
     let Ok(text) = std::str::from_utf8(bytes) else { return false; };
@@ -316,6 +336,7 @@ pub fn grep_text_bytes(sbx_path: &str, bytes: &[u8], regex: &Regex, context_befo
     let uses_input_anchors = pat.contains(r"\A") || pat.contains(r"\z") || pat.contains(r"\Z");
     if !uses_input_anchors && regex.find(text).is_none() { return false; }
 
+    let mut used_bytes: usize = out.iter().map(grep_match_bytes).sum();
     let (ctx_b, ctx_a) = (context_before.min(MAX_GREP_CONTEXT_LINES), context_after.min(MAX_GREP_CONTEXT_LINES));
     if !uses_input_anchors && ctx_b == 0 && ctx_a == 0 {
         let (tb, mut search_pos, mut line_no, mut counted_to) = (text.as_bytes(), 0usize, 1usize, 0usize);
@@ -326,10 +347,14 @@ pub fn grep_text_bytes(sbx_path: &str, bytes: &[u8], regex: &Regex, context_befo
             let line_end = if line_end_raw > line_start && tb[line_end_raw - 1] == b'\r' { line_end_raw - 1 } else { line_end_raw };
             let line_str = &text[line_start..line_end];
             if let Some(lm) = regex.find(line_str) {
-                if out.len() >= max_matches { return true; }
+                if out.len() >= max_matches || used_bytes >= MAX_GREP_OUTPUT_BYTES { return true; }
                 line_no += tb[counted_to..line_start].iter().filter(|&&b| b == b'\n').count();
                 counted_to = line_start;
-                out.push(FsGrepMatch { path: sbx_path.to_string(), line: line_no, column: lm.start() + 1, text: line_str.to_string(), context_before: Vec::new(), context_after: Vec::new() });
+                let entry = FsGrepMatch { path: sbx_path.to_string(), line: line_no, column: lm.start() + 1, text: truncate_grep_line(line_str), context_before: Vec::new(), context_after: Vec::new() };
+                let cost = grep_match_bytes(&entry);
+                if !out.is_empty() && used_bytes.saturating_add(cost) > MAX_GREP_OUTPUT_BYTES { return true; }
+                used_bytes = used_bytes.saturating_add(cost);
+                out.push(entry);
             }
             if line_end_raw >= tb.len() { break; }
             search_pos = line_end_raw + 1;
@@ -339,10 +364,14 @@ pub fn grep_text_bytes(sbx_path: &str, bytes: &[u8], regex: &Regex, context_befo
     let lines: Vec<&str> = text.lines().collect();
     for (idx, line) in lines.iter().enumerate() {
         if let Some(m) = regex.find(line) {
-            if out.len() >= max_matches { return true; }
-            let before = if ctx_b > 0 { lines[idx.saturating_sub(ctx_b)..idx].iter().map(|s| (*s).to_string()).collect() } else { Vec::new() };
-            let after = if ctx_a > 0 { lines[idx + 1..(idx + 1 + ctx_a).min(lines.len())].iter().map(|s| (*s).to_string()).collect() } else { Vec::new() };
-            out.push(FsGrepMatch { path: sbx_path.to_string(), line: idx + 1, column: m.start() + 1, text: (*line).to_string(), context_before: before, context_after: after });
+            if out.len() >= max_matches || used_bytes >= MAX_GREP_OUTPUT_BYTES { return true; }
+            let before = if ctx_b > 0 { lines[idx.saturating_sub(ctx_b)..idx].iter().map(|s| truncate_grep_line(s)).collect() } else { Vec::new() };
+            let after = if ctx_a > 0 { lines[idx + 1..(idx + 1 + ctx_a).min(lines.len())].iter().map(|s| truncate_grep_line(s)).collect() } else { Vec::new() };
+            let entry = FsGrepMatch { path: sbx_path.to_string(), line: idx + 1, column: m.start() + 1, text: truncate_grep_line(line), context_before: before, context_after: after };
+            let cost = grep_match_bytes(&entry);
+            if !out.is_empty() && used_bytes.saturating_add(cost) > MAX_GREP_OUTPUT_BYTES { return true; }
+            used_bytes = used_bytes.saturating_add(cost);
+            out.push(entry);
         }
     }
     false

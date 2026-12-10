@@ -635,21 +635,32 @@ mod imp {
             }
             if evs[0].is_empty() && evs[1].is_empty() { break; }
 
-            let mut pfds = [
-                PollFd::new(dirs[0].stream.as_fd(), evs[0]),
-                PollFd::new(dirs[1].stream.as_fd(), evs[1]),
-                PollFd::new(shutdown.efd_fd(), PollFlags::POLLIN),
-            ];
+            // Never pass a socket with `events == empty()` to `poll(2)`: POSIX/Linux still
+            // reports `POLLHUP`/`POLLERR` unconditionally, causing 100% CPU busy-spins on
+            // backpressured or RST half-closed connections.
+            let mut pfds = Vec::with_capacity(3);
+            let mut dir_slot = [None::<usize>; 2];
+            for i in 0..2 {
+                if !evs[i].is_empty() {
+                    dir_slot[i] = Some(pfds.len());
+                    pfds.push(PollFd::new(dirs[i].stream.as_fd(), evs[i]));
+                }
+            }
+            let shutdown_slot = pfds.len();
+            pfds.push(PollFd::new(shutdown.efd_fd(), PollFlags::POLLIN));
             match poll(&mut pfds, poll_timeout) {
                 Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
                 Ok(_) => {}
                 Err(_) => break,
             }
-            if shutdown.is_stopped() || pfds[2].revents().is_some_and(|r| r.contains(PollFlags::POLLIN)) {
+            if shutdown.is_stopped() || pfds[shutdown_slot].revents().is_some_and(|r| r.contains(PollFlags::POLLIN)) {
                 shutdown_pair(&dirs[0].stream, &dirs[1].stream);
                 break;
             }
-            let revs = [pfds[0].revents().unwrap_or_else(PollFlags::empty), pfds[1].revents().unwrap_or_else(PollFlags::empty)];
+            let revs = [
+                dir_slot[0].and_then(|idx| pfds[idx].revents()).unwrap_or_else(PollFlags::empty),
+                dir_slot[1].and_then(|idx| pfds[idx].revents()).unwrap_or_else(PollFlags::empty),
+            ];
             for i in 0..2 {
                 let peer = 1 - i;
                 let (src, dst) = { let [d0, d1] = &mut dirs; if i == 0 { (d0, d1) } else { (d1, d0) } };

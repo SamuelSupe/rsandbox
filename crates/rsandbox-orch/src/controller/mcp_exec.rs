@@ -502,10 +502,12 @@ impl ControllerEngine {
         let mk_create_req = |workdir: String| CreateSessionRequest {
             kind, workdir, env: BTreeMap::new(), keychain_keys: Some(Vec::new()), idle_timeout_secs: None, auto_wake: true,
         };
-        let existing = self.session_list(sandbox_id).await.unwrap_or_default();
+        let existing = self.session_list(sandbox_id).await?;
         let existing_sid = if let Some(explicit_sid) = session_id {
-            if existing.iter().any(|s| s.session_id == explicit_sid && !s.keychain_isolated) {
-                return Err(OrchError::forbidden(format!("MCP tool cannot access non-keychain-isolated session '{explicit_sid}' in sandbox '{sandbox_id}'")));
+            if !existing.iter().any(|s| s.session_id == explicit_sid && s.keychain_isolated) {
+                return Err(OrchError::forbidden(format!(
+                    "MCP tool cannot access session '{explicit_sid}' in sandbox '{sandbox_id}' (must be an existing keychain-isolated session)"
+                )));
             }
             Some(explicit_sid)
         } else {
@@ -513,7 +515,7 @@ impl ControllerEngine {
         };
         let target_sid = match (existing_sid, reset) {
             (Some(sid), false) => sid,
-            (Some(sid), true) => { let _ = self.session_close(sandbox_id, &sid).await; self.session_create(sandbox_id, mk_create_req(workdir)).await?.session_id }
+            (Some(sid), true) => { let _ = self.session_close_with_isolation(sandbox_id, &sid, true).await; self.session_create(sandbox_id, mk_create_req(workdir)).await?.session_id }
             (None, _) => self.session_create(sandbox_id, mk_create_req(workdir)).await?.session_id,
         };
 
@@ -523,7 +525,7 @@ impl ControllerEngine {
                 return Ok(ToolExecutionOutcome::err(format!("tool '{tool_name}' cancelled before start"), Some(sandbox_id.to_string()), None));
             }
             ctx.set_target(McpCancelTarget::Session { sandbox_id: sandbox_id.to_string(), session_id: target_sid.clone() });
-            let mut rx = self.session_exec_stream(sandbox_id, &target_sid, exec_req).await?;
+            let mut rx = self.session_exec_stream_with_isolation(sandbox_id, &target_sid, exec_req, true).await?;
             let empty_redactor = SecretRedactor::compile(&[]);
             let (mut stdout, mut stderr, mut exit_code, mut timed_out) = (String::new(), String::new(), 0i32, false);
             let (mut cwd, mut duration_ms, mut attached_images) = ("/workspace".to_string(), 0u64, Vec::<AttachedImage>::new());
@@ -532,7 +534,7 @@ impl ControllerEngine {
             loop {
                 match recv_or_cancel(&mut rx, &mut ctx.cancel_rx, &mut watch_open).await {
                     StreamNext::Cancelled => {
-                        if ctx.try_claim_kill_dispatch() { let _ = self.session_interrupt(sandbox_id, &target_sid).await; }
+                        if ctx.try_claim_kill_dispatch() { let _ = self.session_interrupt_with_isolation(sandbox_id, &target_sid, true).await; }
                         drop(rx);
                         let mut out = ToolExecutionOutcome::err(format!("tool '{tool_name}' cancelled by client (session interrupted)"), Some(sandbox_id.to_string()), None);
                         out.structured_content = Some(json!({ "session_id": target_sid, "cancelled": true }));
@@ -554,7 +556,7 @@ impl ControllerEngine {
             }
             (exit_code, timed_out, stdout, stderr, cwd, duration_ms, attached_images)
         } else {
-            let r = self.session_exec(sandbox_id, &target_sid, exec_req).await?;
+            let r = self.session_exec_with_isolation(sandbox_id, &target_sid, exec_req, true).await?;
             (r.exit_code, r.timed_out, r.stdout, r.stderr, r.cwd, r.duration_ms, r.attached_images)
         };
 
@@ -600,11 +602,11 @@ impl ControllerEngine {
             }
             ServiceControlAction::Logs { name, query } => {
                 self.ensure_isolated_service(sandbox_id, &name, "read logs of").await?;
-                Ok(json_outcome(serde_json::to_value(self.service_logs(sandbox_id, &name, query).await?)?, sandbox_id, None, true))
+                Ok(json_outcome(serde_json::to_value(self.service_logs_with_isolation(sandbox_id, &name, query, true).await?)?, sandbox_id, None, true))
             }
             ServiceControlAction::Stop { name } => {
                 self.ensure_isolated_service(sandbox_id, &name, "stop").await?;
-                let stopped = self.service_stop(sandbox_id, &name).await?;
+                let stopped = self.service_stop_with_isolation(sandbox_id, &name, true).await?;
                 Ok(json_outcome(json!({ "name": name, "stopped": stopped }), sandbox_id, None, false))
             }
         }

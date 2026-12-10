@@ -853,10 +853,29 @@ ctrl_handlers!(path_json_created:
 );
 ctrl_handlers!(path_opt_json:
     ctrl_start_sandbox(StartSandboxRequest) => start_sandbox,
-    ctrl_pty_ticket(PtyTicketRequest) => issue_pty_ticket,
     ctrl_lease_ticket(LeaseTicketRequest) => issue_lease_ticket,
     ctrl_migrate(MigrateSandboxRequest) => migrate_sandbox,
 );
+
+async fn ctrl_pty_ticket(
+    State(ctrl): State<Arc<ControllerEngine>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    req: Option<Json<PtyTicketRequest>>,
+) -> Result<impl IntoResponse> {
+    let expected_origin = ctrl.oidc.as_deref().and_then(|o| o.expected_redirect_origin());
+    validate_same_origin_headers(&headers, expected_origin, expected_origin.is_none())?;
+    let allowed_origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| url::Url::parse(raw.trim()).ok())
+        .map(|u| match u.port() {
+            Some(p) => format!("{}://{}:{p}", u.scheme(), u.host_str().unwrap_or("")),
+            None => format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")),
+        })
+        .or_else(|| expected_origin.map(str::to_string));
+    Ok(Json(ctrl.issue_pty_ticket_with_origin(&id, req.map(|Json(r)| r).unwrap_or_default(), allowed_origin).await?))
+}
 ctrl_handlers!(path_fs:
     ctrl_fs_write(FsWriteRequest) => fs_write,
     ctrl_fs_list(FsPathRequest) => fs_list,
@@ -1171,18 +1190,42 @@ async fn ctrl_exec_stream(State(ctrl): State<Arc<ControllerEngine>>, AxumPath(id
 }
 
 fn fs_download_response(stream: crate::worker::WorkerFsDownloadStream, shutdown_rx: watch::Receiver<bool>) -> Response {
-    let crate::worker::WorkerFsDownloadStream { path, size, rx } = stream;
+    let crate::worker::WorkerFsDownloadStream { path, size, rx, abort_err } = stream;
     let guard = crate::telemetry::track_active_stream("fs_download");
-    let body_stream = stream::unfold((rx, shutdown_rx, guard), |(mut rx, mut sd, guard)| async move {
-        let chunk = loop {
-            if *sd.borrow() { return None; }
+    let body_stream = stream::unfold((rx, shutdown_rx, abort_err, guard, false), |(mut rx, mut sd, abort_err, guard, done)| async move {
+        if done { return None; }
+        let item = loop {
+            if *sd.borrow() {
+                return Some((
+                    Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "server shutting down during download")),
+                    (rx, sd, abort_err, guard, true),
+                ));
+            }
             tokio::select! {
                 biased;
-                changed = sd.changed() => if changed.is_err() || *sd.borrow() { return None; },
-                maybe_chunk = rx.recv() => break maybe_chunk?,
+                changed = sd.changed() => if changed.is_err() || *sd.borrow() {
+                    return Some((
+                        Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "server shutting down during download")),
+                        (rx, sd, abort_err, guard, true),
+                    ));
+                },
+                maybe_chunk = rx.recv() => match maybe_chunk {
+                    Some(c) => break c,
+                    None => {
+                        let err_msg = abort_err.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(msg) = err_msg {
+                            return Some((
+                                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, msg)),
+                                (rx, sd, abort_err, guard, true),
+                            ));
+                        }
+                        return None;
+                    }
+                },
             }
         };
-        Some((chunk, (rx, sd, guard)))
+        let is_err = item.is_err();
+        Some((item, (rx, sd, abort_err, guard, is_err)))
     });
     let mut resp = Response::new(Body::from_stream(body_stream));
     *resp.status_mut() = StatusCode::OK;
@@ -1261,9 +1304,10 @@ fn upgrade_pty_ws(
     ticket_signer: &TicketSigner, worker: Arc<WorkerEngine>, shutdown_rx: watch::Receiver<bool>,
     path_sandbox_id: &str, q: PtyWsQuery, ws: WebSocketUpgrade,
 ) -> Result<Response> {
-    validate_same_origin_headers(headers, expected_origin, expected_origin.is_none())?;
-    if enforce_dns_rebinding { check_origin_and_dns_rebinding(headers, false, true)?; }
     let claims = ticket_signer.verify_pty(&q.ticket)?;
+    let effective_origin = expected_origin.or(claims.allowed_origin.as_deref());
+    validate_same_origin_headers(headers, effective_origin, effective_origin.is_none())?;
+    if enforce_dns_rebinding { check_origin_and_dns_rebinding(headers, false, true)?; }
     if claims.node_id != worker.cfg.node_id {
         return Err(OrchError::forbidden(format!("PTY ticket is scoped to node '{}', not '{}'", claims.node_id, worker.cfg.node_id)));
     }
@@ -1479,18 +1523,18 @@ async fn wk_direct_session_list(State(st): State<WorkerAppState>, DirectTicket(c
     Ok(Json(json!({ "sessions": st.worker.session_list(WorkerSessionListRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch }).await? })))
 }
 async fn wk_direct_session_exec(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, session_id)): AxumPath<(String, String)>, Json(req): Json<SessionExecRequest>) -> Result<impl IntoResponse> {
-    Ok(Json(st.worker.session_exec(WorkerSessionExecRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, session_id, req, kek_b64: None }).await?))
+    Ok(Json(st.worker.session_exec(WorkerSessionExecRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, session_id, req, kek_b64: None, require_keychain_isolated: false }).await?))
 }
 async fn wk_direct_session_exec_stream(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, session_id)): AxumPath<(String, String)>, Json(req): Json<SessionExecRequest>) -> Result<Response> {
-    let rx = st.worker.session_exec_stream(WorkerSessionExecRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, session_id, req, kek_b64: None }).await?;
+    let rx = st.worker.session_exec_stream(WorkerSessionExecRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, session_id, req, kek_b64: None, require_keychain_isolated: false }).await?;
     Ok(ndjson_stream_response(rx, st.shutdown_rx.clone(), "session_ndjson"))
 }
 async fn wk_direct_session_interrupt(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, session_id)): AxumPath<(String, String)>) -> Result<impl IntoResponse> {
-    let v = st.worker.session_interrupt(WorkerSessionControlRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch, session_id: session_id.clone() }).await?;
+    let v = st.worker.session_interrupt(WorkerSessionControlRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch, session_id: session_id.clone(), require_keychain_isolated: false }).await?;
     Ok(Json(json!({ "ok": true, "session_id": session_id, "interrupted": v })))
 }
 async fn wk_direct_session_close(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, session_id)): AxumPath<(String, String)>) -> Result<impl IntoResponse> {
-    let v = st.worker.session_close(WorkerSessionControlRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch, session_id: session_id.clone() }).await?;
+    let v = st.worker.session_close(WorkerSessionControlRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch, session_id: session_id.clone(), require_keychain_isolated: false }).await?;
     Ok(Json(json!({ "ok": true, "session_id": session_id, "closed": v })))
 }
 
@@ -1502,10 +1546,10 @@ async fn wk_direct_service_list(State(st): State<WorkerAppState>, DirectTicket(c
     Ok(Json(json!({ "services": st.worker.service_list(WorkerServiceListRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch }).await? })))
 }
 async fn wk_direct_service_logs(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, name)): AxumPath<(String, String)>, Query(q): Query<ServiceLogsQuery>) -> Result<impl IntoResponse> {
-    Ok(Json(st.worker.service_logs(WorkerServiceLogsRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch, name, tail: q.tail, since_seq: q.since_seq }).await?))
+    Ok(Json(st.worker.service_logs(WorkerServiceLogsRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch, name, tail: q.tail, since_seq: q.since_seq, require_keychain_isolated: false }).await?))
 }
 async fn wk_direct_service_stop(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, name)): AxumPath<(String, String)>) -> Result<impl IntoResponse> {
-    let v = st.worker.service_stop(WorkerServiceStopRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch, name: name.clone() }).await?;
+    let v = st.worker.service_stop(WorkerServiceStopRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch, name: name.clone(), require_keychain_isolated: false }).await?;
     Ok(Json(json!({ "ok": true, "name": name, "stopped": v })))
 }
 

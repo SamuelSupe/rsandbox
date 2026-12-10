@@ -1055,6 +1055,7 @@ async fn test_pg_ha_state_json_migration_roundtrip() {
         "orch_mig_1".to_string(),
         SandboxInstance {
             pending_shutdown: None,
+            shutdown_generation: 0,
             is_warm_provisioning: false,
             fork_pending_hibernate: false,
             requires_versioned_blobs: false,
@@ -1528,6 +1529,7 @@ async fn test_pass5_pg_ha_migrate_preserves_keychain_kek_and_offline_wake_guard(
         profile: "mig-prof".to_string(),
         sandbox_type: None,
         state: SandboxState::Created,
+        shutdown_generation: 0,
         rsandbox_id: None,
         assigned_node: None,
         last_node: None,
@@ -2399,4 +2401,386 @@ async fn test_r2_p1_08_pg_ha_fork_start_false_crash_retry_hibernates_child() {
 
     h_b.abort();
     h_wk.abort();
+}
+
+/// R6-PG-1: Verify PostgreSQL HA idempotency fixes:
+/// 1) Concurrent `create_or_claim_sandbox_tx` with `auto_start=false` and identical `idempotency_key`
+///    serializes via per-key advisory lock and creates exactly one sandbox row.
+/// 2) `complete_wake_tx(..., target_warm_pool=true)` is idempotent on retry once `WarmPooled`.
+/// 3) `complete_shutdown_tx` is idempotent on retry once transitioned to `Hibernated` / `Migrating`.
+#[tokio::test]
+async fn r6_pg_ha_idempotent_create_wake_and_shutdown() {
+    let Some(pg) = TestPostgresInstance::start().await else {
+        return;
+    };
+    let (mcp_tx, _) = tokio::sync::broadcast::channel(16);
+    let (store, _) = PgStore::connect_and_init(
+        &pg.url,
+        12,
+        "ctrl-r6-idem".into(),
+        None,
+        10,
+        "tok-r6-pg",
+        None,
+        mcp_tx,
+    )
+    .await
+    .unwrap();
+
+    // Seed profile + ready worker node.
+    let profile = SandboxProfile {
+        name: "r6-prof".into(),
+        image: "tiny".into(),
+        writable_rootfs: false,
+        storage_driver: StorageDriverKind::Auto,
+        allow_cmds: None,
+        network_policy: NetworkPolicy::Isolated,
+        bind_cli_net: Vec::new(),
+        max_net_mb: 16,
+        allow_private_net: false,
+        limits: ResourceLimits::default(),
+        encrypted: false,
+        key_ref: None,
+        sync_strategy: SyncStrategy::WriteBack,
+        checkpoint_interval_secs: 0,
+        idle_ttl_secs: 600,
+        min_warm_pool: 1,
+        env: BTreeMap::new(),
+        default_mounts: Vec::new(),
+        node_selector: BTreeMap::new(),
+        updated_at: chrono::Utc::now(),
+    };
+    store.upsert_profile(&profile).await.unwrap();
+    store
+        .register_node(WorkerRegisterRequest {
+            node_id: "node-r6-1".into(),
+            rpc_url: "http://127.0.0.1:9999".into(),
+            direct_url: Some("http://127.0.0.1:9999".into()),
+            capabilities: rsandbox_orch::model::NodeCapabilities::detect_local(),
+            max_sandboxes: 16,
+            cache_budget_bytes: 0,
+            labels: BTreeMap::new(),
+            images: vec!["tiny".into()],
+            image_digests: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    // 1) 8 concurrent `create_or_claim_sandbox_tx` with auto_start=false and same idempotency key.
+    let mut futs = Vec::new();
+    for i in 0..8usize {
+        let st = Arc::clone(&store);
+        let prof = profile.clone();
+        futs.push(tokio::spawn(async move {
+            let now = chrono::Utc::now();
+            let cand = SandboxInstance {
+                id: format!("sbx-idem-r6-{i}"),
+                name: None,
+                profile: prof.name.clone(),
+                sandbox_type: None,
+                state: SandboxState::Hibernated,
+                shutdown_generation: 0,
+                rsandbox_id: None,
+                assigned_node: None,
+                last_node: None,
+                lease_epoch: 0,
+                sync_revision: None,
+                encrypted: prof.encrypted,
+                sync_strategy: prof.sync_strategy,
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                node_selector: BTreeMap::new(),
+                idle_ttl_secs: 600,
+                created_at: now,
+                updated_at: now,
+                last_active_at: now,
+                last_error: None,
+                forked_from: None,
+                forked_from_snapshot: None,
+                fork_pending_hibernate: false,
+                profile_updated_at: None,
+                image_digest: None,
+                pending_shutdown: None,
+                has_vault_keychain: false,
+                requires_versioned_blobs: false,
+                is_warm_provisioning: false,
+            };
+            st.create_or_claim_sandbox_tx(
+                cand,
+                false,
+                false,
+                false,
+                None,
+                &prof,
+                Some("r6-shared-idem-key"),
+                "req-hash-r6",
+                None,
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for f in futs {
+        let outcome = f.await.unwrap();
+        let id = match outcome {
+            rsandbox_orch::pg_store::PgCreateOutcome::Inserted(s)
+            | rsandbox_orch::pg_store::PgCreateOutcome::ClaimedWarm(s)
+            | rsandbox_orch::pg_store::PgCreateOutcome::Existing(s) => s.id,
+        };
+        ids.insert(id);
+    }
+    assert_eq!(ids.len(), 1, "concurrent auto_start=false creates with same Idempotency-Key must converge to 1 sandbox: {ids:?}");
+    let all_sbxs = store.list_sandboxes().await.unwrap();
+    assert_eq!(all_sbxs.len(), 1, "expected exactly 1 sandbox row, got {}", all_sbxs.len());
+
+    // 2) `complete_wake_tx(..., target_warm_pool=true)` retry idempotency.
+    let sbx_id = ids.into_iter().next().unwrap();
+    let (client, conn) = tokio_postgres::connect(&pg.url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move { let _ = conn.await; });
+    let mut warm_sbx = store.get_sandbox(&sbx_id).await.unwrap();
+    warm_sbx.state = SandboxState::Provisioning;
+    warm_sbx.lease_epoch = 1;
+    warm_sbx.is_warm_provisioning = true;
+    client
+        .execute(
+            "UPDATE orch_sandboxes SET state = 'provisioning', lease_epoch = 1, is_warm_provisioning = TRUE, transition_owner = 'ctrl-r6-idem', transition_started_at = now(), spec = $2 WHERE id = $1",
+            &[&sbx_id, &tokio_postgres::types::Json(&warm_sbx)],
+        )
+        .await
+        .unwrap();
+    let wake_ok: rsandbox_orch::error::Result<(String, Option<u64>, Option<String>, bool)> =
+        Ok(("rsbx-warm-1".into(), Some(1), None, false));
+    let w1 = store
+        .complete_wake_tx(&sbx_id, 1, "node-r6-1", profile.updated_at, wake_ok.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(w1.state, SandboxState::WarmPooled);
+    let w2 = store
+        .complete_wake_tx(&sbx_id, 1, "node-r6-1", profile.updated_at, wake_ok, true)
+        .await
+        .unwrap();
+    assert_eq!(w2.state, SandboxState::WarmPooled, "retry of warm-pool complete_wake_tx must be idempotent");
+
+    // 3) `complete_shutdown_tx` retry idempotency (both into_migrating=true and into_migrating=false).
+    let mut shutting_sbx = store.get_sandbox(&sbx_id).await.unwrap();
+    shutting_sbx.state = SandboxState::Hibernating;
+    shutting_sbx.lease_epoch = 2;
+    shutting_sbx.shutdown_generation = 1;
+    shutting_sbx.assigned_node = Some("node-r6-1".into());
+    client
+        .execute(
+            "UPDATE orch_sandboxes SET state = 'hibernating', lease_epoch = 2, assigned_node = 'node-r6-1', transition_owner = 'ctrl-r6-idem', transition_started_at = now(), spec = $2 WHERE id = $1",
+            &[&sbx_id, &tokio_postgres::types::Json(&shutting_sbx)],
+        )
+        .await
+        .unwrap();
+    let s1 = store
+        .complete_shutdown_tx(&sbx_id, ShutdownMode::Hibernate, 2, 1, Some(2), None, true)
+        .await
+        .unwrap();
+    assert_eq!(s1.state, SandboxState::Migrating);
+    let s2 = store
+        .complete_shutdown_tx(&sbx_id, ShutdownMode::Hibernate, 2, 1, Some(2), None, true)
+        .await
+        .unwrap();
+    assert_eq!(s2.state, SandboxState::Migrating, "retry of complete_shutdown_tx(into_migrating=true) must be idempotent");
+
+    // Also test plain Hibernate -> Hibernated retry idempotency.
+    shutting_sbx.state = SandboxState::Hibernating;
+    shutting_sbx.lease_epoch = 3;
+    shutting_sbx.shutdown_generation = 2;
+    client
+        .execute(
+            "UPDATE orch_sandboxes SET state = 'hibernating', lease_epoch = 3, assigned_node = 'node-r6-1', transition_owner = 'ctrl-r6-idem', transition_started_at = now(), spec = $2 WHERE id = $1",
+            &[&sbx_id, &tokio_postgres::types::Json(&shutting_sbx)],
+        )
+        .await
+        .unwrap();
+    let h1 = store
+        .complete_shutdown_tx(&sbx_id, ShutdownMode::Hibernate, 3, 2, Some(3), None, false)
+        .await
+        .unwrap();
+    assert_eq!(h1.state, SandboxState::Hibernated);
+    let h2 = store
+        .complete_shutdown_tx(&sbx_id, ShutdownMode::Hibernate, 3, 2, Some(3), None, false)
+        .await
+        .unwrap();
+    assert_eq!(h2.state, SandboxState::Hibernated, "retry of complete_shutdown_tx(Hibernate) must be idempotent");
+}
+
+/// R7-PG-HA:
+/// 1) `complete_shutdown_tx` must reject a stale `shutdown_generation` (or stale `lease_epoch`)
+///    even when `transition_owner` matches the same controller_id.
+/// 2) `abort_migrate_tx` must refuse to revert a `Failed` sandbox that has `pending_shutdown`
+///    (e.g., Destroy) queued, preserving the pending shutdown intent.
+#[tokio::test]
+async fn r7_pg_ha_stale_shutdown_generation_and_abort_migrate_fencing() {
+    use rsandbox_orch::error::OrchErrorCode;
+    use rsandbox_orch::pg_store::PgCreateOutcome;
+
+    let Some(pg) = TestPostgresInstance::start().await else {
+        return;
+    };
+    let (mcp_tx, _) = tokio::sync::broadcast::channel(16);
+    let (store, _) = PgStore::connect_and_init(
+        &pg.url,
+        8,
+        "ctrl-r7-fence".into(),
+        None,
+        10,
+        "tok-r7-pg",
+        None,
+        mcp_tx,
+    )
+    .await
+    .unwrap();
+
+    let prof = SandboxProfile {
+        name: "r7-fence-prof".into(),
+        image: "img-r7".into(),
+        writable_rootfs: false,
+        storage_driver: StorageDriverKind::Auto,
+        allow_cmds: None,
+        network_policy: NetworkPolicy::Isolated,
+        bind_cli_net: Vec::new(),
+        max_net_mb: 16,
+        allow_private_net: false,
+        limits: ResourceLimits::default(),
+        encrypted: false,
+        key_ref: None,
+        sync_strategy: SyncStrategy::WriteBack,
+        checkpoint_interval_secs: 0,
+        idle_ttl_secs: 0,
+        min_warm_pool: 0,
+        default_mounts: Vec::new(),
+        env: BTreeMap::new(),
+        node_selector: BTreeMap::new(),
+        updated_at: chrono::Utc::now(),
+    };
+    store.upsert_profile(&prof).await.unwrap();
+
+    let now = chrono::Utc::now();
+    let cand = SandboxInstance {
+        id: "sbx-r7-fence".into(),
+        name: Some("r7-fence-name".into()),
+        profile: prof.name.clone(),
+        sandbox_type: None,
+        state: SandboxState::Hibernated,
+        shutdown_generation: 0,
+        rsandbox_id: None,
+        assigned_node: None,
+        last_node: None,
+        lease_epoch: 0,
+        sync_revision: None,
+        encrypted: prof.encrypted,
+        sync_strategy: prof.sync_strategy,
+        mounts: Vec::new(),
+        env: BTreeMap::new(),
+        node_selector: BTreeMap::new(),
+        idle_ttl_secs: 0,
+        created_at: now,
+        updated_at: now,
+        last_active_at: now,
+        last_error: None,
+        forked_from: None,
+        forked_from_snapshot: None,
+        fork_pending_hibernate: false,
+        profile_updated_at: None,
+        image_digest: None,
+        pending_shutdown: None,
+        has_vault_keychain: false,
+        requires_versioned_blobs: false,
+        is_warm_provisioning: false,
+    };
+    let sbx = match store
+        .create_or_claim_sandbox_tx(
+            cand,
+            false,
+            false,
+            false,
+            None,
+            &prof,
+            None,
+            "hash-r7",
+            None,
+        )
+        .await
+        .unwrap()
+    {
+        PgCreateOutcome::Inserted(s) | PgCreateOutcome::ClaimedWarm(s) | PgCreateOutcome::Existing(s) => s,
+    };
+
+    let (client, conn) = tokio_postgres::connect(&pg.url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move { let _ = conn.await; });
+
+    // 1) Stale shutdown_generation (1 vs current 2) with SAME controller_id and SAME lease_epoch=4 MUST be rejected.
+    let mut active_shut = sbx.clone();
+    active_shut.state = SandboxState::Hibernating;
+    active_shut.lease_epoch = 4;
+    active_shut.shutdown_generation = 2;
+    active_shut.assigned_node = Some("node-r7-1".into());
+    client
+        .execute(
+            "UPDATE orch_sandboxes SET state = 'hibernating', lease_epoch = 4, assigned_node = 'node-r7-1', transition_owner = 'ctrl-r7-fence', transition_started_at = now(), spec = $2 WHERE id = $1",
+            &[&sbx.id, &tokio_postgres::types::Json(&active_shut)],
+        )
+        .await
+        .unwrap();
+
+    let stale_gen_err = store
+        .complete_shutdown_tx(&sbx.id, ShutdownMode::Hibernate, 4, 1, Some(10), None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        stale_gen_err.code,
+        OrchErrorCode::LeaseFenced,
+        "stale shutdown_generation must be fenced: {stale_gen_err:?}"
+    );
+    // Row must remain in Hibernating at shutdown_generation=2!
+    let still_hib = store.get_sandbox(&sbx.id).await.unwrap();
+    assert_eq!(still_hib.state, SandboxState::Hibernating);
+    assert_eq!(still_hib.shutdown_generation, 2);
+
+    // Matching (epoch=4, shutdown_generation=2) succeeds cleanly.
+    let ok_hib = store
+        .complete_shutdown_tx(&sbx.id, ShutdownMode::Hibernate, 4, 2, Some(10), None, false)
+        .await
+        .unwrap();
+    assert_eq!(ok_hib.state, SandboxState::Hibernated);
+
+    // 2) `abort_migrate_tx` must NOT revert a `Failed` sandbox that has `pending_shutdown = Some(Destroy)`.
+    let mut failed_with_pending = ok_hib.clone();
+    failed_with_pending.state = SandboxState::Failed;
+    failed_with_pending.lease_epoch = 5;
+    failed_with_pending.pending_shutdown = Some(ShutdownSandboxRequest {
+        mode: ShutdownMode::Destroy,
+        grace_ms: 1_000,
+        keep_remote: false,
+    });
+    client
+        .execute(
+            "UPDATE orch_sandboxes SET state = 'failed', lease_epoch = 5, transition_owner = 'ctrl-r7-fence', transition_started_at = now(), spec = $2 WHERE id = $1",
+            &[&sbx.id, &tokio_postgres::types::Json(&failed_with_pending)],
+        )
+        .await
+        .unwrap();
+
+    store
+        .abort_migrate_tx(&sbx.id, SandboxState::Hibernated)
+        .await;
+    let after_abort = store.get_sandbox(&sbx.id).await.unwrap();
+    assert_eq!(
+        after_abort.state,
+        SandboxState::Failed,
+        "abort_migrate_tx must NOT revert a Failed sandbox with pending_shutdown"
+    );
+    assert_eq!(
+        after_abort.pending_shutdown.as_ref().map(|p| p.mode),
+        Some(ShutdownMode::Destroy)
+    );
 }

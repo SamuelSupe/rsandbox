@@ -25,7 +25,7 @@ pub fn is_allowed_cli_exec_mapping(mapped_path: &str, bound_cli_path: &str) -> b
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{LOCKED_RO_LIB_PREFIXES, is_allowed_cli_exec_mapping};
+    use super::is_allowed_cli_exec_mapping;
     use crate::config::CliNetBinding;
     use crate::image::sha256_file;
     use crate::util::lock_unpoisoned;
@@ -304,13 +304,8 @@ mod imp {
             let Some((key, val)) = s.split_once('=') else { continue; };
             if matches!(key, "LD_PRELOAD" | "LD_AUDIT") && !val.is_empty() {
                 return Some("CLI_TAMPERED_LD_PRELOAD");
-            } else if key == "LD_LIBRARY_PATH" {
-                let suspicious = val.split(':').any(|seg| {
-                    let norm = seg.trim_end_matches('/');
-                    norm.is_empty() || !norm.starts_with('/') || norm.split('/').any(|c| c == "." || c == "..")
-                        || !LOCKED_RO_LIB_PREFIXES.iter().any(|p| norm == *p || norm.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
-                });
-                if suspicious { return Some("CLI_TAMPERED_LD_LIBRARY_PATH"); }
+            } else if key == "LD_LIBRARY_PATH" && !val.is_empty() {
+                return Some("CLI_TAMPERED_LD_LIBRARY_PATH");
             } else if crate::runtime::is_forbidden_cli_bound_env_key(key) && !val.is_empty() {
                 return Some("CLI_TAMPERED_LD_ENV");
             }

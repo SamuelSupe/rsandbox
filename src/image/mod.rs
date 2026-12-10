@@ -216,17 +216,22 @@ impl ImageManager {
         };
         let dir = versions_root.join(&digest);
         let _lock = SandboxLock::exclusive_blocking(&dir.with_extension("lock"))?;
+        manifest.digest = Some(digest.clone());
+        let bytes = serde_json::to_vec_pretty(&manifest)?;
         if !dir.join("rootfs").is_dir() {
             if dir.exists() { let _ = force_remove_dir_all(&dir); }
             hardlink_or_copy_dir(src_rootfs, &tmp.path().join("rootfs"))?;
+            // Write manifest.json INSIDE the staging dir before atomic rename so concurrent
+            // `resolve_generation` / `load_manifest` callers never observe an incomplete version dir.
+            atomic_write_file(&tmp.path().join("manifest.json"), &bytes, None, true)?;
             commit_stage_dir(tmp, &dir, false)?;
-        } else if store.is_some() && !dir.join("rootfs.tar.gz").is_file() {
-            let (src_a, dst_a) = (tmp.path().join("rootfs.tar.gz"), dir.join("rootfs.tar.gz"));
-            if fs::rename(&src_a, &dst_a).is_err() { fs::copy(&src_a, &dst_a)?; }
+        } else {
+            if store.is_some() && !dir.join("rootfs.tar.gz").is_file() {
+                let (src_a, dst_a) = (tmp.path().join("rootfs.tar.gz"), dir.join("rootfs.tar.gz"));
+                if fs::rename(&src_a, &dst_a).is_err() { fs::copy(&src_a, &dst_a)?; }
+            }
+            let _ = atomic_write_file(&dir.join("manifest.json"), &bytes, None, true);
         }
-        manifest.digest = Some(digest.clone());
-        let bytes = serde_json::to_vec_pretty(&manifest)?;
-        let _ = atomic_write_file(&dir.join("manifest.json"), &bytes, None, true);
         if let Some(st) = store {
             let remote_key = format!("images/{name}/manifest.json");
             let remote_matches = st.get(&remote_key)?.and_then(|r| serde_json::from_slice::<ImageManifest>(&r).ok())
@@ -249,6 +254,45 @@ impl ImageManager {
             }
         }
         Ok((manifest, bytes))
+    }
+
+    /// Packs a local offline-created image generation (`RSBX_TREE_V1` digest) into a deterministic
+    /// `.tar.gz` archive, registers it under `.versions/{tar_digest}`, and uploads
+    /// `images/_versions/{tar_digest}.tar.gz` to `store` without clobbering any existing remote tag.
+    pub(crate) fn publish_generation_archive_only(
+        ctx: &AppContext,
+        src_rootfs: &Path,
+        mut manifest: ImageManifest,
+        store: &dyn ObjectStore,
+    ) -> Result<String> {
+        let versions_root = ctx.images_dir().join(".versions");
+        fs::create_dir_all(&versions_root)?;
+        let tmp = tempfile::tempdir_in(&versions_root)?;
+        let oci_revision = manifest.oci_digest.as_ref()
+            .map(|src| serde_json::to_vec(&(src, &manifest.default_env, &manifest.oci_workdir)))
+            .transpose()?.map(|meta| hex::encode(Sha256::digest(meta)));
+        let digest = pack_image_archive(src_rootfs, &tmp.path().join("rootfs.tar.gz"), oci_revision.as_deref())?;
+        let dir = versions_root.join(&digest);
+        let _lock = SandboxLock::exclusive_blocking(&dir.with_extension("lock"))?;
+        manifest.digest = Some(digest.clone());
+        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        if !dir.join("rootfs").is_dir() {
+            if dir.exists() { let _ = force_remove_dir_all(&dir); }
+            hardlink_or_copy_dir(src_rootfs, &tmp.path().join("rootfs"))?;
+            atomic_write_file(&tmp.path().join("manifest.json"), &bytes, None, true)?;
+            commit_stage_dir(tmp, &dir, false)?;
+        } else {
+            if !dir.join("rootfs.tar.gz").is_file() {
+                let (src_a, dst_a) = (tmp.path().join("rootfs.tar.gz"), dir.join("rootfs.tar.gz"));
+                if fs::rename(&src_a, &dst_a).is_err() { fs::copy(&src_a, &dst_a)?; }
+            }
+            let _ = atomic_write_file(&dir.join("manifest.json"), &bytes, None, true);
+        }
+        let (archive_path, ver_key) = (dir.join("rootfs.tar.gz"), format!("images/_versions/{digest}.tar.gz"));
+        if store.head(&ver_key)?.is_none() {
+            store.put_file_with_sha256(&ver_key, &archive_path, Some(&digest))?;
+        }
+        Ok(digest)
     }
 
     pub(super) fn publish_image(ctx: &AppContext, manifest: ImageManifest, store: Option<&dyn ObjectStore>) -> Result<ImageManifest> {
@@ -406,22 +450,94 @@ pub fn validate_identifier(s: &str, kind: &str) -> Result<()> {
     Ok(())
 }
 
-fn hardlink_or_copy_dir(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let (sp, dp) = (entry.path(), dst.join(entry.file_name()));
-        let meta = fs::symlink_metadata(&sp)?;
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            hardlink_or_copy_dir(&sp, &dp)?;
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o700));
-        } else if ft.is_symlink() {
-            if fs::symlink_metadata(&dp).is_ok() { let _ = fs::remove_file(&dp); }
-            symlink(fs::read_link(&sp)?, &dp)?;
-        } else if ft.is_file() && fs::hard_link(&sp, &dp).is_err() {
-            fs::copy(&sp, &dp)?;
+struct ModeRestoreGuard {
+    entries: Vec<(PathBuf, u32)>,
+}
+
+impl ModeRestoreGuard {
+    fn new() -> Self { Self { entries: Vec::new() } }
+    fn temp_chmod_dir(&mut self, dir: &Path) -> Option<u32> {
+        let meta = fs::symlink_metadata(dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() { return None; }
+        let orig = meta.permissions().mode() & 0o7777;
+        if (orig & 0o700) == 0o700 { return None; }
+        if fs::set_permissions(dir, fs::Permissions::from_mode(orig | 0o700)).is_ok() {
+            self.entries.push((dir.to_path_buf(), orig));
+            Some(orig)
+        } else {
+            None
         }
+    }
+    fn temp_chmod_file(&mut self, file: &Path) -> Option<u32> {
+        let meta = fs::symlink_metadata(file).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() { return None; }
+        let orig = meta.permissions().mode() & 0o7777;
+        if (orig & 0o400) == 0o400 { return None; }
+        if fs::set_permissions(file, fs::Permissions::from_mode(orig | 0o400)).is_ok() {
+            self.entries.push((file.to_path_buf(), orig));
+            Some(orig)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ModeRestoreGuard {
+    fn drop(&mut self) {
+        for (p, orig) in self.entries.drain(..).rev() {
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(orig));
+        }
+    }
+}
+
+fn read_dir_handling_eacces(dir: &Path, guard: &mut ModeRestoreGuard) -> std::io::Result<Vec<fs::DirEntry>> {
+    if let Ok(sm) = fs::symlink_metadata(dir) && !sm.file_type().is_symlink() && sm.is_dir() && (sm.permissions().mode() & 0o500) != 0o500 {
+        let _ = guard.temp_chmod_dir(dir);
+    }
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && guard.temp_chmod_dir(dir).is_some() => fs::read_dir(dir)?,
+        Err(e) => return Err(e),
+    };
+    rd.collect::<std::io::Result<Vec<_>>>()
+}
+
+fn hardlink_or_copy_dir(src: &Path, dst: &Path) -> Result<()> {
+    let mut restore = ModeRestoreGuard::new();
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(src.to_path_buf(), dst.to_path_buf(), 0)];
+    let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    while let Some((cur_src, cur_dst, depth)) = stack.pop() {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
+        fs::create_dir_all(&cur_dst)?;
+        let entries = read_dir_handling_eacces(&cur_src, &mut restore)?;
+        for entry in entries {
+            let (sp, dp) = (entry.path(), cur_dst.join(entry.file_name()));
+            let meta = fs::symlink_metadata(&sp)?;
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                dir_modes.push((dp.clone(), (meta.permissions().mode() & 0o0777) | 0o700));
+                stack.push((sp, dp, depth + 1));
+            } else if ft.is_symlink() {
+                if fs::symlink_metadata(&dp).is_ok() { let _ = fs::remove_file(&dp); }
+                symlink(fs::read_link(&sp)?, &dp)?;
+            } else if ft.is_file() && fs::hard_link(&sp, &dp).is_err()
+                && let Err(e) = fs::copy(&sp, &dp)
+            {
+                if e.kind() == std::io::ErrorKind::PermissionDenied && restore.temp_chmod_file(&sp).is_some() {
+                    fs::copy(&sp, &dp)?;
+                } else {
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+    for (dp, mode) in dir_modes.into_iter().rev() {
+        let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(mode));
     }
     Ok(())
 }
@@ -450,42 +566,103 @@ fn gnu_tar_header(kind: tar::EntryType, mode: u32, size: u64) -> tar::Header {
     hdr
 }
 
+/// Reads exactly `remaining` bytes from an open file, zero-padding if a concurrently
+/// mutated live file shrinks mid-read so tar serialization never aborts with size mismatch.
+struct ExactLenFileReader {
+    file: fs::File,
+    remaining: u64,
+}
+impl Read for ExactLenFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() { return Ok(0); }
+        let cap = buf.len().min(self.remaining as usize);
+        let n = self.file.read(&mut buf[..cap])?;
+        if n == 0 {
+            buf[..cap].fill(0);
+            self.remaining -= cap as u64;
+            return Ok(cap);
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 fn append_dir_deterministic<W: Write>(
     builder: &mut tar::Builder<W>,
     src_dir: &Path,
     archive_prefix: &Path,
     seen_inodes: &mut HashMap<(u64, u64), PathBuf>,
 ) -> Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(src_dir)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        let ft = meta.file_type();
-        if ft.is_socket() { continue; }
-        let rel = if archive_prefix == Path::new(".") { PathBuf::from(entry.file_name()) } else { archive_prefix.join(entry.file_name()) };
-        let mode = meta.permissions().mode() & 0o7777;
-        if ft.is_dir() {
-            if import::is_overlay_opaque_dir(&path) {
-                builder.append_pax_extensions([("SCHILY.xattr.user.overlay.opaque", &b"y"[..])])?;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut restore = ModeRestoreGuard::new();
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(src_dir.to_path_buf(), archive_prefix.to_path_buf(), 0)];
+    while let Some((cur_dir, cur_prefix, depth)) = stack.pop() {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "archive directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
+        let mut entries = read_dir_handling_eacces(&cur_dir, &mut restore)?;
+        entries.sort_by_key(|e| e.file_name());
+        // Collect subdirectories in sorted order and push in reverse so pre-order traversal stays deterministic.
+        let mut child_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for entry in entries {
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let ft = meta.file_type();
+            if ft.is_socket() { continue; }
+            let rel = if cur_prefix == Path::new(".") { PathBuf::from(entry.file_name()) } else { cur_prefix.join(entry.file_name()) };
+            let mode = meta.permissions().mode() & 0o7777;
+            if ft.is_dir() {
+                if import::is_overlay_opaque_dir(&path) {
+                    builder.append_pax_extensions([("SCHILY.xattr.user.overlay.opaque", &b"y"[..])])?;
+                }
+                builder.append_data(&mut gnu_tar_header(tar::EntryType::Directory, mode, 0), &rel, std::io::empty())?;
+                child_dirs.push((path, rel));
+            } else if ft.is_symlink() {
+                builder.append_link(&mut gnu_tar_header(tar::EntryType::Symlink, 0o777, 0), &rel, &fs::read_link(&path)?)?;
+            } else if ft.is_file() {
+                let key = (meta.dev(), meta.ino());
+                if meta.nlink() > 1 && let Some(first_rel) = seen_inodes.get(&key) {
+                    builder.append_link(&mut gnu_tar_header(tar::EntryType::Link, mode, 0), &rel, first_rel)?;
+                    continue;
+                }
+                // Open with O_NOFOLLOW so a concurrent Stage 2 symlink swap cannot exfiltrate host files.
+                let open_file = |p: &Path| {
+                    fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p)
+                };
+                let file = match open_file(&path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && restore.temp_chmod_file(&path).is_some() => match open_file(&path) {
+                        Ok(f) => f,
+                        Err(e2) if matches!(e2.kind(), std::io::ErrorKind::NotFound) || matches!(e2.raw_os_error(), Some(libc::ELOOP)) => continue,
+                        Err(e2) => return Err(e2.into()),
+                    },
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound) || matches!(e.raw_os_error(), Some(libc::ELOOP)) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let fm = file.metadata()?;
+                if !fm.file_type().is_file() { continue; }
+                let len = fm.len();
+                let mut reader = ExactLenFileReader { file, remaining: len };
+                builder.append_data(&mut gnu_tar_header(tar::EntryType::Regular, mode, len), &rel, &mut reader)?;
+                // Record inode only AFTER the primary regular-file entry is written so skipped/vanished
+                // first hardlinks can never produce dangling hardlink targets later in the archive.
+                if meta.nlink() > 1 { seen_inodes.insert(key, rel); }
+            } else if ft.is_char_device() && meta.rdev() == 0 {
+                let mut hdr = gnu_tar_header(tar::EntryType::Char, mode, 0);
+                let _ = hdr.set_device_major(0);
+                let _ = hdr.set_device_minor(0);
+                builder.append_data(&mut hdr, &rel, std::io::empty())?;
             }
-            builder.append_data(&mut gnu_tar_header(tar::EntryType::Directory, mode, 0), &rel, std::io::empty())?;
-            append_dir_deterministic(builder, &path, &rel, seen_inodes)?;
-        } else if ft.is_symlink() {
-            builder.append_link(&mut gnu_tar_header(tar::EntryType::Symlink, 0o777, 0), &rel, &fs::read_link(&path)?)?;
-        } else if ft.is_file() {
-            let key = (meta.dev(), meta.ino());
-            if meta.nlink() > 1 && let Some(first_rel) = seen_inodes.get(&key) {
-                builder.append_link(&mut gnu_tar_header(tar::EntryType::Link, mode, 0), &rel, first_rel)?;
-                continue;
-            }
-            if meta.nlink() > 1 { seen_inodes.insert(key, rel.clone()); }
-            builder.append_data(&mut gnu_tar_header(tar::EntryType::Regular, mode, meta.len()), &rel, &mut fs::File::open(&path)?)?;
-        } else if ft.is_char_device() && meta.rdev() == 0 {
-            let mut hdr = gnu_tar_header(tar::EntryType::Char, mode, 0);
-            let _ = hdr.set_device_major(0);
-            let _ = hdr.set_device_minor(0);
-            builder.append_data(&mut hdr, &rel, std::io::empty())?;
+        }
+        for (p, r) in child_dirs.into_iter().rev() {
+            stack.push((p, r, depth + 1));
         }
     }
     Ok(())
@@ -584,34 +761,45 @@ pub fn force_remove_dir_all(dir: &Path) -> Result<()> {
 }
 
 fn make_dirs_user_writable(path: &Path) {
-    let Ok(meta) = fs::symlink_metadata(path) else { return };
-    if meta.file_type().is_symlink() || !meta.is_dir() { return; }
-    let mode = meta.permissions().mode();
-    if (mode & 0o700) != 0o700 { let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700)); }
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten().filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir())) {
-            make_dirs_user_writable(&entry.path());
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&cur) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() { continue; }
+        let mode = meta.permissions().mode();
+        if (mode & 0o700) != 0o700 { let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(mode | 0o700)); }
+        if let Ok(entries) = fs::read_dir(&cur) {
+            let children: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()))
+                .map(|e| e.path())
+                .collect();
+            stack.extend(children);
         }
     }
 }
 
 pub fn count_tree_stats(dir: &Path) -> (usize, u64) {
-    fn walk(cur: &Path, seen: &mut HashSet<(u64, u64)>) -> (usize, u64) {
-        let (mut files, mut bytes) = (0usize, 0u64);
-        let Ok(entries) = fs::read_dir(cur) else { return (0, 0) };
-        for entry in entries.flatten() {
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut restore = ModeRestoreGuard::new();
+    let (mut files, mut bytes) = (0usize, 0u64);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = match read_dir_handling_eacces(&cur, &mut restore) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        for entry in entries {
             let p = entry.path();
             let Ok(meta) = fs::symlink_metadata(&p) else { continue };
-            if meta.is_dir() {
-                let (f, b) = walk(&p, seen);
-                files += f;
-                bytes += b;
+            if meta.file_type().is_dir() {
+                stack.push(p);
             } else {
                 files += 1;
-                if meta.is_file() && seen.insert((meta.dev(), meta.ino())) { bytes = bytes.saturating_add(meta.len()); }
+                if meta.file_type().is_file() && seen.insert((meta.dev(), meta.ino())) {
+                    bytes = bytes.saturating_add(meta.len());
+                }
             }
         }
-        (files, bytes)
     }
-    walk(dir, &mut HashSet::new())
+    (files, bytes)
 }

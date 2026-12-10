@@ -281,3 +281,17 @@ Vault 单独三轮中，缓存读取为 16.7–20.4 ns/op，编译后的前缀�
 - **存储、同步与崩溃恢复（`tests/p1_audit_regressions.rs`、`p1_round2_regressions.rs`、`p1_round3_regressions.rs`、`p1_round4_regressions.rs`）**：覆盖 SQLite 热日志受控回滚、加密 delta 回滚遇 `EIO` 保留备份、单事务日志原子提交（`workspace`/`upper`/`work`/`vfs_rootfs`/加密索引/`config.json`/`.sync_state.json`）、版本化内容对象防并发 GC 误删、快照分代隔离与并发删除/覆写/fork 读写锁升级、远端已删快照拒绝恢复、OverlayFS whiteout 与 `user.overlay.opaque` Fail-Closed、仅改权限拉取不污染原 inode、远端名称条件占用防抢占、禁止普通 `push` 复活已销毁沙箱、`push --force` 完整重建可浏览路径、`.rsbx_` 用户文件与 258 层深目录保护，全部通过。
 - **控制面、滚动升级、会话与控制台（`crates/rsandbox-orch/tests/p1_orch_regressions.rs` 13/13、`pg_ha_e2e.rs` 7/7）**：覆盖真实 PostgreSQL 17 上 `fork`（含 `start=true` 与 `start=false`）控制器崩溃幂等恢复、多加密后台服务工作区与可写根层合并、持续写入周期自动检查点、自然退出服务不阻断检查点、新旧 Worker 双向迁移预检与混部 `fork` 能力调度、快照恢复失效旧会话并防止加密 tmpfs 覆盖、Python/Node 持久会话超时进程组隔离与 `RSBX_EOT` 原始管道排空屏障、控制台原子新建（`create_new` + 混部兼容）与完整大文件流式下载（`/fs/download`），全部通过。
 - **全工作区与产物验收**：Rust workspace 全量测试 **237 通过、0 失败、5 忽略**（含真实 PostgreSQL 17 HA 测试 7/7）；Web UI `tsc -b`、`vite build` 与 `unit.test.mjs`（9/9）通过；TypeScript SDK 与 Python SDK 单测通过；双架构 Linux 发布二进制（`arm64` / `amd64`）、Python wheel 与 TypeScript tarball 完成构建与 SHA-256 核对。
+
+### v0.5.2 增量验证（2026-12-10）
+
+本轮在 OrbStack Ubuntu ARM64 上验证了第 5 至第 7 轮稳定性修复，基线为 `v0.5.1`。新增回归覆盖加密工作区与 SQLite 恢复、镜像和快照一致性、只读路径与文件元数据、对象卷交接、会话与 PTY 生命周期，以及 PostgreSQL 幂等和租约状态更新。
+
+| 范围 | 本轮结果 |
+| --- | --- |
+| Rust 工作区 | `cargo test --locked --workspace --all-targets --all-features --no-fail-fast` 报告 271 项通过、0 项失败、5 项默认忽略。使用实际 PostgreSQL 16 运行 HA 9 项及审计分页测试。修复两处测试类型推断后，Rust 1.88 的工作区全目标检查及 Vault 属性测试 6 项通过。 |
+| Linux 与持久层 | 在委派 cgroup v2 子树中补跑内存、CPU、PIDs 和 cgroup namespace 测试。RustFS 通过条件写删验证。从 `v0.5.1` 升级的明文和加密场景在文件桶和 RustFS 上各验证一次，共 4 项通过。 |
+| 控制台与 SDK | Web UI 类型检查、9 项单测及生产构建通过。Chrome 验证执行期间锁定输入、取消提示及再次运行。TypeScript SDK 7 项单测及 1 项实机测试通过。Python SDK 9 项单测及 2 项实机测试通过。 |
+| Release 性能 | 补跑 4 项默认忽略的基准。Vault 缓存读取 15.9 ns/op，编译后的前缀匹配 55.6 ns/op，SigV4 签名快照 28.0 ns/op。128 线程冷启动只访问 Vault 测试端点 1 次。与 `v0.5.1` 的同环境微基准对照符合 GATE-03，3,000 文件工作区中普通写入的三次轮测中位数从 39 增至 52 µs/op。 |
+| 发布包 | ARM64 运行 CLI 创建及执行沙箱。AMD64 在 OrbStack 模拟的 Ubuntu 24.04 上验证 glibc 2.39、两个程序启动、控制面就绪和内嵌 UI。Python wheel 安装后可导入，TypeScript tarball 的 ESM 与 CJS 入口均可加载。 |
+
+本轮覆盖 OrbStack、PostgreSQL 16 和 RustFS。生产 Kubernetes、真实 AWS S3 和原生 AMD64 硬件未在本轮复验。Vault 回归覆盖本地测试服务及 TLS/mTLS，生产 Vault/OpenBao 部署仍按 GATE-04 独立验收。

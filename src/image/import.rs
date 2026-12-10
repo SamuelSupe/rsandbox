@@ -164,7 +164,7 @@ pub(crate) fn try_create_overlay_whiteout(target_path: &Path) -> std::io::Result
         if unsafe { libc::mknod(cpath.as_ptr(), libc::S_IFCHR, 0) } == 0 { Ok(true) }
         else {
             let err = std::io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) { Ok(false) } else { Err(err) }
+            if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES | libc::EOPNOTSUPP | libc::EINVAL)) { Ok(false) } else { Err(err) }
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -477,40 +477,96 @@ pub fn copy_dir_rootless(src: &Path, dst: &Path) -> Result<()> { copy_dir_rootle
 pub(crate) fn copy_dir_rootless_with_whiteouts(src: &Path, dst: &Path) -> Result<()> { copy_dir_rootless_opts(src, dst, true) }
 
 fn copy_dir_rootless_opts(src: &Path, dst: &Path, preserve_whiteouts: bool) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let (sp, dp) = (entry.path(), dst.join(entry.file_name()));
-        let meta = fs::symlink_metadata(&sp)?;
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            copy_dir_rootless_opts(&sp, &dp, preserve_whiteouts)?;
-            if preserve_whiteouts && is_overlay_opaque_dir(&sp) && !try_set_overlay_opaque_dir(&dp)? {
-                #[cfg(target_os = "linux")]
-                return Err(SandboxError::io_err(format!(
-                    "cannot preserve overlay opaque directory '{}': target filesystem does not support user.overlay.opaque extended attributes",
-                    dp.display()
-                )));
-            }
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o700));
-        } else if ft.is_symlink() {
-            remove_existing_path(&dp)?;
-            symlink(fs::read_link(&sp)?, &dp)?;
-        } else if ft.is_file() {
-            remove_existing_path(&dp)?;
-            fs::copy(&sp, &dp)?;
-            fs::set_permissions(&dp, fs::Permissions::from_mode(((meta.permissions().mode() & 0o0777) | 0o600) & 0o0777))?;
-        } else if preserve_whiteouts && ft.is_char_device() && meta.rdev() == 0 {
-            remove_existing_path(&dp)?;
-            if !try_create_overlay_whiteout(&dp)? {
-                #[cfg(target_os = "linux")]
-                return Err(SandboxError::io_err(format!(
-                    "cannot preserve overlay whiteout '{}': target filesystem disallowed mknod(0,0)",
-                    dp.display()
-                )));
+    let mut restored_src: Vec<(PathBuf, u32)> = Vec::new();
+    struct RestoreGuard<'a>(&'a mut Vec<(PathBuf, u32)>);
+    impl Drop for RestoreGuard<'_> {
+        fn drop(&mut self) {
+            for (p, m) in self.0.drain(..).rev() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
             }
         }
     }
+    let guard = RestoreGuard(&mut restored_src);
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(src.to_path_buf(), dst.to_path_buf(), 0)];
+    let mut post_dirs: Vec<(PathBuf, PathBuf, u32)> = Vec::new();
+    while let Some((cur_src, cur_dst, depth)) = stack.pop() {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
+        fs::create_dir_all(&cur_dst)?;
+        if let Ok(sm) = fs::symlink_metadata(&cur_src)
+            && !sm.file_type().is_symlink()
+            && sm.is_dir()
+            && (sm.permissions().mode() & 0o500) != 0o500
+        {
+            let orig = sm.permissions().mode() & 0o7777;
+            fs::set_permissions(&cur_src, fs::Permissions::from_mode(orig | 0o700))?;
+            guard.0.push((cur_src.clone(), orig));
+        }
+        let entries: Vec<_> = match fs::read_dir(&cur_src) {
+            Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let sm = fs::symlink_metadata(&cur_src)?;
+                if !sm.file_type().is_symlink() && sm.is_dir() {
+                    let orig = sm.permissions().mode() & 0o7777;
+                    fs::set_permissions(&cur_src, fs::Permissions::from_mode(orig | 0o700))?;
+                    guard.0.push((cur_src.clone(), orig));
+                    fs::read_dir(&cur_src)?.collect::<std::io::Result<Vec<_>>>()?
+                } else {
+                    return Err(e.into());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let (sp, dp) = (entry.path(), cur_dst.join(entry.file_name()));
+            let meta = fs::symlink_metadata(&sp)?;
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                post_dirs.push((sp.clone(), dp.clone(), (meta.permissions().mode() & 0o0777) | 0o700));
+                stack.push((sp, dp, depth + 1));
+            } else if ft.is_symlink() {
+                remove_existing_path(&dp)?;
+                symlink(fs::read_link(&sp)?, &dp)?;
+            } else if ft.is_file() {
+                remove_existing_path(&dp)?;
+                if let Err(e) = fs::copy(&sp, &dp) {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        let orig = meta.permissions().mode() & 0o7777;
+                        fs::set_permissions(&sp, fs::Permissions::from_mode(orig | 0o400))?;
+                        guard.0.push((sp.clone(), orig));
+                        fs::copy(&sp, &dp)?;
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+                fs::set_permissions(&dp, fs::Permissions::from_mode(((meta.permissions().mode() & 0o0777) | 0o600) & 0o0777))?;
+            } else if preserve_whiteouts && ft.is_char_device() && meta.rdev() == 0 {
+                remove_existing_path(&dp)?;
+                if !try_create_overlay_whiteout(&dp)? {
+                    #[cfg(target_os = "linux")]
+                    return Err(SandboxError::io_err(format!(
+                        "cannot preserve overlay whiteout '{}': target filesystem disallowed mknod(0,0)",
+                        dp.display()
+                    )));
+                }
+            }
+        }
+    }
+    for (sp, dp, dst_mode) in post_dirs.into_iter().rev() {
+        if preserve_whiteouts && is_overlay_opaque_dir(&sp) && !try_set_overlay_opaque_dir(&dp)? {
+            #[cfg(target_os = "linux")]
+            return Err(SandboxError::io_err(format!(
+                "cannot preserve overlay opaque directory '{}': target filesystem does not support user.overlay.opaque extended attributes",
+                dp.display()
+            )));
+        }
+        let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(dst_mode));
+    }
+    drop(guard);
     Ok(())
 }
 

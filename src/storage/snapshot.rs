@@ -5,7 +5,7 @@ use crate::image::{count_tree_stats, force_remove_dir_all, validate_identifier};
 use crate::storage::object_store::{ObjectStore, sync::SyncEngine};
 use crate::storage::{
     SandboxLayout, SandboxLock, StagedDirCommit, StagedFileCommit, StagedFileContent,
-    atomic_write_file, commit_sandbox_state_atomic, swap_tempdir_atomic,
+    atomic_write_file, commit_sandbox_state_atomic, copy_file_atomic, swap_tempdir_atomic,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -144,10 +144,17 @@ pub fn restore_snapshot(
             fsync: true,
         });
     }
+    let mut _staged_upper_enc_guard = None;
     if writable_rootfs && snap_dir.join("upper.enc").is_file() {
+        // Stream-copy `upper.enc` to a staged file instead of loading multi-GB archives into RAM.
+        let staged_up = tempfile::Builder::new().prefix(".rsbx_restore_upenc_").tempfile_in(&layout.root)?;
+        let staged_up_path = staged_up.into_temp_path();
+        copy_file_atomic(&snap_dir.join("upper.enc"), &staged_up_path, None, true)?;
+        let path_buf = staged_up_path.to_path_buf();
+        _staged_upper_enc_guard = Some(staged_up_path);
         file_commits.push(StagedFileCommit {
             target_name: "upper.enc",
-            content: StagedFileContent::Bytes(fs::read(snap_dir.join("upper.enc"))?),
+            content: StagedFileContent::FilePath(path_buf),
             mode: None,
             fsync: true,
         });

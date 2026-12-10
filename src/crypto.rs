@@ -615,6 +615,7 @@ pub struct EncryptWriter<W: Write> {
     frame_buf: Zeroizing<Vec<u8>>,
     filled: usize,
     finished: bool,
+    failed: bool,
 }
 
 impl<W: Write> EncryptWriter<W> {
@@ -629,11 +630,17 @@ impl<W: Write> EncryptWriter<W> {
         Ok(Self {
             writer, aead: dek.aead_key()?, base_nonce, aad_buf, aad_prefix_len, chunk_idx: 0,
             frame_buf: Zeroizing::new(vec![0u8; CHUNK_HDR_LEN + CHUNK_SIZE + TAG_LEN.max(1)]),
-            filled: 0, finished: false,
+            filled: 0, finished: false, failed: false,
         })
     }
 
     fn flush_chunk(&mut self, plain_len: usize, is_final: bool) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("EncryptWriter is poisoned after a previous write error"));
+        }
+        // Mark failed BEFORE mutating `frame_buf` in-place or sealing with `chunk_idx` so any
+        // retry or drop-time `try_finish()` can NEVER reuse the AES-256-GCM nonce or corrupt `carry`.
+        self.failed = true;
         let carry = (!is_final && self.filled > plain_len).then(|| self.frame_buf[CHUNK_HDR_LEN + plain_len]);
         self.aad_buf.truncate(self.aad_prefix_len);
         let _ = write!(&mut self.aad_buf, "{}:{}", self.chunk_idx, u8::from(is_final));
@@ -650,6 +657,7 @@ impl<W: Write> EncryptWriter<W> {
         if !is_final {
             self.chunk_idx = self.chunk_idx.checked_add(1).ok_or_else(|| io::Error::other("ciphertext chunk counter overflow"))?;
         }
+        self.failed = false;
         Ok(())
     }
 
@@ -672,6 +680,9 @@ impl<W: Write> EncryptWriter<W> {
     }
 
     pub fn finish(mut self) -> Result<W> {
+        if self.failed {
+            return Err(io::Error::other("EncryptWriter is poisoned after a previous write error").into());
+        }
         if !self.finished {
             while self.filled > CHUNK_SIZE { self.flush_chunk(CHUNK_SIZE, false)?; }
             let remaining = self.filled;
@@ -685,6 +696,7 @@ impl<W: Write> EncryptWriter<W> {
 
 impl<W: Write> Write for EncryptWriter<W> {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        if self.failed { return Err(io::Error::other("EncryptWriter is poisoned after a previous write error")); }
         if self.finished { return Err(io::Error::new(io::ErrorKind::BrokenPipe, "cannot write to finished EncryptWriter")); }
         let total = buf.len();
         while !buf.is_empty() {

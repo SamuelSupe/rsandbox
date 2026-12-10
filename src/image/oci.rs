@@ -501,6 +501,11 @@ fn prune_blob_cache(cache_dir: &Path, max_bytes: u64, keep_hexes: &HashSet<Strin
     for entry in fs::read_dir(cache_dir)? {
         let entry = entry?;
         let Some(fname) = entry.file_name().to_str().map(str::to_string) else { continue };
+        // Caller holds exclusive `.cache.lock`, so any `.blob_*` temp file is an orphan from a crashed download.
+        if fname.starts_with(".blob_") {
+            let _ = fs::remove_file(entry.path());
+            continue;
+        }
         if fname.starts_with('.') { continue; }
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_file() { continue; }

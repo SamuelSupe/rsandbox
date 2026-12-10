@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="392" viewBox="0 0 840 392" role="img" aria-labelledby="title description">
+  <title id="title">rsandbox architecture</title>
+  <desc id="description">Clients connect to the Controller over HTTP. The Controller manages leases and dispatches work to a Worker. The Worker and daemonless CLI use the Linux runtime, which can checkpoint to object storage. Controller state is stored locally or in PostgreSQL.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#52617a"/>
+    </marker>
+    <style>
+      .label { font: 600 19px system-ui, sans-serif; fill: #142d42; }
+      .detail { font: 14px system-ui, sans-serif; fill: #485c71; }
+      .route { fill: none; stroke: #52617a; stroke-width: 1.7; marker-end: url(#arrow); }
+      .node { fill: #fff; stroke: #b6c4d1; }
+      .process { fill: #e5f3f1; stroke: #56938d; }
+      .store { fill: #edf1f7; stroke: #a5b4c6; }
+    </style>
+  </defs>
+  <rect x="0.5" y="0.5" width="839" height="391" rx="10" fill="#f7f9fb" stroke="#b6c4d1"/>
+  <rect x="285" y="25" width="527" height="112" rx="9" fill="#f0f6f5" stroke="#9ab6b3" stroke-dasharray="4 4"/>
+  <text x="305" y="47" class="detail">Combined in standalone mode</text>
+
+  <path d="M246 91 H305" class="route"/>
+  <path d="M525 91 H572" class="route"/>
+  <path d="M415 123 V174" class="route"/>
+  <path d="M682 123 V174" class="route"/>
+  <path d="M136 253 V282 Q136 292 146 292 H533 Q543 292 543 282 V229 Q543 219 553 219 H572" class="route"/>
+  <path d="M682 253 V294" class="route"/>
+
+  <rect x="26" y="59" width="220" height="64" rx="8" class="node"/>
+  <text x="43" y="85" class="label">Clients</text>
+  <text x="43" y="107" class="detail">Web console · REST · MCP</text>
+
+  <rect x="305" y="59" width="220" height="64" rx="8" class="process"/>
+  <text x="322" y="85" class="label">Controller</text>
+  <text x="322" y="107" class="detail">Profiles, scheduling, leases</text>
+
+  <rect x="572" y="59" width="220" height="64" rx="8" class="process"/>
+  <text x="589" y="85" class="label">Worker</text>
+  <text x="589" y="107" class="detail">Exec, sessions, checkpoints</text>
+
+  <rect x="26" y="174" width="220" height="79" rx="8" class="node"/>
+  <text x="43" y="204" class="label">rsandbox CLI</text>
+  <text x="43" y="230" class="detail">Daemonless execution</text>
+
+  <rect x="305" y="174" width="220" height="79" rx="8" class="store"/>
+  <text x="322" y="204" class="label">Controller state</text>
+  <text x="322" y="230" class="detail">Local files or PostgreSQL</text>
+
+  <rect x="572" y="174" width="220" height="79" rx="8" class="node"/>
+  <text x="589" y="204" class="label">Linux sandbox runtime</text>
+  <text x="589" y="230" class="detail">Namespaces · /workspace</text>
+
+  <rect x="572" y="294" width="220" height="72" rx="8" class="store"/>
+  <text x="589" y="322" class="label">Object store</text>
+  <text x="589" y="346" class="detail">Images, checkpoints, volumes</text>
+</svg>

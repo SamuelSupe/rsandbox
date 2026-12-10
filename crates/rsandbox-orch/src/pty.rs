@@ -51,8 +51,11 @@ pub fn validate_pty_workdir(workdir: Option<&str>) -> Result<String> {
 }
 
 async fn send_ws_err_and_close(socket: &mut WebSocket, msg: String, reason: &'static str) {
-    let _ = socket.send(Message::Text(msg.into())).await;
-    let _ = socket.send(Message::Close(Some(CloseFrame { code: 1011, reason: reason.into() }))).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), socket.send(Message::Text(msg.into()))).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        socket.send(Message::Close(Some(CloseFrame { code: 1011, reason: reason.into() }))),
+    ).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -132,7 +135,10 @@ mod linux_pty {
             Ok(fd) => fd,
             Err(e) => {
                 let _ = session.terminate_and_finish(&worker).await;
-                let _ = socket.send(Message::Text(format!("\r\n[rsandbox PTY error] AsyncFd: {e}\r\n").into())).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    socket.send(Message::Text(format!("\r\n[rsandbox PTY error] AsyncFd: {e}\r\n").into())),
+                ).await;
                 return;
             }
         };
@@ -140,6 +146,11 @@ mod linux_pty {
         let mut read_buf = [0u8; 8192];
         let mut pending_writes: VecDeque<Bytes> = VecDeque::new();
         let mut pending_bytes: usize = 0;
+        let mut ping_ticker = tokio::time::interval(Duration::from_secs(30));
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_ticker.tick().await;
+        let mut last_ws_rx = tokio::time::Instant::now();
+        let mut ws_broken = false;
 
         loop {
             if *shutdown_rx.borrow() { break; }
@@ -147,9 +158,15 @@ mod linux_pty {
             let can_read_ws = pending_bytes < MAX_PENDING_INPUT;
 
             tokio::select! {
-                biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() { break; }
+                }
+                _ = ping_ticker.tick() => {
+                    if last_ws_rx.elapsed() >= Duration::from_secs(90) { ws_broken = true; break; }
+                    if !matches!(tokio::time::timeout(Duration::from_secs(10), socket.send(Message::Ping(Bytes::new()))).await, Ok(Ok(()))) {
+                        ws_broken = true;
+                        break;
+                    }
                 }
                 ready = async_master.writable(), if has_pending => {
                     let Ok(mut guard) = ready else { break };
@@ -185,6 +202,7 @@ mod linux_pty {
                             reads += 1;
                             let chunk = Bytes::copy_from_slice(&read_buf[..rc as usize]);
                             if !matches!(tokio::time::timeout(Duration::from_secs(15), socket.send(Message::Binary(chunk))).await, Ok(Ok(()))) {
+                                ws_broken = true;
                                 closed = true;
                                 break;
                             }
@@ -204,6 +222,7 @@ mod linux_pty {
                 }
                 maybe_msg = socket.recv(), if can_read_ws => match maybe_msg {
                     Some(Ok(Message::Binary(data))) => {
+                        last_ws_rx = tokio::time::Instant::now();
                         if data.len() > MAX_PENDING_INPUT { break; }
                         if !data.is_empty() {
                             pending_bytes = pending_bytes.saturating_add(data.len());
@@ -211,6 +230,7 @@ mod linux_pty {
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
+                        last_ws_rx = tokio::time::Instant::now();
                         if text.len() > MAX_PENDING_INPUT { break; }
                         if let Some((c, r)) = parse_pty_resize_frame(&text) {
                             set_winsize(async_master.get_ref().as_raw_fd(), c, r);
@@ -221,12 +241,16 @@ mod linux_pty {
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if tokio::time::timeout(Duration::from_secs(10), socket.send(Message::Pong(payload))).await.is_err() {
+                        last_ws_rx = tokio::time::Instant::now();
+                        if !matches!(tokio::time::timeout(Duration::from_secs(10), socket.send(Message::Pong(payload))).await, Ok(Ok(()))) {
+                            ws_broken = true;
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Pong(_))) => {
+                        last_ws_rx = tokio::time::Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { ws_broken = true; break; }
                 }
             }
         }
@@ -237,7 +261,12 @@ mod linux_pty {
             Some(code) => format!("exit:{code}"),
             None => "closed".to_string(),
         };
-        let _ = socket.send(Message::Close(Some(CloseFrame { code: 1000, reason: reason.into() }))).await;
+        if !ws_broken {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                socket.send(Message::Close(Some(CloseFrame { code: 1000, reason: reason.into() }))),
+            ).await;
+        }
     }
 }
 

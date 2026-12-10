@@ -188,7 +188,7 @@ impl ControllerEngine {
                 PgWakeDecision::JoinRemoteWake => {
                     let Some(ref pg) = self.pg else { unreachable!("JoinRemoteWake only in PG HA mode") };
                     self.metric_singleflight_coalesced.fetch_add(1, Ordering::Relaxed);
-                    match pg.await_remote_wake(sbx_id, std::time::Duration::from_secs(60)).await {
+                    match pg.await_remote_wake(sbx_id, std::time::Duration::from_secs(120)).await {
                         Ok(sbx) => {
                             if sbx.state != SandboxState::Running {
                                 return Err(OrchError::conflict(format!("sandbox '{}' finished remote wake in non-running state {:?}", sbx.id, sbx.state)));
@@ -196,7 +196,7 @@ impl ControllerEngine {
                             self.validate_running_constraints(&sbx, None, &req, exclude_node).await?;
                             return Ok((sbx, None));
                         }
-                        Err(e) if remote_attempt == 0 && (e.message.contains("remote controller crashed mid-wake") || e.message.contains("owning controller crashed before Provisioning")) => continue,
+                        Err(e) if remote_attempt == 0 && (e.message.contains("remote controller crashed mid-wake") || e.message.contains("owning controller crashed before Provisioning") || e.message.contains("restarted before Provisioning")) => continue,
                         Err(e) => return Err(e),
                     }
                 }

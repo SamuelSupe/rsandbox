@@ -7,7 +7,7 @@ use crate::storage::patch::{
     compile_glob_matcher, compile_grep_regex, detect_mime_type, grep_text_bytes, is_likely_binary,
     matches_grep_glob_filter,
 };
-use crate::storage::{SandboxLayout, atomic_write_file, rel_to_str, validate_safe_symlink_target};
+use crate::storage::{SandboxLayout, rel_to_str, validate_safe_symlink_target};
 use base64::Engine;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -21,6 +21,8 @@ use std::time::Instant;
 pub const MAX_FS_READ_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_WALK_DEPTH: usize = crate::storage::MAX_WORKSPACE_DEPTH;
+const MAX_WALK_VISITED_ENTRIES: usize = 200_000;
+const MAX_GLOB_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FsEntryInfo { pub name: String, pub path: String, pub kind: String, pub size: u64, pub mode: String }
@@ -291,7 +293,12 @@ fn anchor_confined_dir(ws_root: &Path, rel: &Path, fallback_host: Option<&Path>)
     { Ok((None, match fallback_host { Some(h) => h.to_path_buf(), None => resolve_confined_in_workspace(ws_root, rel, false, false)? })) }
 }
 
-fn atomic_write_resolved_confined(ws_root: &Path, resolved_target: &Path, data: &[u8], mode: u32) -> Result<()> {
+fn atomic_write_resolved_confined_with(
+    ws_root: &Path,
+    resolved_target: &Path,
+    mode: u32,
+    mut write_fn: impl FnMut(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
@@ -311,7 +318,7 @@ fn atomic_write_resolved_confined(ws_root: &Path, resolved_target: &Path, data: 
         if let Some(sp) = stage_parent {
             let mut tmp = tempfile::Builder::new().prefix(".rsbx_ws_tmp_").tempfile_in(sp)?;
             tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
-            tmp.as_file_mut().write_all(data)?;
+            write_fn(tmp.as_file_mut())?;
             let tmp_name = tmp.path().file_name().ok_or_else(|| SandboxError::io_err("temp file missing name"))?;
             let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| SandboxError::invalid_arg("temp name contains NUL"))?;
             let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| SandboxError::invalid_arg("target filename contains NUL"))?;
@@ -325,10 +332,26 @@ fn atomic_write_resolved_confined(ws_root: &Path, resolved_target: &Path, data: 
                 return Err(err.into());
             }
         }
-        atomic_write_file(&confined_parent.join(leaf), data, Some(mode), false)
+        let mut tmp = tempfile::Builder::new().prefix(".rsbx_ws_tmp_").tempfile_in(&confined_parent)?;
+        tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
+        write_fn(tmp.as_file_mut())?;
+        tmp.persist(confined_parent.join(leaf)).map_err(|e| e.error)?;
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = ws_root; atomic_write_file(resolved_target, data, Some(mode), false) }
+    {
+        let _ = ws_root;
+        let parent = resolved_target.parent().unwrap_or_else(|| Path::new("."));
+        let mut tmp = tempfile::Builder::new().prefix(".rsbx_ws_tmp_").tempfile_in(parent)?;
+        tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
+        write_fn(tmp.as_file_mut())?;
+        tmp.persist(resolved_target).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+fn atomic_write_resolved_confined(ws_root: &Path, resolved_target: &Path, data: &[u8], mode: u32) -> Result<()> {
+    atomic_write_resolved_confined_with(ws_root, resolved_target, mode, |f| f.write_all(data))
 }
 
 pub(crate) fn open_regular_file_nofollow(path: &Path, label: &str) -> Result<fs::File> {
@@ -517,13 +540,20 @@ pub fn fs_write_with_opts(
     if !append {
         atomic_write_resolved_confined(&ws_root, &target, data, final_mode)?;
     } else {
-        #[cfg(target_os = "linux")]
-        let mut f = open_file_beneath_linux(&ws_root, &rel, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC | libc::O_NONBLOCK, final_mode)?;
-        #[cfg(not(target_os = "linux"))]
-        let mut f = fs::OpenOptions::new().create(true).append(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(&target)?;
-        if !f.metadata()?.file_type().is_file() { return Err(SandboxError::invalid_arg(format!("target '{sbx_path}' is not a regular file"))); }
-        f.write_all(data)?;
-        if mode_octal.is_some() || existing_mode.is_none() { f.set_permissions(fs::Permissions::from_mode(final_mode))?; }
+        // Copy-on-write atomic rename even for `append=true` so concurrent open `FsDownloadHandle`
+        // descriptors never observe torn or length-shifted in-place mutations.
+        let mut existing_file = match open_confined_regular_file(&ws_root, &rel) {
+            Ok(f) => Some(f),
+            Err(e) if e.code == ErrorCode::FileNotFound => None,
+            Err(e) => return Err(e),
+        };
+        atomic_write_resolved_confined_with(&ws_root, &target, final_mode, |tmp_f| {
+            if let Some(ref mut src) = existing_file {
+                std::io::Seek::seek(src, std::io::SeekFrom::Start(0))?;
+                std::io::copy(src, tmp_f)?;
+            }
+            tmp_f.write_all(data)
+        })?;
     }
     layout.record_usage_delta(existing_len, data.len() as u64);
     Ok(FsWriteOutput { path: sbx_path, bytes_written: data.len(), mode: format!("{final_mode:04o}") })
@@ -666,27 +696,39 @@ fn walk_confined_tree_in(src: &Path, dst: &Path, rel_prefix: &str, apply: bool, 
 }
 
 fn copy_confined_tree_out(ws_root: &Path, base_rel: &Path, src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    let (_guard, dir_read_path) = anchor_confined_dir(ws_root, base_rel, Some(src))?;
-    for entry in fs::read_dir(&dir_read_path)? {
-        let entry = entry?;
-        let (sp, fname) = (entry.path(), entry.file_name());
-        let (child_rel, dp) = (base_rel.join(&fname), dst.join(&fname));
-        let ft = fs::symlink_metadata(&sp)?.file_type();
-        if ft.is_symlink() {
-            match resolve_confined_in_workspace(ws_root, &child_rel, false, false) {
-                Ok(resolved) if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_file()) => {
+    // Iterative bounded walk keeping O(1) live directory FDs so deeply nested guest trees cannot
+    // cause EMFILE or host stack overflow.
+    let mut stack: Vec<(PathBuf, Option<PathBuf>, PathBuf, usize)> = vec![(base_rel.to_path_buf(), Some(src.to_path_buf()), dst.to_path_buf(), 0)];
+    while let Some((cur_rel, cur_src_opt, cur_dst, depth)) = stack.pop() {
+        if depth > MAX_WALK_DEPTH {
+            return Err(SandboxError::invalid_arg(format!("workspace directory nesting exceeds maximum supported depth ({MAX_WALK_DEPTH})")));
+        }
+        fs::create_dir_all(&cur_dst)?;
+        let mut child_dirs = Vec::new();
+        {
+            let (_guard, dir_read_path) = anchor_confined_dir(ws_root, &cur_rel, cur_src_opt.as_deref())?;
+            for entry in fs::read_dir(&dir_read_path)? {
+                let entry = entry?;
+                let (sp, fname) = (entry.path(), entry.file_name());
+                let (child_rel, dp) = (cur_rel.join(&fname), cur_dst.join(&fname));
+                let ft = fs::symlink_metadata(&sp)?.file_type();
+                if ft.is_symlink() {
+                    match resolve_confined_in_workspace(ws_root, &child_rel, false, false) {
+                        Ok(resolved) if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_file()) => {
+                            std::io::copy(&mut open_confined_regular_file(ws_root, &child_rel)?, &mut fs::File::create(&dp)?)?;
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.code == ErrorCode::FileNotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                } else if ft.is_dir() {
+                    child_dirs.push((child_rel, None, dp, depth + 1));
+                } else if ft.is_file() {
                     std::io::copy(&mut open_confined_regular_file(ws_root, &child_rel)?, &mut fs::File::create(&dp)?)?;
                 }
-                Ok(_) => {}
-                Err(e) if e.code == ErrorCode::FileNotFound => {}
-                Err(e) => return Err(e),
             }
-        } else if ft.is_dir() {
-            copy_confined_tree_out(ws_root, &child_rel, &sp, &dp)?;
-        } else if ft.is_file() {
-            std::io::copy(&mut open_confined_regular_file(ws_root, &child_rel)?, &mut fs::File::create(&dp)?)?;
         }
+        stack.extend(child_dirs.into_iter().rev());
     }
     Ok(())
 }
@@ -717,7 +759,14 @@ pub fn fs_patch(layout: &SandboxLayout, path: &str, spec: &FsPatchSpec, dry_run:
     })
 }
 
-fn visit_confined_plain_entries<F>(ws_root: &Path, base_rel: &Path, include_dirs: bool, mut visitor: F) -> Result<()>
+fn visit_confined_plain_entries<F>(
+    ws_root: &Path,
+    base_rel: &Path,
+    include_dirs: bool,
+    deadline: Option<Instant>,
+    max_visited: usize,
+    mut visitor: F,
+) -> Result<bool>
 where
     F: FnMut(&str, &Path, &str, u64) -> Result<bool>,
 {
@@ -726,10 +775,14 @@ where
     if !start_meta.file_type().is_dir() {
         let ft = start_meta.file_type();
         let _ = visitor(&rel_to_str(base_rel)?, base_rel, kind_of(ft), if ft.is_file() { start_meta.len() } else { 0 })?;
-        return Ok(());
+        return Ok(false);
     }
+    let mut visited = 0usize;
     let mut stack = vec![(base_rel.to_path_buf(), start_host, 0usize)];
     while let Some((cur_rel, cur_host, depth)) = stack.pop() {
+        if deadline.is_some_and(|d| Instant::now() >= d) || visited >= max_visited {
+            return Ok(true);
+        }
         if depth > MAX_WALK_DEPTH { continue; }
         let (_guard, read_path) = match anchor_confined_dir(ws_root, &cur_rel, Some(&cur_host)) {
             Ok(p) => p,
@@ -741,32 +794,45 @@ where
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
-        let mut children: Vec<(OsString, PathBuf)> = rd.flatten()
-            .map(|e| (e.file_name(), e.path()))
-            .collect();
+        let mut children: Vec<(OsString, PathBuf)> = Vec::new();
+        let mut hit_budget = false;
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > max_visited || (visited & 0xff == 0 && deadline.is_some_and(|d| Instant::now() >= d)) {
+                hit_budget = true;
+                break;
+            }
+            children.push((entry.file_name(), entry.path()));
+        }
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut subdirs = Vec::new();
-        for (fname, child_host) in children {
+        for (idx, (fname, child_host)) in children.into_iter().enumerate() {
+            if idx & 0xff == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(true);
+            }
             let child_rel = cur_rel.join(&fname);
             let Ok(meta) = fs::symlink_metadata(&child_host) else { continue };
             let Ok(rel_str) = rel_to_str(&child_rel) else { continue };
             let ft = meta.file_type();
             if ft.is_dir() {
-                if include_dirs && !visitor(&rel_str, &child_rel, "dir", 0)? { return Ok(()); }
+                if include_dirs && !visitor(&rel_str, &child_rel, "dir", 0)? { return Ok(false); }
                 subdirs.push((child_rel, child_host, depth + 1));
             } else if ft.is_file() {
-                if !visitor(&rel_str, &child_rel, "file", meta.len())? { return Ok(()); }
+                if !visitor(&rel_str, &child_rel, "file", meta.len())? { return Ok(false); }
             } else if ft.is_symlink()
                 && fs::read_link(&child_host).ok().and_then(|t| t.to_str().map(|s| validate_safe_symlink_target(&rel_str, s).is_ok())).unwrap_or(false)
                 && !visitor(&rel_str, &child_rel, "symlink", 0)?
             {
-                return Ok(());
+                return Ok(false);
             }
+        }
+        if hit_budget {
+            return Ok(true);
         }
         stack.extend(subdirs.into_iter().rev());
     }
-    Ok(())
+    Ok(false)
 }
 
 pub fn fs_glob(layout: &SandboxLayout, opts: &FsGlobOptions) -> Result<FsGlobOutput> {
@@ -776,15 +842,18 @@ pub fn fs_glob(layout: &SandboxLayout, opts: &FsGlobOptions) -> Result<FsGlobOut
     let bp = rel_to_str(&base_rel)?;
     let prefix_slash = if bp.is_empty() { String::new() } else { format!("{bp}/") };
     let (mut entries, mut truncated) = (Vec::new(), false);
+    let deadline = Instant::now() + MAX_GLOB_DURATION;
 
-    visit_confined_plain_entries(&layout.workspace_dir(), &base_rel, opts.include_dirs, |rel_str, _, kind, size| {
+    if visit_confined_plain_entries(&layout.workspace_dir(), &base_rel, opts.include_dirs, Some(deadline), MAX_WALK_VISITED_ENTRIES, |rel_str, _, kind, size| {
         let rel_under = if prefix_slash.is_empty() { rel_str } else { rel_str.strip_prefix(&prefix_slash).unwrap_or(rel_str) };
         if matcher.is_match(rel_under) || matcher.is_match(rel_str) {
             if entries.len() >= max_results { truncated = true; return Ok(false); }
             entries.push(FsGlobEntry { path: format!("/workspace/{rel_str}"), kind: kind.into(), size });
         }
         Ok(true)
-    })?;
+    })? {
+        truncated = true;
+    }
     Ok(FsGlobOutput { base_path: base_sbx, pattern: opts.pattern.clone(), entries, truncated })
 }
 
@@ -798,7 +867,7 @@ pub fn fs_grep(layout: &SandboxLayout, opts: &FsGrepOptions) -> Result<FsGrepOut
     let (ws_root, deadline) = (layout.workspace_dir(), Instant::now() + MAX_GREP_DURATION);
     let (mut matches, mut files_scanned, mut bytes_scanned, mut truncated) = (Vec::<FsGrepMatch>::new(), 0usize, 0usize, false);
 
-    visit_confined_plain_entries(&ws_root, &base_rel, false, |rel_str, rel_buf, kind, size| {
+    if visit_confined_plain_entries(&ws_root, &base_rel, false, Some(deadline), MAX_WALK_VISITED_ENTRIES, |rel_str, rel_buf, kind, size| {
         if Instant::now() >= deadline || bytes_scanned >= MAX_GREP_TOTAL_SCAN_BYTES { truncated = true; return Ok(false); }
         if kind != "file" || size > max_file_bytes as u64 { return Ok(true); }
         let rel_under = if prefix_slash.is_empty() { rel_str } else { rel_str.strip_prefix(&prefix_slash).unwrap_or(rel_str) };
@@ -821,6 +890,8 @@ pub fn fs_grep(layout: &SandboxLayout, opts: &FsGrepOptions) -> Result<FsGrepOut
             return Ok(false);
         }
         Ok(true)
-    })?;
+    })? {
+        truncated = true;
+    }
     Ok(FsGrepOutput { base_path: base_sbx, pattern: opts.pattern.clone(), matches, files_scanned, bytes_scanned, truncated })
 }

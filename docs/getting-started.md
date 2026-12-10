@@ -1,15 +1,18 @@
 ---
-title: 安装与快速上手
+title: Getting started
+lang: en
 ---
 
-[文档首页](./) · [架构图](architecture.html) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
+**English** · [简体中文](getting-started.zh-CN.html)
 
-## 安装 Linux 二进制
+[Documentation home](./) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
 
-在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。下面的命令按主机架构下载 `v0.5.1`，核对 SHA-256 后，将两个程序安装到当前用户的 `~/.local/bin`。
+## Install the Linux binaries
+
+Use a Linux host or virtual machine with glibc 2.39 or newer and unprivileged user namespaces enabled. The commands below download the archive for your architecture and check its SHA-256 before installation.
 
 ```sh
-version=v0.5.1
+version=v0.5.2
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
   aarch64) arch=arm64 ;;
@@ -30,9 +33,9 @@ curl -fSLO "$release/$archive" &&
   rsandboxd --version
 ```
 
-## 运行第一个沙箱
+## Run a sandbox
 
-首次引导需要从外网下载 Alpine 基础文件系统。默认隔离网络适用于下方的本地命令示例。
+The first bootstrap downloads an Alpine root filesystem. This example runs a local shell command in a new sandbox.
 
 ```sh
 export RSANDBOX_HOME="$(mktemp -d)"
@@ -41,9 +44,9 @@ rsandbox --json create --name hello --quota-mb 256
 rsandbox --json exec hello --timeout-ms 10000 -- /bin/sh -c 'printf "hello rsandbox\n"'
 ```
 
-## 启动单机工作台
+## Start the standalone console
 
-导出自行生成的管理令牌 `RSANDBOXD_API_TOKEN`。先为单机 Worker 准备基础镜像，再启动服务。将 `demo_dir` 换成固定路径可在重启后继续使用原数据。
+Set `RSANDBOXD_API_TOKEN` to a generated admin token. The following commands prepare an image for the local Worker and start the daemon. Use a persistent data directory if you want to retain its state between restarts.
 
 ```sh
 demo_dir="$(mktemp -d)"
@@ -51,7 +54,7 @@ rsandbox --home "$demo_dir/worker" image bootstrap default
 rsandboxd standalone --listen 127.0.0.1:8080 --data-dir "$demo_dir"
 ```
 
-在另一终端导出同一个 `RSANDBOXD_API_TOKEN`，检查服务就绪并创建工作台和 SDK 示例使用的 `default` 配置。
+In a second terminal, set the same `RSANDBOXD_API_TOKEN` and register the default profile.
 
 ```sh
 export RSANDBOXD_URL=http://127.0.0.1:8080
@@ -59,20 +62,20 @@ rsandboxd ctl ready
 rsandboxd ctl profile apply --name default --image default
 ```
 
-打开 `http://127.0.0.1:8080/ui/` 并使用管理令牌登录。创建沙箱时选择 `default` 配置。
+Open `http://127.0.0.1:8080/ui/`, sign in with the admin token, and choose the `default` profile when creating a sandbox.
 
-## 安装 SDK
+## Install an SDK
 
-在 [同一版本的 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.1) 下载所需包，并用附带的 `SHA256SUMS` 核对。
+Download the SDK from the [same GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.2) and verify it against the included `SHA256SUMS`.
 
-| SDK | 本地安装 |
+| SDK | Install from a local file |
 | --- | --- |
-| [Python 3.10+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/python) | `python -m pip install ./rsandbox-0.5.1-py3-none-any.whl` |
-| [Node.js 20+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/typescript) | `npm install ./rsandbox-sdk-0.5.1.tgz` |
+| [Python 3.10+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/python) | `python -m pip install ./rsandbox-0.5.2-py3-none-any.whl` |
+| [Node.js 20+](https://github.com/SamuelSupe/rsandbox/tree/main/sdks/typescript) | `npm install ./rsandbox-sdk-0.5.2.tgz` |
 
-## 为控制台启用 OIDC 登录与 RBAC
+## Enable OIDC and role-based access
 
-`rsandboxd` 控制台（`/ui/`）支持直接通过企业 OIDC IdP（Keycloak / Okta / Auth0 / Google Workspace 等）走 Authorization Code + PKCE 登录，采用无状态 AES-256-GCM 加密 `HttpOnly` Cookie（天然兼容 Active-Active PostgreSQL HA），并按 `admin`（完整读写与 MCP Playground）/ `viewer`（严格只读）划分角色：
+Register the Controller callback URL with your identity provider. The console uses Authorization Code with PKCE and an encrypted session cookie. Replicas in an HA deployment must use the same cookie encryption key. The example maps identity-provider groups to the `admin` and `viewer` roles.
 
 ```sh
 rsandboxd standalone \
@@ -87,14 +90,14 @@ rsandboxd standalone \
   --oidc-viewer-groups "rsandbox-viewer"
 ```
 
-可选同时保留 `--api-token` 作为控制台折叠备用入口及 CLI/SDK Bearer Token，或使用 `--oidc-disable-token-login=true` 隐藏控制台 Token 表单。完整参数说明见仓库根 [`README.md`](https://github.com/SamuelSupe/rsandbox#%E6%8E%A7%E5%88%B6%E5%8F%B0-oidc-%E7%99%BB%E5%BD%95%E4%B8%8E%E5%9F%BA%E7%A1%80-rbac)。
+Use `--oidc-session-secret` to configure the cookie key explicitly. By default it is derived from the private cluster token. For an internal identity provider, use `--oidc-ca-cert` to supply its PEM CA. An issuer outside loopback uses HTTPS unless insecure HTTP is explicitly enabled for development. Use `--oidc-disable-token-login=true` to hide the console's token form.
 
-## 使用 Vault 管理密码与密钥（Kubernetes 原生直连）
+## Configure Vault or OpenBao
 
-`rsandbox` / `rsandboxd` 支持直接在业务进程内读取 Kubernetes ServiceAccount JWT 并登录 Vault Kubernetes Auth（无需 Vault Agent Injector），Vault Token 仅驻留内存并自动续期与重登。测试站支持 HTTP，生产站按 SRE 下发地址与 TLS 环境变量切换：
+A Kubernetes deployment can use its projected ServiceAccount JWT for Vault Kubernetes Auth. rsandbox keeps its Vault token in process memory and renews it or logs in again as needed. Use HTTPS and configure the appropriate CA and client certificates for your deployment.
 
 ```sh
-export VAULT_ADDR="http://vault-test.internal:8200" # 生产站切换为 https:// 并按需配置 VAULT_CACERT / VAULT_CLIENT_CERT 等
+export VAULT_ADDR="http://vault-test.internal:8200"
 export RSANDBOX_VAULT_AUTH_METHOD="kubernetes"
 export RSANDBOX_VAULT_K8S_ROLE="rsandbox-standalone"
 export RSANDBOX_VAULT_KMS_ALLOWED_PREFIXES="secret/rsandbox/kms/"
@@ -107,4 +110,4 @@ rsandboxd standalone \
   --vault-default-key-ref "vault://secret/rsandbox/kms/default#kek?encoding=base64"
 ```
 
-更多多站点 TLS 矩阵、Worker 最小权限隔离及 `vault://` Keychain 动态引用用法，请参阅仓库根 [`README.md`](https://github.com/SamuelSupe/rsandbox#hashicorp-vault--openbao-%E5%AF%86%E9%92%A5%E9%85%8D%E7%BD%AE%E7%AE%A1%E7%90%86kubernetes-%E5%8E%9F%E7%94%9F%E7%9B%B4%E8%BF%9E)。
+References are resolved against the configured Vault endpoint. Use `vault://<mount>/<path>#<field>` for automatic KV version detection, or `vault+kv1://` and `vault+kv2://` to set the backend version explicitly. Configure separate allowed path prefixes for Keychain, KMS, and OCI credentials as needed. [Multi-node deployment and authentication](https://github.com/SamuelSupe/rsandbox#single-node-and-multi-node-orchestration)

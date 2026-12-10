@@ -487,9 +487,12 @@ impl ToolExecutionOutcome {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool { *v == 0 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub pending_shutdown: Option<ShutdownSandboxRequest>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")] pub shutdown_generation: u64,
     #[serde(default, skip_serializing_if = "is_false")] pub is_warm_provisioning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub profile_updated_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub image_digest: Option<String>,
@@ -1187,7 +1190,11 @@ worker_kek_rpc!(WorkerSessionCreateRpcRequest; debug: []; redact_opt: [resolved_
     req: CreateSessionRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")] resolved_keychain_values: Option<BTreeMap<String, String>>,
 });
-worker_kek_rpc!(WorkerSessionExecRpcRequest; debug: [session_id]; redact_opt: []; { session_id: String, req: SessionExecRequest });
+worker_kek_rpc!(WorkerSessionExecRpcRequest; debug: [session_id, require_keychain_isolated]; redact_opt: []; {
+    session_id: String,
+    req: SessionExecRequest,
+    #[serde(default)] require_keychain_isolated: bool,
+});
 worker_kek_rpc!(WorkerServiceStartRpcRequest; debug: []; redact_opt: [resolved_keychain_values]; {
     req: StartServiceRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")] resolved_keychain_values: Option<BTreeMap<String, String>>,
@@ -1202,7 +1209,12 @@ worker_kek_rpc!(WorkerNetEventsRpcRequest; debug: [limit, action]; redact_opt: [
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerSessionListRpcRequest { pub sandbox_id: String, pub lease_epoch: u64 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkerSessionControlRpcRequest { pub sandbox_id: String, pub lease_epoch: u64, pub session_id: String }
+pub struct WorkerSessionControlRpcRequest {
+    pub sandbox_id: String,
+    pub lease_epoch: u64,
+    pub session_id: String,
+    #[serde(default)] pub require_keychain_isolated: bool,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerServiceListRpcRequest { pub sandbox_id: String, pub lease_epoch: u64 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1210,9 +1222,15 @@ pub struct WorkerServiceLogsRpcRequest {
     pub sandbox_id: String, pub lease_epoch: u64, pub name: String,
     #[serde(default)] pub tail: Option<usize>,
     #[serde(default)] pub since_seq: Option<u64>,
+    #[serde(default)] pub require_keychain_isolated: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkerServiceStopRpcRequest { pub sandbox_id: String, pub lease_epoch: u64, pub name: String }
+pub struct WorkerServiceStopRpcRequest {
+    pub sandbox_id: String,
+    pub lease_epoch: u64,
+    pub name: String,
+    #[serde(default)] pub require_keychain_isolated: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotCreateRequest { pub name: String, #[serde(default = "default_true")] pub auto_wake: bool }

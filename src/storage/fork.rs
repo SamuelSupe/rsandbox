@@ -50,6 +50,15 @@ pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
             && fs::symlink_metadata(p).ok().map(|m| m.dev())
                 == fs::symlink_metadata(dst_root).ok().map(|m| m.dev())
     });
+    struct SrcModeRestore(Vec<(PathBuf, u32)>);
+    impl Drop for SrcModeRestore {
+        fn drop(&mut self) {
+            for (p, m) in self.0.drain(..).rev() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
+            }
+        }
+    }
+    let mut src_restore = SrcModeRestore(Vec::new());
     let (mut stack, mut dir_modes) = (vec![(PathBuf::new(), 0usize)], Vec::new());
     while let Some((rel, depth)) = stack.pop() {
         if depth > crate::storage::MAX_WORKSPACE_DEPTH {
@@ -60,13 +69,52 @@ pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
         }
         let cur_dst = if rel.as_os_str().is_empty() { dst_root.to_path_buf() } else { dst_root.join(&rel) };
         fs::create_dir_all(&cur_dst)?;
+        let host_cur_src = if rel.as_os_str().is_empty() { src_root.to_path_buf() } else { src_root.join(&rel) };
+        if let Ok(sm) = fs::symlink_metadata(&host_cur_src)
+            && !sm.file_type().is_symlink()
+            && sm.is_dir()
+            && (sm.permissions().mode() & 0o500) != 0o500
+        {
+            let orig = sm.permissions().mode() & 0o7777;
+            fs::set_permissions(&host_cur_src, fs::Permissions::from_mode(orig | 0o700))?;
+            src_restore.0.push((host_cur_src.clone(), orig));
+        }
         #[cfg(target_os = "linux")]
-        let (_dir_fd, cur_src) = crate::storage::fs_ops::open_confined_dir(src_root, &rel)?;
+        let (_dir_fd, cur_src) = match crate::storage::fs_ops::open_confined_dir(src_root, &rel) {
+            Ok(ok) => ok,
+            Err(e) if e.code == crate::error::ErrorCode::IoError => {
+                let sm = fs::symlink_metadata(&host_cur_src)?;
+                if !sm.file_type().is_symlink() && sm.is_dir() && (sm.permissions().mode() & 0o700) != 0o700 {
+                    let orig = sm.permissions().mode() & 0o7777;
+                    fs::set_permissions(&host_cur_src, fs::Permissions::from_mode(orig | 0o700))?;
+                    src_restore.0.push((host_cur_src.clone(), orig));
+                    crate::storage::fs_ops::open_confined_dir(src_root, &rel)?
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        };
         #[cfg(not(target_os = "linux"))]
-        let cur_src = if rel.as_os_str().is_empty() { src_root.to_path_buf() } else { src_root.join(&rel) };
+        let cur_src = host_cur_src.clone();
 
-        for entry in fs::read_dir(&cur_src)? {
-            let entry = entry?;
+        let entries: Vec<_> = match fs::read_dir(&cur_src) {
+            Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let sm = fs::symlink_metadata(&host_cur_src)?;
+                if !sm.file_type().is_symlink() && sm.is_dir() {
+                    let orig = sm.permissions().mode() & 0o7777;
+                    fs::set_permissions(&host_cur_src, fs::Permissions::from_mode(orig | 0o700))?;
+                    src_restore.0.push((host_cur_src.clone(), orig));
+                    fs::read_dir(&cur_src)?.collect::<std::io::Result<Vec<_>>>()?
+                } else {
+                    return Err(e.into());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        for entry in entries {
             let fname = entry.file_name();
             let (sp, child_rel, dp) = (entry.path(), rel.join(&fname), cur_dst.join(&fname));
             let meta = fs::symlink_metadata(&sp)?;
@@ -82,11 +130,26 @@ pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
                     symlink(target, &dp)?;
                 }
             } else if ft.is_file() {
-                let mut src_f = crate::storage::fs_ops::open_confined_regular_file(src_root, &child_rel)?;
+                let mut src_f = match crate::storage::fs_ops::open_confined_regular_file(src_root, &child_rel) {
+                    Ok(f) => f,
+                    Err(e) if e.code == crate::error::ErrorCode::IoError => {
+                        let host_f = src_root.join(&child_rel);
+                        let orig = meta.permissions().mode() & 0o7777;
+                        if (orig & 0o400) == 0 {
+                            fs::set_permissions(&host_f, fs::Permissions::from_mode(orig | 0o400))?;
+                            src_restore.0.push((host_f, orig));
+                            crate::storage::fs_ops::open_confined_regular_file(src_root, &child_rel)?
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                };
                 copy_opened_file_cow_or_stream(&mut src_f, &dp, stage_parent)?;
             }
         }
     }
+    drop(src_restore);
     for (dp, mode) in dir_modes.into_iter().rev() { let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(mode | 0o700)); }
     Ok(())
 }

@@ -15,7 +15,30 @@ pub struct ObjectMeta { pub key: String, pub size: u64, pub etag: Option<String>
 
 /// Streams `src` into `dst` while computing its SHA-256 digest and byte count in a single pass.
 pub(crate) fn copy_file_and_sha256<W: Write>(src: &Path, dst: W) -> Result<(u64, String)> {
-    let mut reader = std::fs::File::open(src)?;
+    let mut reader = match std::fs::File::open(src) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let sm = std::fs::symlink_metadata(src)?;
+                if !sm.file_type().is_symlink() && sm.is_file() {
+                    let orig = sm.permissions().mode() & 0o7777;
+                    std::fs::set_permissions(src, std::fs::Permissions::from_mode(orig | 0o400))?;
+                    let open_res = std::fs::File::open(src);
+                    let _ = std::fs::set_permissions(src, std::fs::Permissions::from_mode(orig));
+                    open_res?
+                } else {
+                    return Err(e.into());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(e.into());
+            }
+        }
+        Err(e) => return Err(e.into()),
+    };
     let mut hw = HashingWriter::new(BufWriter::with_capacity(64 * 1024, dst));
     std::io::copy(&mut reader, &mut hw)?;
     hw.flush()?;
@@ -141,6 +164,18 @@ fn validate_key_segments(raw: &str, trimmed: &str, label: &str) -> Result<()> {
 
 pub(crate) fn normalize_object_key(prefix: &str, key: &str) -> Result<String> {
     let (k, p) = (key.trim_matches('/'), prefix.trim_matches('/'));
+    validate_key_segments(key, k, "object key")?;
+    Ok(match (p.is_empty(), k.is_empty()) {
+        (true, _) => k.to_string(),
+        (false, true) => p.to_string(),
+        (false, false) => format!("{p}/{k}"),
+    })
+}
+
+/// Normalizes an S3 object key while preserving trailing slashes (folder markers like `dir/`)
+/// and interior consecutive slashes (`a//b`) so distinct S3 object keys never alias.
+pub(crate) fn normalize_s3_object_key(prefix: &str, key: &str) -> Result<String> {
+    let (k, p) = (key.trim_start_matches('/'), prefix.trim_matches('/'));
     validate_key_segments(key, k, "object key")?;
     Ok(match (p.is_empty(), k.is_empty()) {
         (true, _) => k.to_string(),

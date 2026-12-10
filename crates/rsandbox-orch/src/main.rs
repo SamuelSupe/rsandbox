@@ -1040,6 +1040,7 @@ async fn run_worker(args: WorkerArgs, resolver: Arc<SecretResolver>) -> Result<(
     register_with_retry(&ctrl_pool, &cluster_token, &reg_req).await?;
 
     let (http_sd_tx, http_sd_rx) = tokio::sync::watch::channel(false);
+    let (ckpt_sd_tx, ckpt_sd_rx) = tokio::sync::watch::channel(false);
     let (bg_sd_tx, bg_sd_rx) = tokio::sync::watch::channel(false);
     let hb_interval = Duration::from_secs(args.heartbeat_interval_secs.max(1));
     let hb_ctx = Arc::new(WorkerHeartbeatLoopCtx {
@@ -1068,8 +1069,8 @@ async fn run_worker(args: WorkerArgs, resolver: Arc<SecretResolver>) -> Result<(
         }
     });
     let watchdog_handle = spawn_periodic_loop(bg_sd_rx.clone(), Duration::from_secs(1), Arc::clone(&worker), |w| async move { let _ = w.check_self_fence().await; });
-    let checkpoint_handle = spawn_periodic_loop(bg_sd_rx.clone(), hb_interval, Arc::clone(&worker), |w| async move { w.run_checkpoint_tick().await; });
-    let mut bg_handles = vec![hb_handle, watchdog_handle, checkpoint_handle];
+    let checkpoint_handle = spawn_periodic_loop(ckpt_sd_rx, hb_interval, Arc::clone(&worker), |w| async move { w.run_checkpoint_tick().await; });
+    let mut bg_handles = vec![hb_handle, watchdog_handle];
     if worker_vault_active && resolver.is_vault_configured() {
         bg_handles.push(spawn_periodic_loop(bg_sd_rx, VAULT_MAINTAIN_INTERVAL, Arc::clone(&resolver), |r| async move {
             let _ = tokio::task::spawn_blocking(move || {
@@ -1084,9 +1085,14 @@ async fn run_worker(args: WorkerArgs, resolver: Arc<SecretResolver>) -> Result<(
     let signer = TicketSigner::new(&cluster_token);
     let app = build_worker_router_with_shutdown(Arc::clone(&worker), cluster_token, signer, http_sd_rx);
     serve_http_with_limits(listener, app, async move { shutdown_signal().await; let _ = http_sd_tx.send(true); }).await?;
+    // Stop periodic checkpoints first, keep heartbeats and self-fence watchdog running while
+    // `graceful_drain_all()` flushes all sandboxes, then stop the remaining background loops.
+    let _ = ckpt_sd_tx.send(true);
+    join_handles_bounded(vec![checkpoint_handle]).await;
+    let drain_res = worker.graceful_drain_all().await;
     let _ = bg_sd_tx.send(true);
     join_handles_bounded(bg_handles).await;
-    worker.graceful_drain_all().await
+    drain_res
 }
 
 async fn run_migrate_state(args: MigrateStateArgs, resolver: Arc<SecretResolver>) -> Result<()> {

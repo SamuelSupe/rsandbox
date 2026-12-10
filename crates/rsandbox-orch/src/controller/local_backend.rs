@@ -1,8 +1,8 @@
 use super::ControllerEngine;
 use super::transitions::{
     apply_begin_shutdown, apply_complete_shutdown_ok, apply_offline_node_sandbox, apply_warm_claim,
-    classify_drain_sandbox, resolve_wake_node_preferences, shutdown_transitional_state,
-    validate_begin_migrate, warm_candidate_matches,
+    classify_drain_sandbox, is_offline_node_evacuatable, resolve_wake_node_preferences,
+    shutdown_transitional_state, validate_begin_migrate, warm_candidate_matches,
 };
 use crate::error::{OrchError, Result};
 use crate::model::{
@@ -170,7 +170,9 @@ impl ControllerEngine {
             let mut st = self.state.write().await;
             if st.sandboxes.get(sandbox_id).is_some_and(|s| matches!(s.state, SandboxState::Created | SandboxState::Failed) && s.rsandbox_id.is_none()) {
                 if let Some(removed) = st.sandboxes.remove(sandbox_id) { st.index_sandbox(sandbox_id, removed.name.as_deref(), SandboxState::Terminated); }
-                if let Some(key) = idempotency_key { st.idempotency.remove(key); }
+                if let Some(key) = idempotency_key && st.idempotency.get(key).is_some_and(|r| r.sandbox_id == sandbox_id) {
+                    st.idempotency.remove(key);
+                }
                 true
             } else { false }
         };
@@ -202,7 +204,10 @@ impl ControllerEngine {
             let mut st = self.state.write().await;
             if let Some(s) = st.sandboxes.get_mut(sbx_id)
                 && (s.state == SandboxState::Migrating
-                    || (s.state == SandboxState::Failed && revert_state == SandboxState::Hibernated && s.rsandbox_id.is_some()))
+                    || (s.state == SandboxState::Failed
+                        && revert_state == SandboxState::Hibernated
+                        && s.rsandbox_id.is_some()
+                        && s.pending_shutdown.is_none()))
             {
                 s.state = revert_state;
                 if revert_state == SandboxState::Hibernated { s.assigned_node = None; }
@@ -308,26 +313,43 @@ impl ControllerEngine {
             let now = Utc::now();
             match wake_ok {
                 Ok((rsandbox_id, sync_rev, image_digest, has_vault_keychain)) => {
+                    let node_is_offline = st.nodes.get(chosen_node_id).is_none_or(|n| n.state == NodeState::Offline);
                     let node_uses_versioned = st.nodes.get(chosen_node_id).is_some_and(|n| n.capabilities.versioned_object_blobs);
                     let sbx = st.sandboxes.get_mut(sbx_id).ok_or_else(|| OrchError::not_found(format!("sandbox '{sbx_id}' disappeared during wake")))?;
                     if sbx.state != SandboxState::Provisioning || sbx.lease_epoch != expected_epoch {
                         return Err(OrchError::lease_fenced(format!("sandbox '{sbx_id}' wake ownership lost (state={:?}, epoch={} != expected {expected_epoch})", sbx.state, sbx.lease_epoch)));
                     }
-                    sbx.state = if target_warm_pool { SandboxState::WarmPooled } else { SandboxState::Running };
-                    sbx.is_warm_provisioning = false;
                     if node_uses_versioned { sbx.requires_versioned_blobs = true; }
                     if image_digest.is_some() { sbx.image_digest = image_digest; }
                     sbx.has_vault_keychain = has_vault_keychain;
                     sbx.profile_updated_at = Some(profile_updated_at);
                     sbx.rsandbox_id = Some(rsandbox_id);
                     sbx.sync_revision = sync_rev.or(sbx.sync_revision);
-                    (sbx.assigned_node, sbx.last_node) = (Some(chosen_node_id.to_string()), Some(chosen_node_id.to_string()));
-                    (sbx.updated_at, sbx.last_active_at, sbx.last_error) = (now, now, None);
-                    Ok(sbx.clone())
+                    sbx.is_warm_provisioning = false;
+                    sbx.updated_at = now;
+                    if node_is_offline {
+                        let msg = format!("worker node '{chosen_node_id}' went offline before wake completed");
+                        sbx.state = if target_warm_pool { SandboxState::Terminated } else { SandboxState::Failed };
+                        sbx.assigned_node = None;
+                        sbx.last_error = Some(msg.clone());
+                        if target_warm_pool {
+                            let sbx_name = sbx.name.clone();
+                            st.index_sandbox(sbx_id, sbx_name.as_deref(), SandboxState::Terminated);
+                        }
+                        Err(OrchError::worker_unavailable(msg))
+                    } else {
+                        sbx.state = if target_warm_pool { SandboxState::WarmPooled } else { SandboxState::Running };
+                        (sbx.assigned_node, sbx.last_node) = (Some(chosen_node_id.to_string()), Some(chosen_node_id.to_string()));
+                        (sbx.last_active_at, sbx.last_error) = (now, None);
+                        Ok(sbx.clone())
+                    }
                 }
                 Err(err) => {
                     if let Some(n) = st.nodes.get_mut(chosen_node_id) { n.active_sandboxes = n.active_sandboxes.saturating_sub(1); }
-                    if let Some(sbx) = st.sandboxes.get_mut(sbx_id) && sbx.lease_epoch == expected_epoch {
+                    if let Some(sbx) = st.sandboxes.get_mut(sbx_id)
+                        && sbx.state == SandboxState::Provisioning
+                        && sbx.lease_epoch == expected_epoch
+                    {
                         (sbx.state, sbx.is_warm_provisioning, sbx.last_error, sbx.updated_at) = (SandboxState::Failed, false, Some(err.message.clone()), now);
                     }
                     Err(err)
@@ -378,18 +400,24 @@ impl ControllerEngine {
         Ok(decision)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn backend_complete_shutdown(
-        &self, sbx_id: &str, mode: ShutdownMode, target_node_id: Option<&str>,
-        new_rev: Option<u64>, err_opt: Option<&OrchError>, into_migrating: bool,
+        &self, sbx_id: &str, mode: ShutdownMode, expected_epoch: u64, expected_shutdown_gen: u64,
+        target_node_id: Option<&str>, new_rev: Option<u64>, err_opt: Option<&OrchError>, into_migrating: bool,
     ) -> Result<SandboxInstance> {
-        if let Some(ref pg) = self.pg { return pg.complete_shutdown_tx(sbx_id, mode, new_rev, err_opt, into_migrating).await; }
+        if let Some(ref pg) = self.pg {
+            return pg.complete_shutdown_tx(sbx_id, mode, expected_epoch, expected_shutdown_gen, new_rev, err_opt, into_migrating).await;
+        }
         let expected_state = shutdown_transitional_state(mode);
         let out = {
             let mut st = self.state.write().await;
             let now = Utc::now();
             let s = st.sandboxes.get_mut(sbx_id).ok_or_else(|| OrchError::not_found(format!("sandbox '{sbx_id}' disappeared during shutdown")))?;
-            if s.state != expected_state {
-                return Err(OrchError::lease_fenced(format!("shutdown transition ownership lost for sandbox '{sbx_id}' (state={:?})", s.state)));
+            if s.state != expected_state || s.lease_epoch != expected_epoch || s.shutdown_generation != expected_shutdown_gen {
+                return Err(OrchError::lease_fenced(format!(
+                    "shutdown transition ownership lost for sandbox '{sbx_id}' (state={:?}, epoch={}, expected_epoch={expected_epoch}, gen={}, expected_gen={expected_shutdown_gen})",
+                    s.state, s.lease_epoch, s.shutdown_generation
+                )));
             }
             if let Some(err) = err_opt {
                 (s.state, s.last_error, s.updated_at) = (SandboxState::Failed, Some(err.message.clone()), now);
@@ -468,7 +496,7 @@ impl ControllerEngine {
                 let has_store = self.store_backend.is_some();
                 for sbx in st.sandboxes.values_mut() {
                     if sbx.assigned_node.as_deref().is_some_and(|n| offline_nodes.contains(n))
-                        && matches!(sbx.state, SandboxState::Running | SandboxState::Stopped | SandboxState::WarmPooled)
+                        && is_offline_node_evacuatable(sbx)
                     {
                         if apply_offline_node_sandbox(sbx, has_store, now) { terminated_indices.push((sbx.id.clone(), sbx.name.clone())); }
                         dirty = true;

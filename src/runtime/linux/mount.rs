@@ -117,6 +117,9 @@ pub fn setup_mounts_and_pivot_root(
     if cfg.writable_rootfs && matches!(cfg.network_policy, NetworkPolicy::CliBound) {
         lock_system_libs_readonly_for_cli_bound(&layout.root, &merged)?;
     }
+    if cfg.writable_rootfs && cfg.allow_cmds.is_some() {
+        lock_trusted_bins_readonly_for_allow_cmds(&layout.root, &merged, cfg)?;
+    }
 
     let short_id = cfg.id.trim_start_matches("sbx_");
     let _ = sethostname(format!("rsbx-{}", &short_id[..short_id.len().min(8)]));
@@ -162,6 +165,7 @@ fn mount_rootfs_layer(
             Err(e) if encrypted_writable => Err(SandboxError::isolation(format!(
                 "{}; refusing insecure host-disk VFS fallback for --encrypted --writable-rootfs", e.message
             ))),
+            Err(e) if cfg.writable_rootfs && (e.message.contains("EBUSY") || e.message.contains("Device or resource busy")) => Err(e),
             Err(_) => mount_vfs(layout, effective_base_rootfs, cfg.writable_rootfs, merged),
         },
     }
@@ -241,56 +245,204 @@ fn ensure_empty_ro_file(sandbox_root: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Verifies that every strict ancestor component of `rel` beneath `merged` is a real
+/// non-symlink directory, preventing pre-`pivot_root` symlink traversal onto the host.
+/// Returns `Ok(true)` if all ancestors exist as non-symlink directories, or `Ok(false)`
+/// if an ancestor does not exist yet.
+fn verify_confined_ancestors(merged: &Path, rel: &str, context: &str) -> Result<bool> {
+    let comps: Vec<_> = Path::new(rel)
+        .components()
+        .filter_map(|c| match c { std::path::Component::Normal(s) => Some(s), _ => None })
+        .collect();
+    let mut cur = merged.to_path_buf();
+    for seg in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SandboxError::path_escape(format!(
+                    "refusing to run {context} with symlink ancestor '{}' in '/{rel}'",
+                    seg.to_string_lossy()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(SandboxError::isolation(format!(
+                    "refusing to run {context} with non-directory ancestor '{}' in '/{rel}'",
+                    seg.to_string_lossy()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(SandboxError::isolation(format!("stat ancestor for '/{rel}' in {context} failed: {e}"))),
+        }
+    }
+    Ok(true)
+}
+
 fn lock_or_mask_ro_file(merged: &Path, empty_ro: &Path, rel_path: &str) -> Result<()> {
-    let exists = match fs::symlink_metadata(merged.join(rel_path)) {
-        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => true,
-        Ok(_) => return Err(SandboxError::isolation(format!("refusing to run cli_bound with non-regular or symlink '/{rel_path}'"))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(SandboxError::isolation(format!("stat '/{rel_path}' failed: {e}"))),
+    let ancestors_exist = verify_confined_ancestors(merged, rel_path, "cli_bound")?;
+    let exists = if !ancestors_exist {
+        false
+    } else {
+        match fs::symlink_metadata(merged.join(rel_path)) {
+            Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => true,
+            Ok(_) => return Err(SandboxError::isolation(format!("refusing to run cli_bound with non-regular or symlink '/{rel_path}'"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(SandboxError::isolation(format!("stat '/{rel_path}' failed: {e}"))),
+        }
     };
     let dst = ensure_confined_mount_target(merged, Path::new(rel_path), false)?;
     bind_mount(if exists { dst.as_path() } else { empty_ro }, &dst, false, &format!("bind-mount '/{rel_path}' read-only failed"))?;
     remount_bind_flags(&dst, true, true)
 }
 
-fn lock_system_libs_readonly_for_cli_bound(sandbox_root: &Path, merged: &Path) -> Result<()> {
-    for rel_dir in ["lib", "lib64", "usr/lib", "usr/lib64", "usr/local/lib", "usr/local/lib64"] {
-        let p = merged.join(rel_dir);
-        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink()) {
-            bind_mount(&p, &p, true, &format!("bind-mount '/{rel_dir}' read-only for cli_bound failed"))?;
-            remount_rdonly(&p)?;
+fn ensure_empty_ro_dir(sandbox_root: &Path) -> Result<PathBuf> {
+    let path = sandbox_root.join(".empty_ro_dir");
+    match fs::create_dir(&path) {
+        Ok(()) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&path).map_err(|err| SandboxError::isolation(format!("stat .empty_ro_dir mask dir failed: {err}")))?;
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                return Err(SandboxError::isolation("sandbox .empty_ro_dir mask path is unexpectedly not a directory"));
+            }
+            if fs::read_dir(&path).map_err(|err| SandboxError::isolation(format!("read .empty_ro_dir failed: {err}")))?.next().is_some() {
+                return Err(SandboxError::isolation("sandbox .empty_ro_dir mask directory is unexpectedly non-empty"));
+            }
+            Ok(path)
+        }
+        Err(e) => Err(SandboxError::isolation(format!("create .empty_ro_dir mask dir failed: {e}"))),
+    }
+}
+
+fn resolve_symlink_rel_within_merged(rel_dir: &str, target: &Path) -> Option<String> {
+    use std::path::Component;
+    let mut stack: Vec<String> = Vec::new();
+    let combined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        Path::new(rel_dir).parent().unwrap_or(Path::new("")).join(target)
+    };
+    for comp in combined.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => { stack.pop()?; }
+            Component::Normal(s) => stack.push(s.to_str()?.to_string()),
+            Component::Prefix(_) => return None,
         }
     }
-    if fs::symlink_metadata(merged.join("etc")).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink()) {
-        let empty_ro = ensure_empty_ro_file(sandbox_root)?;
-        lock_or_mask_ro_file(merged, &empty_ro, "etc/ld.so.cache")?;
+    Some(stack.join("/"))
+}
+
+fn lock_or_mask_ro_dir(
+    merged: &Path,
+    empty_ro_dir: &Path,
+    rel_dir: &str,
+    allowed_symlink_targets: &[String],
+    context: &str,
+) -> Result<()> {
+    if !verify_confined_ancestors(merged, rel_dir, context)? {
+        let dst = ensure_confined_mount_target(merged, Path::new(rel_dir), true)?;
+        bind_mount(empty_ro_dir, &dst, true, &format!("mask '/{rel_dir}' read-only for {context} failed"))?;
+        return remount_rdonly(&dst);
+    }
+    let p = merged.join(rel_dir);
+    match fs::symlink_metadata(&p) {
+        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
+            bind_mount(&p, &p, true, &format!("bind-mount '/{rel_dir}' read-only for {context} failed"))?;
+            remount_rdonly(&p)
+        }
+        Ok(m) if m.file_type().is_symlink() => {
+            let link_target = fs::read_link(&p).map_err(|e| SandboxError::isolation(format!("readlink '/{rel_dir}' failed: {e}")))?;
+            let resolved = resolve_symlink_rel_within_merged(rel_dir, &link_target)
+                .ok_or_else(|| SandboxError::isolation(format!("refusing to run {context} with escaping symlink '/{rel_dir}'")))?;
+            if !allowed_symlink_targets.contains(&resolved) {
+                return Err(SandboxError::isolation(format!(
+                    "refusing to run {context} with symlink '/{rel_dir}' -> '/{resolved}' outside locked read-only directories"
+                )));
+            }
+            Ok(())
+        }
+        Ok(_) => Err(SandboxError::isolation(format!("refusing to run {context} with non-directory '/{rel_dir}'"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let dst = ensure_confined_mount_target(merged, Path::new(rel_dir), true)?;
+            bind_mount(empty_ro_dir, &dst, true, &format!("mask '/{rel_dir}' read-only for {context} failed"))?;
+            remount_rdonly(&dst)
+        }
+        Err(e) => Err(SandboxError::isolation(format!("stat '/{rel_dir}' for {context} failed: {e}"))),
+    }
+}
+
+fn lock_trusted_bins_readonly_for_allow_cmds(sandbox_root: &Path, merged: &Path, cfg: &SandboxConfig) -> Result<()> {
+    let empty_ro_dir = ensure_empty_ro_dir(sandbox_root)?;
+    let mut dirs: Vec<String> = crate::util::STANDARD_SYSTEM_BIN_REL_DIRS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Some(path_env) = cfg.env.get("PATH") {
+        for extra in crate::image::oci::safe_readonly_path_dirs(path_env) {
+            let norm = extra.trim_matches('/').to_string();
+            if !norm.is_empty() && !dirs.contains(&norm) { dirs.push(norm); }
+        }
+    }
+    // Lock deeper paths before shallower paths so usrmerge symlinks (e.g. `/bin -> usr/bin`)
+    // resolve to already-locked read-only directories and missing parent dirs remain creatable.
+    dirs.sort_by(|a, b| b.matches('/').count().cmp(&a.matches('/').count()).then_with(|| a.cmp(b)));
+    for rel_dir in &dirs {
+        lock_or_mask_ro_dir(merged, &empty_ro_dir, rel_dir, &dirs, "allow_cmds")?;
+    }
+    Ok(())
+}
+
+fn lock_system_libs_readonly_for_cli_bound(sandbox_root: &Path, merged: &Path) -> Result<()> {
+    let empty_ro_dir = ensure_empty_ro_dir(sandbox_root)?;
+    // Deepest-first order ensures `/usr/lib*` are locked before `/lib*` usrmerge symlinks are checked.
+    let lib_dirs: Vec<String> = ["usr/local/lib64", "usr/local/lib", "usr/lib64", "usr/lib", "lib64", "lib"]
+        .into_iter().map(String::from).collect();
+    for rel_dir in &lib_dirs {
+        lock_or_mask_ro_dir(merged, &empty_ro_dir, rel_dir, &lib_dirs, "cli_bound")?;
+    }
+    let etc_exists = match fs::symlink_metadata(merged.join("etc")) {
+        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => true,
+        Ok(_) => return Err(SandboxError::isolation("refusing to run cli_bound with non-directory or symlink '/etc'")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(SandboxError::isolation(format!("stat '/etc' for cli_bound failed: {e}"))),
+    };
+    let empty_ro = ensure_empty_ro_file(sandbox_root)?;
+    lock_or_mask_ro_file(merged, &empty_ro, "etc/ld.so.cache")?;
+    if etc_exists {
         for (rel_path, is_dir) in [("etc/ld.so.conf", false), ("etc/ld.so.conf.d", true)] {
             let p = merged.join(rel_path);
-            if let Ok(m) = fs::symlink_metadata(&p)
-                && !m.file_type().is_symlink()
-                && ((is_dir && m.file_type().is_dir()) || (!is_dir && m.file_type().is_file()))
-                && bind_mount(&p, &p, is_dir, "").is_ok()
-            {
-                let _ = if is_dir { remount_rdonly(&p) } else { remount_bind_flags(&p, true, true) };
-            }
-        }
-        // Unconditionally lock `/etc/ssl/openssl.cnf` RO if present, or mask with 0-byte RO file if absent.
-        lock_or_mask_ro_file(merged, &empty_ro, "etc/ssl/openssl.cnf")?;
-
-        let mut mask_files: Vec<String> = vec!["etc/ld.so.preload".into(), "etc/ld-musl-x86_64.path".into(), "etc/ld-musl-aarch64.path".into()];
-        if let Ok(entries) = fs::read_dir(merged.join("etc")) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() && name.starts_with("ld-musl-") && name.ends_with(".path") {
-                    let rel = format!("etc/{name}");
-                    if !mask_files.contains(&rel) { mask_files.push(rel); }
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(SandboxError::isolation(format!("refusing to run cli_bound with symlink '/{rel_path}'")));
                 }
+                Ok(m) if (is_dir && m.file_type().is_dir()) || (!is_dir && m.file_type().is_file()) => {
+                    bind_mount(&p, &p, is_dir, &format!("bind-mount '/{rel_path}' read-only failed"))?;
+                    if is_dir { remount_rdonly(&p)?; } else { remount_bind_flags(&p, true, true)?; }
+                }
+                Ok(_) => {
+                    return Err(SandboxError::isolation(format!("refusing to run cli_bound with unexpected file type at '/{rel_path}'")));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(SandboxError::isolation(format!("stat '/{rel_path}' for cli_bound failed: {e}"))),
             }
         }
-        for rel_mask in mask_files {
-            let dst = ensure_confined_mount_target(merged, Path::new(&rel_mask), false)?;
-            bind_mount(&empty_ro, &dst, false, &format!("mask '/{rel_mask}' read-only failed"))?;
-            remount_bind_flags(&dst, true, true)?;
+    }
+    // Unconditionally lock `/etc/ssl/openssl.cnf` RO if present, or mask with 0-byte RO file if absent.
+    lock_or_mask_ro_file(merged, &empty_ro, "etc/ssl/openssl.cnf")?;
+
+    let mut mask_files: Vec<String> = vec!["etc/ld.so.preload".into(), "etc/ld-musl-x86_64.path".into(), "etc/ld-musl-aarch64.path".into()];
+    if etc_exists && let Ok(entries) = fs::read_dir(merged.join("etc")) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() && name.starts_with("ld-musl-") && name.ends_with(".path") {
+                let rel = format!("etc/{name}");
+                if !mask_files.contains(&rel) { mask_files.push(rel); }
+            }
         }
+    }
+    for rel_mask in mask_files {
+        let dst = ensure_confined_mount_target(merged, Path::new(&rel_mask), false)?;
+        bind_mount(&empty_ro, &dst, false, &format!("mask '/{rel_mask}' read-only failed"))?;
+        remount_bind_flags(&dst, true, true)?;
     }
     Ok(())
 }

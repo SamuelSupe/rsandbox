@@ -10,7 +10,6 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
-const GENERATED_KEK_HEX_LEN: usize = 64;
 pub const DEFAULT_VAULT_KMS_FIELD: &str = "key";
 pub const DEFAULT_VAULT_KMS_STALE_GRACE_SECS: u64 = 300;
 
@@ -254,30 +253,9 @@ pub fn load_or_init_keychain_kek_b64(key_path: &Path) -> Result<Zeroizing<String
         Err(e) if is_hardlink_unsupported(&e) => {
             let _lock = rsandbox::storage::SandboxLock::exclusive_blocking(&parent.join(".keychain_master.lock"))?;
             if let Some(w) = read_keychain_kek_b64_if_exists(key_path)? { return Ok(w); }
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            match opts.open(key_path) {
-                Ok(mut f) => {
-                    f.write_all(hex_key.as_bytes())?;
-                    f.sync_all()?;
-                    sync_parent_dir(parent);
-                    Ok(encode_b64_zeroizing(hex_key.as_bytes()))
-                }
-                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
-                    for _ in 0..40 {
-                        if let Some(w) = read_key_b64_min_len(key_path, GENERATED_KEK_HEX_LEN)? { return Ok(w); }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    if let Some(w) = read_keychain_kek_b64_if_exists(key_path)? { return Ok(w); }
-                    persist_tmp_kek(tmp, key_path, parent, &hex_key)
-                }
-                Err(ce) => Err(ce.into()),
-            }
+            // Atomically publish the already-fsynced `0600` temp file via rename(2) under the lock
+            // so concurrent readers never observe an empty or half-written KEK file on crash.
+            persist_tmp_kek(tmp, key_path, parent, &hex_key)
         }
         Err(e) => Err(e.into()),
     }

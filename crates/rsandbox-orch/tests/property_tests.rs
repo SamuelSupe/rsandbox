@@ -77,6 +77,7 @@ fn dummy_sandbox(id: &str, state: SandboxState, mounts: Vec<VolumeMountRequest>)
     let now = Utc::now();
     SandboxInstance {
         pending_shutdown: None,
+        shutdown_generation: 0,
         is_warm_provisioning: false,
         fork_pending_hibernate: false,
         requires_versioned_blobs: false,
@@ -975,6 +976,7 @@ async fn prop_session_busy_recovers_to_failed_on_cancellation() {
         cgroup_mgr: None,
         cgroup_leaf: None,
         encrypted: false,
+        tearing_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     let eval_fut = handle.eval("echo hi", 5_000, 4096, None);

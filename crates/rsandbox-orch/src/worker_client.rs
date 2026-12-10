@@ -301,6 +301,93 @@ impl WorkerTransport {
                 let fallback_path = req.path.clone();
                 let token = cluster_token.clone();
                 let trace_headers = collect_outbound_trace_headers();
+                let abort_err: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+
+                if is_plain_http(&url) {
+                    let target = parse_http_target(&url, "/internal/v1/fs/download")?;
+                    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    let mut conn = connect_fresh_http1_conn(&target, &url, connect_deadline, Duration::from_secs(10)).await?;
+                    let mut builder = axum::http::Request::builder()
+                        .method(axum::http::Method::POST)
+                        .uri(&target.path_and_query)
+                        .header(axum::http::header::HOST, &target.authority)
+                        .header(axum::http::header::CONTENT_TYPE, "application/json")
+                        .header("x-cluster-token", &token);
+                    for (hk, hv) in &trace_headers { builder = builder.header(hk.as_str(), hv.as_str()); }
+                    let http_req = builder.body(axum::body::Body::from(body))
+                        .map_err(|e| OrchError::internal(format!("failed building worker fs_download request: {e}")))?;
+                    let resp = tokio::time::timeout(Duration::from_secs(60), conn.sender.send_request(http_req))
+                        .await
+                        .map_err(|_| OrchError::timeout(format!("worker fs_download timed out waiting for headers from {url}")))?
+                        .map_err(|e| OrchError::new(OrchErrorCode::WorkerUnavailable, format!("worker fs_download request error calling {url}: {e}")))?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let mut resp_body = resp.into_body();
+                        let raw = read_err_body_bounded(&mut resp_body, tokio::time::Instant::now() + Duration::from_secs(10), MAX_WORKER_ERR_BODY_BYTES as usize).await;
+                        return Err(decode_http_status_err(status.as_u16(), &raw, &url));
+                    }
+                    let path = resp.headers().get("x-rsandbox-file-path")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                        .unwrap_or(fallback_path);
+                    let size = resp.headers().get(axum::http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok());
+                    let mut resp_body = resp.into_body();
+                    let (tx, rx) = mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(16);
+                    let abort_bg = Arc::clone(&abort_err);
+                    tokio::spawn(async move {
+                        let _conn_keep = conn;
+                        let mut sent: u64 = 0;
+                        loop {
+                            let next = tokio::select! {
+                                biased;
+                                _ = tx.closed() => return,
+                                f = tokio::time::timeout(Duration::from_secs(60), poll_next_frame(&mut resp_body)) => match f {
+                                    Ok(frame) => frame,
+                                    Err(_) => {
+                                        let msg = "upstream worker fs_download body read timed out".to_string();
+                                        *abort_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                                        let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg)))).await;
+                                        return;
+                                    }
+                                }
+                            };
+                            match next {
+                                Some(Ok(frame)) => {
+                                    let Some(chunk) = frame.into_data().ok() else { continue };
+                                    if chunk.is_empty() { continue; }
+                                    sent = sent.saturating_add(chunk.len() as u64);
+                                    match tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(chunk))).await {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(_)) => return,
+                                        Err(_) => {
+                                            *abort_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                Some("download consumer stalled for >30s".to_string());
+                                            return;
+                                        }
+                                    }
+                                }
+                                Some(Err(e)) => {
+                                    let msg = format!("upstream worker fs_download read error: {e}");
+                                    *abort_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                                    let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(Err(std::io::Error::other(msg)))).await;
+                                    return;
+                                }
+                                None => {
+                                    if let Some(expected) = size && sent < expected {
+                                        let msg = format!("upstream worker fs_download truncated ({sent} of {expected} bytes)");
+                                        *abort_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                                        let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, msg)))).await;
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                    return Ok(crate::worker::WorkerFsDownloadStream { path, size, rx, abort_err });
+                }
+
                 let (path, size, mut reader) = tokio::task::spawn_blocking(move || -> Result<(String, Option<u64>, Box<dyn Read + Send + Sync>)> {
                     let mut r = shared_rpc_agent().post(&url)
                         .timeout(Duration::from_secs(300))
@@ -316,24 +403,43 @@ impl WorkerTransport {
                 }).await.map_err(|e| OrchError::internal(format!("worker fs_download join error: {e}")))??;
 
                 let (tx, rx) = mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(16);
+                let rt = tokio::runtime::Handle::current();
+                let abort_bg = Arc::clone(&abort_err);
                 tokio::task::spawn_blocking(move || {
                     let mut buf = vec![0u8; 64 * 1024];
+                    let mut sent: u64 = 0;
                     loop {
                         match reader.read(&mut buf) {
-                            Ok(0) => break,
+                            Ok(0) => {
+                                if let Some(expected) = size && sent < expected {
+                                    let msg = format!("upstream worker fs_download truncated ({sent} of {expected} bytes)");
+                                    *abort_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                                    let _ = rt.block_on(tokio::time::timeout(Duration::from_secs(5), tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, msg)))));
+                                }
+                                break;
+                            }
                             Ok(n) => {
-                                if tx.blocking_send(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))).is_err() {
-                                    break;
+                                sent = sent.saturating_add(n as u64);
+                                let chunk = bytes::Bytes::copy_from_slice(&buf[..n]);
+                                match rt.block_on(tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(chunk)))) {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(_)) => break,
+                                    Err(_) => {
+                                        *abort_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some("download consumer stalled for >30s".to_string());
+                                        break;
+                                    }
                                 }
                             }
                             Err(e) => {
-                                let _ = tx.blocking_send(Err(e));
+                                *abort_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                                let _ = rt.block_on(tokio::time::timeout(Duration::from_secs(5), tx.send(Err(e))));
                                 break;
                             }
                         }
                     }
                 });
-                Ok(crate::worker::WorkerFsDownloadStream { path, size, rx })
+                Ok(crate::worker::WorkerFsDownloadStream { path, size, rx, abort_err })
             }
         }
     }
@@ -623,7 +729,7 @@ impl StreamCancel {
             }
             Self::Exec { exec_id: None, .. } => None,
             Self::Session { sandbox_id, session_id, lease_epoch } => {
-                let req = WorkerSessionControlRpcRequest { sandbox_id: sandbox_id.clone(), session_id: session_id.clone(), lease_epoch: *lease_epoch };
+                let req = WorkerSessionControlRpcRequest { sandbox_id: sandbox_id.clone(), session_id: session_id.clone(), lease_epoch: *lease_epoch, require_keychain_isolated: false };
                 serde_json::to_string(&req).ok().map(|b| ("/internal/v1/sessions/interrupt", b))
             }
         }
@@ -770,12 +876,15 @@ fn spawn_async_http_ndjson_stream<E: NdjsonStreamEvent>(
             }
             _ = &mut sleep_deadline => {
                 if E::CANCEL_ON_HEADER_WAIT { cancel.fire_async(&rpc_base, &token, &trace_headers); }
-                let _ = tx.send(E::err_event(OrchErrorCode::Timeout, format!("{} timed out waiting for headers from {url}", E::LABEL))).await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(E::err_event(OrchErrorCode::Timeout, format!("{} timed out waiting for headers from {url}", E::LABEL)))).await;
                 return;
             }
             res = sender.send_request(req) => match res {
                 Ok(r) => r,
-                Err(e) => { let _ = tx.send(E::err_event(OrchErrorCode::WorkerUnavailable, format!("{} request error calling {url}: {e}", E::LABEL))).await; return; }
+                Err(e) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(E::err_event(OrchErrorCode::WorkerUnavailable, format!("{} request error calling {url}: {e}", E::LABEL)))).await;
+                    return;
+                }
             }
         };
 
@@ -784,7 +893,7 @@ fn spawn_async_http_ndjson_stream<E: NdjsonStreamEvent>(
         if !status.is_success() {
             let raw = read_err_body_bounded(&mut resp_body, deadline, MAX_WORKER_ERR_BODY_BYTES as usize).await;
             let err = decode_http_status_err(status.as_u16(), &raw, &url);
-            let _ = tx.send(E::err_event(err.code, err.message)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(E::err_event(err.code, err.message))).await;
             return;
         }
 
@@ -800,7 +909,7 @@ fn spawn_async_http_ndjson_stream<E: NdjsonStreamEvent>(
                 _ = &mut sleep_deadline => {
                     if !saw_terminal {
                         cancel.fire_async(&rpc_base, &token, &trace_headers);
-                        let _ = tx.send(E::err_event(OrchErrorCode::Timeout, format!("{} timed out after {stream_timeout_secs}s calling {url}", E::LABEL))).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(E::err_event(OrchErrorCode::Timeout, format!("{} timed out after {stream_timeout_secs}s calling {url}", E::LABEL)))).await;
                     }
                     return;
                 }
@@ -813,7 +922,7 @@ fn spawn_async_http_ndjson_stream<E: NdjsonStreamEvent>(
                         Ok(evs) => evs,
                         Err(()) => {
                             if !saw_terminal { cancel.fire_async(&rpc_base, &token, &trace_headers); }
-                            let _ = tx.send(E::err_event(E::LINE_LIMIT_CODE, format!("{} line from {url} exceeded {MAX_STREAM_LINE_BYTES}-byte limit", E::LABEL))).await;
+                            let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(E::err_event(E::LINE_LIMIT_CODE, format!("{} line from {url} exceeded {MAX_STREAM_LINE_BYTES}-byte limit", E::LABEL)))).await;
                             return;
                         }
                     };
@@ -837,7 +946,7 @@ fn spawn_async_http_ndjson_stream<E: NdjsonStreamEvent>(
                 Some(Err(e)) => {
                     if !saw_terminal {
                         if E::CANCEL_ON_HEADER_WAIT { cancel.fire_async(&rpc_base, &token, &trace_headers); }
-                        let _ = tx.send(E::err_event(E::READ_ERR_CODE, format!("{} read error from {url}: {e}", E::LABEL))).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(E::err_event(E::READ_ERR_CODE, format!("{} read error from {url}: {e}", E::LABEL)))).await;
                     }
                     return;
                 }
@@ -846,10 +955,10 @@ fn spawn_async_http_ndjson_stream<E: NdjsonStreamEvent>(
         }
         if let Some(ev) = framer.finish() {
             if ev.is_terminal() { saw_terminal = true; }
-            let _ = tx.send(ev).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(ev)).await;
         }
         if !saw_terminal {
-            let _ = tx.send(E::err_event(E::READ_ERR_CODE, format!("{} from {url} ended unexpectedly before Exit event", E::LABEL))).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(E::err_event(E::READ_ERR_CODE, format!("{} from {url} ended unexpectedly before Exit event", E::LABEL)))).await;
         }
     });
 }
@@ -878,7 +987,7 @@ fn spawn_tls_ureq_ndjson_stream<E: NdjsonStreamEvent>(
             if matches!(cancel_w, StreamCancel::Exec { .. }) {
                 let mut target = exec_id_rx.borrow().clone();
                 if target.is_none() {
-                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
                         loop {
                             tokio::select! {
                                 _ = &mut reader_done_rx => break,
@@ -898,6 +1007,7 @@ fn spawn_tls_ureq_ndjson_stream<E: NdjsonStreamEvent>(
         });
     }
 
+    let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _reader_done_guard = reader_done_tx;
         let clamped_secs = stream_timeout_secs.clamp(1, MAX_RPC_TIMEOUT_SECS);
@@ -909,6 +1019,9 @@ fn spawn_tls_ureq_ndjson_stream<E: NdjsonStreamEvent>(
 
         let fire_once = |c: &StreamCancel| {
             if !cancel_sent.swap(true, Ordering::AcqRel) { c.fire_sync(&rpc_base, &token, &trace_headers); }
+        };
+        let send_bounded = |ev: E, wait: Duration| -> bool {
+            matches!(rt.block_on(tokio::time::timeout(wait, tx.send(ev))), Ok(Ok(())))
         };
 
         match req.send_string(&body) {
@@ -926,7 +1039,7 @@ fn spawn_tls_ureq_ndjson_stream<E: NdjsonStreamEvent>(
                                 Err(()) => {
                                     if !saw_terminal { fire_once(&cancel); }
                                     if !disconnected.load(Ordering::Acquire) {
-                                        let _ = tx.blocking_send(E::err_event(E::LINE_LIMIT_CODE, format!("{} line from {url} exceeded {MAX_STREAM_LINE_BYTES}-byte limit", E::LABEL)));
+                                        let _ = send_bounded(E::err_event(E::LINE_LIMIT_CODE, format!("{} line from {url} exceeded {MAX_STREAM_LINE_BYTES}-byte limit", E::LABEL)), Duration::from_secs(5));
                                     }
                                     saw_terminal = true;
                                     break 'read;
@@ -944,7 +1057,7 @@ fn spawn_tls_ureq_ndjson_stream<E: NdjsonStreamEvent>(
                                     cancel_sent.store(true, Ordering::Release);
                                     let _ = exec_id_tx.send(None);
                                 }
-                                if tx.blocking_send(ev).is_err() {
+                                if !send_bounded(ev, Duration::from_secs(30)) {
                                     if !saw_terminal { fire_once(&cancel); }
                                     break 'read;
                                 }
@@ -955,7 +1068,7 @@ fn spawn_tls_ureq_ndjson_stream<E: NdjsonStreamEvent>(
                             if (timed_out || E::CANCEL_ON_HEADER_WAIT) && !saw_terminal { fire_once(&cancel); }
                             if !disconnected.load(Ordering::Acquire) {
                                 let code = if timed_out { OrchErrorCode::Timeout } else { E::READ_ERR_CODE };
-                                let _ = tx.blocking_send(E::err_event(code, format!("{} read error from {url}: {io_err}", E::LABEL)));
+                                let _ = send_bounded(E::err_event(code, format!("{} read error from {url}: {io_err}", E::LABEL)), Duration::from_secs(5));
                             }
                             saw_terminal = true;
                             break 'read;
@@ -964,15 +1077,15 @@ fn spawn_tls_ureq_ndjson_stream<E: NdjsonStreamEvent>(
                 }
                 if !disconnected.load(Ordering::Acquire) && let Some(ev) = framer.finish() {
                     if ev.is_terminal() { saw_terminal = true; }
-                    let _ = tx.blocking_send(ev);
+                    let _ = send_bounded(ev, Duration::from_secs(5));
                 }
                 if !saw_terminal && !disconnected.load(Ordering::Acquire) {
-                    let _ = tx.blocking_send(E::err_event(E::READ_ERR_CODE, format!("{} from {url} ended unexpectedly before Exit event", E::LABEL)));
+                    let _ = send_bounded(E::err_event(E::READ_ERR_CODE, format!("{} from {url} ended unexpectedly before Exit event", E::LABEL)), Duration::from_secs(5));
                 }
             }
             Err(e) => {
                 let d = decode_ureq_err(e, &url);
-                let _ = tx.blocking_send(E::err_event(d.code, d.message));
+                let _ = send_bounded(E::err_event(d.code, d.message), Duration::from_secs(5));
             }
         }
     });

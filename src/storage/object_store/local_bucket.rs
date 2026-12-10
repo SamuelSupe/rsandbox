@@ -115,8 +115,13 @@ impl LocalBucketStore {
     }
 
     fn finish_commit(&self, key: &str, tmp: &Path, path: &Path, size: u64, etag: String) -> Result<ObjectMeta> {
+        // Open our own staged temp inode BEFORE renaming so fstat always observes our inode
+        // even if another concurrent put() overwrites `path` immediately after rename.
+        let own_file = fs::File::open(tmp).ok();
         Self::commit_temp_rename(tmp, path)?;
-        if let Ok(m) = fs::symlink_metadata(path) { self.cache_etag(path, &m, etag.clone()); }
+        if let Some(f) = own_file && let Ok(m) = f.metadata() {
+            self.cache_etag(path, &m, etag.clone());
+        }
         Ok(ObjectMeta { key: key.trim_matches('/').to_string(), size, etag: Some(etag) })
     }
 

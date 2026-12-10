@@ -15,6 +15,87 @@ const VFS_STAMP_FILE: &str = ".rsbx_vfs_stamp";
 const VFS_META_FILE: &str = ".rsbx_vfs_meta.json";
 const VFS_BASE_STATS_FILE: &str = ".rsbx_vfs_base_stats.json";
 const VFS_LOCK_FILE: &str = ".rsbx_vfs.lock";
+const VFS_ROOT_WHITEOUTS_FILE: &str = ".rsbx_root_whiteouts.json";
+
+struct VfsModeRestore(Vec<(PathBuf, u32)>);
+
+impl VfsModeRestore {
+    fn new() -> Self { Self(Vec::new()) }
+    fn temp_chmod_dir(&mut self, dir: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(dir) else { return false };
+        if meta.file_type().is_symlink() || !meta.is_dir() { return false; }
+        let orig = meta.permissions().mode() & 0o7777;
+        if (orig & 0o700) == 0o700 { return false; }
+        if fs::set_permissions(dir, fs::Permissions::from_mode(orig | 0o700)).is_ok() {
+            self.0.push((dir.to_path_buf(), orig));
+            true
+        } else {
+            false
+        }
+    }
+    fn temp_chmod_file(&mut self, file: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(file) else { return false };
+        if meta.file_type().is_symlink() || !meta.is_file() { return false; }
+        let orig = meta.permissions().mode() & 0o7777;
+        if (orig & 0o400) == 0o400 { return false; }
+        if fs::set_permissions(file, fs::Permissions::from_mode(orig | 0o400)).is_ok() {
+            self.0.push((file.to_path_buf(), orig));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for VfsModeRestore {
+    fn drop(&mut self) {
+        for (p, orig) in self.0.drain(..).rev() {
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(orig));
+        }
+    }
+}
+
+fn read_dir_collect_eacces(dir: &Path, restore: &mut VfsModeRestore) -> std::io::Result<Vec<fs::DirEntry>> {
+    // Proactively ensure both read and search bits (`0o500`) before traversing:
+    // `read_dir` succeeds on `0400`/`0444`/`0644` dirs, but subsequent `symlink_metadata(child)` fails with EACCES.
+    if let Ok(sm) = fs::symlink_metadata(dir) && !sm.file_type().is_symlink() && sm.is_dir() && (sm.permissions().mode() & 0o500) != 0o500 {
+        let _ = restore.temp_chmod_dir(dir);
+    }
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && restore.temp_chmod_dir(dir) => fs::read_dir(dir)?,
+        Err(e) => return Err(e),
+    };
+    rd.collect::<std::io::Result<Vec<_>>>()
+}
+
+fn copy_file_handling_eacces(src: &Path, dst: &Path, restore: &mut VfsModeRestore) -> std::io::Result<u64> {
+    match fs::copy(src, dst) {
+        Ok(n) => Ok(n),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && restore.temp_chmod_file(src) => fs::copy(src, dst),
+        Err(e) => Err(e),
+    }
+}
+
+fn files_bytes_equal_eacces(a: &Path, b: &Path, restore: &mut VfsModeRestore) -> Result<bool> {
+    let open_ro = |p: &Path, r: &mut VfsModeRestore| -> std::io::Result<fs::File> {
+        match fs::File::open(p) {
+            Ok(f) => Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && r.temp_chmod_file(p) => fs::File::open(p),
+            Err(e) => Err(e),
+        }
+    };
+    let mut fa = open_ro(a, restore)?;
+    let mut fb = open_ro(b, restore)?;
+    let (mut ba, mut bb) = ([0u8; 32 * 1024], [0u8; 32 * 1024]);
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb { return Ok(false); }
+        if na == 0 { return Ok(true); }
+        if ba[..na] != bb[..nb] { return Ok(false); }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct VfsMeta {
@@ -89,12 +170,16 @@ pub fn prepare_vfs_rootfs(layout: &SandboxLayout, effective_base_rootfs: &Path, 
     let stats_path = layout.root.join(VFS_BASE_STATS_FILE);
     let stamp = compute_vfs_stamp(effective_base_rootfs, &sealed, writable_rootfs);
     let stamp_matches = fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str());
+    let existing_meta = fs::read_to_string(&meta_path).ok().and_then(|s| serde_json::from_str::<VfsMeta>(&s).ok());
+    let meta_mismatch = existing_meta.as_ref().is_some_and(|m| {
+        m.base_rootfs != effective_base_rootfs || m.writable_rootfs != writable_rootfs
+    });
     let has_vfs = vfs_dir.is_dir() && !fs::read_dir(&vfs_dir).map_or(true, |mut it| it.next().is_none());
 
-    if !writable_rootfs && has_vfs && stamp_matches {
+    if !writable_rootfs && has_vfs && stamp_matches && !meta_mismatch {
         return Ok(());
     }
-    if !writable_rootfs || !has_vfs {
+    if !writable_rootfs || !has_vfs || meta_mismatch {
         let prefix = if writable_rootfs { ".rsbx_vfs_rw_stage_" } else { ".rsbx_vfs_stage_" };
         let stage = tempfile::Builder::new().prefix(prefix).tempdir_in(&layout.root)?;
         let backdate = writable_rootfs.then(|| SystemTime::now().checked_sub(Duration::from_secs(2))).flatten();
@@ -234,18 +319,6 @@ fn is_runtime_mountpoint_skeleton(rel: &str, vfs_path: &Path, vfs_meta: &fs::Met
     false
 }
 
-fn files_bytes_equal(a: &Path, b: &Path) -> Result<bool> {
-    let (mut fa, mut fb) = (fs::File::open(a)?, fs::File::open(b)?);
-    let (mut ba, mut bb) = ([0u8; 32 * 1024], [0u8; 32 * 1024]);
-    loop {
-        let na = fa.read(&mut ba)?;
-        let nb = fb.read(&mut bb)?;
-        if na != nb { return Ok(false); }
-        if na == 0 { return Ok(true); }
-        if ba[..na] != bb[..nb] { return Ok(false); }
-    }
-}
-
 fn remove_path_if_exists(p: &Path) -> Result<()> {
     match fs::symlink_metadata(p) {
         Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => force_remove_dir_all(p),
@@ -267,84 +340,135 @@ fn apply_upper_to_vfs_dir(
     base_stats: &mut HashMap<String, VfsBaseStat>,
     rel_prefix: &str,
 ) -> Result<()> {
-    fs::create_dir_all(vfs_dir)?;
-    for entry in fs::read_dir(upper_dir)? {
-        let entry = entry?;
-        let fname = entry.file_name();
-        let (sp, dp) = (entry.path(), vfs_dir.join(&fname));
-        let rel = if rel_prefix.is_empty() {
-            fname.to_string_lossy().into_owned()
-        } else {
-            format!("{rel_prefix}/{}", fname.to_string_lossy())
-        };
-        let meta = fs::symlink_metadata(&sp)?;
-        let ft = meta.file_type();
-        if ft.is_char_device() && meta.rdev() == 0 {
-            remove_path_if_exists(&dp)?;
-            remove_base_stats_prefix(base_stats, &rel);
-        } else if ft.is_dir() {
-            let opaque = is_overlay_opaque_dir(&sp);
-            if opaque {
-                remove_path_if_exists(&dp)?;
-                remove_base_stats_prefix(base_stats, &rel);
-                fs::create_dir(&dp)?;
-            } else {
-                match fs::symlink_metadata(&dp) {
-                    Ok(dm) if dm.file_type().is_dir() && !dm.file_type().is_symlink() => {}
-                    Ok(_) => { remove_path_if_exists(&dp)?; remove_base_stats_prefix(base_stats, &rel); fs::create_dir(&dp)?; }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dp)?,
-                    Err(e) => return Err(e.into()),
+    let mut restore = VfsModeRestore::new();
+    let mut stack: Vec<(PathBuf, PathBuf, String, usize)> = vec![(upper_dir.to_path_buf(), vfs_dir.to_path_buf(), rel_prefix.to_string(), 0)];
+    let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    while let Some((cur_up, cur_vfs, cur_prefix, depth)) = stack.pop() {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "VFS upper directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
+        fs::create_dir_all(&cur_vfs)?;
+        if cur_prefix.is_empty() {
+            let root_wh = cur_up.join(VFS_ROOT_WHITEOUTS_FILE);
+            if root_wh.is_file() {
+                let raw = fs::read_to_string(&root_wh)?;
+                let deleted: Vec<String> = serde_json::from_str(&raw)?;
+                for name in deleted {
+                    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+                        continue;
+                    }
+                    remove_path_if_exists(&cur_vfs.join(&name))?;
+                    remove_base_stats_prefix(base_stats, &name);
                 }
             }
-            apply_upper_to_vfs_dir(&sp, &dp, base_stats, &rel)?;
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o700));
-        } else if ft.is_symlink() {
-            remove_path_if_exists(&dp)?;
-            remove_base_stats_prefix(base_stats, &rel);
-            symlink(fs::read_link(&sp)?, &dp)?;
-        } else if ft.is_file() {
-            remove_path_if_exists(&dp)?;
-            remove_base_stats_prefix(base_stats, &rel);
-            fs::copy(&sp, &dp)?;
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o600));
         }
+        let entries = read_dir_collect_eacces(&cur_up, &mut restore)?;
+        for entry in entries {
+            let fname = entry.file_name();
+            if cur_prefix.is_empty() && fname == VFS_ROOT_WHITEOUTS_FILE {
+                continue;
+            }
+            let (sp, dp) = (entry.path(), cur_vfs.join(&fname));
+            let rel = if cur_prefix.is_empty() {
+                fname.to_string_lossy().into_owned()
+            } else {
+                format!("{cur_prefix}/{}", fname.to_string_lossy())
+            };
+            let meta = fs::symlink_metadata(&sp)?;
+            let ft = meta.file_type();
+            if ft.is_char_device() && meta.rdev() == 0 {
+                remove_path_if_exists(&dp)?;
+                remove_base_stats_prefix(base_stats, &rel);
+            } else if ft.is_dir() {
+                let opaque = is_overlay_opaque_dir(&sp);
+                if opaque {
+                    remove_path_if_exists(&dp)?;
+                    remove_base_stats_prefix(base_stats, &rel);
+                    fs::create_dir(&dp)?;
+                } else {
+                    match fs::symlink_metadata(&dp) {
+                        Ok(dm) if dm.file_type().is_dir() && !dm.file_type().is_symlink() => {}
+                        Ok(_) => { remove_path_if_exists(&dp)?; remove_base_stats_prefix(base_stats, &rel); fs::create_dir(&dp)?; }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dp)?,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                dir_modes.push((dp.clone(), (meta.permissions().mode() & 0o0777) | 0o700));
+                stack.push((sp, dp, rel, depth + 1));
+            } else if ft.is_symlink() {
+                remove_path_if_exists(&dp)?;
+                remove_base_stats_prefix(base_stats, &rel);
+                symlink(fs::read_link(&sp)?, &dp)?;
+            } else if ft.is_file() {
+                remove_path_if_exists(&dp)?;
+                remove_base_stats_prefix(base_stats, &rel);
+                copy_file_handling_eacces(&sp, &dp, &mut restore)?;
+                let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o600));
+            }
+        }
+    }
+    for (dp, mode) in dir_modes.into_iter().rev() {
+        let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(mode));
     }
     Ok(())
 }
 
 fn copy_vfs_subtree_to_upper(src_dir: &Path, dst_dir: &Path, sealed_dir: Option<&Path>, rel_prefix: &str) -> Result<()> {
-    fs::create_dir_all(dst_dir)?;
-    for entry in fs::read_dir(src_dir)? {
-        let entry = entry?;
-        let fname = entry.file_name();
-        let (sp, dp) = (entry.path(), dst_dir.join(&fname));
-        let rel = if rel_prefix.is_empty() {
-            fname.to_string_lossy().into_owned()
-        } else {
-            format!("{rel_prefix}/{}", fname.to_string_lossy())
-        };
-        let meta = fs::symlink_metadata(&sp)?;
-        if is_runtime_mountpoint_skeleton(&rel, &sp, &meta) { continue; }
-        let sealed_child = sealed_dir.map(|s| s.join(&fname));
-        if let Some(ref sc) = sealed_child
-            && meta.file_type().is_file()
-            && fs::symlink_metadata(sc).is_ok_and(|sm| sm.file_type().is_file() && sm.len() == meta.len())
-            && files_bytes_equal(sc, &sp)?
-        {
-            continue;
+    let mut restore = VfsModeRestore::new();
+    let mut stack: Vec<(PathBuf, PathBuf, Option<PathBuf>, String, usize)> = vec![(
+        src_dir.to_path_buf(),
+        dst_dir.to_path_buf(),
+        sealed_dir.map(Path::to_path_buf),
+        rel_prefix.to_string(),
+        0,
+    )];
+    let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    while let Some((cur_src, cur_dst, cur_sealed, cur_prefix, depth)) = stack.pop() {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "VFS directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
         }
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            copy_vfs_subtree_to_upper(&sp, &dp, sealed_child.as_deref().filter(|p| p.is_dir()), &rel)?;
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o700));
-        } else if ft.is_symlink() {
-            remove_path_if_exists(&dp)?;
-            symlink(fs::read_link(&sp)?, &dp)?;
-        } else if ft.is_file() {
-            remove_path_if_exists(&dp)?;
-            fs::copy(&sp, &dp)?;
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o600));
+        fs::create_dir_all(&cur_dst)?;
+        let entries = read_dir_collect_eacces(&cur_src, &mut restore)?;
+        for entry in entries {
+            let fname = entry.file_name();
+            let (sp, dp) = (entry.path(), cur_dst.join(&fname));
+            let rel = if cur_prefix.is_empty() {
+                fname.to_string_lossy().into_owned()
+            } else {
+                format!("{cur_prefix}/{}", fname.to_string_lossy())
+            };
+            let meta = fs::symlink_metadata(&sp)?;
+            if is_runtime_mountpoint_skeleton(&rel, &sp, &meta) { continue; }
+            let sealed_child = cur_sealed.as_ref().map(|s| s.join(&fname));
+            if let Some(ref sc) = sealed_child
+                && meta.file_type().is_file()
+                && fs::symlink_metadata(sc).is_ok_and(|sm| sm.file_type().is_file() && sm.len() == meta.len())
+                && files_bytes_equal_eacces(sc, &sp, &mut restore)?
+            {
+                continue;
+            }
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                dir_modes.push((dp.clone(), (meta.permissions().mode() & 0o0777) | 0o700));
+                stack.push((sp, dp, sealed_child.filter(|p| p.is_dir()), rel, depth + 1));
+            } else if ft.is_symlink() {
+                remove_path_if_exists(&dp)?;
+                symlink(fs::read_link(&sp)?, &dp)?;
+            } else if ft.is_file() {
+                remove_path_if_exists(&dp)?;
+                copy_file_handling_eacces(&sp, &dp, &mut restore)?;
+                let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o600));
+            }
         }
+    }
+    for (dp, mode) in dir_modes.into_iter().rev() {
+        let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(mode));
     }
     Ok(())
 }
@@ -359,139 +483,217 @@ fn diff_vfs_dir_to_upper(
     base_stats: &HashMap<String, VfsBaseStat>,
     is_root: bool,
 ) -> Result<bool> {
-    let mut changed = false;
-    let mut vfs_names: HashSet<std::ffi::OsString> = HashSet::new();
-
-    for entry in fs::read_dir(vfs_dir)? {
-        let entry = entry?;
-        let fname = entry.file_name();
-        vfs_names.insert(fname.clone());
-        let rel = if rel_prefix.is_empty() {
-            fname.to_string_lossy().into_owned()
-        } else {
-            format!("{rel_prefix}/{}", fname.to_string_lossy())
-        };
-        let (vp, bp, up) = (entry.path(), base_dir.join(&fname), up_dir.join(&fname));
-        let vmeta = fs::symlink_metadata(&vp)?;
-        let vft = vmeta.file_type();
-
-        if is_runtime_mountpoint_skeleton(&rel, &vp, &vmeta) && fs::symlink_metadata(&bp).is_err() {
-            continue;
-        }
-
-        let sealed_child = sealed_dir.map(|s| s.join(&fname));
-        if let Some(ref sc) = sealed_child
-            && vft.is_file()
-            && fs::symlink_metadata(sc).is_ok_and(|sm| sm.file_type().is_file() && sm.len() == vmeta.len())
-            && files_bytes_equal(sc, &vp)?
-        {
-            continue;
-        }
-
-        let bmeta_opt = match fs::symlink_metadata(&bp) {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-
-        if vft.is_dir() {
-            if let Some(ref bm) = bmeta_opt && bm.file_type().is_dir() && !bm.file_type().is_symlink() {
-                let child_changed = diff_vfs_dir_to_upper(
-                    &bp, &vp, sealed_child.as_deref().filter(|p| p.is_dir()), &up, &rel, base_stats, false,
-                )?;
-                let vmode = (vmeta.permissions().mode() & 0o0777) | 0o700;
-                let bmode = (bm.permissions().mode() & 0o0777) | 0o700;
-                if child_changed || vmode != bmode {
-                    fs::create_dir_all(&up)?;
-                    let _ = fs::set_permissions(&up, fs::Permissions::from_mode(vmode));
-                    changed = true;
-                }
-            } else {
-                fs::create_dir_all(up_dir)?;
-                copy_vfs_subtree_to_upper(&vp, &up, sealed_child.as_deref().filter(|p| p.is_dir()), &rel)?;
-                if bmeta_opt.is_some() && !try_set_overlay_opaque_dir(&up)? {
-                    #[cfg(target_os = "linux")]
-                    return Err(SandboxError::io_err(format!(
-                        "cannot record directory replacement in VFS upper layer '{}': overlay opaque xattr unsupported (EOPNOTSUPP/EPERM)",
-                        up.display()
-                    )));
-                }
-                let _ = fs::set_permissions(&up, fs::Permissions::from_mode((vmeta.permissions().mode() & 0o0777) | 0o700));
-                changed = true;
-            }
-        } else if vft.is_symlink() {
-            let vtarget = fs::read_link(&vp)?;
-            let same = bmeta_opt.as_ref().is_some_and(|bm| bm.file_type().is_symlink())
-                && fs::read_link(&bp).ok().as_ref() == Some(&vtarget);
-            if !same {
-                fs::create_dir_all(up_dir)?;
-                remove_path_if_exists(&up)?;
-                symlink(vtarget, &up)?;
-                changed = true;
-            }
-        } else if vft.is_file() {
-            let unchanged = if let Some(ref bm) = bmeta_opt && bm.file_type().is_file() {
-                if base_stats.get(&rel) == Some(&VfsBaseStat::from_meta(&vmeta)) {
-                    true
-                } else {
-                    let vmode = (vmeta.permissions().mode() & 0o0777) | 0o600;
-                    let bmode = (bm.permissions().mode() & 0o0777) | 0o600;
-                    bm.len() == vmeta.len() && vmode == bmode && files_bytes_equal(&bp, &vp)?
-                }
-            } else {
-                false
-            };
-            if !unchanged {
-                fs::create_dir_all(up_dir)?;
-                remove_path_if_exists(&up)?;
-                fs::copy(&vp, &up)?;
-                let _ = fs::set_permissions(&up, fs::Permissions::from_mode((vmeta.permissions().mode() & 0o0777) | 0o600));
-                changed = true;
-            }
-        }
+    struct DiffFrame {
+        base_dir: PathBuf,
+        vfs_dir: PathBuf,
+        sealed_dir: Option<PathBuf>,
+        up_dir: PathBuf,
+        rel_prefix: String,
+        is_root: bool,
+        depth: usize,
+        entries: Vec<fs::DirEntry>,
+        idx: usize,
+        vfs_names: HashSet<std::ffi::OsString>,
+        changed: bool,
+        /// When returning to parent frame, if this child dir changed or mode differed, finalize `up_dir`.
+        parent_mode_check: Option<(u32, u32)>,
     }
 
-    if base_dir.is_dir() {
-        let mut deleted_names = Vec::new();
-        for entry in fs::read_dir(base_dir)? {
-            let entry = entry?;
+    let mut restore = VfsModeRestore::new();
+    let root_entries = read_dir_collect_eacces(vfs_dir, &mut restore)?;
+    let mut stack = vec![DiffFrame {
+        base_dir: base_dir.to_path_buf(),
+        vfs_dir: vfs_dir.to_path_buf(),
+        sealed_dir: sealed_dir.map(Path::to_path_buf),
+        up_dir: up_dir.to_path_buf(),
+        rel_prefix: rel_prefix.to_string(),
+        is_root,
+        depth: 0,
+        entries: root_entries,
+        idx: 0,
+        vfs_names: HashSet::new(),
+        changed: false,
+        parent_mode_check: None,
+    }];
+
+    let mut last_result = false;
+    'frames: while let Some(mut frame) = stack.pop() {
+        if frame.depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "VFS directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
+        while frame.idx < frame.entries.len() {
+            let entry = &frame.entries[frame.idx];
+            frame.idx += 1;
             let fname = entry.file_name();
-            if !vfs_names.contains(&fname) {
-                deleted_names.push(fname);
+            if frame.is_root && fname == VFS_ROOT_WHITEOUTS_FILE {
+                continue;
+            }
+            frame.vfs_names.insert(fname.clone());
+            let rel = if frame.rel_prefix.is_empty() {
+                fname.to_string_lossy().into_owned()
+            } else {
+                format!("{}/{}", frame.rel_prefix, fname.to_string_lossy())
+            };
+            let (vp, bp, up) = (entry.path(), frame.base_dir.join(&fname), frame.up_dir.join(&fname));
+            let vmeta = fs::symlink_metadata(&vp)?;
+            let vft = vmeta.file_type();
+
+            if is_runtime_mountpoint_skeleton(&rel, &vp, &vmeta) && fs::symlink_metadata(&bp).is_err() {
+                continue;
+            }
+
+            let sealed_child = frame.sealed_dir.as_ref().map(|s| s.join(&fname));
+            if let Some(ref sc) = sealed_child
+                && vft.is_file()
+                && fs::symlink_metadata(sc).is_ok_and(|sm| sm.file_type().is_file() && sm.len() == vmeta.len())
+                && files_bytes_equal_eacces(sc, &vp, &mut restore)?
+            {
+                continue;
+            }
+
+            let bmeta_opt = match fs::symlink_metadata(&bp) {
+                Ok(m) => Some(m),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+
+            if vft.is_dir() {
+                if let Some(ref bm) = bmeta_opt && bm.file_type().is_dir() && !bm.file_type().is_symlink() {
+                    let child_entries = read_dir_collect_eacces(&vp, &mut restore)?;
+                    let vmode = (vmeta.permissions().mode() & 0o0777) | 0o700;
+                    let bmode = (bm.permissions().mode() & 0o0777) | 0o700;
+                    let next_depth = frame.depth + 1;
+                    stack.push(frame);
+                    stack.push(DiffFrame {
+                        base_dir: bp,
+                        vfs_dir: vp,
+                        sealed_dir: sealed_child.filter(|p| p.is_dir()),
+                        up_dir: up,
+                        rel_prefix: rel,
+                        is_root: false,
+                        depth: next_depth,
+                        entries: child_entries,
+                        idx: 0,
+                        vfs_names: HashSet::new(),
+                        changed: false,
+                        parent_mode_check: Some((vmode, bmode)),
+                    });
+                    continue 'frames;
+                } else {
+                    fs::create_dir_all(&frame.up_dir)?;
+                    copy_vfs_subtree_to_upper(&vp, &up, sealed_child.as_deref().filter(|p| p.is_dir()), &rel)?;
+                    if bmeta_opt.is_some() && !try_set_overlay_opaque_dir(&up)? {
+                        #[cfg(target_os = "linux")]
+                        return Err(SandboxError::io_err(format!(
+                            "cannot record directory replacement in VFS upper layer '{}': overlay opaque xattr unsupported (EOPNOTSUPP/EPERM)",
+                            up.display()
+                        )));
+                    }
+                    let _ = fs::set_permissions(&up, fs::Permissions::from_mode((vmeta.permissions().mode() & 0o0777) | 0o700));
+                    frame.changed = true;
+                }
+            } else if vft.is_symlink() {
+                let vtarget = fs::read_link(&vp)?;
+                let same = bmeta_opt.as_ref().is_some_and(|bm| bm.file_type().is_symlink())
+                    && fs::read_link(&bp).ok().as_ref() == Some(&vtarget);
+                if !same {
+                    fs::create_dir_all(&frame.up_dir)?;
+                    remove_path_if_exists(&up)?;
+                    symlink(vtarget, &up)?;
+                    frame.changed = true;
+                }
+            } else if vft.is_file() {
+                let unchanged = if let Some(ref bm) = bmeta_opt && bm.file_type().is_file() {
+                    if base_stats.get(&rel) == Some(&VfsBaseStat::from_meta(&vmeta)) {
+                        true
+                    } else {
+                        let vmode = (vmeta.permissions().mode() & 0o0777) | 0o600;
+                        let bmode = (bm.permissions().mode() & 0o0777) | 0o600;
+                        bm.len() == vmeta.len() && vmode == bmode && files_bytes_equal_eacces(&bp, &vp, &mut restore)?
+                    }
+                } else {
+                    false
+                };
+                if !unchanged {
+                    fs::create_dir_all(&frame.up_dir)?;
+                    remove_path_if_exists(&up)?;
+                    copy_file_handling_eacces(&vp, &up, &mut restore)?;
+                    let _ = fs::set_permissions(&up, fs::Permissions::from_mode((vmeta.permissions().mode() & 0o0777) | 0o600));
+                    frame.changed = true;
+                }
             }
         }
-        if !deleted_names.is_empty() {
-            fs::create_dir_all(up_dir)?;
-            let mut need_opaque_fallback = false;
-            for fname in &deleted_names {
-                let wh_path = up_dir.join(fname);
-                remove_path_if_exists(&wh_path)?;
-                if !try_create_overlay_whiteout(&wh_path)? {
-                    need_opaque_fallback = true;
-                    break;
+
+        if frame.base_dir.is_dir() {
+            let mut deleted_names = Vec::new();
+            for entry in read_dir_collect_eacces(&frame.base_dir, &mut restore)? {
+                let fname = entry.file_name();
+                if !frame.vfs_names.contains(&fname) {
+                    deleted_names.push(fname);
                 }
             }
-            if need_opaque_fallback {
-                if is_root {
-                    return Err(SandboxError::io_err(
-                        "cannot record root-level deletion in VFS upper layer: mknod whiteout unsupported (EPERM/EOPNOTSUPP)",
-                    ));
+            if !deleted_names.is_empty() {
+                fs::create_dir_all(&frame.up_dir)?;
+                let mut need_opaque_fallback = false;
+                for fname in &deleted_names {
+                    let wh_path = frame.up_dir.join(fname);
+                    remove_path_if_exists(&wh_path)?;
+                    if !try_create_overlay_whiteout(&wh_path)? {
+                        need_opaque_fallback = true;
+                        break;
+                    }
                 }
-                // Rootless `mknod` whiteout is disallowed; mark this directory opaque and materialize
-                // its surviving entries so deleted base entries stay hidden on both VFS and OverlayFS.
-                for fname in &deleted_names { let _ = remove_path_if_exists(&up_dir.join(fname)); }
-                copy_vfs_subtree_to_upper(vfs_dir, up_dir, sealed_dir, rel_prefix)?;
-                if !try_set_overlay_opaque_dir(up_dir)? {
-                    return Err(SandboxError::io_err(format!(
-                        "cannot record deletion in VFS upper directory '{}': neither whiteout mknod nor overlay opaque xattr is supported on this filesystem",
-                        up_dir.display()
-                    )));
+                if need_opaque_fallback {
+                    for fname in &deleted_names { let _ = remove_path_if_exists(&frame.up_dir.join(fname)); }
+                    if frame.is_root {
+                        // Rootless `mknod` whiteout is disallowed at `/` and root cannot be marked
+                        // opaque; record deleted root entry names in a sidecar manifest applied by
+                        // `apply_upper_to_vfs_dir` so root-level deletions persist cleanly without
+                        // wedging snapshots or sync push.
+                        let mut root_deleted: Vec<String> = deleted_names
+                            .iter()
+                            .filter_map(|n| n.to_str().map(str::to_string))
+                            .collect();
+                        root_deleted.sort();
+                        atomic_write_file(
+                            &frame.up_dir.join(VFS_ROOT_WHITEOUTS_FILE),
+                            &serde_json::to_vec(&root_deleted)?,
+                            None,
+                            false,
+                        )?;
+                    } else {
+                        // Rootless `mknod` whiteout is disallowed; mark this directory opaque and materialize
+                        // its surviving entries so deleted base entries stay hidden on both VFS and OverlayFS.
+                        copy_vfs_subtree_to_upper(&frame.vfs_dir, &frame.up_dir, frame.sealed_dir.as_deref(), &frame.rel_prefix)?;
+                        if !try_set_overlay_opaque_dir(&frame.up_dir)? {
+                            return Err(SandboxError::io_err(format!(
+                                "cannot record deletion in VFS upper directory '{}': neither whiteout mknod nor overlay opaque xattr is supported on this filesystem",
+                                frame.up_dir.display()
+                            )));
+                        }
+                    }
+                }
+                frame.changed = true;
+            }
+        }
+
+        let child_changed = frame.changed;
+        if let Some((vmode, bmode)) = frame.parent_mode_check {
+            if child_changed || vmode != bmode {
+                fs::create_dir_all(&frame.up_dir)?;
+                let _ = fs::set_permissions(&frame.up_dir, fs::Permissions::from_mode(vmode));
+                if let Some(parent) = stack.last_mut() {
+                    parent.changed = true;
                 }
             }
-            changed = true;
+        } else {
+            last_result = child_changed;
         }
     }
-    Ok(changed)
+    Ok(last_result)
 }
 
 fn compute_vfs_stamp(base: &Path, sealed: &Path, writable: bool) -> String {
@@ -528,38 +730,52 @@ fn clone_tree(
     mut base_stats: Option<&mut HashMap<String, VfsBaseStat>>,
     rel_prefix: &str,
 ) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let fname = entry.file_name();
-        let (sp, dp) = (entry.path(), dst.join(&fname));
-        let rel = if rel_prefix.is_empty() {
-            fname.to_string_lossy().into_owned()
-        } else {
-            format!("{rel_prefix}/{}", fname.to_string_lossy())
-        };
-        let meta = fs::symlink_metadata(&sp)?;
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            clone_tree(&sp, &dp, allow_hardlink, backdate, base_stats.as_deref_mut(), &rel)?;
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o700));
-        } else if ft.is_symlink() {
-            if fs::symlink_metadata(&dp).is_ok() { let _ = fs::remove_file(&dp); }
-            symlink(fs::read_link(&sp)?, &dp)?;
-        } else if ft.is_file() && !(allow_hardlink && fs::hard_link(&sp, &dp).is_ok()) {
-            fs::copy(&sp, &dp)?;
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o600));
-            if let Some(bt) = backdate
-                && let Ok(wf) = fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&dp)
-            {
-                let _ = wf.set_modified(bt);
-                if let (Some(stats), Ok(m2)) = (base_stats.as_deref_mut(), wf.metadata()) {
+    let mut restore = VfsModeRestore::new();
+    let mut stack: Vec<(PathBuf, PathBuf, String, usize)> = vec![(src.to_path_buf(), dst.to_path_buf(), rel_prefix.to_string(), 0)];
+    let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    while let Some((cur_src, cur_dst, cur_prefix, depth)) = stack.pop() {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "VFS rootfs directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
+        fs::create_dir_all(&cur_dst)?;
+        let entries = read_dir_collect_eacces(&cur_src, &mut restore)?;
+        for entry in entries {
+            let fname = entry.file_name();
+            let (sp, dp) = (entry.path(), cur_dst.join(&fname));
+            let rel = if cur_prefix.is_empty() {
+                fname.to_string_lossy().into_owned()
+            } else {
+                format!("{cur_prefix}/{}", fname.to_string_lossy())
+            };
+            let meta = fs::symlink_metadata(&sp)?;
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                dir_modes.push((dp.clone(), (meta.permissions().mode() & 0o0777) | 0o700));
+                stack.push((sp, dp, rel, depth + 1));
+            } else if ft.is_symlink() {
+                if fs::symlink_metadata(&dp).is_ok() { let _ = fs::remove_file(&dp); }
+                symlink(fs::read_link(&sp)?, &dp)?;
+            } else if ft.is_file() && !(allow_hardlink && fs::hard_link(&sp, &dp).is_ok()) {
+                copy_file_handling_eacces(&sp, &dp, &mut restore)?;
+                let _ = fs::set_permissions(&dp, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o600));
+                if let Some(bt) = backdate
+                    && let Ok(wf) = fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&dp)
+                {
+                    let _ = wf.set_modified(bt);
+                    if let (Some(stats), Ok(m2)) = (base_stats.as_deref_mut(), wf.metadata()) {
+                        stats.insert(rel, VfsBaseStat::from_meta(&m2));
+                    }
+                } else if let (Some(stats), Ok(m2)) = (base_stats.as_deref_mut(), fs::symlink_metadata(&dp)) {
                     stats.insert(rel, VfsBaseStat::from_meta(&m2));
                 }
-            } else if let (Some(stats), Ok(m2)) = (base_stats.as_deref_mut(), fs::symlink_metadata(&dp)) {
-                stats.insert(rel, VfsBaseStat::from_meta(&m2));
             }
         }
+    }
+    for (dp, mode) in dir_modes.into_iter().rev() {
+        let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(mode));
     }
     Ok(())
 }

@@ -334,9 +334,8 @@ fn recover_restore_txn_v2(layout: &SandboxLayout, txn: &SandboxCommitTxn) -> Res
         }
     }
 
-    let _ = fs::remove_file(layout.restore_txn_path());
-    if done_path.exists() { let _ = fs::remove_file(&done_path); }
-    if pending_path.exists() { let _ = fs::remove_file(&pending_path); }
+    // Remove staged and backup artifacts BEFORE unlinking `.rsbx_restore_txn.json` so a crash
+    // mid-cleanup is re-driven by `recover_restore_txn` instead of leaking multi-GB backups.
     for d in &txn.dirs {
         if let Some(ref st_name) = d.stage_name {
             let p = layout.root.join(st_name);
@@ -355,6 +354,9 @@ fn recover_restore_txn_v2(layout: &SandboxLayout, txn: &SandboxCommitTxn) -> Res
             if p.exists() { let _ = fs::remove_file(&p); }
         }
     }
+    let _ = fs::remove_file(layout.restore_txn_path());
+    if done_path.exists() { let _ = fs::remove_file(&done_path); }
+    if pending_path.exists() { let _ = fs::remove_file(&pending_path); }
     Ok(())
 }
 
@@ -533,9 +535,8 @@ pub(crate) fn commit_sandbox_state_atomic(
         return Err(e);
     }
 
-    // Phase 3: Commit succeeded; discard journal and all backup artifacts.
-    let _ = fs::remove_file(layout.restore_txn_path());
-    if done_path.exists() { let _ = fs::remove_file(&done_path); }
+    // Phase 3: Commit succeeded; purge backup artifacts BEFORE unlinking the journal so a crash
+    // during slow recursive deletion of old workspace/upper trees never leaks them permanently.
     for d in &txn.dirs {
         if let Some(ref st_name) = d.stage_name {
             let p = layout.root.join(st_name);
@@ -550,6 +551,8 @@ pub(crate) fn commit_sandbox_state_atomic(
             if p.exists() { let _ = fs::remove_file(&p); }
         }
     }
+    let _ = fs::remove_file(layout.restore_txn_path());
+    if done_path.exists() { let _ = fs::remove_file(&done_path); }
     Ok(())
 }
 
@@ -626,7 +629,7 @@ impl SandboxLayout {
         config_path => "config.json", sync_state_path => ".sync_state.json", sync_meta_path => ".sync_meta.json",
         encrypted_index_path => ".encrypted_index.json", restore_txn_path => ".rsbx_restore_txn.json",
         usage_cache_path => ".usage_cache.json", net_events_path => "net_events.jsonl",
-        plain_tmpfs_dir => ".plain_mnt", upper_tmpfs_dir => ".upper_mnt", upper_enc_path => "upper.enc",
+        plain_tmpfs_dir => ".plain_mnt", upper_tmpfs_dir => ".upper_mnt", upper_merge_tmpfs_dir => ".upper_merge_mnt", upper_enc_path => "upper.enc",
         workspace_dir => "workspace", upper_dir => "upper", work_dir => "work", merged_dir => "merged",
         cmd_base_dir => "cmd_base", sealed_bins_dir => "sealed_bins", vfs_rootfs_dir => "vfs_rootfs", snapshots_dir => "snapshots",
     }
@@ -668,6 +671,7 @@ impl SandboxLayout {
                 if let Some(name) = entry.file_name().to_str()
                     && let Some(target_name) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".rsbx_swap_bak"))
                     && !target_name.is_empty()
+                    && let Ok(_snap_guard) = SandboxLock::exclusive_nonblock(&self.snapshot_lock_path(target_name), target_name)
                 {
                     recover_dir_swap(&snaps.join(target_name))?;
                 }
@@ -717,25 +721,36 @@ impl SandboxLayout {
         [a, b, c, d, e, f]
     }
 
-    fn load_valid_usage_cache(&self) -> Option<u64> {
+    fn load_usage_cache_raw(&self) -> Option<(u64, [i64; 6])> {
         let raw = fs::read_to_string(self.usage_cache_path()).ok()?;
         let mut it = raw.split_ascii_whitespace();
         let bytes: u64 = it.next()?.parse().ok()?;
         let mut mtimes = [0i64; 6];
         for slot in &mut mtimes { *slot = it.next()?.parse().ok()?; }
+        Some((bytes, mtimes))
+    }
+
+    fn load_valid_usage_cache(&self) -> Option<u64> {
+        let (bytes, mtimes) = self.load_usage_cache_raw()?;
         (mtimes == self.usage_mtimes()).then_some(bytes)
     }
 
     fn store_usage_cache(&self, bytes: u64) {
         let m = self.usage_mtimes();
-        let _ = fs::write(self.usage_cache_path(), format!("{bytes} {} {} {} {} {} {}\n", m[0], m[1], m[2], m[3], m[4], m[5]));
+        let payload = format!("{bytes} {} {} {} {} {} {}\n", m[0], m[1], m[2], m[3], m[4], m[5]);
+        let _ = atomic_write_file(&self.usage_cache_path(), payload.as_bytes(), None, false);
     }
 
     pub fn record_usage_delta(&self, old_bytes: u64, new_bytes: u64) {
-        if let Ok(raw) = fs::read_to_string(self.usage_cache_path())
-            && let Some(prev) = raw.split_ascii_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-        {
-            self.store_usage_cache(prev.saturating_sub(old_bytes).saturating_add(new_bytes));
+        if let Some((prev, mtimes)) = self.load_usage_cache_raw() {
+            let cur = self.usage_mtimes();
+            // Only preserve the cached baseline if `upper/` and `config.json` mtimes still match
+            // (workspace top-level mtime may legitimately advance from the write itself).
+            if mtimes[2..6] == cur[2..6] {
+                self.store_usage_cache(prev.saturating_sub(old_bytes).saturating_add(new_bytes));
+            } else {
+                self.invalidate_usage_cache();
+            }
         }
     }
 
@@ -759,9 +774,21 @@ const LOCK_UN: i32 = 8;
 
 impl SandboxLock {
     fn acquire(lock_path: &Path, op: i32, ctx: &str, busy_sandbox_id: Option<&str>) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
         if let Some(parent) = lock_path.parent() { fs::create_dir_all(parent)?; }
-        loop {
-            let file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lock_path)?;
+        const MAX_LOCK_RETRIES: usize = 128;
+        for attempt in 0..MAX_LOCK_RETRIES {
+            let file = OpenOptions::new()
+                .create(true).read(true).write(true).truncate(false)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(lock_path)
+                .map_err(|e| {
+                    if e.raw_os_error() == Some(libc::ELOOP) {
+                        SandboxError::path_escape(format!("refusing to acquire lock on symlink '{}'", lock_path.display()))
+                    } else {
+                        SandboxError::io(ctx, e)
+                    }
+                })?;
             loop {
                 if unsafe { flock(file.as_raw_fd(), op) } == 0 { break; }
                 let err = std::io::Error::last_os_error();
@@ -775,7 +802,11 @@ impl SandboxLock {
                 return Ok(Self { file });
             }
             unsafe { let _ = flock(file.as_raw_fd(), LOCK_UN); }
+            if attempt >= 4 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
+        Err(SandboxError::io(ctx, std::io::Error::other(format!("lock file '{}' changed repeatedly during acquisition", lock_path.display()))))
     }
     pub fn shared(lock_path: &Path) -> Result<Self> { Self::acquire(lock_path, LOCK_SH, "acquire shared sandbox lock", None) }
     pub fn exclusive_blocking(lock_path: &Path) -> Result<Self> { Self::acquire(lock_path, LOCK_EX, "acquire exclusive blocking lock", None) }

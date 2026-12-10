@@ -179,6 +179,7 @@ pub(crate) fn apply_begin_shutdown(
             cur.id, cur.state
         )));
     }
+    cur.shutdown_generation = cur.shutdown_generation.wrapping_add(1);
     let snapshot_before = cur.clone();
     cur.pending_shutdown = Some(req.clone());
     cur.state = shutdown_transitional_state(req.mode);
@@ -206,6 +207,15 @@ pub(crate) fn apply_complete_shutdown_ok(
     }
 }
 
+/// Returns `true` if a sandbox assigned to an `Offline` node should be evacuated during
+/// housekeeping. Includes `Failed` sandboxes whose `pending_shutdown` is `None` or
+/// `Hibernate`/`Stop` (keeping `Failed + Destroy` intact so the reconciler still deletes remote state).
+pub(crate) fn is_offline_node_evacuatable(sbx: &SandboxInstance) -> bool {
+    matches!(sbx.state, SandboxState::Running | SandboxState::Stopped | SandboxState::WarmPooled)
+        || (sbx.state == SandboxState::Failed
+            && sbx.pending_shutdown.as_ref().is_none_or(|p| p.mode != ShutdownMode::Destroy))
+}
+
 /// Applies offline-node sandbox evacuation transition. Returns `true` if transitioned to `Terminated`.
 pub(crate) fn apply_offline_node_sandbox(
     sbx: &mut SandboxInstance,
@@ -222,6 +232,7 @@ pub(crate) fn apply_offline_node_sandbox(
     } else {
         SandboxState::Failed
     };
+    sbx.pending_shutdown = None;
     sbx.assigned_node = None;
     sbx.updated_at = now;
     terminated
@@ -247,7 +258,8 @@ pub(crate) fn maybe_reap_missing_heartbeat_lease(
 ) -> bool {
     let missing_and_unskewed = matches!(sbx.state, SandboxState::Running | SandboxState::WarmPooled)
         && req.observed_at.is_some_and(|at| {
-            at <= now + ChronoDuration::seconds(2) && at - sbx.updated_at >= ChronoDuration::seconds(2)
+            at <= now + ChronoDuration::seconds(2)
+                && at.min(now) - sbx.updated_at >= ChronoDuration::seconds(2)
         })
         && req.held_leases.get(&sbx.id) != Some(&sbx.lease_epoch);
     if !missing_and_unskewed {

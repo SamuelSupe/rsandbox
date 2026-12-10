@@ -238,11 +238,13 @@ impl SessionCookiePayload {
     }
 }
 
-/// Thread-safe double-checked TTL cache with optional forced-refresh cooldown.
+type TtlCacheEntry<T> = Option<(T, Instant, Option<Instant>, u64)>;
+
+/// Thread-safe double-checked TTL cache with optional forced-refresh cooldown and monotonic generation.
 struct TtlCache<T> {
     ttl: Duration,
     cooldown: Option<Duration>,
-    entry: RwLock<Option<(T, Instant, Option<Instant>)>>,
+    entry: RwLock<TtlCacheEntry<T>>,
     refresh_lock: Mutex<()>,
 }
 
@@ -252,36 +254,37 @@ impl<T: Clone> TtlCache<T> {
     }
 
     fn cached_stale(&self) -> Option<T> {
-        self.entry.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(v, _, _)| v.clone())
+        self.entry.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(v, _, _, _)| v.clone())
     }
 
-    /// Returns `(value, freshly_fetched)` so callers skip duplicate work during cooldown.
-    fn get_or_refresh(&self, force: bool, fetch: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
+    /// Returns `(value, freshly_fetched, generation)` so callers detect concurrent refreshes during cooldown.
+    fn get_or_refresh(&self, force: bool, fetch: impl FnOnce() -> Result<T>) -> Result<(T, bool, u64)> {
         if !force
-            && let Some((v, fetched_at, _)) = self.entry.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && let Some((v, fetched_at, _, generation)) = self.entry.read().unwrap_or_else(|e| e.into_inner()).as_ref()
             && fetched_at.elapsed() < self.ttl
         {
-            return Ok((v.clone(), false));
+            return Ok((v.clone(), false, *generation));
         }
         let _guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_forced = if let Some((v, fetched_at, last_forced)) =
+        let (prev_forced, prev_gen) = if let Some((v, fetched_at, last_forced, generation)) =
             self.entry.read().unwrap_or_else(|e| e.into_inner()).as_ref()
         {
             if !force && fetched_at.elapsed() < self.ttl {
-                return Ok((v.clone(), false));
+                return Ok((v.clone(), false, *generation));
             }
             if force && let Some(cd) = self.cooldown && last_forced.is_some_and(|t| t.elapsed() < cd) {
-                return Ok((v.clone(), false));
+                return Ok((v.clone(), false, *generation));
             }
-            *last_forced
+            (*last_forced, *generation)
         } else {
-            None
+            (None, 0)
         };
         let fresh = fetch()?;
         let now = Instant::now();
+        let next_gen = prev_gen.saturating_add(1);
         *self.entry.write().unwrap_or_else(|e| e.into_inner()) =
-            Some((fresh.clone(), now, if force { Some(now) } else { prev_forced }));
-        Ok((fresh, true))
+            Some((fresh.clone(), now, if force { Some(now) } else { prev_forced }, next_gen));
+        Ok((fresh, true, next_gen))
     }
 }
 
@@ -546,7 +549,8 @@ impl OidcManager {
     }
     pub fn warm_discovery(&self) -> Result<()> {
         let doc = self.get_discovery(true)?;
-        let _ = self.get_jwks(&doc.jwks_uri, true)?;
+        // Populate JWKS without triggering the forced-refresh cooldown so an immediate key rotation still refreshes.
+        let _ = self.get_jwks(&doc.jwks_uri, false)?;
         Ok(())
     }
 
@@ -766,10 +770,10 @@ impl OidcManager {
                 doc.end_session_endpoint = Some(normalize_oidc_url(end, "OIDC end_session_endpoint", allow_http)?);
             }
             Ok(Arc::new(doc))
-        }).map(|(doc, _)| doc)
+        }).map(|(doc, _, _)| doc)
     }
 
-    fn get_jwks(&self, jwks_uri: &str, force: bool) -> Result<(Arc<[ParsedJwk]>, bool)> {
+    fn get_jwks(&self, jwks_uri: &str, force: bool) -> Result<(Arc<[ParsedJwk]>, bool, u64)> {
         self.jwks.get_or_refresh(force, || {
             let doc: JwksDocument = self.http_get_json(jwks_uri, None, "OIDC JWKS")?;
             Ok(doc.keys.iter().filter_map(ParsedJwk::from_raw).take(OIDC_MAX_JWKS_KEYS).collect::<Vec<_>>().into())
@@ -804,10 +808,12 @@ impl OidcManager {
 
     fn verify_id_token(&self, doc: &DiscoveryDocument, jwt: &str, expected_nonce: &str) -> Result<Value> {
         let parsed = parse_jws_compact(jwt)?;
-        let (keys, _) = self.get_jwks(&doc.jwks_uri, false)?;
+        let (keys, _, gen1) = self.get_jwks(&doc.jwks_uri, false)?;
         if let Err(first_err) = verify_jws_with_keys(&parsed.header, parsed.signing_input, &parsed.signature, &keys) {
-            let (refreshed, did_refresh) = self.get_jwks(&doc.jwks_uri, true)?;
-            if !did_refresh { return Err(first_err); }
+            let (refreshed, did_refresh, gen2) = self.get_jwks(&doc.jwks_uri, true)?;
+            // Retry against `refreshed` whenever either we performed the refresh OR a concurrent caller
+            // already rotated the JWKS cache (`gen2 != gen1`) while we waited on `refresh_lock`.
+            if !did_refresh && gen2 == gen1 { return Err(first_err); }
             verify_jws_with_keys(&parsed.header, parsed.signing_input, &parsed.signature, &refreshed)?;
         }
         let claims: Value = serde_json::from_slice(&parsed.payload)

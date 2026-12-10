@@ -99,7 +99,7 @@ impl VolumeManager {
         self.prepare_mounts_for_lease(sandbox_id, holder_key, encrypted, requests, store, false).await
     }
 
-    pub(crate) async fn prepare_mounts_for_lease(
+    pub async fn prepare_mounts_for_lease(
         &self, sandbox_id: &str, holder_key: &str, sandbox_encrypted: bool,
         requests: &[VolumeMountRequest], store: Option<Arc<dyn ObjectStore>>, restore_existing_lease: bool,
     ) -> Result<Vec<DataMountSpec>> {
@@ -107,7 +107,7 @@ impl VolumeManager {
 
         struct PrepareRollbackGuard {
             ro_entries: Arc<Mutex<BTreeMap<String, RoDatasetEntry>>>, volumes_dir: PathBuf,
-            sandbox_id: String, holder_key: String, ro_keys: Vec<String>, rw_mounts: Vec<VolumeMountRequest>, armed: bool,
+            sandbox_id: String, holder_key: String, ro_keys: Vec<String>, rw_mounts: Vec<(VolumeMountRequest, String)>, armed: bool,
         }
         impl Drop for PrepareRollbackGuard {
             fn drop(&mut self) {
@@ -119,7 +119,7 @@ impl VolumeManager {
                 if let Ok(h) = tokio::runtime::Handle::try_current() {
                     h.spawn(async move {
                         if !rk.is_empty() { release_ro_holders_locked(&mut *ro.lock().await, &hk, rk); }
-                        if !rwm.is_empty() { evict_rw_volume_dirs_in(&vd, &sid, &rwm).await; }
+                        if !rwm.is_empty() { evict_rw_volume_dirs_if_matching_in(&vd, &sid, &rwm).await; }
                     });
                 } else if let Ok(mut g) = ro.try_lock() { release_ro_holders_locked(&mut g, &hk, rk); }
             }
@@ -145,8 +145,8 @@ impl VolumeManager {
                     }
                     VolumeKind::ObjectStoreRw => {
                         let (norm_src, use_enc) = (normalize_ro_key(&req.source), sandbox_encrypted && !req.plaintext);
-                        let (host_source, created) = self.hydrate_rw_volume(sandbox_id, &req.name, &norm_src, need_store(&req.name)?, restore_existing_lease).await?;
-                        if created { rollback.rw_mounts.push(req.clone()); }
+                        let (host_source, created_token) = self.hydrate_rw_volume(sandbox_id, &req.name, &norm_src, need_store(&req.name)?, restore_existing_lease).await?;
+                        if let Some(tok) = created_token { rollback.rw_mounts.push((req.clone(), tok)); }
                         DataMountSpec { host_source, target, mode, allow_exec: req.allow_exec, encrypted: use_enc, volume_id: use_enc.then(|| req.name.clone()) }
                     }
                     VolumeKind::HostPath => DataMountSpec {
@@ -161,7 +161,9 @@ impl VolumeManager {
         rollback.armed = false;
         if res.is_err() {
             if !rollback.ro_keys.is_empty() { release_ro_holders_locked(&mut *self.ro_entries.lock().await, holder_key, std::mem::take(&mut rollback.ro_keys)); }
-            if !rollback.rw_mounts.is_empty() { self.evict_rw_volume_dirs(sandbox_id, &std::mem::take(&mut rollback.rw_mounts)).await; }
+            if !rollback.rw_mounts.is_empty() {
+                evict_rw_volume_dirs_if_matching_in(&self.volumes_dir, sandbox_id, &std::mem::take(&mut rollback.rw_mounts)).await;
+            }
         }
         self.evict_lru_if_needed().await;
         res
@@ -212,6 +214,33 @@ impl VolumeManager {
 
     pub async fn evict_rw_volume_dirs(&self, sandbox_id: &str, requests: &[VolumeMountRequest]) {
         evict_rw_volume_dirs_in(&self.volumes_dir, sandbox_id, requests).await;
+    }
+
+    pub async fn evict_rw_volume_dirs_if_matching(&self, sandbox_id: &str, items: &[(VolumeMountRequest, String)]) {
+        evict_rw_volume_dirs_if_matching_in(&self.volumes_dir, sandbox_id, items).await;
+    }
+
+    pub(crate) async fn snapshot_rw_incarnations(&self, sandbox_id: &str, requests: &[VolumeMountRequest]) -> Vec<(VolumeMountRequest, String)> {
+        let rw: Vec<(VolumeMountRequest, PathBuf, PathBuf)> = requests.iter()
+            .filter(|r| r.kind == VolumeKind::ObjectStoreRw)
+            .map(|r| {
+                let (_, _, lock_path) = rw_volume_paths(&self.volumes_dir, sandbox_id, &r.name);
+                let inc_path = rw_incarnation_path(&self.volumes_dir, sandbox_id, &r.name);
+                (r.clone(), inc_path, lock_path)
+            })
+            .collect();
+        if rw.is_empty() { return Vec::new(); }
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(rw.len());
+            for (req, inc_path, lock_path) in rw {
+                let _guard = rsandbox::storage::SandboxLock::exclusive_blocking(&lock_path).ok();
+                if let Ok(tok) = fs::read_to_string(&inc_path) {
+                    let t = tok.trim().to_string();
+                    if !t.is_empty() { out.push((req, t)); }
+                }
+            }
+            out
+        }).await.unwrap_or_default()
     }
 
     async fn download_lock_for(&self, source: &str) -> Arc<Mutex<()>> {
@@ -331,34 +360,61 @@ impl VolumeManager {
         Ok((target_dir, inserted))
     }
 
-    async fn hydrate_rw_volume(&self, sandbox_id: &str, vol_name: &str, source: &str, store: Arc<dyn ObjectStore>, restore_existing: bool) -> Result<(PathBuf, bool)> {
+    async fn hydrate_rw_volume(&self, sandbox_id: &str, vol_name: &str, source: &str, store: Arc<dyn ObjectStore>, restore_existing: bool) -> Result<(PathBuf, Option<String>)> {
         let (stage_dir, state_path, lock_path) = rw_volume_paths(&self.volumes_dir, sandbox_id, vol_name);
-        let (prefix, dir_c) = (normalize_prefix(source), stage_dir.clone());
-        let newly_created = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let inc_path = rw_incarnation_path(&self.volumes_dir, sandbox_id, vol_name);
+        let (prefix, dir_c, vname_owned) = (normalize_prefix(source), stage_dir.clone(), vol_name.to_string());
+        let created_token = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
             let _guard = rsandbox::storage::SandboxLock::exclusive_blocking(&lock_path)?;
-            if restore_existing && dir_c.is_dir() && state_path.is_file() { return Ok(false); }
             let parent = dir_c.parent().unwrap();
+            let backup = parent.join(format!(".previous-{}", dir_c.file_name().unwrap().to_string_lossy()));
+            let prev_state = parent.join(format!(".previous_sync_{vname_owned}.json"));
+            // Only reuse existing hydrated state when no interrupted swap backup/state markers exist.
+            if restore_existing && dir_c.is_dir() && state_path.is_file() && !backup.exists() && !prev_state.exists() {
+                return Ok(None);
+            }
             fs::create_dir_all(parent)?;
             let tmp = tempfile::Builder::new().prefix(".hydrate-").tempdir_in(parent)?;
             let fresh = tmp.path().join("new");
             fs::create_dir(&fresh)?;
             download_prefix_parallel(&prefix, &fresh, store.as_ref())?;
             let digests = compute_dir_digests_cached(&fresh, &BTreeMap::new())?;
-            let backup = parent.join(format!(".previous-{}", dir_c.file_name().unwrap().to_string_lossy()));
             if backup.exists() {
                 if dir_c.exists() { force_remove_dir_all(&backup)?; } else { fs::rename(&backup, &dir_c)?; }
             }
+            if prev_state.exists() {
+                if !state_path.exists() && dir_c.exists() { let _ = fs::rename(&prev_state, &state_path); }
+                else { let _ = fs::remove_file(&prev_state); }
+            }
             let replacing = dir_c.exists();
+            let had_state = state_path.exists();
             if replacing { fs::rename(&dir_c, &backup)?; }
-            if let Err(e) = fs::rename(&fresh, &dir_c).map_err(OrchError::from).and_then(|()| save_vol_digests(&state_path, &digests)) {
-                if dir_c.exists() { fs::rename(&dir_c, &fresh)?; }
-                if replacing { fs::rename(&backup, &dir_c)?; }
+            // Move stale `.sync_<vol>.json` aside BEFORE publishing `fresh -> dir_c` so a crash
+            // mid-swap never leaves the new directory paired with stale pre-swap digest state.
+            if had_state && let Err(e) = fs::rename(&state_path, &prev_state) {
+                if replacing { let _ = fs::rename(&backup, &dir_c); }
+                return Err(e.into());
+            }
+            let token = rsandbox::crypto::random_token_hex(16)
+                .map_err(|e| OrchError::internal(format!("failed generating volume incarnation token: {e}")))?;
+            let swap_res = fs::rename(&fresh, &dir_c)
+                .map_err(OrchError::from)
+                .and_then(|()| {
+                    rsandbox::storage::atomic_write_file(&inc_path, token.as_bytes(), None, false)
+                        .map_err(|e| OrchError::internal(format!("failed writing volume incarnation token: {e}")))
+                })
+                .and_then(|()| save_vol_digests(&state_path, &digests));
+            if let Err(e) = swap_res {
+                if dir_c.exists() { let _ = fs::rename(&dir_c, &fresh); }
+                if replacing { let _ = fs::rename(&backup, &dir_c); }
+                if had_state && prev_state.exists() { let _ = fs::rename(&prev_state, &state_path); }
                 return Err(e);
             }
+            if prev_state.exists() { let _ = fs::remove_file(&prev_state); }
             if replacing { force_remove_dir_all(&backup)?; }
-            Ok(!replacing)
+            Ok(Some(token))
         }).await.map_err(|e| OrchError::internal(format!("rw volume hydrate join error: {e}")))??;
-        Ok((stage_dir, newly_created))
+        Ok((stage_dir, created_token))
     }
 
     pub(crate) async fn validate_host_path(&self, raw: &str) -> Result<PathBuf> {
@@ -393,18 +449,50 @@ fn rw_volume_paths(volumes_dir: &Path, sandbox_id: &str, vol_name: &str) -> (Pat
     (root.join(vol_name), root.join(format!(".sync_{vol_name}.json")), rw_lock_path(volumes_dir, sandbox_id, vol_name))
 }
 
+fn rw_incarnation_path(volumes_dir: &Path, sandbox_id: &str, vol_name: &str) -> PathBuf {
+    volumes_dir.join(sandbox_id).join(format!(".incarnation_{vol_name}"))
+}
+
 async fn evict_rw_volume_dirs_in(volumes_dir: &Path, sandbox_id: &str, requests: &[VolumeMountRequest]) {
-    let mut by_name: BTreeMap<&str, (PathBuf, PathBuf, PathBuf)> = BTreeMap::new();
+    let mut by_name: BTreeMap<&str, (PathBuf, PathBuf, PathBuf, PathBuf)> = BTreeMap::new();
     for req in requests.iter().filter(|r| r.kind == VolumeKind::ObjectStoreRw) {
-        by_name.entry(req.name.as_str()).or_insert_with(|| rw_volume_paths(volumes_dir, sandbox_id, &req.name));
+        by_name.entry(req.name.as_str()).or_insert_with(|| {
+            let (d, s, l) = rw_volume_paths(volumes_dir, sandbox_id, &req.name);
+            (d, s, l, rw_incarnation_path(volumes_dir, sandbox_id, &req.name))
+        });
     }
     if by_name.is_empty() { return; }
     let paths: Vec<_> = by_name.into_values().collect();
     let _ = tokio::task::spawn_blocking(move || {
-        for (dir, state_file, lock_file) in paths {
+        for (dir, state_file, lock_file, inc_file) in paths {
             let _lock = rsandbox::storage::SandboxLock::exclusive_blocking(&lock_file).ok();
             if dir.exists() { let _ = force_remove_dir_all(&dir); }
             if state_file.exists() { let _ = fs::remove_file(&state_file); }
+            if inc_file.exists() { let _ = fs::remove_file(&inc_file); }
+        }
+    }).await;
+}
+
+async fn evict_rw_volume_dirs_if_matching_in(volumes_dir: &Path, sandbox_id: &str, items: &[(VolumeMountRequest, String)]) {
+    let mut by_name: BTreeMap<&str, (PathBuf, PathBuf, PathBuf, PathBuf, String)> = BTreeMap::new();
+    for (req, tok) in items.iter().filter(|(r, _)| r.kind == VolumeKind::ObjectStoreRw) {
+        by_name.entry(req.name.as_str()).or_insert_with(|| {
+            let (d, s, l) = rw_volume_paths(volumes_dir, sandbox_id, &req.name);
+            (d, s, l, rw_incarnation_path(volumes_dir, sandbox_id, &req.name), tok.clone())
+        });
+    }
+    if by_name.is_empty() { return; }
+    let paths: Vec<_> = by_name.into_values().collect();
+    let _ = tokio::task::spawn_blocking(move || {
+        for (dir, state_file, lock_file, inc_file, expected_tok) in paths {
+            let _lock = rsandbox::storage::SandboxLock::exclusive_blocking(&lock_file).ok();
+            let cur_tok = fs::read_to_string(&inc_file).ok().map(|s| s.trim().to_string());
+            if cur_tok.as_deref() != Some(expected_tok.as_str()) {
+                continue;
+            }
+            if dir.exists() { let _ = force_remove_dir_all(&dir); }
+            if state_file.exists() { let _ = fs::remove_file(&state_file); }
+            if inc_file.exists() { let _ = fs::remove_file(&inc_file); }
         }
     }).await;
 }

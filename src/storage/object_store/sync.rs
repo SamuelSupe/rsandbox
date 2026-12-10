@@ -482,14 +482,25 @@ impl SyncEngine {
         }).collect();
         let out = Mutex::new(Vec::with_capacity(ids.len()));
         run_parallel_bounded(&ids, 8, |id| {
-            let Some(manifest) = Self::fetch_remote_manifest(id, store)? else { return Ok(()) };
-            let key = if manifest.immutable_objects {
-                Self::blob_key(id, "config", &manifest.config_sha256, manifest.blob_gens.get(&Self::blob_gen_map_key("config", &manifest.config_sha256)).map(String::as_str))
-            } else { Self::config_key(id) };
-            let raw = store.get(&key)?.ok_or_else(|| SandboxError::obj_store(format!("missing committed config for {id}")))?;
-            let cfg = serde_json::from_slice::<SandboxConfig>(&raw)?;
-            validate_remote_config(id, &cfg)?;
-            lock_unpoisoned(&out).push((cfg, manifest.revision));
+            for attempt in 0..2 {
+                let Some(manifest) = Self::fetch_remote_manifest(id, store)? else { return Ok(()) };
+                let key = if manifest.immutable_objects {
+                    Self::blob_key(id, "config", &manifest.config_sha256, manifest.blob_gens.get(&Self::blob_gen_map_key("config", &manifest.config_sha256)).map(String::as_str))
+                } else { Self::config_key(id) };
+                match store.get(&key)? {
+                    Some(raw) => {
+                        let cfg = serde_json::from_slice::<SandboxConfig>(&raw)?;
+                        validate_remote_config(id, &cfg)?;
+                        lock_unpoisoned(&out).push((cfg, manifest.revision));
+                        return Ok(());
+                    }
+                    None if attempt == 0 => continue,
+                    None => {
+                        tracing::warn!(sandbox_id = %id, config_key = %key, "skipping remote sandbox with missing config blob during listing");
+                        return Ok(());
+                    }
+                }
+            }
             Ok(())
         })?;
         let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -497,21 +508,26 @@ impl SyncEngine {
         Ok(out)
     }
 
-    fn fetch_remote_manifest_with_etag(sandbox_id: &str, store: &dyn ObjectStore) -> Result<(Option<WorkspaceManifest>, Option<String>)> {
-        let Some((bytes, etag)) = store.get_with_etag(&Self::manifest_key(sandbox_id))? else { return Ok((None, None)); };
+    fn fetch_remote_manifest_with_etag(sandbox_id: &str, store: &dyn ObjectStore) -> Result<(Option<WorkspaceManifest>, Option<String>, bool)> {
+        let Some((bytes, etag)) = store.get_with_etag(&Self::manifest_key(sandbox_id))? else { return Ok((None, None, false)); };
         let manifest = match serde_json::from_slice::<WorkspaceManifest>(&bytes) {
             Ok(m) => m,
             Err(orig_err) => {
                 if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    && doc.get("revision").is_none() && doc.get("owner").is_some()
-                { return Ok((None, etag)); }
+                    && doc.get("revision").is_none()
+                    && (doc.get("owner").is_some() || doc.get("volume_write").is_some())
+                {
+                    let has_volume_write = doc.get("volume_write").and_then(|v| v.as_str()).is_some();
+                    return Ok((None, etag, has_volume_write));
+                }
                 return Err(orig_err.into());
             }
         };
         if manifest.sandbox_id != sandbox_id {
             return Err(SandboxError::obj_store(format!("remote manifest sandbox_id '{}' does not match expected '{sandbox_id}'", manifest.sandbox_id)));
         }
-        Ok((Some(manifest), etag))
+        let has_volume_write = manifest.volume_write.is_some();
+        Ok((Some(manifest), etag, has_volume_write))
     }
 
     pub fn fetch_remote_manifest(sandbox_id: &str, store: &dyn ObjectStore) -> Result<Option<WorkspaceManifest>> {
@@ -645,9 +661,9 @@ impl SyncEngine {
         let (publish_key, local_state, mut settled_state, mut had_pending_mirror) =
             (Self::manifest_key(&layout.id), Self::load_local_sync_state(layout), None, false);
         for _ in 0..8 {
-            let (remote_manifest, base_tag) = Self::fetch_remote_manifest_with_etag(&layout.id, store)?;
+            let (remote_manifest, base_tag, has_volume_write) = Self::fetch_remote_manifest_with_etag(&layout.id, store)?;
             let current_owner = Self::check_fence(&layout.id, expected_epoch, remote_manifest.as_ref(), store, local_state.is_some())?;
-            if remote_manifest.as_ref().is_some_and(|m| m.volume_write.is_some()) {
+            if has_volume_write {
                 ignore_conflict(super::volume_write::settle(&layout.id, store))?;
                 continue;
             }
@@ -714,10 +730,56 @@ impl SyncEngine {
             Some(rm) => { let (e, idx, gens) = extract_manifest_payload(rm, dek)?; (Some(e), idx, gens) }
             None => (None, None, BTreeMap::new()),
         };
-        let snap = capture_local_snapshot(layout, local_state.as_ref().map(|s| &s.file_cache), dek, Some(store), true, true)?;
+        let mut snap = capture_local_snapshot(layout, local_state.as_ref().map(|s| &s.file_cache), dek, Some(store), true, true)?;
+        // If this sandbox was pinned to an offline-created `RSBX_TREE_V1` image generation that
+        // has no `.tar.gz` archive in the remote store, pack and publish its archive now and
+        // migrate `cfg.image_digest` to the archive SHA-256 so remote nodes can pull it.
+        if let Some(ref pinned_digest) = snap.cfg.image_digest.clone()
+            && crate::image::validate_image_digest(pinned_digest).is_ok()
+            && store.head(&format!("images/_versions/{pinned_digest}.tar.gz"))?.is_none()
+            && let Some(home_dir) = layout.root.parent().and_then(|p| p.parent())
+        {
+            let ver_dir = home_dir.join("images").join(".versions").join(pinned_digest);
+            let ver_rootfs = ver_dir.join("rootfs");
+            if ver_rootfs.is_dir() && !ver_dir.join("rootfs.tar.gz").is_file() {
+                let manifest = fs::read(ver_dir.join("manifest.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<crate::image::ImageManifest>(&b).ok())
+                    .or_else(|| {
+                        fs::read(home_dir.join("images").join(&snap.cfg.image).join("manifest.json"))
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<crate::image::ImageManifest>(&b).ok())
+                    })
+                    .unwrap_or_else(|| {
+                        let (files, bytes) = crate::image::count_tree_stats(&ver_rootfs);
+                        crate::image::ImageManifest::new(
+                            snap.cfg.image.clone(),
+                            std::env::consts::ARCH.to_string(),
+                            "local".to_string(),
+                            files,
+                            bytes,
+                        )
+                    });
+                let img_ctx = AppContext {
+                    home_dir: home_dir.to_path_buf(),
+                    sync_mode: crate::config::SyncMode::Off,
+                    object_store_cfg: None,
+                    master_kek: None,
+                };
+                let tar_digest = ImageManager::publish_generation_archive_only(&img_ctx, &ver_rootfs, manifest, store)?;
+                if snap.cfg.image_digest.as_deref() != Some(tar_digest.as_str()) {
+                    snap.cfg.image_digest = Some(tar_digest);
+                    snap.cfg_bytes = serde_json::to_vec_pretty(&snap.cfg)?;
+                    snap.config_sha256 = hex::encode(Sha256::digest(&snap.cfg_bytes));
+                    atomic_write_file(&layout.config_path(), &snap.cfg_bytes, None, true)?;
+                }
+            }
+        }
         if let Some(ref alias) = snap.cfg.name {
             crate::image::validate_identifier(alias, "sandbox name")?;
-            Self::register_alias(alias, &layout.id, store)?;
+            // Reserve as Pending before CAS publish (does not downgrade an already-Committed alias);
+            // promoted to Committed only after the manifest CAS succeeds.
+            Self::reserve_pending_alias(alias, &layout.id, store)?;
         }
         let (to_upload, to_delete) = diff_manifest_entries(&snap.entries, prev_entries.as_ref());
         let meta_changed = remote_manifest.as_ref().is_none_or(|rm| {
@@ -728,6 +790,9 @@ impl SyncEngine {
         let upgrading = !remote_manifest.as_ref().is_some_and(|m| m.immutable_objects);
 
         if !upgrading && !meta_changed && to_upload.is_empty() && to_delete.is_empty() {
+            if let Some(ref alias) = snap.cfg.name && remote_manifest.is_some() {
+                Self::register_alias(alias, &layout.id, store)?;
+            }
             if had_pending_mirror && let Some(rm) = remote_manifest.as_ref() {
                 let live = Self::collect_manifest_blob_keys(&layout.id, rm, prev_entries.as_ref().unwrap_or(&snap.entries), &prev_file_blob_gens);
                 let candidates = Self::list_sandbox_content_objects(&layout.id, store);
@@ -792,22 +857,51 @@ impl SyncEngine {
             }
         }
 
-        let (staged_temps, staged_blobs, newly_uploaded_blobs): (Mutex<Vec<tempfile::NamedTempFile>>, Mutex<StagedBlobMap>, Mutex<Vec<String>>) =
+        let (staged_temps, staged_blobs, newly_uploaded_blobs): (Mutex<Vec<tempfile::TempPath>>, Mutex<StagedBlobMap>, Mutex<Vec<String>>) =
             (Mutex::new(Vec::new()), Mutex::new(HashMap::new()), Mutex::new(Vec::new()));
         let cleanup_uncommitted_blobs = |uploaded: &Mutex<Vec<String>>| {
             let keys: Vec<String> = lock_unpoisoned(uploaded).iter().filter(|k| !prev_blob_keys.contains(*k)).cloned().collect();
             if !keys.is_empty() { let _ = run_parallel_bounded(&keys, 8, |k| store.delete(k)); }
         };
+        // Temporarily ensure restricted workspace directories (e.g. `chmod 000`) are traversable
+        // across parallel blob staging & mirroring, then restore original modes bottom-up on drop.
+        struct WsReadableDirGuard(Vec<(PathBuf, u32)>);
+        impl Drop for WsReadableDirGuard {
+            fn drop(&mut self) {
+                for (p, m) in self.0.drain(..).rev() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
+                }
+            }
+        }
+        let mut ws_dir_guard = WsReadableDirGuard(Vec::new());
+        {
+            let mut restricted_dirs: Vec<(&String, u32)> = snap.entries.iter().filter_map(|(rel, e)| match e {
+                ManifestEntry::Dir { mode } if (*mode & 0o700) != 0o700 => Some((rel, *mode & 0o777)),
+                _ => None,
+            }).collect();
+            restricted_dirs.sort_by_key(|(rel, _)| rel.len());
+            let ws_root = layout.workspace_dir();
+            for (rel, _) in restricted_dirs {
+                let p = ws_root.join(rel);
+                if let Ok(sm) = fs::symlink_metadata(&p) && !sm.file_type().is_symlink() && sm.is_dir() {
+                    let orig = sm.permissions().mode() & 0o7777;
+                    if (orig & 0o700) != 0o700 && fs::set_permissions(&p, fs::Permissions::from_mode(orig | 0o700)).is_ok() {
+                        ws_dir_guard.0.push((p, orig));
+                    }
+                }
+            }
+        }
         if let Err(e) = run_parallel_bounded(&objects, 8, |(rel, sha, gen_id)| {
             let mut file = tempfile::NamedTempFile::new_in(&layout.root)?;
             let (_, actual_sha) = copy_file_and_sha256(&layout.workspace_dir().join(rel), file.as_file_mut())?;
             file.as_file_mut().flush()?;
             if actual_sha != **sha { return Err(SandboxError::conflict("workspace changed during upload")); }
+            let temp_path = file.into_temp_path();
             let blob_key = Self::blob_key(&layout.id, "files", sha, Some(gen_id.as_str()));
-            store.put_file_with_sha256(&blob_key, file.path(), Some(sha.as_str()))?;
+            store.put_file_with_sha256(&blob_key, temp_path.as_ref(), Some(sha.as_str()))?;
             lock_unpoisoned(&newly_uploaded_blobs).push(blob_key);
-            let path = file.path().to_path_buf();
-            lock_unpoisoned(&staged_temps).push(file);
+            let path = temp_path.to_path_buf();
+            lock_unpoisoned(&staged_temps).push(temp_path);
             lock_unpoisoned(&staged_blobs).insert(("files".into(), (*sha).clone()), (path, Some((*sha).clone())));
             Ok(())
         }) {
@@ -817,7 +911,9 @@ impl SyncEngine {
         {
             let mut sb = lock_unpoisoned(&staged_blobs);
             for rel in &to_upload {
-                if let Some(ManifestEntry::File { sha256, .. }) = snap.entries.get(rel) {
+                if let Some(ManifestEntry::File { sha256, mode, .. }) = snap.entries.get(rel)
+                    && (*mode & 0o400) != 0
+                {
                     sb.entry(("files".into(), sha256.clone())).or_insert_with(|| (layout.workspace_dir().join(rel), Some(sha256.clone())));
                 }
             }
@@ -858,9 +954,10 @@ impl SyncEngine {
                     } else {
                         let archive = tempfile::NamedTempFile::new_in(&layout.root)?;
                         let tar_sha = pack_dir_targz_with_sha256(&dir, archive.path())?;
-                        store.put_file_with_sha256(&key, archive.path(), Some(&tar_sha))?;
-                        let path = archive.path().to_path_buf();
-                        lock_unpoisoned(&staged_temps).push(archive);
+                        let temp_path = archive.into_temp_path();
+                        store.put_file_with_sha256(&key, temp_path.as_ref(), Some(&tar_sha))?;
+                        let path = temp_path.to_path_buf();
+                        lock_unpoisoned(&staged_temps).push(temp_path);
                         lock_unpoisoned(&staged_blobs).insert((category.into(), sha.clone()), (path, Some(tar_sha)));
                         Ok(())
                     };
@@ -901,7 +998,7 @@ impl SyncEngine {
             Err(e) => {
                 // Only clean up newly uploaded blobs if manifest readback succeeds AND proves none of
                 // our newly uploaded blobs was committed (preserving them if readback transiently fails).
-                if let Ok((cur_rm, _)) = Self::fetch_remote_manifest_with_etag(&layout.id, store) {
+                if let Ok((cur_rm, _, _)) = Self::fetch_remote_manifest_with_etag(&layout.id, store) {
                     let cur_live: HashSet<String> = match cur_rm.as_ref() {
                         Some(rm) => match extract_manifest_payload(rm, dek) {
                             Ok((e_map, _, fg)) => Self::collect_manifest_blob_keys(&layout.id, rm, &e_map, &fg),
@@ -919,6 +1016,9 @@ impl SyncEngine {
                 return Err(e);
             }
         };
+        if let Some(ref alias) = snap.cfg.name {
+            Self::register_alias(alias, &layout.id, store)?;
+        }
         let mut local_manifest = new_manifest.clone();
         local_manifest.mirror_pending = false;
         Self::save_local_sync_state(layout, &LocalSyncState { synced_revision: next_rev, manifest: local_manifest, file_cache: snap.file_cache })?;
@@ -935,6 +1035,7 @@ impl SyncEngine {
         let mirror_delta = remote_manifest.as_ref().map(|_| (to_upload.as_slice(), to_delete.as_slice()));
         let mirror_res = Self::finish_mirror(&layout.id, &new_manifest, mirror_delta, Some(&local_ctx), dek, committed.etag.as_deref(), store);
         drop(staged_temps);
+        drop(ws_dir_guard);
         let _done_etag = mirror_res?;
 
         // Phase 3: Safely reclaim strictly superseded blobs (`prev_blob_keys` not in `live_blob_keys`)
@@ -1109,21 +1210,36 @@ impl SyncEngine {
 
         let (target_entries, target_enc_index, target_file_blob_gens) = extract_manifest_payload(&remote_manifest, dek_opt.as_ref())?;
         let (existing_entries, local_sealed_sha, local_upper_sha) = if layout.config_path().is_file() {
-            let local_snap = capture_local_snapshot(&layout, local_state.as_ref().map(|s| &s.file_cache), dek_opt.as_ref(), Some(store), false, !force)?;
-            if let Some(ls) = &local_state && !force {
-                if snapshot_matches_manifest(&local_snap, &remote_manifest, &target_entries, &target_enc_index) {
-                    let rev = remote_manifest.revision;
-                    Self::save_local_sync_state(&layout, &LocalSyncState { synced_revision: rev, manifest: remote_manifest, file_cache: local_snap.file_cache })?;
-                    return Ok(Some(SyncTransferSummary::noop(sandbox_id, rev)));
+            match capture_local_snapshot(&layout, local_state.as_ref().map(|s| &s.file_cache), dek_opt.as_ref(), Some(store), false, !force) {
+                Ok(local_snap) => {
+                    if !force {
+                        if snapshot_matches_manifest(&local_snap, &remote_manifest, &target_entries, &target_enc_index) {
+                            let rev = remote_manifest.revision;
+                            Self::save_local_sync_state(&layout, &LocalSyncState { synced_revision: rev, manifest: remote_manifest, file_cache: local_snap.file_cache })?;
+                            return Ok(Some(SyncTransferSummary::noop(sandbox_id, rev)));
+                        }
+                        match &local_state {
+                            Some(ls) => {
+                                let (prev_entries, prev_enc_idx, _) = extract_manifest_payload(&ls.manifest, dek_opt.as_ref())?;
+                                if !snapshot_matches_manifest(&local_snap, &ls.manifest, &prev_entries, &prev_enc_idx) {
+                                    return Err(SandboxError::conflict(format!(
+                                        "sandbox '{sandbox_id}' has unsynced local modifications while remote is at revision {} (pass --force to discard local edits)", remote_manifest.revision
+                                    )));
+                                }
+                            }
+                            None => {
+                                return Err(SandboxError::conflict(format!(
+                                    "sandbox '{sandbox_id}' has missing or uninitialized local sync state while remote is at revision {} (pass --force to overwrite local cache)",
+                                    remote_manifest.revision
+                                )));
+                            }
+                        }
+                    }
+                    (local_snap.entries, local_snap.sealed_bins_sha256, local_snap.upper_sha256)
                 }
-                let (prev_entries, prev_enc_idx, _) = extract_manifest_payload(&ls.manifest, dek_opt.as_ref())?;
-                if !snapshot_matches_manifest(&local_snap, &ls.manifest, &prev_entries, &prev_enc_idx) {
-                    return Err(SandboxError::conflict(format!(
-                        "sandbox '{sandbox_id}' has unsynced local modifications while remote is at revision {} (pass --force to discard local edits)", remote_manifest.revision
-                    )));
-                }
+                Err(_) if force => (BTreeMap::new(), None, None),
+                Err(e) => return Err(e),
             }
-            (local_snap.entries, local_snap.sealed_bins_sha256, local_snap.upper_sha256)
         } else { (BTreeMap::new(), None, None) };
 
         layout.ensure_dirs()?;
@@ -1133,12 +1249,17 @@ impl SyncEngine {
         let cmd_base_stale = prev_cfg_opt.as_ref().is_some_and(|p| {
             p.allow_cmds != cfg.allow_cmds || p.image != cfg.image || p.image_digest != cfg.image_digest || p.env.get("PATH") != cfg.env.get("PATH")
         });
+        let mut staged_cmd_base: Option<Option<tempfile::TempDir>> = None;
         if let Some(allow_cmds) = &cfg.allow_cmds {
             if !layout.cmd_base_dir().is_dir() || cmd_base_stale {
                 let extra_dirs = cfg.env.get("PATH").map(|p| safe_readonly_path_dirs(p)).unwrap_or_default();
-                build_filtered_command_rootfs_with_extra_dirs(&base_rootfs, allow_cmds, &extra_dirs, &layout.cmd_base_dir())?;
+                let cb_stage = tempfile::Builder::new().prefix(".rsbx_cmd_base_pull_").tempdir_in(&layout.root)?;
+                build_filtered_command_rootfs_with_extra_dirs(&base_rootfs, allow_cmds, &extra_dirs, cb_stage.path())?;
+                staged_cmd_base = Some(Some(cb_stage));
             }
-        } else if layout.cmd_base_dir().exists() { let _ = force_remove_dir_all(&layout.cmd_base_dir()); }
+        } else if layout.cmd_base_dir().exists() {
+            staged_cmd_base = Some(None);
+        }
 
         // Phase 1: Stage & integrity-verify `sealed` / `upper` layers BEFORE touching live files.
         let mut staged_layers = Vec::new();
@@ -1179,12 +1300,21 @@ impl SyncEngine {
         // Phase 3: Commit workspace, staged layers, work/VFS cleanup, config, encrypted index,
         // and `.sync_state.json` under ONE journaled atomic transaction so EIO/crash rolls back
         // or rolls forward ALL artifacts together without revision or VFS skew.
-        let mut upper_or_sealed_changed = !staged_layers.is_empty();
-        if prev_cfg_opt.as_ref().is_none_or(|p| p.image != cfg.image || p.image_digest != cfg.image_digest || p.allow_cmds != cfg.allow_cmds) {
+        let mut upper_or_sealed_changed = !staged_layers.is_empty() || staged_cmd_base.is_some() || force;
+        if prev_cfg_opt.as_ref().is_none_or(|p| {
+            p.image != cfg.image
+                || p.image_digest != cfg.image_digest
+                || p.allow_cmds != cfg.allow_cmds
+                || p.writable_rootfs != cfg.writable_rootfs
+                || p.env.get("PATH") != cfg.env.get("PATH")
+        }) {
             upper_or_sealed_changed = true;
         }
         let mut plain_upper_changed = false;
         let mut dir_commits = vec![crate::storage::StagedDirCommit { target_name: "workspace", stage: Some(ws_stage) }];
+        if let Some(cb) = staged_cmd_base {
+            dir_commits.push(crate::storage::StagedDirCommit { target_name: "cmd_base", stage: cb });
+        }
         let mut file_commits = Vec::with_capacity(8);
         let mut keep_layer_stages = Vec::new();
         for layer in staged_layers {
@@ -1296,8 +1426,17 @@ impl SyncEngine {
 
     pub fn delete_remote_sandbox(sandbox_id: &str, alias: Option<&str>, store: &dyn ObjectStore) -> Result<usize> {
         let prefix = format!("sandboxes/{sandbox_id}/");
-        let keys: Vec<String> = store.list(&prefix)?.into_iter().filter(|o| o.key.starts_with(&prefix)).map(|o| o.key).collect();
-        let count = keys.len();
+        let manifest_key = Self::manifest_key(sandbox_id);
+        let mut deleted_manifest = false;
+        if store.head(&manifest_key)?.is_some() {
+            store.delete(&manifest_key)?;
+            deleted_manifest = true;
+        }
+        let keys: Vec<String> = store.list(&prefix)?.into_iter()
+            .filter(|o| o.key.starts_with(&prefix) && o.key != manifest_key)
+            .map(|o| o.key)
+            .collect();
+        let count = keys.len() + usize::from(deleted_manifest);
         run_parallel_bounded(&keys, 8, |key| store.delete(key))?;
         if let Some(a) = alias { Self::unregister_alias_if_owned(a, sandbox_id, store)?; }
         Ok(count)
@@ -1729,7 +1868,7 @@ fn stage_remote_layer(
                 compute_dir_tree_digest_with_overlay(&next, &[], &[])?
             };
             #[cfg(not(target_os = "linux"))]
-            let unpacked_digest = compute_dir_tree_digest_with_overlay(&next, &skipped.whiteouts, &[])?;
+            let unpacked_digest = compute_dir_tree_digest_with_overlay(&next, &skipped.whiteouts, &skipped.opaque_dirs)?;
             if unpacked_digest.as_deref() != Some(hash) {
                 return Err(SandboxError::obj_store(format!("{category} layer tree checksum mismatch: expected {hash}, got {}", unpacked_digest.as_deref().unwrap_or("<empty>"))));
             }
@@ -1871,6 +2010,15 @@ fn is_stat_cache_valid(cached: &CachedFileStat, m: &fs::Metadata, mode: u32) -> 
 }
 
 fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
+    struct ScanModeRestore(Vec<(PathBuf, u32)>);
+    impl Drop for ScanModeRestore {
+        fn drop(&mut self) {
+            for (p, m) in self.0.drain(..).rev() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
+            }
+        }
+    }
+    let mut restore = ScanModeRestore(Vec::new());
     let mut stack: Vec<(PathBuf, usize)> = vec![(start.to_path_buf(), 0)];
     while let Some((cur, depth)) = stack.pop() {
         if depth > crate::storage::MAX_WORKSPACE_DEPTH {
@@ -1879,15 +2027,45 @@ fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
                 crate::storage::MAX_WORKSPACE_DEPTH
             )));
         }
-        for entry in fs::read_dir(&cur)? {
-            let entry = entry?;
+        if let Ok(sm) = fs::symlink_metadata(&cur)
+            && !sm.file_type().is_symlink()
+            && sm.is_dir()
+            && (sm.permissions().mode() & 0o500) != 0o500
+        {
+            let orig = sm.permissions().mode() & 0o7777;
+            fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
+            restore.0.push((cur.clone(), orig));
+        }
+        let entries: Vec<_> = match fs::read_dir(&cur) {
+            Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let sm = fs::symlink_metadata(&cur)?;
+                if !sm.file_type().is_symlink() && sm.is_dir() {
+                    let orig = sm.permissions().mode() & 0o7777;
+                    fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
+                    restore.0.push((cur.clone(), orig));
+                    fs::read_dir(&cur)?.collect::<std::io::Result<Vec<_>>>()?
+                } else {
+                    return Err(e.into());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
             let (fname, path) = (entry.file_name(), entry.path());
             let fname_str = fname.to_string_lossy();
             if !ctx.is_encrypted && is_transient_sqlite_sidecar(&fname_str, &path) { continue; }
             let rel = rel_to_str(path.strip_prefix(ctx.ws_root).unwrap())?;
             if ctx.is_encrypted {
                 let tracked = ctx.enc_index.is_some_and(|idx| idx.entries.contains_key(&rel));
-                if !tracked && (fname_str.starts_with(".rsbx_enc_") || fname_str.starts_with(".rsbx_pull_") || fname_str.starts_with(".rsbx_tmp_")) { continue; }
+                if !tracked {
+                    if fname_str.starts_with(".rsbx_enc_") || fname_str.starts_with(".rsbx_pull_") || fname_str.starts_with(".rsbx_tmp_") {
+                        continue;
+                    }
+                    if ctx.enc_index.is_some() && fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_dir()) {
+                        continue;
+                    }
+                }
             }
             let meta = fs::symlink_metadata(&path)?;
             let (ft, mode) = (meta.file_type(), meta.permissions().mode() & 0o0777);
@@ -1900,13 +2078,28 @@ fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
             } else if ft.is_file() {
                 let (sha256, c_sec, c_nsec) = match ctx.prev_cache.and_then(|c| c.get(&rel)) {
                     Some(cached) if is_stat_cache_valid(cached, &meta, mode) => (cached.sha256.clone(), cached.cached_at_sec, cached.cached_at_nsec),
-                    _ => { ctx.out.rehashed_any = true; (sha256_file(&path)?, ctx.now_sec, ctx.now_nsec) }
+                    _ => {
+                        ctx.out.rehashed_any = true;
+                        let hash = match sha256_file(&path) {
+                            Ok(h) => h,
+                            Err(e) if e.code == ErrorCode::IoError && (mode & 0o400) == 0 => {
+                                let orig = meta.permissions().mode() & 0o7777;
+                                fs::set_permissions(&path, fs::Permissions::from_mode(orig | 0o400))?;
+                                let res = sha256_file(&path);
+                                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(orig));
+                                res?
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        (hash, ctx.now_sec, ctx.now_nsec)
+                    }
                 };
                 ctx.out.file_cache.insert(rel.clone(), CachedFileStat::from_meta(&meta, c_sec, c_nsec, sha256.clone()));
                 ctx.out.entries.insert(rel, ManifestEntry::File { size: meta.len(), sha256, mode });
             }
         }
     }
+    drop(restore);
     Ok(())
 }
 
@@ -2019,7 +2212,8 @@ where F: Fn(&str, &str) -> String + Sync {
         if &actual_sha != expected_sha {
             return Err(SandboxError::obj_store(format!("SHA-256 integrity verification failed for '{rel}': expected {expected_sha}, got {actual_sha}")));
         }
-        fs::set_permissions(&staged_p, fs::Permissions::from_mode((*mode & 0o777) | 0o600))?;
+        let desired_mode = if is_encrypted { (*mode & 0o777) | 0o600 } else { *mode & 0o777 };
+        fs::set_permissions(&staged_p, fs::Permissions::from_mode(desired_mode))?;
         Ok(())
     })?;
 
@@ -2052,22 +2246,40 @@ where F: Fn(&str, &str) -> String + Sync {
             fs::set_permissions(&p, fs::Permissions::from_mode((*mode & 0o777) | 0o700))?;
         }
     }
+    let copy_src_handling_eacces = |src: &Path, dst: &Path| -> std::io::Result<u64> {
+        match fs::copy(src, dst) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let sm = fs::symlink_metadata(src)?;
+                if !sm.file_type().is_symlink() && sm.file_type().is_file() {
+                    let orig = sm.permissions().mode() & 0o7777;
+                    fs::set_permissions(src, fs::Permissions::from_mode(orig | 0o400))?;
+                    let res = fs::copy(src, dst);
+                    let _ = fs::set_permissions(src, fs::Permissions::from_mode(orig));
+                    res
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
     for (rel, mode) in &reuse_files {
         ensure_non_symlink_parent_dirs(target_root, rel)?;
         let dst = target_root.join(rel);
-        let desired_mode = (*mode & 0o777) | 0o600;
+        let desired_mode = if is_encrypted { (*mode & 0o777) | 0o600 } else { *mode & 0o777 };
         if let Some(src_root) = reuse_source_root {
             let src = src_root.join(rel);
             let src_mode = fs::symlink_metadata(&src)?.permissions().mode() & 0o777;
             if src_mode == desired_mode {
                 if fs::hard_link(&src, &dst).is_err() {
-                    fs::copy(&src, &dst)?;
+                    copy_src_handling_eacces(&src, &dst)?;
                     fs::set_permissions(&dst, fs::Permissions::from_mode(desired_mode))?;
                 }
             } else {
                 // Mode changed: copy into a private inode so chmod NEVER mutates the live
                 // pre-commit file in `src_root` if commit subsequently fails and rolls back.
-                fs::copy(&src, &dst)?;
+                copy_src_handling_eacces(&src, &dst)?;
                 fs::set_permissions(&dst, fs::Permissions::from_mode(desired_mode))?;
             }
         } else {
@@ -2098,6 +2310,18 @@ where F: Fn(&str, &str) -> String + Sync {
             new_cache.insert(rel.clone(), CachedFileStat::from_meta(&m, now_sec, now_nsec, sha256.clone()));
         }
     }
+    if !is_encrypted {
+        // Restore exact directory modes (e.g. read-only 0555 caches) bottom-up AFTER
+        // populating children and reading metadata so `sync status` matches the manifest.
+        let mut dir_modes: Vec<(&String, u32)> = target_entries.iter().filter_map(|(rel, e)| match e {
+            ManifestEntry::Dir { mode } if (*mode & 0o777) != ((*mode & 0o777) | 0o700) => Some((rel, *mode & 0o777)),
+            _ => None,
+        }).collect();
+        dir_modes.sort_by_key(|(rel, _)| std::cmp::Reverse(rel.len()));
+        for (rel, exact_mode) in dir_modes {
+            fs::set_permissions(target_root.join(rel), fs::Permissions::from_mode(exact_mode))?;
+        }
+    }
     Ok((downloaded, new_cache))
 }
 
@@ -2124,28 +2348,65 @@ fn compute_dir_tree_digest(dir: &Path) -> Result<Option<String>> { compute_dir_t
 
 fn compute_dir_tree_digest_with_overlay(dir: &Path, extra_whiteouts: &[String], extra_opaque: &[String]) -> Result<Option<String>> {
     if !dir.is_dir() && extra_whiteouts.is_empty() && extra_opaque.is_empty() { return Ok(None); }
-    let mut records: BTreeMap<String, String> = BTreeMap::new();
-    fn walk(root: &Path, cur: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
-        for entry in fs::read_dir(cur)? {
-            let p = entry?.path();
-            let rel = rel_to_str(p.strip_prefix(root).unwrap_or(&p))?;
-            let meta = fs::symlink_metadata(&p)?;
-            let ft = meta.file_type();
-            if ft.is_dir() {
-                let opq = if crate::image::import::is_overlay_opaque_dir(&p) { ":opq" } else { "" };
-                out.insert(rel, format!("D:{:o}{opq}", (meta.permissions().mode() & 0o777) | 0o700));
-                walk(root, &p, out)?;
-            } else if ft.is_symlink() {
-                out.insert(rel, format!("L:{}", fs::read_link(&p)?.to_string_lossy()));
-            } else if ft.is_file() {
-                out.insert(rel, format!("F:{:o}:{}:{}", (meta.permissions().mode() & 0o777) | 0o600, meta.len(), sha256_file(&p)?));
-            } else if ft.is_char_device() {
-                out.insert(rel, format!("C:{}", meta.rdev()));
+    struct DigestModeRestore(Vec<(PathBuf, u32)>);
+    impl Drop for DigestModeRestore {
+        fn drop(&mut self) {
+            for (p, m) in self.0.drain(..).rev() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
             }
         }
-        Ok(())
     }
-    if dir.is_dir() { walk(dir, dir, &mut records)?; }
+    let mut records: BTreeMap<String, String> = BTreeMap::new();
+    if dir.is_dir() {
+        let mut restore = DigestModeRestore(Vec::new());
+        let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+                return Err(SandboxError::invalid_arg(format!(
+                    "directory nesting exceeds maximum supported depth ({})",
+                    crate::storage::MAX_WORKSPACE_DEPTH
+                )));
+            }
+            if let Ok(sm) = fs::symlink_metadata(&cur)
+                && !sm.file_type().is_symlink()
+                && sm.is_dir()
+                && (sm.permissions().mode() & 0o500) != 0o500
+            {
+                let orig = sm.permissions().mode() & 0o7777;
+                fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
+                restore.0.push((cur.clone(), orig));
+            }
+            for entry in fs::read_dir(&cur)? {
+                let p = entry?.path();
+                let rel = rel_to_str(p.strip_prefix(dir).unwrap_or(&p))?;
+                let meta = fs::symlink_metadata(&p)?;
+                let ft = meta.file_type();
+                let mode = meta.permissions().mode() & 0o777;
+                if ft.is_dir() {
+                    let opq = if crate::image::import::is_overlay_opaque_dir(&p) { ":opq" } else { "" };
+                    records.insert(rel, format!("D:{:o}{opq}", mode | 0o700));
+                    stack.push((p, depth + 1));
+                } else if ft.is_symlink() {
+                    records.insert(rel, format!("L:{}", fs::read_link(&p)?.to_string_lossy()));
+                } else if ft.is_file() {
+                    let hash = match sha256_file(&p) {
+                        Ok(h) => h,
+                        Err(e) if e.code == ErrorCode::IoError && (mode & 0o400) == 0 => {
+                            let orig = meta.permissions().mode() & 0o7777;
+                            fs::set_permissions(&p, fs::Permissions::from_mode(orig | 0o400))?;
+                            let h = sha256_file(&p);
+                            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(orig));
+                            h?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    records.insert(rel, format!("F:{:o}:{}:{}", mode | 0o600, meta.len(), hash));
+                } else if ft.is_char_device() {
+                    records.insert(rel, format!("C:{}", meta.rdev()));
+                }
+            }
+        }
+    }
     for wh in extra_whiteouts { records.entry(wh.clone()).or_insert_with(|| "C:0".to_string()); }
     for opq in extra_opaque {
         if let Some(rec) = records.get_mut(opq) && rec.starts_with("D:") && !rec.ends_with(":opq") {

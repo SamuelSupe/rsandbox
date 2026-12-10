@@ -21,12 +21,16 @@ struct VolumePlan { batch_id: String, changes: Vec<Change> }
 #[serde(untagged)]
 enum StoredVolumePlan { V2(VolumePlan), Legacy(Vec<Change>) }
 
-pub fn validate_prefix(prefix: &str) -> Result<()> {
+fn normalize_and_validate_key(prefix: &str) -> Result<String> {
     let norm = normalize_object_key("", prefix)?;
     if norm.is_empty() || matches!(norm.split('/').next(), Some("sandboxes" | "images" | ".rsandbox-cas.lock" | "_rsandbox_checks")) {
         return Err(SandboxError::invalid_arg("RW volume requires its own object prefix outside sandbox and image metadata"));
     }
-    Ok(())
+    Ok(norm)
+}
+
+pub fn validate_prefix(prefix: &str) -> Result<()> {
+    normalize_and_validate_key(prefix).map(|_| ())
 }
 
 fn object(id: &str, kind: &str, hash: &str) -> String { format!("sandboxes/{id}/_objects/{kind}/{hash}") }
@@ -58,35 +62,45 @@ pub fn publish(id: &str, epoch: u64, uploads: &[(String, PathBuf)], deletes: &[S
     if doc["owner"]["lease_epoch"].as_u64() != Some(epoch) { return Err(SandboxError::fenced("RW volume lease has moved")); }
     if !doc["volume_write"].is_null() { return Err(SandboxError::conflict("another RW volume write is in progress")); }
 
-    let mut seen_keys: HashSet<&str> = HashSet::with_capacity(uploads.len() + deletes.len());
-    for (dst, _) in uploads {
-        validate_prefix(dst)?;
-        if !seen_keys.insert(dst.as_str()) { return Err(SandboxError::invalid_arg(format!("duplicate RW volume key '{dst}' in upload batch"))); }
+    let mut seen_keys: HashSet<String> = HashSet::with_capacity(uploads.len() + deletes.len());
+    let mut norm_uploads: Vec<(String, PathBuf)> = Vec::with_capacity(uploads.len());
+    for (dst, src) in uploads {
+        let norm = normalize_and_validate_key(dst)?;
+        if !seen_keys.insert(norm.clone()) {
+            return Err(SandboxError::invalid_arg(format!("duplicate RW volume key '{dst}' (normalized '{norm}') in upload batch")));
+        }
+        norm_uploads.push((norm, src.clone()));
     }
+    let mut norm_deletes: Vec<String> = Vec::with_capacity(deletes.len());
     for dst in deletes {
-        validate_prefix(dst)?;
-        if !seen_keys.insert(dst.as_str()) { return Err(SandboxError::invalid_arg(format!("duplicate or overlapping RW volume key '{dst}' in delete batch"))); }
+        let norm = normalize_and_validate_key(dst)?;
+        if !seen_keys.insert(norm.clone()) {
+            return Err(SandboxError::invalid_arg(format!("duplicate or overlapping RW volume key '{dst}' (normalized '{norm}') in delete batch")));
+        }
+        norm_deletes.push(norm);
     }
 
     let (batch_id, staged_files, uploaded_staging_keys, local_by_digest, changes) = (
         random_token_hex(8)?, Mutex::new(Vec::new()), Mutex::new(Vec::new()), Mutex::new(HashMap::new()),
-        Mutex::new(Vec::with_capacity(uploads.len() + deletes.len())),
+        Mutex::new(Vec::with_capacity(norm_uploads.len() + norm_deletes.len())),
     );
-    let stage_res = run_parallel_bounded(uploads, 8, |(dst, src)| {
+    let stage_res = run_parallel_bounded(&norm_uploads, 8, |(dst, src)| {
         let mut staged = tempfile::NamedTempFile::new()?;
         let (_, digest) = copy_file_and_sha256(src, staged.as_file_mut())?;
         staged.as_file_mut().flush()?;
         let blob = staged_blob_key(id, Some(&batch_id), &digest);
         store.put_file_with_sha256(&blob, staged.path(), Some(&digest))?;
         lock_unpoisoned(&uploaded_staging_keys).push(blob);
-        let (previous, staged_path) = (SyncEngine::etag(dst, store)?, staged.path().to_path_buf());
-        lock_unpoisoned(&staged_files).push(staged);
+        // Convert to TempPath immediately to release OS FD (prevents EMFILE on >=1024-file batches).
+        let temp_path = staged.into_temp_path();
+        let (previous, staged_path) = (SyncEngine::etag(dst, store)?, temp_path.to_path_buf());
+        lock_unpoisoned(&staged_files).push(temp_path);
         lock_unpoisoned(&local_by_digest).insert(digest.clone(), staged_path);
         lock_unpoisoned(&changes).push(Change { key: dst.clone(), previous, content: Some(digest) });
         Ok(())
     });
     if let Err(e) = stage_res { delete_keys_best_effort(uploaded_staging_keys, store); return Err(e); }
-    if let Err(e) = run_parallel_bounded(deletes, 8, |dst| {
+    if let Err(e) = run_parallel_bounded(&norm_deletes, 8, |dst| {
         if let Some(previous) = SyncEngine::etag(dst, store)? {
             lock_unpoisoned(&changes).push(Change { key: dst.clone(), previous: Some(previous), content: None });
         }

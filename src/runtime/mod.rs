@@ -116,7 +116,6 @@ pub struct FsDownloadHandle {
     pub path: String,
     pub size: u64,
     reader: Box<dyn std::io::Read + Send>,
-    _lock: SandboxLock,
 }
 
 impl std::io::Read for FsDownloadHandle {
@@ -642,6 +641,9 @@ impl SandboxManager {
             let keychain_enabled = !keychain_entries.is_empty();
             let keychain_token = if keychain_enabled { crate::crypto::random_token_hex(32)? } else { String::new() };
 
+            // Invalidate usage cache BEFORE spawning guest so aborted/SIGKILLed execs that write
+            // into subdirectories cannot leave a stale `.usage_cache.json` bypassing storage quota.
+            layout.invalidate_usage_cache();
             let result = linux::run_linux_sandbox_exec(linux::LinuxExecParams {
                 layout: &layout, cfg: &cfg, effective_base_rootfs: &effective_base, workdir: &args.workdir,
                 extra_env: &extra_env, timeout_ms, max_output_bytes: max_out, stdin_data: owned_stdin.as_deref(),
@@ -680,7 +682,7 @@ impl SandboxManager {
         dispatch_fs_read!(self, id, enc_fs_read, fs_ops::fs_read, path, max_bytes, start_line, end_line)
     }
     pub fn fs_open_download(&self, id: &str, path: &str) -> Result<FsDownloadHandle> {
-        let (layout, cfg, lock) = self.resolve_and_hydrate_locked(id, LockMode::Shared)?;
+        let (layout, cfg, _lock) = self.resolve_and_hydrate_locked(id, LockMode::Shared)?;
         let dek = self.unwrap_sandbox_dek(&cfg)?;
         let (sbx_path, size, reader): (String, u64, Box<dyn std::io::Read + Send>) = match dek.as_ref() {
             Some(d) => {
@@ -689,10 +691,13 @@ impl SandboxManager {
             }
             None => {
                 let (p, sz, f) = fs_ops::fs_open_download(&layout, path)?;
-                (p, sz, Box::new(f))
+                // Cap stream to `sz` bytes so concurrent appends can never exceed `Content-Length`.
+                (p, sz, Box::new(std::io::Read::take(f, sz)))
             }
         };
-        Ok(FsDownloadHandle { path: sbx_path, size, reader, _lock: lock })
+        // Release `SandboxLock::shared` once the file descriptor / DecryptReader is open so a
+        // stalled HTTP download stream never holds `flock(LOCK_SH)` and blocks writes/shutdown.
+        Ok(FsDownloadHandle { path: sbx_path, size, reader })
     }
     pub fn fs_write(&self, id: &str, path: &str, data: &[u8], append: bool, mkdirs: bool, mode: Option<&str>) -> Result<(String, fs_ops::FsWriteOutput, Option<u64>)> {
         self.fs_write_with_opts(id, path, data, append, false, mkdirs, mode)
@@ -881,7 +886,12 @@ impl SandboxManager {
     pub fn sync_status(&self, name_or_id: &str) -> Result<SyncStatusReport> {
         let st = self.require_store()?;
         let layout = SandboxLayout::new(&self.ctx, &self.resolve_id_any(name_or_id)?);
-        let _lock = SandboxLock::shared(&layout.lock_path())?;
+        let needs_excl = layout.needs_storage_recovery() || layout.vfs_rootfs_dir().is_dir();
+        let _lock = if needs_excl {
+            SandboxLock::exclusive_blocking(&layout.lock_path())?
+        } else {
+            SandboxLock::shared(&layout.lock_path())?
+        };
         SyncEngine::status(&layout, st, self.try_unwrap_local_or_remote_dek(&layout, st)?.as_ref())
     }
     pub fn sync_push(&self, name_or_id: &str, force: bool) -> Result<SyncTransferSummary> { self.sync_push_with_fence(name_or_id, force, None) }

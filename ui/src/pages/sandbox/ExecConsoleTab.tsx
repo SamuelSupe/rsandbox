@@ -46,6 +46,7 @@ export function ExecConsoleTab({ sandboxId, onExecFinished }: { sandboxId: strin
 
   const handleRun = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (running || abortRef.current) return;
     const command = buildCommand();
     if (command.length === 0) return;
 
@@ -80,16 +81,23 @@ export function ExecConsoleTab({ sandboxId, onExecFinished }: { sandboxId: strin
       else { pushLine('error', `[request error] ${err instanceof Error ? err.message : String(err)}`); pushError('Exec failed', err); }
     } finally {
       setRuns((p) => [{ id: runId, command: cmdInput, mode, startedAt, exit: runExit, output: runOutput.slice(-400) }, ...p].slice(0, 20));
-      setRunning(false); setActiveExecId(null); abortRef.current = null;
+      if (abortRef.current === ac) {
+        setRunning(false); setActiveExecId(null); abortRef.current = null;
+      }
     }
   };
 
   const handleStop = async () => {
+    const execution = abortRef.current;
     if (activeExecId) {
-      try { await api.killExec(sandboxId, activeExecId); setLines((p) => [...p, { id: lineSeq++, stream: 'meta', text: `[sent SIGKILL to ${activeExecId}]` }]); }
+      try {
+        const { killed } = await api.killExec(sandboxId, activeExecId);
+        const text = killed ? `[stop requested for ${activeExecId}]` : `[exec ${activeExecId} is no longer active]`;
+        setLines((p) => [...p, { id: lineSeq++, stream: 'meta', text }]);
+      }
       catch { /* fallback */ }
     }
-    abortRef.current?.abort();
+    execution?.abort();
   };
 
   const plainOut = () => lines.map((l) => (l.stream === 'meta' || l.stream === 'error' ? `${l.text}\n` : stripAnsi(l.text))).join('');
@@ -128,8 +136,9 @@ export function ExecConsoleTab({ sandboxId, onExecFinished }: { sandboxId: strin
                 <Terminal className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-emerald-500" />
                 <input
                   type="text" aria-label="Command to execute inside sandbox" value={cmdInput} onChange={(e) => setCmdInput(e.target.value)}
+                  disabled={running}
                   placeholder={mode === 'shell' ? 'echo hello && ls -la /workspace' : '["/bin/echo", "hello"] or /bin/echo hello'}
-                  className="w-full rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] pl-9 pr-3 py-2 font-mono text-xs focus:border-emerald-500 focus:outline-none"
+                  className="w-full rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] pl-9 pr-3 py-2 font-mono text-xs focus:border-emerald-500 focus:outline-none disabled:opacity-60"
                 />
               </div>
               {running

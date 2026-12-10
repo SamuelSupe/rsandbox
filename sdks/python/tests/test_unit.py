@@ -517,3 +517,55 @@ async def test_vault_keychain_set_and_get_routing() -> None:
         await aclient.keychain_set("sbx-v", "app/tok", vault_ref="vault://secret/app#tok")
         assert (await aclient.keychain_get("sbx-v", "app/tok"))["value"] == "live-val"
         assert (await aclient.keychain_get("sbx-v", "app/tok", raw_ref=True))["vault_ref"] == "vault://secret/app#tok"
+
+
+def test_lease_ticket_cache_striped_locks_bounded() -> None:
+    import concurrent.futures
+    from datetime import datetime, timedelta, timezone
+    from rsandbox.lease import LeaseTicketCache
+    from rsandbox.models import LeaseTicket
+
+    cache = LeaseTicketCache()
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+
+    # Minting across 2,000 distinct sandbox IDs must NOT grow an unbounded per-sandbox lock dict.
+    for i in range(2_000):
+        sid = f"sbx-ephemeral-{i}"
+        ticket = LeaseTicket(
+            sandbox_id=sid,
+            node_id="node-1",
+            worker_direct_url="http://127.0.0.1:9001",
+            ticket=f"tok-{i}",
+            lease_epoch=1,
+            expires_at=expires,
+        )
+        got = cache.get_or_mint_sync(sid, lambda t=ticket: t)
+        assert got is not None and got.ticket == f"tok-{i}"
+        cache.invalidate(sid)
+
+    assert len(cache._sync_lock_stripes) == 64
+    assert not hasattr(cache, "_sync_locks")
+
+    # Concurrent minting for the same sandbox ID must remain singleflight.
+    calls = 0
+    calls_lock = __import__("threading").Lock()
+
+    def slow_mint() -> LeaseTicket:
+        nonlocal calls
+        __import__("time").sleep(0.05)
+        with calls_lock:
+            calls += 1
+        return LeaseTicket(
+            sandbox_id="sbx-race",
+            node_id="node-1",
+            worker_direct_url="http://127.0.0.1:9001",
+            ticket="tok-race",
+            lease_epoch=2,
+            expires_at=expires,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(cache.get_or_mint_sync, "sbx-race", slow_mint) for _ in range(8)]
+        results = [f.result() for f in futs]
+    assert calls == 1
+    assert all(r is not None and r.ticket == "tok-race" for r in results)

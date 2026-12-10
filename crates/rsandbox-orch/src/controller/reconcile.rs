@@ -54,6 +54,14 @@ impl ControllerEngine {
             }.await;
             if let Err(error) = res { tracing::warn!(sandbox_id = %sbx.id, %error, "standalone slot restore failed"); }
         }).await;
+        // Send initial standalone worker heartbeat AFTER restoring slots so surviving
+        // Running/WarmPooled leases are never falsely reaped on startup.
+        let hb = worker.snapshot_heartbeat_request().await;
+        let (reported, sent_at) = (hb.held_leases.clone(), Instant::now());
+        if let Ok(resp) = self.heartbeat_node(hb).await {
+            worker.record_controller_ack(sent_at, &reported, &resp.valid_leases).await;
+            *self.last_local_hb.lock().await = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -99,8 +107,21 @@ impl ControllerEngine {
                 let mut new_rev = sbx.sync_revision;
                 if let (Some(nid), Some(rsbx_id)) = (target_node_id.as_deref(), rsbx_id_opt.as_deref()) {
                     let node_opt = ctrl.backend_get_node(nid).await?;
-                    if req.mode == ShutdownMode::Destroy && node_opt.as_ref().is_none_or(|n| n.state == NodeState::Offline) {
+                    let node_offline = node_opt.as_ref().is_none_or(|n| n.state == NodeState::Offline);
+                    if req.mode == ShutdownMode::Destroy && node_offline {
                         if !req.keep_remote && let Some(store) = &ctrl.store_backend { delete_remote_sandbox_async(store, rsbx_id).await?; }
+                    } else if node_offline {
+                        if req.mode == ShutdownMode::Hibernate && ctrl.store_backend.is_some() {
+                            if !node_opt.as_ref().is_some_and(|n| n.capabilities.supports_current_protocol()) {
+                                return Err(OrchError::conflict(format!(
+                                    "cannot evacuate sandbox '{}' from offline legacy worker '{nid}' without shutdown acknowledgement",
+                                    sbx.id
+                                )));
+                            }
+                            tracing::warn!(sandbox_id = %sbx.id, node_id = %nid, "evacuating hibernate shutdown on already-offline node without worker RPC");
+                        } else {
+                            return Err(OrchError::worker_unavailable(format!("shutdown target node '{nid}' is offline")));
+                        }
                     } else {
                         let node = node_opt.ok_or_else(|| OrchError::worker_unavailable("shutdown target has not registered"))?;
                         let kek_b64 = ctrl.resolve_kek_for_profile(&sbx.profile).await?;
@@ -119,7 +140,7 @@ impl ControllerEngine {
             }.await;
 
             match performed {
-                Ok(new_rev) => match ctrl.backend_complete_shutdown(&sbx.id, req.mode, target_node_id.as_deref(), new_rev, None, into_migrating).await {
+                Ok(new_rev) => match ctrl.backend_complete_shutdown(&sbx.id, req.mode, sbx.lease_epoch, sbx.shutdown_generation, target_node_id.as_deref(), new_rev, None, into_migrating).await {
                     Ok(final_sbx) => {
                         if emit_metric {
                             crate::telemetry::record_shutdown(mode_label, "ok");
@@ -134,7 +155,7 @@ impl ControllerEngine {
                     Err(e) => { record_m(false); Err(e) }
                 },
                 Err(e) => {
-                    let _ = ctrl.backend_complete_shutdown(&sbx.id, req.mode, target_node_id.as_deref(), None, Some(&e), false).await;
+                    let _ = ctrl.backend_complete_shutdown(&sbx.id, req.mode, sbx.lease_epoch, sbx.shutdown_generation, target_node_id.as_deref(), None, Some(&e), false).await;
                     record_m(false);
                     Err(e)
                 }
@@ -307,7 +328,23 @@ impl ControllerEngine {
             Ok(_) => Ok(()),
             Err(e) => {
                 if let Some(ref pg) = self.pg { pg.delete_sandbox_row(&id).await; }
-                else { self.state.write().await.sandboxes.remove(&id); let _ = self.persist_snapshot().await; }
+                else {
+                    let removed = {
+                        let mut st = self.state.write().await;
+                        let can_delete = st.sandboxes.get(&id).is_some_and(|s| {
+                            s.is_warm_provisioning || matches!(s.state, SandboxState::Created | SandboxState::Failed)
+                        });
+                        if can_delete {
+                            if let Some(old) = st.sandboxes.remove(&id) {
+                                st.index_sandbox(&id, old.name.as_deref(), SandboxState::Terminated);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if removed { let _ = self.persist_snapshot().await; }
+                }
                 Err(e)
             }
         }

@@ -1,6 +1,6 @@
 title: rsandbox
-description: 面向 AI Agent 的 Linux 原生执行沙箱
-lang: zh-CN
+description: Rootless Linux execution sandbox for AI agents
+lang: en
 theme: jekyll-theme-cayman
 defaults:
   - scope:

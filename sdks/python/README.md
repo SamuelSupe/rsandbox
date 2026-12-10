@@ -15,7 +15,7 @@ Official lightweight Python SDK for **rsandbox** AI Agent Sandboxes.
 With Python 3.10 or later, download the wheel for your release and install it locally.
 
 ```bash
-python -m pip install ./rsandbox-0.5.1-py3-none-any.whl
+python -m pip install ./rsandbox-0.5.2-py3-none-any.whl
 ```
 
 ```python

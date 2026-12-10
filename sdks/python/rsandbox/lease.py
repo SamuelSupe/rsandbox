@@ -4,6 +4,7 @@ import asyncio
 import re
 import threading
 import time
+import zlib
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
@@ -34,7 +35,7 @@ class LeaseTicketCache:
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[LeaseTicket, float, float]] = {}
         self._backoff_until: dict[str, float] = {}
-        self._sync_locks: dict[str, threading.Lock] = {}
+        self._sync_lock_stripes: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
         self._async_inflight: dict[str, asyncio.Future[LeaseTicket | None]] = {}
 
     def get(self, sandbox_id: str, *, now: float | None = None) -> LeaseTicket | None:
@@ -105,8 +106,7 @@ class LeaseTicketCache:
     def get_or_mint_sync(self, sandbox_id: str, mint_fn: Callable[[], LeaseTicket | None]) -> LeaseTicket | None:
         if self.is_in_backoff(sandbox_id): return None
         if (cached := self.get(sandbox_id)) is not None: return cached
-        with self._lock:
-            sbx_lock = self._sync_locks.setdefault(sandbox_id, threading.Lock())
+        sbx_lock = self._sync_lock_stripes[zlib.crc32(sandbox_id.encode("utf-8")) & 63]
         with sbx_lock:
             if self.is_in_backoff(sandbox_id): return None
             if (cached := self.get(sandbox_id)) is not None: return cached
@@ -135,4 +135,3 @@ class LeaseTicketCache:
         with self._lock:
             self._entries.clear()
             self._backoff_until.clear()
-            self._sync_locks.clear()
