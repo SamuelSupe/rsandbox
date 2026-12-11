@@ -123,27 +123,55 @@ jobs:
             "$CANDIDATE_DIR/$ARCHIVE"
 
   publish:
-    name: Publish verified draft
+    name: ${{ inputs.publish && 'Publish verified draft' || 'Preview release notes' }}
     needs: [prepare, verify]
-    if: inputs.publish && needs.verify.result == 'success'
+    if: needs.verify.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: write
     steps:
-      - name: Recheck the tag and assets before publishing
+      - name: Generate notes from the verified packages and acceptance jobs
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
           VERIFIED_RELEASE: ${{ needs.prepare.outputs.release }}
           VERIFIED_TAG_OBJECT: ${{ needs.prepare.outputs.tag_object }}
         run: |
           repo="repos/$GITHUB_REPOSITORY"
-          id=$(jq -er 'select(.draft == true) | .id' <<< "$VERIFIED_RELEASE")
+          # A partial rerun can inherit a successful architecture job from an earlier attempt.
+          jobs=$(gh api --paginate --slurp "$repo/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100")
+          acceptance_log() {
+            jq -er --arg name "Native $1 offline Python through MCP" '
+              [.[].jobs[] | select(.name == $name)] | max_by([.run_attempt, .id]) |
+              select(.conclusion == "success") | .html_url' <<< "$jobs"
+          }
+          arm64_log=$(acceptance_log arm64)
+          amd64_log=$(acceptance_log amd64)
+
+          stage=$(mktemp -d)
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "$repo/contents/scripts/render-release-notes.py?ref=$GITHUB_SHA" > "$stage/render-release-notes.py"
+          id=$(jq -er .id <<< "$VERIFIED_RELEASE")
           tag_object=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
-          release=$(gh api "$repo/releases/$id" | jq -c "$RELEASE_SNAPSHOT")
-          if [[ "$tag_object" != "$VERIFIED_TAG_OBJECT" || "$release" != "$VERIFIED_RELEASE" ]]; then
+          release=$(gh api "$repo/releases/$id")
+          if [[ "$tag_object" != "$VERIFIED_TAG_OBJECT" || $(jq -c "$RELEASE_SNAPSHOT" <<< "$release") != "$VERIFIED_RELEASE" ]]; then
             echo 'The tag or release assets changed after validation. Rerun the release workflow.' >&2
             exit 1
           fi
-          gh api --method PATCH "$repo/releases/$id" -F draft=false --jq .html_url
+          draft="$stage/draft.md"
+          : > "$draft"
+          if [[ "$PUBLISH" == true ]]; then
+            jq -e '.draft == true' <<< "$release" >/dev/null
+            jq -j '.body // ""' <<< "$release" > "$draft"
+          fi
+          python3 "$stage/render-release-notes.py" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            "$RELEASE_TAG" "$arm64_log" "$amd64_log" < "$draft" > "$stage/notes.md"
+          if [[ "$PUBLISH" == true ]]; then
+            gh api --method PATCH "$repo/releases/$id" -F draft=false \
+              -F "body=@$stage/notes.md" --jq .html_url
+          else
+            tee -a "$GITHUB_STEP_SUMMARY" < "$stage/notes.md"
+          fi
