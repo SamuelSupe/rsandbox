@@ -48,13 +48,17 @@ export PATH="$PWD/target/release:$PATH"
 
 #### 发布 Linux 发行包
 
-推送发布标签，创建 GitHub Release 草稿并上传两个 Linux 安装包和 `SHA256SUMS`。从默认分支运行 [Publish Linux Release 工作流](.github/workflows/release-linux.yml)。
+向 GitHub 推送新的版本标签（例如 `v0.5.5`）。标签须与该提交中 `rsandbox` 和 `rsandbox-orch` 的 Cargo 版本一致。[Publish Linux Release 工作流](.github/workflows/release-linux.yml) 会构建控制台，用 Rust 1.100.1 构建两个 Linux 架构的二进制，打包固定摘要的 Python 镜像，并将两个安装包和 `SHA256SUMS` 上传到 GitHub Release 草稿。
 
 ```sh
-gh workflow run release-linux.yml -f tag="$tag" -f publish=true
+tag=v0.5.5
+git tag -a "$tag" -m "rsandbox $tag"
+git push origin "$tag"
 ```
 
-工作流从同一份草稿记录取得两个安装包，在原生 AMD64 和 ARM64 Linux 运行器上分别校验 SHA-256，断网验证从全新安装到通过 MCP 执行 Python 脚本。两种架构都通过后，发布作业复核标签和附件，再把对应版本的下载直链、离线安装命令和两份验收日志加入草稿原文并公开发布。替换附件后需重跑完整工作流。省略 `publish=true` 可单独验收草稿或已公开的版本，在作业摘要预览自动生成的段落。
+原生 AMD64 和 ARM64 Linux 运行器分别从草稿下载对应安装包，校验 SHA256，并在只有回环接口的环境中验证从全新安装到通过 MCP 执行 Python 脚本。两项验收均通过后，工作流复核标签和附件，生成对应版本的下载直链、自动识别架构的离线安装命令和两份验收日志，再公开发布。验收失败时，已创建的 Release 保持草稿状态。需要重建或替换草稿附件时，在该标签的 Actions 运行中重新执行所有作业。
+
+如需单独核验已有草稿或公开版本，可从默认分支运行 `gh workflow run release-linux.yml -f tag="$tag"`，并在作业摘要预览发布说明。加上 `-f publish=true` 可在两项验收通过后发布已有草稿。
 
 ### 2. 初始化独立基础命令层并创建沙箱
 

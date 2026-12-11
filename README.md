@@ -33,13 +33,17 @@ To assemble Linux release archives, build both Linux targets and pass their bina
 
 ### Publish a Linux release
 
-Push the release tag, create a GitHub Release draft, and attach both Linux archives and `SHA256SUMS`. Dispatch the [Publish Linux Release workflow](.github/workflows/release-linux.yml) from the default branch.
+Push a new version tag such as `v0.5.5` to GitHub. The tag must match the `rsandbox` and `rsandbox-orch` Cargo versions at the tagged commit. The [Publish Linux Release workflow](.github/workflows/release-linux.yml) builds the console and both Linux targets with Rust 1.100.1, bundles the pinned Python images, and uploads both archives and `SHA256SUMS` to a GitHub Release draft.
 
 ```sh
-gh workflow run release-linux.yml -f tag="$tag" -f publish=true
+tag=v0.5.5
+git tag -a "$tag" -m "rsandbox $tag"
+git push origin "$tag"
 ```
 
-The workflow records the draft's assets once. On native AMD64 and ARM64 Linux runners, it downloads and verifies the corresponding archives, installs from scratch with only loopback available, and runs a Python script through MCP. Both checks must pass. The publish job rechecks the tag and assets, then adds versioned download links, offline installation commands, and both acceptance logs to the existing draft notes before publishing. After replacing an artifact, rerun the full workflow. Omit `publish=true` to verify a draft or an existing release and preview the generated sections in the job summary.
+Each native Linux runner downloads its package from the draft, verifies its checksum, installs it with only loopback available, and runs a Python script through MCP. After both AMD64 and ARM64 pass, the workflow rechecks the tag and assets, adds versioned download links, architecture-aware offline installation commands, and both acceptance logs, and publishes the release. A failure leaves any staged release as a draft. To rebuild or replace the draft's packages, rerun all jobs for the tag.
+
+For an existing draft or public release, run `gh workflow run release-linux.yml -f tag="$tag"` from the default branch to verify the uploaded assets and preview the generated notes. Add `-f publish=true` to publish an existing draft after both checks pass.
 
 ## Run a sandbox
 

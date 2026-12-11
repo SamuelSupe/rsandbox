@@ -1,6 +1,9 @@
 name: Publish Linux Release
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
     inputs:
       tag:
@@ -15,18 +18,90 @@ on:
 permissions: {}
 
 concurrency:
-  group: linux-release-${{ inputs.tag }}
+  group: linux-release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: ${{ inputs.tag }}
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   RELEASE_SNAPSHOT: >-
-    {id, tag_name, draft, assets: [.assets[] | {id, name, state, digest}] | sort_by(.name)}
+    {id, tag_name, draft, prerelease,
+    assets: [.assets[] | {id, name, state, digest}] | sort_by(.name)}
 
 jobs:
+  build:
+    name: Build Linux release archives
+    if: github.event_name == 'push' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      RUST_VERSION: '1.100.1'
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      artifact_id: ${{ steps.archives.outputs.artifact-id }}
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record source commit
+        id: source
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Build the console and both Linux targets
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update \
+            --target aarch64-unknown-linux-gnu
+          rustc "+$RUST_VERSION" --version
+          cargo "+$RUST_VERSION" metadata --locked --no-deps --format-version 1 |
+            jq -e --arg version "${RELEASE_TAG#v}" '
+              [.packages[] | select(.name == "rsandbox" or .name == "rsandbox-orch") | .version]
+              | if . == [$version, $version] then true else error("Cargo versions must match the tag") end'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          npm --prefix ui ci
+          npm --prefix ui run build
+          cargo "+$RUST_VERSION" build --locked --release --workspace --bins --target x86_64-unknown-linux-gnu
+          cargo "+$RUST_VERSION" build --locked --release --workspace --bins --target aarch64-unknown-linux-gnu
+
+      - name: Package binaries with their Python images and checksums
+        shell: bash
+        run: |
+          scripts/package-linux.sh "$RELEASE_TAG" target/x86_64-unknown-linux-gnu/release \
+            target/aarch64-unknown-linux-gnu/release dist/release
+          cd dist/release
+          sha256sum --strict --check SHA256SUMS
+
+      - name: Store the archives for draft upload
+        id: archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-release-${{ github.run_attempt }}
+          path: dist/release/*
+          if-no-files-found: error
+          compression-level: 0
+
   prepare:
-    name: Record release candidates
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    name: Prepare release candidates
+    needs: build
+    if: >-
+      !cancelled() && (needs.build.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -34,29 +109,81 @@ jobs:
     outputs:
       release: ${{ steps.candidate.outputs.release }}
       tag_object: ${{ steps.candidate.outputs.tag_object }}
+      source_commit: ${{ steps.candidate.outputs.source_commit }}
     steps:
-      - name: Record the tag, release and asset digests
+      - name: Retrieve the archives from this build
+        if: github.event_name == 'push'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: dist/release
+
+      - name: Upload the draft assets and record the candidates
         id: candidate
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH: ${{ inputs.publish }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
           repo="repos/$GITHUB_REPOSITORY"
-          tag_object=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
-          release=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
-            jq -ce --arg tag "$RELEASE_TAG" --argjson publish "$PUBLISH" '
-              [.[][] | select(.tag_name == $tag)] |
-              if length != 1 then error("expected exactly one release for the tag")
-              elif $publish and (.[0].draft | not) then error("publish requires a draft release")
-              else .[0] end' | jq -c "$RELEASE_SNAPSHOT")
+          tag_ref=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object)
+          tag_object=$(jq -er .sha <<< "$tag_ref")
+          source_commit=$GITHUB_SHA
+          find_release() {
+            gh api --paginate --slurp "$repo/releases?per_page=100" |
+              jq -c --arg tag "$RELEASE_TAG" '
+                [.[][] | select(.tag_name == $tag)] |
+                if length > 1 then error("expected at most one release for the tag") else .[0] end'
+          }
+          release=$(find_release)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            while [[ $(jq -er .type <<< "$tag_ref") == tag ]]; do
+              tag_ref=$(gh api "$repo/git/tags/$(jq -er .sha <<< "$tag_ref")" --jq .object)
+            done
+            source_commit=$(jq -er 'select(.type == "commit") | .sha' <<< "$tag_ref")
+            test "$source_commit" = "$BUILT_COMMIT"
+
+            cd dist/release
+            files=("rsandbox-$RELEASE_TAG-linux-amd64.tar.gz" "rsandbox-$RELEASE_TAG-linux-arm64.tar.gz" SHA256SUMS)
+            sha256sum --strict --check SHA256SUMS
+            expected=$(sha256sum "${files[@]}" | jq -Rnc '
+              [inputs | split("  ") | {name: .[1], state: "uploaded", digest: ("sha256:" + .[0])}]
+              | sort_by(.name)')
+            prerelease=false
+            draft_flags=()
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              prerelease=true
+              draft_flags+=(--prerelease)
+            fi
+            if [[ "$release" == null ]]; then
+              gh release create "$RELEASE_TAG" --draft --verify-tag --generate-notes \
+                --title "rsandbox $RELEASE_TAG" "${draft_flags[@]}"
+              release=$(find_release)
+            fi
+            id=$(jq -er --argjson prerelease "$prerelease" '
+              if .draft and .prerelease == $prerelease then .id
+              else error("expected a draft with matching prerelease status") end' <<< "$release")
+            gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+            release=$(gh api "$repo/releases/$id")
+            jq -e --argjson expected "$expected" '
+              .draft and ([.assets[] | {name, state, digest}] | sort_by(.name)) == $expected
+            ' <<< "$release"
+          fi
+          release=$(jq -ce --argjson publish "$PUBLISH" '
+            if . == null then error("release not found")
+            elif $publish and (.draft | not) then error("publish requires a draft release")
+            else . end' <<< "$release" | jq -c "$RELEASE_SNAPSHOT")
           jq -e 'all(.assets[]; .state == "uploaded" and (.digest | test("^sha256:[0-9a-f]{64}$")))' <<< "$release"
-          printf 'release=%s\ntag_object=%s\n' "$release" "$tag_object" >> "$GITHUB_OUTPUT"
+          printf 'release=%s\ntag_object=%s\nsource_commit=%s\n' \
+            "$release" "$tag_object" "$source_commit" >> "$GITHUB_OUTPUT"
 
   verify:
     name: Native ${{ matrix.package_arch }} offline Python through MCP
     needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -74,13 +201,14 @@ jobs:
     permissions:
       contents: write
     env:
-      ARCHIVE: rsandbox-${{ inputs.tag }}-linux-${{ matrix.package_arch }}.tar.gz
+      ARCHIVE: rsandbox-${{ inputs.tag || github.ref_name }}-linux-${{ matrix.package_arch }}.tar.gz
     steps:
       - name: Download and verify the recorded release artifacts
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ needs.prepare.outputs.release }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
           EXPECTED_RUNNER_ARCH: ${{ matrix.runner_arch }}
           EXPECTED_MACHINE: ${{ matrix.machine }}
         run: |
@@ -100,7 +228,7 @@ jobs:
           done
           digest=$(jq -er --arg name "$ARCHIVE" '.assets[] | select(.name == $name) | .digest | ltrimstr("sha256:")' <<< "$RELEASE")
           test "$(awk -v name="$ARCHIVE" '$2 == name {print $1}' SHA256SUMS)" = "$digest"
-          gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/tests/offline_release.py?ref=$GITHUB_SHA" > offline_release.py
+          gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/tests/offline_release.py?ref=$SOURCE_COMMIT" > offline_release.py
           chmod 644 "$ARCHIVE" offline_release.py
           printf 'CANDIDATE_DIR=%s\n' "$stage" >> "$GITHUB_ENV"
 
@@ -123,9 +251,9 @@ jobs:
             "$CANDIDATE_DIR/$ARCHIVE"
 
   publish:
-    name: ${{ inputs.publish && 'Publish verified draft' || 'Preview release notes' }}
+    name: ${{ (github.event_name == 'push' || inputs.publish) && 'Publish verified draft' || 'Preview release notes' }}
     needs: [prepare, verify]
-    if: needs.verify.result == 'success'
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -136,7 +264,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
           VERIFIED_RELEASE: ${{ needs.prepare.outputs.release }}
           VERIFIED_TAG_OBJECT: ${{ needs.prepare.outputs.tag_object }}
         run: |
@@ -153,7 +282,7 @@ jobs:
 
           stage=$(mktemp -d)
           gh api -H 'Accept: application/vnd.github.raw+json' \
-            "$repo/contents/scripts/render-release-notes.py?ref=$GITHUB_SHA" > "$stage/render-release-notes.py"
+            "$repo/contents/scripts/render-release-notes.py?ref=$SOURCE_COMMIT" > "$stage/render-release-notes.py"
           id=$(jq -er .id <<< "$VERIFIED_RELEASE")
           tag_object=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
           release=$(gh api "$repo/releases/$id")
