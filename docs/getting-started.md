@@ -9,25 +9,17 @@ lang: en
 
 ## Install the Linux binaries
 
-Use a Linux host or virtual machine with glibc 2.39 or newer and unprivileged user namespaces enabled. The commands below download the archive for your architecture and check its SHA-256 before installation.
+Use a Linux host or virtual machine with glibc 2.39 or newer and unprivileged user namespaces enabled. Copy the Linux release archive for your architecture and its matching `SHA256SUMS` into the same directory. For offline installation, transfer both files from a connected machine before running the commands below.
 
 ```sh
-version=v0.5.2
-case "$(uname -m)" in
-  x86_64) arch=amd64 ;;
-  aarch64) arch=arm64 ;;
-  *) printf 'Unsupported architecture: %s\n' "$(uname -m)" >&2; exit 1 ;;
-esac
-package="rsandbox-${version}-linux-${arch}"
-archive="${package}.tar.gz"
-release="https://github.com/SamuelSupe/rsandbox/releases/download/${version}"
+archive=rsandbox-VERSION-linux-ARCH.tar.gz
+package="${archive%.tar.gz}"
 
-curl -fSLO "$release/$archive" &&
-  curl -fSLO "$release/SHA256SUMS" &&
-  awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --check &&
+awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --check &&
   tar -xzf "$archive" &&
   install -d "$HOME/.local/bin" &&
   install -m 755 "$package/rsandbox" "$package/rsandboxd" "$HOME/.local/bin/" &&
+  install -m 644 "$package/rsandbox-default-rootfs.tar.gz" "$HOME/.local/bin/" &&
   export PATH="$HOME/.local/bin:$PATH" &&
   rsandbox --version &&
   rsandboxd --version
@@ -35,22 +27,20 @@ curl -fSLO "$release/$archive" &&
 
 ## Run a sandbox
 
-The first bootstrap downloads an Alpine root filesystem. This example runs a local shell command in a new sandbox.
+With local storage, the CLI initializes a missing `default` image from the archive beside the executable. The image includes Python 3.13 and its standard library.
 
 ```sh
 export RSANDBOX_HOME="$(mktemp -d)"
-rsandbox --json image bootstrap default
 rsandbox --json create --name hello --quota-mb 256
-rsandbox --json exec hello --timeout-ms 10000 -- /bin/sh -c 'printf "hello rsandbox\n"'
+rsandbox --json exec hello -- python3 -c 'print("hello rsandbox")'
 ```
 
 ## Start the standalone console
 
-Set `RSANDBOXD_API_TOKEN` to a generated admin token. The following commands prepare an image for the local Worker and start the daemon. Use a persistent data directory if you want to retain its state between restarts.
+Set `RSANDBOXD_API_TOKEN` to a generated admin token. With no object store configured, the local Worker initializes a missing `default` from the bundled image while starting. Use a persistent data directory to retain state between restarts.
 
 ```sh
 demo_dir="$(mktemp -d)"
-rsandbox --home "$demo_dir/worker" image bootstrap default
 rsandboxd standalone --listen 127.0.0.1:8080 --data-dir "$demo_dir"
 ```
 
@@ -64,9 +54,15 @@ rsandboxd ctl profile apply --name default --image default
 
 Open `http://127.0.0.1:8080/ui/`, sign in with the admin token, and choose the `default` profile when creating a sandbox.
 
+## Run Python through MCP
+
+Register the **Coding Agent** SandboxType preset with the `default` profile and create a sandbox of that type. Connect the Agent to `/mcp/sandboxes/{id}`. Write `task.py` with `fs_write`, then call `shell_exec` with `{"code":"python3 /workspace/task.py"}`. The Agent and Controller can communicate over loopback while the sandbox has isolated networking. Package any additional Python dependencies in a custom image, or transfer the dependencies from a connected machine.
+
+Source builds and older packages may lack the bundled archive. Use `image bootstrap default` to download the basic Alpine image, or import a local Python image into the CLI or Worker data directory.
+
 ## Install an SDK
 
-Download the SDK from the [same GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.2) and verify it against the included `SHA256SUMS`.
+Download the SDK from the [v0.5.2 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.2) and verify it against the included `SHA256SUMS`.
 
 | SDK | Install from a local file |
 | --- | --- |

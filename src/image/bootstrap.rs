@@ -1,6 +1,6 @@
 use crate::config::AppContext;
-use crate::error::{Result, SandboxError};
-use crate::image::import::{ensure_fhs_skeleton, ensure_no_symlink_ancestors, unpack_archive_rootless};
+use crate::error::{ErrorCode, Result, SandboxError};
+use crate::image::import::{ensure_fhs_skeleton, ensure_no_symlink_ancestors, import_image, unpack_archive_rootless};
 use crate::image::sealed_cli::{resolve_existing_confined_dir, resolve_rootfs_components, resolve_rootfs_symlink};
 use crate::image::{ImageManager, ImageManifest, collect_bin_rel_dirs, count_tree_stats};
 use crate::storage::{object_store::ObjectStore, swap_tempdir_atomic};
@@ -15,6 +15,7 @@ use std::time::Duration;
 const ALPINE_VERSION_SERIES: &str = "v3.21";
 const ALPINE_VERSION_FULL: &str = "3.21.3";
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const BUNDLED_DEFAULT_ARCHIVE: &str = "rsandbox-default-rootfs.tar.gz";
 
 const STANDARD_BUSYBOX_APPLETS: &[&str] = &[
     "sh", "ash", "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "chmod", "chown",
@@ -26,6 +27,11 @@ const STANDARD_BUSYBOX_APPLETS: &[&str] = &[
 ];
 
 pub fn bootstrap_image(ctx: &AppContext, name: &str, busybox_bin: Option<&Path>, custom_url: Option<&str>, force: bool, store: Option<&dyn ObjectStore>) -> Result<ImageManifest> {
+    if name == "default" && busybox_bin.is_none() && custom_url.is_none()
+        && let Some(archive) = bundled_default_archive()
+    {
+        return import_image(ctx, name, &archive, force, store);
+    }
     ImageManager::stage_and_publish(ctx, name, force, store, |rootfs| {
         let source = if let Some(bb_path) = busybox_bin {
             bootstrap_from_busybox(bb_path, rootfs)?;
@@ -43,6 +49,25 @@ pub fn bootstrap_image(ctx: &AppContext, name: &str, busybox_bin: Option<&Path>,
         let (file_count, total_bytes) = count_tree_stats(rootfs);
         Ok(ImageManifest::new(name.to_string(), std::env::consts::ARCH.to_string(), source, file_count, total_bytes))
     })
+}
+
+fn bundled_default_archive() -> Option<PathBuf> {
+    let archive = std::env::current_exe().ok()?.with_file_name(BUNDLED_DEFAULT_ARCHIVE);
+    archive.is_file().then_some(archive)
+}
+
+/// Seed a missing local default from the archive installed beside this executable.
+/// A concurrent initializer may win the image lock. Any existing image keeps its alias.
+pub fn ensure_bundled_default(ctx: &AppContext) -> Result<bool> {
+    let Some(archive) = bundled_default_archive() else { return Ok(false); };
+    let rootfs = ImageManager::rootfs_dir(ctx, "default")?;
+    let manifest = ImageManager::manifest_path(ctx, "default")?;
+    if rootfs.is_dir() && manifest.is_file() { return Ok(true); }
+    match import_image(ctx, "default", &archive, false, None) {
+        Ok(_) => Ok(true),
+        Err(err) if err.code == ErrorCode::ImageAlreadyExists && rootfs.is_dir() && manifest.is_file() => Ok(true),
+        Err(err) => Err(err),
+    }
 }
 
 fn bootstrap_from_busybox(busybox_bin: &Path, rootfs: &Path) -> Result<()> {

@@ -33,7 +33,7 @@
 
 ### 1. 安装
 
-从 [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases/latest) 下载与主机架构匹配的 Linux 压缩包（`amd64` 对应 `x86_64`，`arm64` 对应 `aarch64`），并用同一版本的 `SHA256SUMS` 核对。压缩包要求 glibc 2.39 或以上，包含 `rsandbox` 和带有内嵌工作台的 `rsandboxd`。解压后将两个程序放到 `PATH` 下，例如 `~/.local/bin`，再运行 `rsandbox --version` 和 `rsandboxd --version`。
+下载与主机架构匹配的 Linux 压缩包（`amd64` 对应 `x86_64`，`arm64` 对应 `aarch64`），并用同一版本的 `SHA256SUMS` 核对。将 `rsandbox`、`rsandboxd` 和随包提供的 `rsandbox-default-rootfs.tar.gz` 安装到同一目录。新建 `default` 沙箱可离线使用随包的 Alpine 和 Python 3.13。宿主机要求 glibc 2.39 或以上，并启用非特权用户命名空间。 [离线安装步骤](docs/getting-started.zh-CN.md#安装-linux-发行包) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases/latest)
 
 从源码编译 CLI 需要 Linux、Rust 1.88+ 和 C 工具链。构建含完整工作台的 `rsandboxd` 请参阅下方的集群编排章节。
 
@@ -44,22 +44,17 @@ cargo build --locked --release -p rsandbox --bin rsandbox
 export PATH="$PWD/target/release:$PATH"
 ```
 
+打包时先构建两个 Linux 架构的二进制，再运行 `scripts/package-linux.sh <release> <amd64-bin-dir> <arm64-bin-dir> <output-dir>`。脚本按固定镜像摘要获取两个架构的 Python 镜像，生成发行包和 `SHA256SUMS`。打包阶段需要访问镜像仓库。
+
 ### 2. 初始化独立基础命令层并创建沙箱
 
 ```bash
 export RSANDBOX_HOME=/var/tmp/rsandbox-home
-# 可选：映射至 S3 / MinIO / OSS 或本地 file:// 存储桶
-export RSANDBOX_STORE_URL=s3://my-agent-bucket/prod
-export RSANDBOX_S3_ENDPOINT=http://127.0.0.1:9000
-export RSANDBOX_S3_ACCESS_KEY=minioadmin
-export RSANDBOX_S3_SECRET_KEY=minioadmin
-
-# 拉取官方 Alpine minirootfs (~3MB) 作为独立基础命令层
-rsandbox --json image bootstrap default
-
 # 创建默认只读 '/' + 持久可写 '/workspace' 的隔离沙箱
 rsandbox --json create --name agent-01 --quota-mb 256
 ```
+
+使用本地存储时，CLI 在首次创建时从发行包初始化缺失的 `default` 镜像。配置对象存储时，可通过 `rsandbox image bootstrap default` 发布随包镜像。源码构建没有随包镜像时，该命令会在线下载 Alpine，也可离线导入本地镜像。
 
 也可以从 OCI 或 Docker Registry 拉取 Linux 镜像，宿主机无需启动 Docker 服务。
 
@@ -177,7 +172,7 @@ cargo test --locked --workspace --all-targets -- --nocapture
 
 两套 SDK 各自提供测试。运行真实服务测试时，将 `RSANDBOX_E2E_URL` 和 `RSANDBOX_E2E_TOKEN` 指向测试用 `rsandboxd`，并通过 `RSANDBOX_E2E_PROFILE` 选择包含 `/bin/sh` 的镜像配置（默认 `default`）。
 
-Python wheel 和 TypeScript npm tarball 随 [GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/latest) 一起提供。安装命令与客户端示例见 [Python SDK](sdks/python/README.md) 和 [TypeScript SDK](sdks/typescript/README.md)。
+Python wheel 和 TypeScript npm tarball 可从 [v0.5.2 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.2) 下载。安装命令与客户端示例见 [Python SDK](sdks/python/README.md) 和 [TypeScript SDK](sdks/typescript/README.md)。
 
 
 ## 按需挂载数据卷与存储租约（`rsandbox`）
@@ -360,6 +355,8 @@ rsandboxd ctl sandbox migrate task-42 --to-node worker-2
   ```
 
 ### 接入示例
+
+离线执行 Python 脚本时，为 `default` Profile 选用 **Coding Agent** 预设。Agent 可以在指定沙箱的 MCP 端点用 `fs_write` 写入 `task.py`，再调用 `shell_exec`，传入 `{"code":"python3 /workspace/task.py"}`。**Data Analyst** 预设提供可保留变量和导入状态的 `python_exec`。
 
 ```bash
 # 1) Register a SandboxType and its business tools from JSON

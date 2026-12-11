@@ -524,6 +524,13 @@ impl WorkerEngine {
         s3_creds_provider: Option<rsandbox::config::S3CredentialsProvider>,
     ) -> Result<Self> {
         fs::create_dir_all(&cfg.home_dir)?;
+        if cfg.store.is_none() {
+            let ctx = AppContext {
+                home_dir: cfg.home_dir.clone(), sync_mode: SyncMode::Off,
+                object_store_cfg: None, master_kek: None,
+            };
+            rsandbox::image::bootstrap::ensure_bundled_default(&ctx)?;
+        }
         let cgroup_mgr = WorkerCgroupManager::init(&cfg.node_id, cfg.cgroup_root.as_deref(), cfg.cgroup_mode)?;
         let mut capabilities = NodeCapabilities::detect_local_with_cgroup_root(cfg.cgroup_root.as_deref());
         if let Some(ref mgr) = cgroup_mgr {

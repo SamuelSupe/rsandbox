@@ -166,6 +166,9 @@ impl ImageManager {
                 return Ok(rootfs);
             }
         }
+        if name == "default" && store.is_none() && bootstrap::ensure_bundled_default(ctx)? {
+            return Ok(rootfs);
+        }
         Err(SandboxError::img_not_found(format!(
             "image '{name}' not found locally (run `rsandbox image pull oci://... --as {name}`, `rsandbox image bootstrap {name}`, or `rsandbox image import {name} --from ...`)"
         )))

@@ -17,7 +17,7 @@ rsandbox is a rootless Linux execution sandbox for AI agents. Use the daemonless
 
 ## Install
 
-Download the Linux archive for `amd64` (x86-64) or `arm64` (AArch64) and verify it against `SHA256SUMS` from the same release. Each archive contains `rsandbox` and `rsandboxd` with the embedded console. The binaries require glibc 2.39 or newer. The execution host must allow unprivileged user namespaces. [Latest release](https://github.com/SamuelSupe/rsandbox/releases/latest)
+Download the Linux archive for `amd64` (x86-64) or `arm64` (AArch64) and verify it against `SHA256SUMS` from the same release. Keep `rsandbox-default-rootfs.tar.gz` beside the installed `rsandbox` and `rsandboxd` binaries. That archive provides Alpine and Python 3.13 for new `default` sandboxes, including on offline hosts. The execution host requires glibc 2.39 or newer and unprivileged user namespaces. [Offline installation](docs/getting-started.md#install-the-linux-binaries) · [Latest release](https://github.com/SamuelSupe/rsandbox/releases/latest)
 
 To build from source, use Linux, Rust 1.88 or newer, a C toolchain, and Node.js 20 or newer for the console.
 
@@ -29,11 +29,12 @@ cargo build --locked --release --workspace --bins
 export PATH="$PWD/target/release:$PATH"
 ```
 
+To assemble Linux release archives, build both Linux targets and pass their binary directories to `scripts/package-linux.sh <release> <amd64-bin-dir> <arm64-bin-dir> <output-dir>`. The script fetches the pinned Python image for each architecture from the registry and writes both packages and `SHA256SUMS`. Registry access is required when building the packages.
+
 ## Run a sandbox
 
 ```sh
 export RSANDBOX_HOME="$(mktemp -d)"
-rsandbox --json image bootstrap default
 rsandbox --json create --name hello --quota-mb 256
 rsandbox --json exec hello --timeout-ms 10000 -- /bin/sh -c 'echo hello rsandbox'
 rsandbox --json fs write hello /workspace/task.txt --content "hello sandbox"
@@ -41,7 +42,7 @@ rsandbox --json snapshot create hello first-checkpoint
 rsandbox --json tool-schema --format openai --agent-safe
 ```
 
-The bootstrap command downloads an Alpine root filesystem. You can also import a local archive or pull an OCI image directly from a registry.
+With local storage, the CLI imports the bundled image on first create if `default` is missing. When using an object store, publish the default image explicitly with `rsandbox image bootstrap default`. Source builds without the bundle use that command to download Alpine. You can also import a local archive or pull an OCI image directly from a registry.
 
 ```sh
 rsandbox --json image pull docker.io/library/python:3.12-slim --as python
@@ -56,9 +57,10 @@ Start a standalone Controller and Worker with one data directory. Generate an ad
 
 ```sh
 data_dir="$(mktemp -d)"
-rsandbox --home "$data_dir/worker" image bootstrap default
 rsandboxd standalone --listen 127.0.0.1:8080 --data-dir "$data_dir"
 ```
+
+The standalone Worker seeds a missing `default` from the bundle when no object store is configured. For a source build or earlier release, prepare the Worker image with `rsandbox --home "$data_dir/worker" image bootstrap default` before starting the daemon.
 
 In a second terminal, register a profile and start a sandbox.
 
@@ -96,7 +98,9 @@ rsandboxd ctl sandbox up --type workspace --name session-01
 rsandboxd mcp-stdio --url http://127.0.0.1:8080 --sandbox session-01 --token "$RSANDBOXD_API_TOKEN"
 ```
 
-The standard tool catalog exposes workspace files and SQLite. Use `--read-only` to omit writes or `--no-sqlite` for files only. The SDKs support files, streamed execution, sessions, services, snapshots, and forks. Download a wheel or npm tarball from the same release as the daemon. [Python SDK](sdks/python/README.md) · [TypeScript SDK](sdks/typescript/README.md)
+The standard tool catalog exposes workspace files and SQLite. Use `--read-only` to omit writes or `--no-sqlite` for files only. The SDKs support files, streamed execution, sessions, services, snapshots, and forks. Download the v0.5.2 SDK distributions from GitHub Releases. [SDK downloads](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.2) · [Python SDK](sdks/python/README.md) · [TypeScript SDK](sdks/typescript/README.md)
+
+For offline Python scripts, create a sandbox using the **Coding Agent** preset and the `default` profile. On the sandbox MCP endpoint, use `fs_write` to add `task.py` and call `shell_exec` with `{"code":"python3 /workspace/task.py"}`. The **Data Analyst** preset exposes `python_exec` for a persistent Python session.
 
 ## Isolation, networking, and secrets
 

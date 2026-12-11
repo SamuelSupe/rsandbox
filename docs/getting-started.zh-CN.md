@@ -7,27 +7,19 @@ lang: zh-CN
 
 [文档首页](index.zh-CN.html) · [架构图](architecture.html) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
 
-## 安装 Linux 二进制
+## 安装 Linux 发行包
 
-在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。下面的命令按主机架构下载 `v0.5.2`，核对 SHA-256 后，将两个程序安装到当前用户的 `~/.local/bin`。
+在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。离线安装前，先在有网机器上下载对应架构的发行包和同版本的 `SHA256SUMS`，再把两个文件复制到离线机器的同一个目录。
 
 ```sh
-version=v0.5.2
-case "$(uname -m)" in
-  x86_64) arch=amd64 ;;
-  aarch64) arch=arm64 ;;
-  *) printf 'Unsupported architecture: %s\n' "$(uname -m)" >&2; exit 1 ;;
-esac
-package="rsandbox-${version}-linux-${arch}"
-archive="${package}.tar.gz"
-release="https://github.com/SamuelSupe/rsandbox/releases/download/${version}"
+archive=rsandbox-VERSION-linux-ARCH.tar.gz
+package="${archive%.tar.gz}"
 
-curl -fSLO "$release/$archive" &&
-  curl -fSLO "$release/SHA256SUMS" &&
-  awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --check &&
+awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --check &&
   tar -xzf "$archive" &&
   install -d "$HOME/.local/bin" &&
   install -m 755 "$package/rsandbox" "$package/rsandboxd" "$HOME/.local/bin/" &&
+  install -m 644 "$package/rsandbox-default-rootfs.tar.gz" "$HOME/.local/bin/" &&
   export PATH="$HOME/.local/bin:$PATH" &&
   rsandbox --version &&
   rsandboxd --version
@@ -35,22 +27,20 @@ curl -fSLO "$release/$archive" &&
 
 ## 运行第一个沙箱
 
-首次引导需要从外网下载 Alpine 基础文件系统。默认隔离网络适用于下方的本地命令示例。
+使用本地存储时，CLI 在首次创建沙箱时从程序旁的归档文件初始化缺失的 `default` 镜像。随包镜像包含 Python 3.13 和标准库。
 
 ```sh
 export RSANDBOX_HOME="$(mktemp -d)"
-rsandbox --json image bootstrap default
 rsandbox --json create --name hello --quota-mb 256
-rsandbox --json exec hello --timeout-ms 10000 -- /bin/sh -c 'printf "hello rsandbox\n"'
+rsandbox --json exec hello -- python3 -c 'print("hello rsandbox")'
 ```
 
 ## 启动单机工作台
 
-导出自行生成的管理令牌 `RSANDBOXD_API_TOKEN`。先为单机 Worker 准备基础镜像，再启动服务。将 `demo_dir` 换成固定路径可在重启后继续使用原数据。
+导出自行生成的管理令牌 `RSANDBOXD_API_TOKEN`。未配置对象存储时，单机 Worker 会在启动时用随包镜像初始化缺失的 `default`。将 `demo_dir` 换成固定路径可在重启后继续使用原数据。
 
 ```sh
 demo_dir="$(mktemp -d)"
-rsandbox --home "$demo_dir/worker" image bootstrap default
 rsandboxd standalone --listen 127.0.0.1:8080 --data-dir "$demo_dir"
 ```
 
@@ -64,9 +54,15 @@ rsandboxd ctl profile apply --name default --image default
 
 打开 `http://127.0.0.1:8080/ui/` 并使用管理令牌登录。创建沙箱时选择 `default` 配置。
 
+## 通过 MCP 离线执行 Python
+
+用 `default` Profile 注册 **Coding Agent** 预设并创建该类型的沙箱。Agent 连接 `/mcp/sandboxes/{id}` 后，通过 `fs_write` 写入 `task.py`，再调用 `shell_exec`，参数为 `{"code":"python3 /workspace/task.py"}`。Agent 和 Controller 可以通过本机回环通信，沙箱保持网络隔离。有额外依赖时，可以提前装入自定义镜像，或从有网机器带入依赖。
+
+源码构建和较早的发行包可能缺少随包归档。可运行 `image bootstrap default` 在线下载基础 Alpine 镜像，或将本地 Python 镜像导入 CLI 或 Worker 的数据目录。
+
 ## 安装 SDK
 
-在 [同一版本的 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.2) 下载所需包，并用附带的 `SHA256SUMS` 核对。
+在 [v0.5.2 GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.2) 下载 SDK，并用附带的 `SHA256SUMS` 核对。
 
 | SDK | 本地安装 |
 | --- | --- |
