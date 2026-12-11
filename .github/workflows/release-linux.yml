@@ -1,0 +1,122 @@
+name: Publish Linux Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag with uploaded Linux packages and SHA256SUMS
+        required: true
+        type: string
+      publish:
+        description: Publish the draft after successful validation
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: linux-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+  RELEASE_SNAPSHOT: >-
+    {id, tag_name, draft, assets: [.assets[] | {id, name, state, digest}] | sort_by(.name)}
+
+jobs:
+  verify_amd64:
+    name: Native AMD64 offline Python through MCP
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.candidate.outputs.release }}
+      tag_object: ${{ steps.candidate.outputs.tag_object }}
+    steps:
+      - name: Fetch and verify release candidates
+        id: candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
+          uname -srmo
+          lscpu | sed -n '/^Vendor ID:/p; /^Model name:/p'
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          tag_object=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
+          release=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
+            jq -ce --arg tag "$RELEASE_TAG" --argjson publish "$PUBLISH" '
+              [.[][] | select(.tag_name == $tag)] |
+              if length != 1 then error("expected exactly one release for the tag")
+              elif $publish and (.[0].draft | not) then error("publish requires a draft release")
+              else .[0] end' | jq -c "$RELEASE_SNAPSHOT")
+          jq -e 'all(.assets[]; .state == "uploaded" and (.digest | test("^sha256:[0-9a-f]{64}$")))' <<< "$release"
+
+          amd64="rsandbox-$RELEASE_TAG-linux-amd64.tar.gz"
+          arm64="rsandbox-$RELEASE_TAG-linux-arm64.tar.gz"
+          stage=$(mktemp -d)
+          chmod 755 "$stage"
+          cd "$stage"
+          for name in "$amd64" SHA256SUMS; do
+            asset=$(jq -ce --arg name "$name" '.assets[] | select(.name == $name)' <<< "$release")
+            gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$(jq -er .id <<< "$asset")" > "$name"
+            digest=$(jq -er '.digest | ltrimstr("sha256:")' <<< "$asset")
+            printf '%s  %s\n' "$digest" "$name" | sha256sum --check
+          done
+          for name in "$amd64" "$arm64"; do
+            digest=$(jq -er --arg name "$name" '.assets[] | select(.name == $name) | .digest | ltrimstr("sha256:")' <<< "$release")
+            test "$(awk -v name="$name" '$2 == name {print $1}' SHA256SUMS)" = "$digest"
+          done
+          gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/tests/offline_release.py?ref=$GITHUB_SHA" > offline_release.py
+          chmod 644 "$amd64" offline_release.py
+          printf 'CANDIDATE_DIR=%s\n' "$stage" >> "$GITHUB_ENV"
+          printf 'release=%s\ntag_object=%s\n' "$release" "$tag_object" >> "$GITHUB_OUTPUT"
+
+      - name: Install and execute Python with only loopback available
+        shell: bash
+        run: |
+          cd "$CANDIDATE_DIR"
+          if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true) == 1 ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          sudo -n unshare --net -- bash -ec '
+            ip link set lo up
+            ip -br address show
+            test -z "$(ip -4 route show)"
+            test -z "$(ip -6 route show default)"
+            if ip -4 route get 192.0.2.1; then exit 1; fi
+            exec setpriv --reuid nobody --regid nogroup --clear-groups --no-new-privs \
+              env -i PATH=/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin python3 "$1" "$2"
+          ' offline-release "$CANDIDATE_DIR/offline_release.py" \
+            "$CANDIDATE_DIR/rsandbox-$RELEASE_TAG-linux-amd64.tar.gz"
+
+  publish:
+    name: Publish verified draft
+    needs: verify_amd64
+    if: inputs.publish && needs.verify_amd64.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Recheck the tag and assets before publishing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_RELEASE: ${{ needs.verify_amd64.outputs.release }}
+          VERIFIED_TAG_OBJECT: ${{ needs.verify_amd64.outputs.tag_object }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          id=$(jq -er 'select(.draft == true) | .id' <<< "$VERIFIED_RELEASE")
+          tag_object=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
+          release=$(gh api "$repo/releases/$id" | jq -c "$RELEASE_SNAPSHOT")
+          if [[ "$tag_object" != "$VERIFIED_TAG_OBJECT" || "$release" != "$VERIFIED_RELEASE" ]]; then
+            echo 'The tag or release assets changed after validation. Rerun the release workflow.' >&2
+            exit 1
+          fi
+          gh api --method PATCH "$repo/releases/$id" -F draft=false --jq .html_url

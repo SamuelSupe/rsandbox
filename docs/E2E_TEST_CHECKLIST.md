@@ -66,7 +66,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | 回归通过 | **E2E-IMG-04** | OCI 安全 Fail-Closed：校验 Digest 篡改、默认拒绝明文 `http://`（除非显式 `--insecure-http`）、错误平台匹配、软链逃逸、解压炸弹 (`--max-unpacked-mb`)、自硬链 tar 项 | 任一恶意包均 fail-closed 终止且不污染本地镜像库；自硬链不误删目标文件（不变量 **I-15**）。 | `AUTO-ALL` · `tests/oci_image_pull.rs` · `tests/property_tests.rs` |
 | 实机通过 | **E2E-IMG-05** | 编排层镜像拉取与对象存储分发：`POST /v1/images/pull`、`POST /v1/images/pull/stream`（NDJSON 进度）、`DELETE /v1/images/{name}`、S3 分发到远端 Worker | Controller 拉取后自动上传对象存储；流式接口持续推送阶段进度；Worker 节点按需从 S3 拉取镜像并校验摘要。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/orchestrator_e2e.rs` · `ui_api_e2e.rs` |
 | 实机通过 | **E2E-IMG-06** | 真实公网/私网 OCI Registry（Docker Hub / GHCR / Harbor）端到端拉取并启动沙箱执行命令 | 拉取 `alpine:3.20` 或 `python:3.12-slim` 后创建沙箱运行 `/bin/sh -c 'uname -a && python3 --version'` 成功。 | `LIVE-INFRA` |
-| 独立发布验收 | **E2E-IMG-07** | 将已校验的发行包复制到仅有回环接口的 Linux 命名空间，解包后安装两份二进制及随包默认镜像归档。 | CLI 首次创建自动初始化 Python 默认镜像并保留已有默认镜像。新启动的单机 Worker 自动初始化默认镜像，MCP `fs_write` 与 `shell_exec` 写入并执行 Python 文件。 | `tests/offline_release.py <archive>` |
+| 发布门禁 | **E2E-IMG-07** | 在原生 AMD64 运行器下载并校验待发布的 AMD64 安装包，在仅有回环接口的 Linux 命名空间里从空目录安装。 | CLI 首次创建自动初始化 Python 默认镜像并保留已有默认镜像。新启动的单机 Worker 自动初始化默认镜像，MCP `fs_write` 与 `shell_exec` 写入并执行 Python 文件。验收失败时跳过发布作业，成功后复核草稿和附件再发布。 | [GitHub Actions 发布工作流](../.github/workflows/release-linux.yml) · `tests/offline_release.py <archive>` |
 
 ---
 

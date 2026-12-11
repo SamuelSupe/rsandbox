@@ -31,6 +31,16 @@ export PATH="$PWD/target/release:$PATH"
 
 To assemble Linux release archives, build both Linux targets and pass their binary directories to `scripts/package-linux.sh <release> <amd64-bin-dir> <arm64-bin-dir> <output-dir>`. The script fetches the pinned Python image for each architecture from the registry and writes both packages and `SHA256SUMS`. Registry access is required when building the packages.
 
+### Publish a Linux release
+
+Push the release tag, create a GitHub Release draft, and attach both Linux archives and `SHA256SUMS`. Dispatch the [Publish Linux Release workflow](.github/workflows/release-linux.yml) from the default branch.
+
+```sh
+gh workflow run release-linux.yml -f tag="$tag" -f publish=true
+```
+
+The workflow downloads the draft's AMD64 archive and checks its SHA-256. On a native x86_64 runner, it installs from scratch with only loopback available and runs a Python script through MCP. The publish job runs after the test passes and rechecks the tag and asset identities and digests before publishing the draft. After replacing an artifact, rerun the full workflow. Omit `publish=true` to verify a draft or an existing release without publishing it.
+
 ## Run a sandbox
 
 ```sh

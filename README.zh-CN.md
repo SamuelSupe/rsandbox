@@ -46,6 +46,16 @@ export PATH="$PWD/target/release:$PATH"
 
 打包时先构建两个 Linux 架构的二进制，再运行 `scripts/package-linux.sh <release> <amd64-bin-dir> <arm64-bin-dir> <output-dir>`。脚本按固定镜像摘要获取两个架构的 Python 镜像，生成发行包和 `SHA256SUMS`。打包阶段需要访问镜像仓库。
 
+#### 发布 Linux 发行包
+
+推送发布标签，创建 GitHub Release 草稿并上传两个 Linux 安装包和 `SHA256SUMS`。从默认分支运行 [Publish Linux Release 工作流](.github/workflows/release-linux.yml)。
+
+```sh
+gh workflow run release-linux.yml -f tag="$tag" -f publish=true
+```
+
+工作流从草稿下载 AMD64 安装包并校验 SHA-256，在原生 x86_64 运行器上隔离外网，从全新安装验证到通过 MCP 执行 Python 脚本。只有验收通过且标签和附件摘要复核一致，发布作业才会公开该草稿。替换附件后需重跑完整工作流。省略 `publish=true` 可单独验收草稿或已公开的版本。
+
 ### 2. 初始化独立基础命令层并创建沙箱
 
 ```bash
