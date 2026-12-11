@@ -54,7 +54,7 @@ export PATH="$PWD/target/release:$PATH"
 gh workflow run release-linux.yml -f tag="$tag" -f publish=true
 ```
 
-工作流从草稿下载 AMD64 安装包并校验 SHA-256，在原生 x86_64 运行器上隔离外网，从全新安装验证到通过 MCP 执行 Python 脚本。只有验收通过且标签和附件摘要复核一致，发布作业才会公开该草稿。替换附件后需重跑完整工作流。省略 `publish=true` 可单独验收草稿或已公开的版本。
+工作流从同一份草稿记录取得两个安装包，在原生 AMD64 和 ARM64 Linux 运行器上分别校验 SHA-256，断网验证从全新安装到通过 MCP 执行 Python 脚本。只有两种架构都通过且标签和附件摘要复核一致，发布作业才会公开该草稿。替换附件后需重跑完整工作流。省略 `publish=true` 可单独验收草稿或已公开的版本。
 
 ### 2. 初始化独立基础命令层并创建沙箱
 

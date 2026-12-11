@@ -24,28 +24,24 @@ env:
     {id, tag_name, draft, assets: [.assets[] | {id, name, state, digest}] | sort_by(.name)}
 
 jobs:
-  verify_amd64:
-    name: Native AMD64 offline Python through MCP
+  prepare:
+    name: Record release candidates
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
       contents: write
     outputs:
       release: ${{ steps.candidate.outputs.release }}
       tag_object: ${{ steps.candidate.outputs.tag_object }}
     steps:
-      - name: Fetch and verify release candidates
+      - name: Record the tag, release and asset digests
         id: candidate
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH: ${{ inputs.publish }}
         run: |
-          test "$RUNNER_ARCH" = X64
-          test "$(uname -m)" = x86_64
-          uname -srmo
-          lscpu | sed -n '/^Vendor ID:/p; /^Model name:/p'
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
           repo="repos/$GITHUB_REPOSITORY"
           tag_object=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
@@ -56,26 +52,57 @@ jobs:
               elif $publish and (.[0].draft | not) then error("publish requires a draft release")
               else .[0] end' | jq -c "$RELEASE_SNAPSHOT")
           jq -e 'all(.assets[]; .state == "uploaded" and (.digest | test("^sha256:[0-9a-f]{64}$")))' <<< "$release"
+          printf 'release=%s\ntag_object=%s\n' "$release" "$tag_object" >> "$GITHUB_OUTPUT"
 
-          amd64="rsandbox-$RELEASE_TAG-linux-amd64.tar.gz"
-          arm64="rsandbox-$RELEASE_TAG-linux-arm64.tar.gz"
+  verify:
+    name: Native ${{ matrix.package_arch }} offline Python through MCP
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package_arch: amd64
+            runner: ubuntu-24.04
+            runner_arch: X64
+            machine: x86_64
+          - package_arch: arm64
+            runner: ubuntu-24.04-arm
+            runner_arch: ARM64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      ARCHIVE: rsandbox-${{ inputs.tag }}-linux-${{ matrix.package_arch }}.tar.gz
+    steps:
+      - name: Download and verify the recorded release artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.prepare.outputs.release }}
+          EXPECTED_RUNNER_ARCH: ${{ matrix.runner_arch }}
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$RUNNER_ARCH" = "$EXPECTED_RUNNER_ARCH"
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          uname -srmo
+          lscpu | sed -n '/^Vendor ID:/p; /^Model name:/p'
+          repo="repos/$GITHUB_REPOSITORY"
           stage=$(mktemp -d)
           chmod 755 "$stage"
           cd "$stage"
-          for name in "$amd64" SHA256SUMS; do
-            asset=$(jq -ce --arg name "$name" '.assets[] | select(.name == $name)' <<< "$release")
+          for name in "$ARCHIVE" SHA256SUMS; do
+            asset=$(jq -ce --arg name "$name" '.assets[] | select(.name == $name)' <<< "$RELEASE")
             gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$(jq -er .id <<< "$asset")" > "$name"
             digest=$(jq -er '.digest | ltrimstr("sha256:")' <<< "$asset")
             printf '%s  %s\n' "$digest" "$name" | sha256sum --check
           done
-          for name in "$amd64" "$arm64"; do
-            digest=$(jq -er --arg name "$name" '.assets[] | select(.name == $name) | .digest | ltrimstr("sha256:")' <<< "$release")
-            test "$(awk -v name="$name" '$2 == name {print $1}' SHA256SUMS)" = "$digest"
-          done
+          digest=$(jq -er --arg name "$ARCHIVE" '.assets[] | select(.name == $name) | .digest | ltrimstr("sha256:")' <<< "$RELEASE")
+          test "$(awk -v name="$ARCHIVE" '$2 == name {print $1}' SHA256SUMS)" = "$digest"
           gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/tests/offline_release.py?ref=$GITHUB_SHA" > offline_release.py
-          chmod 644 "$amd64" offline_release.py
+          chmod 644 "$ARCHIVE" offline_release.py
           printf 'CANDIDATE_DIR=%s\n' "$stage" >> "$GITHUB_ENV"
-          printf 'release=%s\ntag_object=%s\n' "$release" "$tag_object" >> "$GITHUB_OUTPUT"
 
       - name: Install and execute Python with only loopback available
         shell: bash
@@ -93,12 +120,12 @@ jobs:
             exec setpriv --reuid nobody --regid nogroup --clear-groups --no-new-privs \
               env -i PATH=/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin python3 "$1" "$2"
           ' offline-release "$CANDIDATE_DIR/offline_release.py" \
-            "$CANDIDATE_DIR/rsandbox-$RELEASE_TAG-linux-amd64.tar.gz"
+            "$CANDIDATE_DIR/$ARCHIVE"
 
   publish:
     name: Publish verified draft
-    needs: verify_amd64
-    if: inputs.publish && needs.verify_amd64.result == 'success'
+    needs: [prepare, verify]
+    if: inputs.publish && needs.verify.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -108,8 +135,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERIFIED_RELEASE: ${{ needs.verify_amd64.outputs.release }}
-          VERIFIED_TAG_OBJECT: ${{ needs.verify_amd64.outputs.tag_object }}
+          VERIFIED_RELEASE: ${{ needs.prepare.outputs.release }}
+          VERIFIED_TAG_OBJECT: ${{ needs.prepare.outputs.tag_object }}
         run: |
           repo="repos/$GITHUB_REPOSITORY"
           id=$(jq -er 'select(.draft == true) | .id' <<< "$VERIFIED_RELEASE")

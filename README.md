@@ -39,7 +39,7 @@ Push the release tag, create a GitHub Release draft, and attach both Linux archi
 gh workflow run release-linux.yml -f tag="$tag" -f publish=true
 ```
 
-The workflow downloads the draft's AMD64 archive and checks its SHA-256. On a native x86_64 runner, it installs from scratch with only loopback available and runs a Python script through MCP. The publish job runs after the test passes and rechecks the tag and asset identities and digests before publishing the draft. After replacing an artifact, rerun the full workflow. Omit `publish=true` to verify a draft or an existing release without publishing it.
+The workflow records the draft's assets once. On native AMD64 and ARM64 Linux runners, it downloads and verifies the corresponding archives, installs from scratch with only loopback available, and runs a Python script through MCP. Both checks must pass. The publish job then rechecks the tag and asset identities and digests before publishing the draft. After replacing an artifact, rerun the full workflow. Omit `publish=true` to verify a draft or an existing release without publishing it.
 
 ## Run a sandbox
 
