@@ -48,10 +48,12 @@ export PATH="$PWD/target/release:$PATH"
 
 #### 发布 Linux 发行包
 
-向 GitHub 推送新的版本标签（例如 `v0.5.5`）。标签须与该提交中 `rsandbox` 和 `rsandbox-orch` 的 Cargo 版本一致。[Publish Linux Release 工作流](.github/workflows/release-linux.yml) 会构建控制台，用 Rust 1.100.1 构建两个 Linux 架构的二进制，打包固定摘要的 Python 镜像，并将两个安装包和 `SHA256SUMS` 上传到 GitHub Release 草稿。
+向 GitHub 推送新的版本标签（例如 `v0.5.6`）。标签须与该提交中 `rsandbox` 和 `rsandbox-orch` 的 Cargo 版本一致。[Publish Linux Release 工作流](.github/workflows/release-linux.yml) 会构建控制台，用 Rust 1.100.1 构建两个 Linux 架构的二进制，打包固定摘要的 Python 镜像，并将两个安装包和 `SHA256SUMS` 上传到 GitHub Release 草稿。
+
+先用 `git remote -v` 确认 GitHub 远端名称。以下示例假定 `origin` 指向 GitHub。如果使用其他名称，请在 `git push` 中替换 `origin`。
 
 ```sh
-tag=v0.5.5
+tag=v0.5.6
 git tag -a "$tag" -m "rsandbox $tag"
 git push origin "$tag"
 ```
@@ -306,6 +308,14 @@ Controller 和 Worker 默认只监听回环地址。对外提供服务时须设�
 使用共享对象存储的集群应先升级 Controller，保留原状态目录与主密钥，然后启动至少一个新版 Worker。升级前仍在旧节点上的实例可以继续读写。新建、唤醒、迁移以及分叉（`fork`）均自动识别版本化对象能力（`versioned_object_blobs`）与 Worker 协议 2：将已写入新版版本化对象的沙箱迁回旧节点会在源实例停服前返回 `409 Conflict`，混部 `fork` 也会自动跳过不支持版本化对象的旧节点并调度到兼容的新节点；针对控制台原子新建文件（`create_new`），控制器通过独立能力/操作路由避免旧 Worker 静默覆盖已有文件。旧节点不能执行带 Keychain 范围的命令，也不能领取新的直连票据。
 
 从旧节点逐个迁移实例，或执行节点 drain 并确认成功后再替换该节点的一对 `rsandboxd` 和 `rsandbox`，然后 uncordon。旧节点失联期间需恢复其连接，完成休眠确认后才能交接。升级期间运行中的 Controller 必须唯一。此流程支持从旧版向新版迁移；回滚控制面应使用升级前一致的状态与存储备份。
+
+开启周期检查点后，即使会话在两次命令之间处于空闲状态，Worker 也会继续同步后台任务的写入。请持续读取流式输出。客户端阻塞直至命令超时时，会话可能失效，需要重新打开。
+
+并发写入同一个沙箱时，CLI 可能返回 `SANDBOX_BUSY`，可逐步延长重试间隔并加入随机延迟。收到 `OUTCOME_UNKNOWN` 时，先核实上一次操作是否已生效，避免重复写入。
+
+工作区目录或加密索引丢失时，普通推送和强制推送都会失败。正在运行的命令也可能在写回加密工作区或挂载卷时失败。请保留本地缓存、事务日志和备份，补齐缺失文件后再重试恢复。如需用远端已提交版本替换本地改动，先备份缓存，再执行 `rsandbox sync pull <sandbox> --force`。
+
+从 [v0.5.5](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5) 起，恢复或从快照派生沙箱时会校验新建本地快照的 SHA-256 摘要，覆盖工作区、可写层和 Keychain 等内容。远端有完整副本时可重新下载损坏的缓存。如果重建会导致本机唯一的可写层丢失，请保留快照目录，修复缺失的文件。旧版本地快照仍按文件数和总字节数校验，建议从确认完好的数据重新创建快照，以识别等长内容损坏。
 
 S3 验收需要测试前缀的读、写和删除权限。客户端首次执行条件删除时，在配置前缀的 `_rsandbox_checks/` 下创建随机对象，校验过期 ETag 不能删除它，并清理测试对象。若服务忽略条件，直接条件删除会报错并保留业务对象。可写卷发布和工作区镜像清理支持在各自的预约或版本检查下回退到普通删除；这些前缀应由 rsandbox 独占写入。启用桶版本控制时，测试对象的历史版本遵循桶的生命周期规则。条件 PUT 使用独立连接，避免部分 MinIO 版本在 412 后关闭连接影响下一次提交。动态签名凭据首次收到 403 时会重新调用凭据提供方并重试一次；Vault KV 的可见性仍受 `--vault-cache-ttl-secs` 控制。
 

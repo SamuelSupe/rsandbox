@@ -33,10 +33,12 @@ To assemble Linux release archives, build both Linux targets and pass their bina
 
 ### Publish a Linux release
 
-Push a new version tag such as `v0.5.5` to GitHub. The tag must match the `rsandbox` and `rsandbox-orch` Cargo versions at the tagged commit. The [Publish Linux Release workflow](.github/workflows/release-linux.yml) builds the console and both Linux targets with Rust 1.100.1, bundles the pinned Python images, and uploads both archives and `SHA256SUMS` to a GitHub Release draft.
+Push a new version tag such as `v0.5.6` to GitHub. The tag must match the `rsandbox` and `rsandbox-orch` Cargo versions at the tagged commit. The [Publish Linux Release workflow](.github/workflows/release-linux.yml) builds the console and both Linux targets with Rust 1.100.1, bundles the pinned Python images, and uploads both archives and `SHA256SUMS` to a GitHub Release draft.
+
+Check `git remote -v` first. The example assumes `origin` points to GitHub. If your GitHub remote has a different name, use that name in `git push`.
 
 ```sh
-tag=v0.5.5
+tag=v0.5.6
 git tag -a "$tag" -m "rsandbox $tag"
 git push origin "$tag"
 ```
@@ -101,6 +103,12 @@ The console supports OIDC Authorization Code with PKCE, encrypted session cookie
 Upgrade the Controller first, keeping its state and encryption keys. Start a new Worker, then migrate sandboxes or drain each old Worker before replacing its binaries. The Controller checks target capabilities before moving a sandbox that uses versioned objects. An old Worker that lacks the required fencing protocol must reconnect and confirm shutdown before the Controller can evacuate its sandbox.
 
 With object storage configured, a replacement Worker can restore the latest committed checkpoint. A standalone restart can also recover pending writes from a valid local cache. A request may return `OUTCOME_UNKNOWN` if the Controller cannot confirm whether a Worker completed a command or write. Check the result before retrying it. For reproducible upgrade scenarios and backend requirements, see the [E2E checklist](docs/E2E_TEST_CHECKLIST.md).
+
+When periodic checkpoints are enabled, open sessions remain eligible even between commands because background jobs can still write to disk. Keep consuming session output while a command runs. If the client stalls until the execution deadline, the session can fail and must be reopened. If concurrent CLI writers receive `SANDBOX_BUSY`, retry with backoff and jitter.
+
+If a workspace or its encrypted index disappears, even a forced push fails. A running command can also fail during writeback if its encrypted workspace or mounted volume lost data. Keep the local cache and recovery files together. Restore missing files before retrying recovery. If you choose to replace local changes with the last remote revision, back up the cache first and run `rsandbox sync pull <sandbox> --force`.
+
+Starting in [v0.5.5](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5), restore and fork verify a SHA-256 digest of new local snapshots, including the writable layer and Keychain when present. A damaged remote cache can be downloaded again. If refreshing it could discard the only copy of a writable layer, preserve the snapshot directory and repair the missing files first. Older local snapshots retain their file count and byte checks. Create a new snapshot from known good data for protection against same-size changes.
 
 ## Native MCP server and SDKs
 

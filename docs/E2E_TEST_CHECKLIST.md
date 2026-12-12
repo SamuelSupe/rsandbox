@@ -81,6 +81,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | 回归通过 | **E2E-FS-05** | 磁盘配额强制限制：创建 `--quota-mb 1` 沙箱并尝试写入超出配额的大文件 | 写操作被拒绝且不会导致已有文件损坏。 | `AUTO-ALL` · `tests/storage_and_fs.rs` |
 | 回归通过 | **E2E-FS-06** | 快照与点时恢复：`snapshot create s1` -> 修改/删除文件 -> `snapshot list` -> `snapshot restore s1` -> `snapshot delete s1` | 工作区精确回滚到 `s1` 时刻状态；控制面 REST `/v1/sandboxes/{id}/snapshots/*` 同步生效。 | `AUTO-ALL` · `tests/storage_and_fs.rs` · `ui_api_e2e.rs` |
 | 回归通过 | **E2E-FS-07** | 沙箱 Fork 全场景：`fork` 明文/加密沙箱、`--from-snapshot s1`（验证不泄露快照之后的 `vfs_rootfs` 改动）、`--copy-keychain=false/true`、控制面 Fork 继承 Profile 与并发单飞 | Fork 副本与源沙箱完全写时隔离；快照 Fork 不泄露快照后写入（不变量 **I-17**）；默认不拷贝 Keychain。 | `AUTO-ALL` · `tests/fs_and_fork.rs` · `tests/property_tests.rs` · `agent_platform_e2e.rs` |
+| 回归通过 | **E2E-FS-08** | 移走快照工作区、单个文件或加密索引，或替换等长密文。中断恢复后模拟日志损坏、回滚目录暂不可用。 | 恢复和 Fork 拒绝损坏的快照，当前数据保持原样。恢复未完成时保留日志和备份，补齐后可重试。 | `AUTO-ALL` · `tests/fs_and_fork.rs` |
 
 ---
 
@@ -129,6 +130,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | 实机通过 | **E2E-SYNC-03** | 跨沙箱 `ObjectStoreRw` 卷前缀互斥：同时启动两个挂载重叠前缀（如 `s3://b/app` 与 `s3://b/app/sub`）的 RW 卷沙箱 | 第二个沙箱在 Local 与 PG 后端均被 `409 Conflict` 拒绝，防止双写损坏（不变量 **I-22**）。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/property_tests.rs` |
 | 回归通过 | **E2E-SYNC-04** | S3 兼容性与动态凭据缓存：直接条件删除的能力探测与拒绝，以及卷发布在持有 manifest 预约时的普通删除回退；S3 XML 带命名空间前缀解析；动态 Vault S3 凭据 30s 缓存、首次 HTTP 403 重新调用签名凭据提供方并重试一次（Vault KV 缓存适用 C7）、Vault 故障 15s 退避保活 | 兼容非 AWS 私有 S3 网关；单次 S3 签名零冗余 Vault 调用；Vault 宕机不拖垮千文件同步（不变量 **I-38**）。 | `AUTO-ALL` · `tests/object_store_sync.rs` · `tests/vault_property_tests.rs` |
 | 实机通过 | **E2E-SYNC-05** | 真实 S3 / MinIO 条件写与条件删端到端验证：`cargo test --test live_s3 -- --ignored` | 在真实对象存储上验证 `If-None-Match` / `If-Match` 原子 CAS 与大文件并发同步。 | `LIVE-INFRA` · `tests/live_s3.rs` |
+| 回归通过 | **E2E-SYNC-06** | 移走工作区或加密索引，执行推送并从第二节点拉取。访问本地文件后模拟强制拉取中断，再次推送。另在远端版本不变时删除本地快照文件。 | 普通和强制推送均拒绝不完整的工作区。第二节点仍能读到最后提交的内容。重新拉取可以修复本地副本，损坏的快照缓存会从远端重新取回。 | `AUTO-ALL` · `tests/p1_round2_regressions.rs` |
 
 ---
 
@@ -140,6 +142,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | 回归通过 | **E2E-SESS-02** | 会话取消防卡死（`Busy -> Failed`）：在持久化会话 `eval` 执行中途取消请求 Future / 断开客户端 | `BusyCancelGuard` 确保会话状态从 `Busy` 恢复为 `Failed`，永不永久锁死（不变量 **I-28**）。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/property_tests.rs` |
 | 实机通过 | **E2E-SESS-03** | 后台托管服务：`POST /services` 启动长驻进程 -> `GET /services` -> `GET /services/{name}/logs?since_seq=&tail=`（环形日志缓冲游标分页）-> `DELETE /services/{name}` | 日志游标不重不漏（与朴素过滤等价）；停服后进程彻底退出；沙箱休眠/销毁时自动收敛后台服务。 | `AUTO-LINUX` + `AUTO-ALL` · `agent_platform_e2e.rs` · `property_tests.rs` |
 | 实机通过 | **E2E-SESS-04** | WebSocket PTY 交互终端：`POST /pty/ticket` 签发短期票据 -> 连接 `GET /v1/sandboxes/{id}/pty?ticket=...` -> 交互输入命令、发送窗口 resize 控制帧、校验回显与断开清理 | `PtyTicket` 与 `LeaseTicket` 严格 HMAC 域分离不可混用（不变量 **I-24**）；非法/过期/篡改票据拒绝升级。 | `AUTO-LINUX` + `AUTO-ALL` · `ui_api_e2e.rs` · `property_tests.rs` |
+| 回归通过 | **E2E-SESS-05** | 停止消费会话输出直至队列满，或让进程停止读取标准输入。另在首次检查点之后让持久 Shell 的后台任务再次写文件。 | 输入和输出阻塞受执行时限约束，检查点可继续执行。没有后续 API 写入时，下一轮周期检查点也能同步后台写入。 | `AUTO-LINUX` · `crates/rsandbox-orch/src/session_mgr.rs` · `crates/rsandbox-orch/tests/p1_orch_regressions.rs` |
 
 ---
 
@@ -296,3 +299,41 @@ Vault 单独三轮中，缓存读取为 16.7–20.4 ns/op，编译后的前缀�
 | 发布包 | ARM64 运行 CLI 创建及执行沙箱。AMD64 在 OrbStack 模拟的 Ubuntu 24.04 上验证 glibc 2.39、两个程序启动、控制面就绪和内嵌 UI。Python wheel 安装后可导入，TypeScript tarball 的 ESM 与 CJS 入口均可加载。 |
 
 本轮覆盖 OrbStack、PostgreSQL 16 和 RustFS。生产 Kubernetes、真实 AWS S3 和原生 AMD64 硬件未在本轮复验。Vault 回归覆盖本地测试服务及 TLS/mTLS，生产 Vault/OpenBao 部署仍按 GATE-04 独立验收。
+
+## 15. v0.5.5 稳定性回归
+
+2026-12-12 在 OrbStack 原生 ARM64 Linux 上使用 Rust 1.100.1 验证。基线为 `158d61a`，历史兼容性使用 v0.5.4 发行包。故障注入使用临时工作区、独立 PostgreSQL 17 数据库和测试桶。
+
+在仓库根目录执行以下测试。配置 0.2 节的 PostgreSQL 测试变量，并为两轮审计测试分别指定空数据库。S3 条件操作及基准测试单独在优化构建下运行。
+
+```sh
+cargo +1.100.1 test --offline --locked --workspace --all-targets --all-features --no-fail-fast
+cargo +1.100.1 test --offline --locked --workspace --all-targets --release --no-fail-fast
+```
+
+全特性调试构建和默认特性优化构建各通过 280 项，均无失败。两轮都在 PostgreSQL 17 上执行了 9 项高可用测试及审计分页测试。默认跳过的 1 项 S3 条件操作测试和 4 项基准测试按 0.2 节单独运行，全部通过。另在委派的 cgroup v2 子树中验证了内存、CPU、进程数硬限制和 cgroup 命名空间。
+
+| 风险 | 修复前复现 | 修复后验证 |
+| --- | --- | --- |
+| P0 远端数据丢失 | 移走本地工作区后推送，第二节点拉取后找不到原文件。强制拉取中断也曾留下可推送的空目录。 | 普通和强制推送都拒绝损坏的副本，第二节点可读到原文件。另模拟下载中断，再次推送仍被拒绝，补齐远端文件后可成功恢复。 |
+| P0 快照覆盖有效数据 | 快照工作区缺失、文件改名、明文等长损坏或 Keychain 缺失时，恢复仍可能返回成功。缓存损坏后整目录替换也会丢失仅在本机保留的可写层。 | 恢复与派生先校验新快照摘要。可重建的远端缓存按当前代次重新拉取，无法确认可写层有其他副本时保留现场。旧版本地快照仍按文件数和字节数检查，无法识别所有等长损坏。 |
+| P0 加密写回丢失已提交文件 | 命令启动后移走加密工作区或挂载卷的索引。命令写入新文件并以成功退出，旧文件变得不可读。 | 命令执行中分别移走工作区目录、卷数据目录及各自的索引。四种情形写回均失败且未重建缺失路径，补回后旧文件均可读。已挂载的卷和新挂载也拒绝把现存密文当成空卷。 |
+| P1 中断恢复丢失日志 | 恢复曾清除损坏的事务日志。加密增量清单截断后，读取会清掉待提交标记并留下未提交文件。 | 分别模拟提交前缺少备份和提交后缺少目标目录，连续重试 3 次都保留恢复依据。补齐后能回滚或完成提交。损坏的增量清单及缺少原工作区的部分备份均保留，修复后可重试。 |
+| P1 流式会话阻塞 | 客户端停止读取，执行时限设为 500 毫秒，6 秒后检查点仍拿不到锁。 | 填满输出队列后检查点正常完成，消费者继续读取时收到错误终态。另验证子进程不读标准输入时写入也能超时。 |
+| P1 后台写入漏同步 | Shell 后台任务在检查点后把文件从 A 改成 B，下一轮检查点后远端仍为 A。 | 保持会话打开，无后续 API 写入，下一轮检查点后远端为 B。 |
+| P1 后续 HTTP 请求断开 | 客户端分开发送请求头和 `{}` 时，检查点或快照恢复可能先回复成功再关闭连接，复用连接的下一次操作得不到响应。 | 通过 `Expect: 100-continue` 确定性复现并检查同一连接上的两次响应。另用空请求体、`{}` 和带字段的 JSON，分别连续发送和分开发送，60 组请求均能复用连接。 |
+
+### 并发与故障恢复
+
+- 五项存储回归各执行 20 轮，两项会话回归各执行 5 轮。另在快照恢复的日志写入和提交标记切换时进行 40 轮进程中断演练。实际中断 39 次，其中 17 次回滚、22 次完成提交，另 1 次进程已正常退出。每轮均由独立进程两次回读文件及 Keychain，两者始终属于同一版本。
+- 分别用 6 个和 4 个并发客户端在单个服务上轮换 210 个和 360 个 Shell 与 Python 会话，覆盖明文和加密沙箱。合计 16,140 次普通执行、15,000 次流式执行及 3,570 次检查点均通过，逐次校验命令计数、流式终态和会话回收，重启后再次核对落盘内容。
+- 8 个沙箱各运行 3,000 轮，合计 230,565 次 API 调用。共执行 6,000 次快照创建及恢复、4,800 次 MCP Python 脚本、8,160 次显式检查点和 1,408 次休眠唤醒。每 100 轮完成检查点后重启服务，交替发送 `SIGKILL` 和 `SIGTERM`，各 15 次。每次重启均逐个核对文件、SQLite 和 Keychain 中的值，30 次均与最后一次写入一致。
+- 对同一工作区使用 6 个并发客户端各追加 100 个唯一标识，同时创建 12 个快照。明文、加密两组均无丢失和重复，按创建次序恢复的快照均为最终文件的完整行前缀。仅在收到 `SANDBOX_BUSY` 后退避重试，其他错误立即终止。遇到 `OUTCOME_UNKNOWN` 应先核实操作结果。
+- 在独立挂载命名空间中将 48 MiB 的临时文件系统填充至仅余 128 KiB。明文和加密工作区分别尝试写入 1 MiB、覆盖同名快照、恢复快照。六次操作均返回空间不足，原文件可读，释放空间后旧快照可恢复，重试写入和覆盖成功。
+- RustFS 和 MinIO 各通过 20 轮并发条件操作。RustFS 按 ETag 条件删除，受测 MinIO 不支持该能力，客户端拒绝删除并保留对象。仅给后者设置 `RSANDBOX_TEST_UNSUPPORTED_DELETE=1`。
+
+### 安装与升级
+
+- 用默认特性的优化构建和 v0.5.4 随包的同一默认 Python 根文件系统组装本地 ARM64 测试包。仅保留回环网络，从全新目录安装，验证 CLI 并发首次启动、已有默认镜像保留和 MCP 执行 `task.py`。控制台构建及类型检查、控制台和两个 SDK 的 25 项单元测试、两个 SDK 的 3 项真实服务端到端测试均通过。
+- 使用 v0.5.4 与 v0.5.5 两版 CLI 交叉创建明文和加密快照，在本地和跨节点双向验证恢复、派生与独立写入。另用新版本读取等长损坏的缓存，确认重新拉取正确内容，并验证远端同名覆盖或删除后不再使用旧副本。文件桶、RustFS 和 MinIO 各验证明文及加密工作区，从 v0.5.4 迁移、替换 Worker 并重启 Controller，6 种组合均通过。
+- 正式包的 AMD64 与 ARM64 原生 Linux 验收日志见 [v0.5.5 Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5)。两台运行器分别从草稿下载本架构压缩包并校验，断网后完成全新安装与 MCP Python 脚本执行。生产 Kubernetes 和 AWS S3 不在本轮实测范围内。

@@ -11,8 +11,16 @@ lang: zh-CN
 
 在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。离线安装前，先在有网机器上下载对应架构的发行包和同版本的 `SHA256SUMS`，再把两个文件复制到离线机器的同一个目录。
 
+下面的命令会自动判断 CPU 架构。示例使用 [v0.5.5](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5)。安装其他版本时，请将 `version` 改为实际下载的标签。
+
 ```sh
-archive=rsandbox-VERSION-linux-ARCH.tar.gz
+version=v0.5.5
+case "$(uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=arm64 ;;
+  *) echo "Unsupported Linux architecture" >&2; exit 1 ;;
+esac
+archive="rsandbox-$version-linux-$arch.tar.gz"
 package="${archive%.tar.gz}"
 
 awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --check &&

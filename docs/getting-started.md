@@ -11,8 +11,16 @@ lang: en
 
 Use a Linux host or virtual machine with glibc 2.39 or newer and unprivileged user namespaces enabled. Copy the Linux release archive for your architecture and its matching `SHA256SUMS` into the same directory. For offline installation, transfer both files from a connected machine before running the commands below.
 
+The commands below detect the CPU architecture and use [v0.5.5](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5). For another release, set `version` to the tag you downloaded.
+
 ```sh
-archive=rsandbox-VERSION-linux-ARCH.tar.gz
+version=v0.5.5
+case "$(uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=arm64 ;;
+  *) echo "Unsupported Linux architecture" >&2; exit 1 ;;
+esac
+archive="rsandbox-$version-linux-$arch.tar.gz"
 package="${archive%.tar.gz}"
 
 awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --check &&
