@@ -4299,18 +4299,22 @@ async fn r7_orch_pty_does_not_starve_concurrent_ops() {
         (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
     };
     let _master_keepalive = master_fd;
-    let pty = cluster
-        .worker
-        .spawn_pty_session(
-            &sbx.id,
-            &rsbx_id,
-            sbx.lease_epoch,
-            "/bin/sh",
-            "/workspace",
-            slave_fd,
-        )
-        .await
-        .unwrap();
+    // Stall CLI hydration. A spawned process is not ready for a concurrent writer yet.
+    let layout = rsandbox::storage::SandboxLayout {
+        id: rsbx_id.clone(),
+        root: tmp.path().join("worker_home/sandboxes").join(&rsbx_id),
+    };
+    let startup_lock = rsandbox::storage::SandboxLock::exclusive_nonblock(&layout.lock_path(), &rsbx_id).unwrap();
+    let opening = cluster.worker.spawn_pty_session(
+        &sbx.id, &rsbx_id, sbx.lease_epoch, "/bin/sh", "/workspace", slave_fd,
+    );
+    tokio::pin!(opening);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut opening).await.is_err(),
+        "PTY reported ready before its startup lock was released"
+    );
+    drop(startup_lock);
+    let pty = opening.await.unwrap();
 
     // While the interactive PTY shell is open and alive, fs_write, fs_read, exec, and checkpoint
     // MUST all complete promptly (<8s) without blocking on op_lock.

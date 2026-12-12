@@ -1866,14 +1866,20 @@ impl WorkerEngine {
             child
         };
         locked.slot_mtx.lock().await.dirty = true;
-        drop(locked.guards);
-        Ok(PtySessionHandle {
+        let session = PtySessionHandle {
             child, sync_ctrl, pty_closing, pty_discarded, ptys: locked.ptys, op_lock, slot_mtx: locked.slot_mtx,
             lease_epoch, write_through: locked.profile.sync_strategy == SyncStrategy::WriteThrough,
             encrypted: locked.profile.encrypted, sessions: locked.sessions, services: locked.services,
             sandbox_id: sandbox_id.to_string(), rsandbox_id: rsandbox_id.to_string(),
             active_guard, _leaf_guard: Some(leaf_guard),
-        })
+        };
+        // Stage 1 can acknowledge a flush only after the CLI drops its startup lock.
+        // On plaintext sandboxes this is a no-op that fences the first concurrent write.
+        if !session.sync_ctrl.send_cmd(b'F', Duration::from_secs(15)).await? {
+            return Err(OrchError::internal("PTY startup synchronization failed"));
+        }
+        drop(locked.guards);
+        Ok(session)
     }
 
     // ---------------- Stateful Persistent Sessions & Managed Background Services ----------------
