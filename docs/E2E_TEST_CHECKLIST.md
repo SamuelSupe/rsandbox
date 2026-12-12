@@ -396,3 +396,19 @@ cargo +1.100.1 test --locked -p rsandbox-orch --test p1_orch_regressions \
 ```
 
 [八项发布门禁](#release-stability)使用标签源码和草稿中的实际安装包。优化构建还会在后台会话写入、流式输出阻塞与 PTY 启动三项回归上各重复 5 轮。跨版本快照与滚动升级基线为 [v0.5.5](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5)。
+
+### 正式发布与复核
+
+2026-12-12，推送标签 [v0.5.6](https://github.com/SamuelSupe/rsandbox/tree/v0.5.6)（[79e91b5](https://github.com/SamuelSupe/rsandbox/commit/79e91b5cc8fcf16bb7214660e4da8c3e19dfb817)）触发[发布工作流](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107)。八项门禁首轮全部通过后，GitHub Actions [自动公开了草稿](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107/job/150466823518)。
+
+| 环境 | 验收日志 | 实测结果 |
+| --- | --- | --- |
+| AMD64 标签源码 | [调试构建](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107/job/150463650789) · [优化构建](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107/job/150463650741) | 两次全量回归各通过 280 项，含单独运行的 cgroup v2 硬限制测试。优化构建另通过 5 轮 PTY 回归和 6 种滚动升级组合。 |
+| 原生 ARM64 Linux | [断网安装与 MCP](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107/job/150463650810) · [并发压测](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107/job/150463650864) · [故障恢复](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107/job/150463650833) | 通过 3 项门禁。用随包 Python 运行 `task.py`，完成 31,140 次会话执行和 30 次重启后的数据核对。 |
+| 原生 AMD64 Linux | [断网安装与 MCP](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107/job/150463650812) · [并发压测](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107/job/150463650908) · [故障恢复](https://github.com/SamuelSupe/rsandbox/actions/runs/48921135107/job/150463650836) | 通过相同的 3 项门禁，独立完成同等负载和全部重启核对。 |
+
+从 [GitHub Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.6) 的三个直链重新下载两个安装包和 [SHA256SUMS](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.6/SHA256SUMS)。附件 ID、字节数和 SHA-256 均与验收前的草稿一致，包内 CLI、守护进程和 Python 的 ELF 架构均与包名相符。
+
+在 OrbStack 原生 ARM64 和模拟 AMD64 Linux 上，仅保留回环网络，从空目录执行发布页原始安装命令。两个架构均自动选对安装包，安装的三个文件与包内文件逐字节一致，`rsandbox` 和 `rsandboxd` 均报告 `0.5.6`。另在 ARM64 上确认缺失或错误的摘要会在解压前阻止安装。
+
+ARM64 正式包通过 MCP 使用内置 Python 3.13.17 执行 `task.py`，得到 `120`。再通过 WebSocket 连续打开 25 次交互终端。每次连接后立即写文件、读回、执行命令、创建检查点，并在仍打开的终端内读回本轮写入的内容，25 轮全部通过。
