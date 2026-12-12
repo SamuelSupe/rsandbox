@@ -328,6 +328,7 @@ cargo +1.100.1 test --offline --locked --workspace --all-targets --release --no-
 - 五项存储回归各执行 20 轮，两项会话回归各执行 5 轮。另在快照恢复的日志写入和提交标记切换时进行 40 轮进程中断演练。实际中断 39 次，其中 17 次回滚、22 次完成提交，另 1 次进程已正常退出。每轮均由独立进程两次回读文件及 Keychain，两者始终属于同一版本。
 - 分别用 6 个和 4 个并发客户端在单个服务上轮换 210 个和 360 个 Shell 与 Python 会话，覆盖明文和加密沙箱。合计 16,140 次普通执行、15,000 次流式执行及 3,570 次检查点均通过，逐次校验命令计数、流式终态和会话回收，重启后再次核对落盘内容。
 - 8 个沙箱各运行 3,000 轮，合计 230,565 次 API 调用。共执行 6,000 次快照创建及恢复、4,800 次 MCP Python 脚本、8,160 次显式检查点和 1,408 次休眠唤醒。每 100 轮完成检查点后重启服务，交替发送 `SIGKILL` 和 `SIGTERM`，各 15 次。每次重启均逐个核对文件、SQLite 和 Keychain 中的值，30 次均与最后一次写入一致。
+- 另用 6 个沙箱在同一服务进程上连续运行 24 批，最后强制重启并回读。共完成 110,774 次调用，含 2,880 次快照恢复。每批结束时采样，文件描述符为 13～16 个，常驻内存约 33～37 MiB。
 - 对同一工作区使用 6 个并发客户端各追加 100 个唯一标识，同时创建 12 个快照。明文、加密两组均无丢失和重复，按创建次序恢复的快照均为最终文件的完整行前缀。仅在收到 `SANDBOX_BUSY` 后退避重试，其他错误立即终止。遇到 `OUTCOME_UNKNOWN` 应先核实操作结果。
 - 在独立挂载命名空间中将 48 MiB 的临时文件系统填充至仅余 128 KiB。明文和加密工作区分别尝试写入 1 MiB、覆盖同名快照、恢复快照。六次操作均返回空间不足，原文件可读，释放空间后旧快照可恢复，重试写入和覆盖成功。
 - RustFS 和 MinIO 各通过 20 轮并发条件操作。RustFS 按 ETag 条件删除，受测 MinIO 不支持该能力，客户端拒绝删除并保留对象。仅给后者设置 `RSANDBOX_TEST_UNSUPPORTED_DELETE=1`。
@@ -336,4 +337,11 @@ cargo +1.100.1 test --offline --locked --workspace --all-targets --release --no-
 
 - 用默认特性的优化构建和 v0.5.4 随包的同一默认 Python 根文件系统组装本地 ARM64 测试包。仅保留回环网络，从全新目录安装，验证 CLI 并发首次启动、已有默认镜像保留和 MCP 执行 `task.py`。控制台构建及类型检查、控制台和两个 SDK 的 25 项单元测试、两个 SDK 的 3 项真实服务端到端测试均通过。
 - 使用 v0.5.4 与 v0.5.5 两版 CLI 交叉创建明文和加密快照，在本地和跨节点双向验证恢复、派生与独立写入。另用新版本读取等长损坏的缓存，确认重新拉取正确内容，并验证远端同名覆盖或删除后不再使用旧副本。文件桶、RustFS 和 MinIO 各验证明文及加密工作区，从 v0.5.4 迁移、替换 Worker 并重启 Controller，6 种组合均通过。
-- 正式包的 AMD64 与 ARM64 原生 Linux 验收日志见 [v0.5.5 Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5)。两台运行器分别从草稿下载本架构压缩包并校验，断网后完成全新安装与 MCP Python 脚本执行。生产 Kubernetes 和 AWS S3 不在本轮实测范围内。
+- [AMD64 原生验收](https://github.com/SamuelSupe/rsandbox/actions/runs/48912811267/job/150435894254)和 [ARM64 原生验收](https://github.com/SamuelSupe/rsandbox/actions/runs/48912811267/job/150435894179)均从草稿下载对应安装包并核对摘要，断网后完成全新安装与 MCP Python 脚本执行。生产 Kubernetes 和 AWS S3 不在本轮实测范围内。
+- 公开发布后从 [v0.5.5 Release](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5) 下载全部三项附件，逐一核对草稿和正式附件的 ID、字节数与 SHA-256。两种架构的 CLI、守护进程和 Python 均与包名相符。在 OrbStack 断网执行发布页原始命令，使用正式 ARM64 包验证 Python 3.13.17、MCP、64 个持久会话及 4 次重启。
+
+### 发布草稿的延迟可见性
+
+[首次准备草稿](https://github.com/SamuelSupe/rsandbox/actions/runs/48912811267/job/150435330593)时，创建成功后的立即查询未能确认草稿，流水线在上传前停止。随后[重跑失败作业](https://github.com/SamuelSupe/rsandbox/actions/runs/48912811267/job/150435830104)，复用同一次构建上传并通过验收。后续版本会在新草稿尚未出现在列表中时重试读取，累计退避最多 63 秒。
+
+在安装了 Bash、jq、GNU sha256sum 和 PyYAML 的 Linux 环境，从仓库根目录执行 `python3 tests/release_draft.py`。该测试直接运行工作流中的候选包准备步骤，模拟 GitHub 返回结果。延迟可见时只创建、上传各一次，持续不可见时停止上传。另验证已有草稿可复用、已发布版本或预发布类型不符时拒绝覆盖、附件摘要不符时不向验收作业传递候选包。

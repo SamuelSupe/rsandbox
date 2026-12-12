@@ -161,10 +161,16 @@ jobs:
             if [[ "$release" == null ]]; then
               gh release create "$RELEASE_TAG" --draft --verify-tag --generate-notes \
                 --title "rsandbox $RELEASE_TAG" "${draft_flags[@]}"
-              release=$(find_release)
+              # The releases list can lag behind a successful create. Retry only the read.
+              for delay in 1 2 4 8 16 32; do
+                sleep "$delay"
+                release=$(find_release)
+                if [[ "$release" != null ]]; then break; fi
+              done
             fi
             id=$(jq -er --argjson prerelease "$prerelease" '
-              if .draft and .prerelease == $prerelease then .id
+              if . == null then error("created draft is still missing from the releases list")
+              elif .draft and .prerelease == $prerelease then .id
               else error("expected a draft with matching prerelease status") end' <<< "$release")
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
             release=$(gh api "$repo/releases/$id")

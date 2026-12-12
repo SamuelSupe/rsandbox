@@ -43,7 +43,9 @@ git tag -a "$tag" -m "rsandbox $tag"
 git push origin "$tag"
 ```
 
-Each native Linux runner downloads its package from the draft, verifies its checksum, installs it with only loopback available, and runs a Python script through MCP. After both AMD64 and ARM64 pass, the workflow rechecks the tag and assets, adds versioned download links, architecture-aware offline installation commands, and both acceptance logs, and publishes the release. A failure leaves any staged release as a draft. To rebuild or replace the draft's packages, rerun all jobs for the tag.
+Each native Linux runner downloads its package from the draft, verifies its checksum, installs it with only loopback available, and runs a Python script through MCP. After both AMD64 and ARM64 pass, the workflow rechecks the tag and assets, adds versioned download links, architecture-aware offline installation commands, and both acceptance logs, and publishes the release. A failure leaves any staged release as a draft.
+
+If GitHub takes time to list a new draft, the workflow retries the lookup with up to 63 seconds of backoff. If the lookup still fails, rerun the failed jobs to reuse the original build. To rebuild the packages, rerun all jobs for the tag.
 
 For an existing draft or public release, run `gh workflow run release-linux.yml -f tag="$tag"` from the default branch to verify the uploaded assets and preview the generated notes. Add `-f publish=true` to publish an existing draft after both checks pass.
 
