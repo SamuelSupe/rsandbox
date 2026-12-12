@@ -740,9 +740,10 @@ impl WorkerEngine {
              s.kek_b64.clone(), s.profile.encrypted, Arc::clone(&s.sessions), Arc::clone(&s.services), Arc::clone(&s.ptys), s.dirty)
         };
         let active_service_before = has_active_services(&slot_services).await;
-        let active_pty_before = !slot_ptys.lock().await.is_empty();
+        // A shell job or REPL thread can keep writing after session_exec returned.
+        let interactive = !slot_sessions.lock().await.is_empty() || !slot_ptys.lock().await.is_empty();
         let exited_pending_before = collect_exited_uncheckpointed_services(&slot_services).await;
-        if only_if_dirty && !is_dirty && !active_service_before && !active_pty_before && exited_pending_before.is_empty() { return Ok(None); }
+        if only_if_dirty && !is_dirty && !active_service_before && !interactive && exited_pending_before.is_empty() { return Ok(None); }
         if is_enc { sync_slot_encrypted_children(&slot_sessions, &slot_services, &slot_ptys, None, true).await?; }
         self.verify_same_slot(&sbx_id, slot_mtx, Some(&rsbx_id), epoch).await?;
 
@@ -758,9 +759,7 @@ impl WorkerEngine {
                 st.exited_uncheckpointed = false;
             }
         }
-        // Keep `dirty = true` if any background service or interactive PTY was active during or after
-        // this checkpoint, or if another service exited while this checkpoint was in flight.
-        let keep_dirty = active_service_before || active_pty_before || has_services_needing_checkpoint(&slot_services).await || !slot_ptys.lock().await.is_empty();
+        let keep_dirty = interactive || active_service_before || has_services_needing_checkpoint(&slot_services).await || !slot_ptys.lock().await.is_empty();
         let cleared = {
             let mut s = slot_mtx.lock().await;
             if s.lease_epoch == epoch {
@@ -782,10 +781,9 @@ impl WorkerEngine {
                 let s = slot_mtx.lock().await;
                 let iv = s.profile.checkpoint_interval_secs;
                 (!s.closing.load(Ordering::Acquire) && iv > 0 && s.last_checkpoint_at.elapsed() >= Duration::from_secs(iv))
-                    .then(|| (s.sandbox_id.clone(), s.lease_epoch, s.dirty, Arc::clone(&s.services)))
+                    .then(|| (s.sandbox_id.clone(), s.lease_epoch))
             };
-            let Some((sbx_id, epoch, is_dirty, services)) = candidate else { return };
-            if !is_dirty && !has_services_needing_checkpoint(&services).await { return; }
+            let Some((sbx_id, epoch)) = candidate else { return };
             match self.checkpoint_slot_under_lock(&slot_mtx, Some(epoch), None, true, true).await {
                 Ok(_) => {}
                 Err(e) if e.code == OrchErrorCode::LeaseFenced => {
@@ -1395,14 +1393,15 @@ impl WorkerEngine {
 
         crate::telemetry::spawn_traced(async move {
             let (started, mut prep) = (Instant::now(), prep);
-            let fail = |e: OrchError, oom: bool, usage: Option<&ExecResourceUsage>, tx: &mpsc::Sender<ExecStreamEvent>| {
+            // Even a full output queue must allow Exit/Error without waiting under the slot lock.
+            let Ok(terminal) = tx.reserve().await else { return };
+            let fail = |e: OrchError, oom: bool, usage: Option<&ExecResourceUsage>| {
                 record_exec_error("stream", &req.sandbox_id, &worker.cfg.node_id, req.lease_epoch, &exec_id, started.elapsed().as_secs_f64(), oom, usage, &e);
-                let (ev, tx) = (ExecStreamEvent::Error { code: e.code.as_str().to_string(), message: e.message }, tx.clone());
-                async move { let _ = tx.send(ev).await; }
+                ExecStreamEvent::Error { code: e.code.as_str().to_string(), message: e.message }
             };
 
             if let Err(e) = worker.verify_same_slot(&req.sandbox_id, &prep.slot_mtx, Some(&req.rsandbox_id), req.lease_epoch).await {
-                fail(e, false, None, &tx).await;
+                terminal.send(fail(e, false, None));
                 return;
             }
             let _ = tx.send(ExecStreamEvent::Started {
@@ -1413,7 +1412,7 @@ impl WorkerEngine {
             let eff_cg_mode = effective_cgroup_mode(worker.cfg.cgroup_mode, prep.profile.limits.cgroup_mode);
             let leaf_guard = match worker.prepare_exec_cgroup_leaf(&req.sandbox_id, &exec_id, &prep.profile.limits, eff_cg_mode).await {
                 Ok(g) => g,
-                Err(e) => { fail(e, false, None, &tx).await; return; }
+                Err(e) => { terminal.send(fail(e, false, None)); return; }
             };
             let leaf_for_cancel = leaf_guard.leaf_path().map(Path::to_path_buf);
 
@@ -1424,7 +1423,7 @@ impl WorkerEngine {
                 Arc::clone(&prep.active_execs), &prep.slot_closing, true, leaf_guard.leaf_path(), eff_cg_mode,
             ).await {
                 Ok(pair) => pair,
-                Err(e) => { fail(e, false, None, &tx).await; return; }
+                Err(e) => { terminal.send(fail(e, false, None)); return; }
             };
             prep.slot_mtx.lock().await.dirty = true;
             prep.extra_guard.mark_spawned(Arc::clone(&prep.slot_mtx));
@@ -1457,7 +1456,7 @@ impl WorkerEngine {
             if let Err(e) = worker.finish_exec_mounts(
                 &req, &prep.extra_holder_key, &prep.slot_mtx, &mut prep.extra_guard, prep.profile.sync_strategy == SyncStrategy::WriteThrough,
             ).await {
-                fail(e, oom_killed, stream_usage.as_ref(), &tx).await;
+                terminal.send(fail(e, oom_killed, stream_usage.as_ref()));
                 return;
             }
             if prep.profile.encrypted {
@@ -1467,19 +1466,20 @@ impl WorkerEngine {
             touch_slot_epoch(&prep.slot_mtx, req.lease_epoch, Some(dirty)).await;
 
             let elapsed = started.elapsed().as_secs_f64();
-            match status {
+            let event = match status {
                 Ok(st) => {
                     #[cfg(unix)] let signal = std::os::unix::process::ExitStatusExt::signal(&st);
                     #[cfg(not(unix))] let signal: Option<i32> = None;
                     let (code, duration_ms) = (st.code(), started.elapsed().as_millis() as u64);
                     let timed_out = code == Some(124);
                     record_exec_outcome("stream", &req.sandbox_id, &worker.cfg.node_id, req.lease_epoch, &exec_id, elapsed, duration_ms, code, timed_out, oom_killed, stream_usage.as_ref());
-                    let _ = tx.send(ExecStreamEvent::Exit {
+                    ExecStreamEvent::Exit {
                         exec_id, exit_code: code, signal, timed_out, oom_killed, duration_ms, sync_revision: None, resource_usage: stream_usage,
-                    }).await;
+                    }
                 }
-                Err(e) => fail(OrchError::internal(format!("wait rsandbox failed: {e}")), oom_killed, stream_usage.as_ref(), &tx).await,
-            }
+                Err(e) => fail(OrchError::internal(format!("wait rsandbox failed: {e}")), oom_killed, stream_usage.as_ref()),
+            };
+            terminal.send(event);
         });
         Ok(rx)
     }
@@ -2026,6 +2026,7 @@ impl WorkerEngine {
         let (tx, rx) = mpsc::channel::<SessionStreamEvent>(64);
         let worker = Arc::clone(self);
         crate::telemetry::spawn_traced(async move {
+            let Ok(terminal) = tx.reserve().await else { return };
             let ev = match worker.session_exec_inner(req, Some(tx.clone())).await {
                 Ok(r) => SessionStreamEvent::Exit {
                     session_id: r.session_id, exit_code: r.exit_code, timed_out: r.timed_out,
@@ -2033,7 +2034,7 @@ impl WorkerEngine {
                 },
                 Err(err) => SessionStreamEvent::Error { code: err.code.as_str().to_string(), message: err.message },
             };
-            let _ = tx.send(ev).await;
+            terminal.send(ev);
         });
         Ok(rx)
     }

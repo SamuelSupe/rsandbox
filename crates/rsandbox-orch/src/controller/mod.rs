@@ -1729,7 +1729,9 @@ impl ControllerEngine {
                     },
                 };
                 if let Some(sync_rev) = on_exit(&ev) { ctrl.touch_sandbox(&sbx_id, sync_rev).await; }
-                if tx.send(ev).await.is_err() { break; }
+                if !matches!(tokio::time::timeout(Duration::from_secs(30), tx.send(ev)).await, Ok(Ok(()))) {
+                    break;
+                }
             }
         });
         rx

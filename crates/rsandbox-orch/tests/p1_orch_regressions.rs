@@ -462,6 +462,109 @@ async fn p1_03_concurrent_encrypted_services_preserve_both_files_on_checkpoint()
     }
 }
 
+#[tokio::test]
+async fn checkpoint_consumes_the_request_before_reusing_the_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDir::new().unwrap();
+    let cluster = spawn_test_cluster(&tmp, None).await;
+    cluster.ctrl.upsert_profile(make_profile("keepalive", false, 0)).await.unwrap();
+    let req = serde_json::from_value(serde_json::json!({"profile": "keepalive"})).unwrap();
+    let sbx = cluster.ctrl.create_sandbox(req, None).await.unwrap();
+    let addr = cluster.ctrl_url.strip_prefix("http://").unwrap();
+    let auth = "Authorization: Bearer p1-api-tok\r\n";
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Separate the headers and the CLI's {} body without depending on packet timing.
+        let headers = format!(
+            "POST /v1/sandboxes/{}/checkpoint HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n", sbx.id
+        );
+        conn.write_all(headers.as_bytes()).await.unwrap();
+        let mut interim = [0; 25];
+        conn.read_exact(&mut interim).await.unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        let next = format!("{{}}GET /v1/readyz HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
+        conn.write_all(next.as_bytes()).await.unwrap();
+        let mut replies = String::new();
+        conn.read_to_string(&mut replies).await.unwrap();
+        assert_eq!(replies.matches("HTTP/1.1 200 ").count(), 2, "{replies}");
+    }).await.expect("checkpoint and follow-up request on one connection");
+}
+
+#[cfg(target_os = "linux")]
+async fn open_shell(cluster: &TestCluster) -> (SandboxInstance, SessionInfo) {
+    let ctrl = &cluster.ctrl;
+    ctrl.upsert_profile(make_profile("shell", false, 1)).await.unwrap();
+    let create = serde_json::from_value(serde_json::json!({
+        "profile": "shell", "require_linux_exec": true
+    })).unwrap();
+    let sbx = ctrl.create_sandbox(create, None).await.unwrap();
+    let session = ctrl.session_create(&sbx.id, CreateSessionRequest {
+        kind: SessionKind::Shell, workdir: "/workspace".into(), env: BTreeMap::new(),
+        keychain_keys: None, idle_timeout_secs: Some(120), auto_wake: true,
+    }).await.unwrap();
+    (sbx, session)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalled_session_stream_cannot_hold_the_checkpoint_lock_past_timeout() {
+    use rsandbox_orch::model::{SessionStreamEvent, WorkerSessionExecRpcRequest};
+
+    let tmp = TempDir::new().unwrap();
+    let cluster = spawn_test_cluster(&tmp, None).await;
+    let (sbx, session) = open_shell(&cluster).await;
+    let mut stream = cluster.worker.session_exec_stream(WorkerSessionExecRpcRequest {
+        sandbox_id: sbx.id.clone(), rsandbox_id: sbx.rsandbox_id.unwrap(), lease_epoch: sbx.lease_epoch,
+        session_id: session.session_id.clone(), kek_b64: None, require_keychain_isolated: false,
+        req: SessionExecRequest {
+            code: "i=0; while [ $i -lt 512 ]; do echo line; i=$((i+1)); done".into(),
+            timeout_ms: Some(500), max_output_bytes: None, auto_attach_images: false, auto_wake: true,
+        },
+    }).await.unwrap();
+    assert!(matches!(stream.recv().await, Some(SessionStreamEvent::Started { .. })));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stream.capacity() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("stream never filled");
+    tokio::time::timeout(Duration::from_secs(6), cluster.ctrl.checkpoint_sandbox(&sbx.id))
+        .await.expect("a stalled receiver blocked checkpointing").unwrap();
+    let mut terminal = None;
+    while let Some(event) = stream.recv().await { terminal = Some(event); }
+    assert!(matches!(terminal, Some(SessionStreamEvent::Error { .. })));
+    cluster.ctrl.session_close(&sbx.id, &session.session_id).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn background_session_writes_after_checkpoint_reach_the_store() {
+    let tmp = TempDir::new().unwrap();
+    let cluster = spawn_test_cluster(&tmp, None).await;
+    let (sbx, session) = open_shell(&cluster).await;
+    let relative = format!("sandboxes/{}/workspace", sbx.rsandbox_id.as_deref().unwrap());
+    let local = cluster.worker.cfg.home_dir.join(&relative);
+    let remote = cluster.bucket_dir.join(&relative);
+    let output = cluster.ctrl.session_exec(&sbx.id, &session.session_id, SessionExecRequest {
+        code: "printf A > state; (while [ ! -f go ]; do sleep 0.05; done; printf B > state) &".into(),
+        timeout_ms: Some(5000), max_output_bytes: None, auto_attach_images: false, auto_wake: true,
+    }).await.unwrap();
+    assert_eq!(output.exit_code, 0, "{}", output.stderr);
+    cluster.ctrl.checkpoint_sandbox(&sbx.id).await.unwrap();
+    assert_eq!(std::fs::read(remote.join("state")).unwrap(), b"A");
+    // Signal the shell directly so no API write can mark the sandbox dirty.
+    std::fs::write(local.join("go"), b"").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while std::fs::read(local.join("state")).unwrap() != b"B" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("shell did not complete its background write");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    cluster.worker.run_checkpoint_tick().await;
+    assert_eq!(std::fs::read(remote.join("state")).unwrap(), b"B");
+    cluster.ctrl.session_close(&sbx.id, &session.session_id).await.unwrap();
+}
+
 /// P1 #4: Writes performed by a running background service AFTER the first automatic
 /// periodic checkpoint must continue to be uploaded on subsequent periodic ticks without
 /// requiring a manual checkpoint.

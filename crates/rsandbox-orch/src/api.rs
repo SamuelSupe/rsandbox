@@ -791,8 +791,10 @@ macro_rules! ctrl_handlers {
     (json: $( $h:ident ($req:ty) => $m:ident ),* $(,)?) => {
         $( async fn $h(State(c): State<Arc<ControllerEngine>>, Json(req): Json<$req>) -> Result<impl IntoResponse> { Ok(Json(c.$m(req).await?)) } )*
     };
-    (path: $( $h:ident => $m:ident ),* $(,)?) => {
-        $( async fn $h(State(c): State<Arc<ControllerEngine>>, AxumPath(id): AxumPath<String>) -> Result<impl IntoResponse> { Ok(Json(c.$m(&id).await?)) } )*
+    // Some clients POST {} even for actions with no arguments. Consume the bounded body
+    // before replying so HTTP/1.1 can safely reuse the connection for the next request.
+    (path: $( $h:ident $(($body:ty))? => $m:ident ),* $(,)?) => {
+        $( async fn $h(State(c): State<Arc<ControllerEngine>>, AxumPath(id): AxumPath<String> $(, _: $body)?) -> Result<impl IntoResponse> { Ok(Json(c.$m(&id).await?)) } )*
     };
     (path_json: $( $h:ident ($req:ty) => $m:ident ),* $(,)?) => {
         $( async fn $h(State(c): State<Arc<ControllerEngine>>, AxumPath(id): AxumPath<String>, Json(req): Json<$req>) -> Result<impl IntoResponse> { Ok(Json(c.$m(&id, req).await?)) } )*
@@ -809,8 +811,8 @@ macro_rules! ctrl_handlers {
     (path_fs_base: $( $h:ident ($req:ty) => $m:ident ),* $(,)?) => {
         $( async fn $h(State(c): State<Arc<ControllerEngine>>, AxumPath(id): AxumPath<String>, Json(mut req): Json<$req>) -> Result<impl IntoResponse> { if let Some(ref bp) = req.base_path { req.base_path = Some(validate_fs_path(bp)?); } Ok(Json(c.$m(&id, req).await?)) } )*
     };
-    (path2_bool: $( $h:ident => $m:ident, $id_key:literal, $res_key:literal ),* $(,)?) => {
-        $( async fn $h(State(c): State<Arc<ControllerEngine>>, AxumPath((id, sub)): AxumPath<(String, String)>) -> Result<impl IntoResponse> { let v = c.$m(&id, &sub).await?; Ok(Json(json!({ "ok": true, $id_key: sub, $res_key: v }))) } )*
+    (path2_bool: $( $h:ident $(($body:ty))? => $m:ident, $id_key:literal, $res_key:literal ),* $(,)?) => {
+        $( async fn $h(State(c): State<Arc<ControllerEngine>>, AxumPath((id, sub)): AxumPath<(String, String)> $(, _: $body)?) -> Result<impl IntoResponse> { let v = c.$m(&id, &sub).await?; Ok(Json(json!({ "ok": true, $id_key: sub, $res_key: v }))) } )*
     };
 }
 
@@ -834,9 +836,9 @@ ctrl_handlers!(path:
     ctrl_get_type => get_type,
     ctrl_get_sandbox => get_sandbox,
     ctrl_list_execs => list_execs,
-    ctrl_checkpoint => checkpoint_sandbox,
-    ctrl_drain_node => drain_node,
-    ctrl_uncordon_node => uncordon_node,
+    ctrl_checkpoint(Bytes) => checkpoint_sandbox,
+    ctrl_drain_node(Bytes) => drain_node,
+    ctrl_uncordon_node(Bytes) => uncordon_node,
 );
 ctrl_handlers!(path_json:
     ctrl_update_sandbox(UpdateSandboxRequest) => update_sandbox,
@@ -888,8 +890,8 @@ ctrl_handlers!(path_fs_base:
     ctrl_fs_grep(FsGrepRequest) => fs_grep,
 );
 ctrl_handlers!(path2_bool:
-    ctrl_kill_exec => kill_exec, "exec_id", "killed",
-    ctrl_session_interrupt => session_interrupt, "session_id", "interrupted",
+    ctrl_kill_exec(Bytes) => kill_exec, "exec_id", "killed",
+    ctrl_session_interrupt(Bytes) => session_interrupt, "session_id", "interrupted",
     ctrl_session_close => session_close, "session_id", "closed",
     ctrl_service_stop => service_stop, "name", "stopped",
 );
@@ -1276,7 +1278,7 @@ async fn ctrl_service_logs(State(ctrl): State<Arc<ControllerEngine>>, AxumPath((
 async fn ctrl_snapshot_list(State(ctrl): State<Arc<ControllerEngine>>, AxumPath(id): AxumPath<String>, Query(q): Query<SnapshotOpQuery>) -> Result<impl IntoResponse> {
     Ok(Json(ctrl.snapshot_list(&id, q.auto_wake).await?))
 }
-async fn ctrl_snapshot_restore(State(ctrl): State<Arc<ControllerEngine>>, AxumPath((id, name)): AxumPath<(String, String)>, Query(q): Query<SnapshotOpQuery>) -> Result<impl IntoResponse> {
+async fn ctrl_snapshot_restore(State(ctrl): State<Arc<ControllerEngine>>, AxumPath((id, name)): AxumPath<(String, String)>, Query(q): Query<SnapshotOpQuery>, _: Bytes) -> Result<impl IntoResponse> {
     Ok(Json(ctrl.snapshot_restore(&id, &name, q.auto_wake).await?))
 }
 async fn ctrl_snapshot_delete(State(ctrl): State<Arc<ControllerEngine>>, AxumPath((id, name)): AxumPath<(String, String)>, Query(q): Query<SnapshotOpQuery>) -> Result<impl IntoResponse> {
@@ -1458,7 +1460,7 @@ async fn wk_direct_list_execs(State(st): State<WorkerAppState>, DirectTicket(c):
     Ok(Json(st.worker.list_active_execs_fenced(&c.sandbox_id, c.lease_epoch).await?))
 }
 
-async fn wk_direct_kill_exec(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, exec_id)): AxumPath<(String, String)>) -> Result<impl IntoResponse> {
+async fn wk_direct_kill_exec(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, exec_id)): AxumPath<(String, String)>, _: Bytes) -> Result<impl IntoResponse> {
     let killed = st.worker.kill_exec(WorkerKillExecRpcRequest { sandbox_id: c.sandbox_id, exec_id: exec_id.clone(), lease_epoch: c.lease_epoch }).await?;
     Ok(Json(json!({ "ok": true, "exec_id": exec_id, "killed": killed })))
 }
@@ -1529,7 +1531,7 @@ async fn wk_direct_session_exec_stream(State(st): State<WorkerAppState>, DirectT
     let rx = st.worker.session_exec_stream(WorkerSessionExecRpcRequest { sandbox_id: c.sandbox_id, rsandbox_id: c.rsandbox_id, lease_epoch: c.lease_epoch, session_id, req, kek_b64: None, require_keychain_isolated: false }).await?;
     Ok(ndjson_stream_response(rx, st.shutdown_rx.clone(), "session_ndjson"))
 }
-async fn wk_direct_session_interrupt(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, session_id)): AxumPath<(String, String)>) -> Result<impl IntoResponse> {
+async fn wk_direct_session_interrupt(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, session_id)): AxumPath<(String, String)>, _: Bytes) -> Result<impl IntoResponse> {
     let v = st.worker.session_interrupt(WorkerSessionControlRpcRequest { sandbox_id: c.sandbox_id, lease_epoch: c.lease_epoch, session_id: session_id.clone(), require_keychain_isolated: false }).await?;
     Ok(Json(json!({ "ok": true, "session_id": session_id, "interrupted": v })))
 }

@@ -1545,19 +1545,22 @@ impl<'a> EvalBuffers<'a> {
         Self { stdout: String::new(), stderr: String::new(), stdout_trunc: false, stderr_trunc: false, max_bytes, stream_tx }
     }
 
-    async fn push(&mut self, is_err: bool, mut data: String) {
+    async fn push(&mut self, is_err: bool, mut data: String, deadline: tokio::time::Instant) -> Result<()> {
         let (buf, trunc) = if is_err { (&mut self.stderr, &mut self.stderr_trunc) } else { (&mut self.stdout, &mut self.stdout_trunc) };
-        if *trunc || data.is_empty() { return; }
+        if *trunc || data.is_empty() { return Ok(()); }
         let mut end = data.len().min(self.max_bytes.saturating_sub(buf.len()));
         while !data.is_char_boundary(end) { end -= 1; }
         *trunc = end < data.len();
         data.truncate(end);
-        if data.is_empty() { return; }
+        if data.is_empty() { return Ok(()); }
         buf.push_str(&data);
         if let Some(tx) = self.stream_tx {
             let ev = if is_err { SessionStreamEvent::Stderr { data } } else { SessionStreamEvent::Stdout { data } };
-            let _ = tx.send(ev).await;
+            // Once inside a select branch the outer timer is no longer polled.
+            let _ = tokio::time::timeout_at(deadline, tx.send(ev)).await
+                .map_err(|_| OrchError::timeout("session output stream stalled"))?;
         }
+        Ok(())
     }
 
     fn finish(self, exit_code: i32, timed_out: bool, cwd: String) -> RawEvalOutput {
@@ -1568,9 +1571,12 @@ impl<'a> EvalBuffers<'a> {
     }
 }
 
-async fn write_stdin_all(stdin: &mut ChildStdin, bytes: &[u8]) -> Result<()> {
-    stdin.write_all(bytes).await.map_err(|e| OrchError::internal(format!("session stdin write failed: {e}")))?;
-    stdin.flush().await.map_err(|e| OrchError::internal(format!("session stdin flush failed: {e}")))
+async fn write_stdin_all(stdin: &mut ChildStdin, bytes: &[u8], deadline: tokio::time::Instant) -> Result<()> {
+    tokio::time::timeout_at(deadline, async {
+        stdin.write_all(bytes).await?;
+        stdin.flush().await
+    }).await.map_err(|_| OrchError::timeout("session stdin write timed out"))?
+        .map_err(|e| OrchError::internal(format!("session stdin write failed: {e}")))
 }
 
 async fn step_eval_deadline(
@@ -1598,11 +1604,11 @@ async fn eval_shell(
         "command eval \"$(cat <<'{eof_marker}'\n{code}{nl}{eof_marker}\n)\"\n__rsbx_ec=$?\n\
          printf '\\n{out_sentinel}%d:%s\\n' \"$__rsbx_ec\" \"$PWD\"\nprintf '\\n{err_sentinel}\\n' >&2\n"
     );
-    write_stdin_all(&mut io.stdin, script.as_bytes()).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    write_stdin_all(&mut io.stdin, script.as_bytes(), deadline).await?;
 
     let mut bufs = EvalBuffers::new(max_output_bytes, stream_tx);
     let (mut out_done, mut err_done, mut exit_code, mut cwd) = (false, false, 0i32, "/workspace".to_string());
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let (mut hard_deadline, mut interrupt_sent) = (deadline + Duration::from_secs(2), false);
 
     while !out_done || !err_done {
@@ -1616,12 +1622,12 @@ async fn eval_shell(
                         if !cwd_s.is_empty() { cwd = cwd_s.to_string(); }
                     }
                     out_done = true;
-                } else { bufs.push(false, line).await; },
+                } else { bufs.push(false, line, target).await?; },
                 None => return Err(OrchError::conflict("shell session process exited unexpectedly")),
             },
             maybe_err = io.stderr_rx.recv(), if !err_done => match maybe_err {
                 Some(line) if line.trim_end_matches(['\r', '\n']) == err_sentinel => err_done = true,
-                Some(line) => bufs.push(true, line).await,
+                Some(line) => bufs.push(true, line, target).await?,
                 None => return Err(OrchError::conflict("shell session stderr closed unexpectedly")),
             },
         }
@@ -1641,10 +1647,10 @@ async fn eval_json_repl(
     let proto_tok = rsandbox::crypto::random_token_hex(8).map_err(|e| OrchError::internal(format!("token gen failed: {e}")))?;
     let mut line = serde_json::to_string(&serde_json::json!({ "id": req_id, "_proto": proto_tok, "code": code, "timeout_ms": timeout_ms }))?;
     line.push('\n');
-    write_stdin_all(&mut io.stdin, line.as_bytes()).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.saturating_add(3_000));
+    write_stdin_all(&mut io.stdin, line.as_bytes(), deadline).await?;
 
     let (mut bufs, mut stderr_closed) = (EvalBuffers::new(max_output_bytes, stream_tx), false);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.saturating_add(3_000));
     let (mut hard_deadline, mut interrupt_sent) = (deadline + Duration::from_secs(3), false);
 
     loop {
@@ -1652,7 +1658,7 @@ async fn eval_json_repl(
         tokio::select! {
             _ = tokio::time::sleep_until(target) => continue,
             maybe_err = io.stderr_rx.recv(), if !stderr_closed => match maybe_err {
-                Some(raw_err) => bufs.push(true, raw_err).await,
+                Some(raw_err) => bufs.push(true, raw_err, target).await?,
                 None => stderr_closed = true,
             },
             maybe_line = io.stdout_rx.recv() => {
@@ -1678,13 +1684,13 @@ async fn eval_json_repl(
                             return Err(OrchError::internal(msg.to_string()));
                         }
                     }
-                    bufs.push(false, raw_line).await;
+                    bufs.push(false, raw_line, target).await?;
                     continue;
                 }
                 let val = parsed.expect("verified Some");
                 match val.get("event").and_then(serde_json::Value::as_str) {
-                    Some("stdout") => if let Some(d) = val.get("data").and_then(serde_json::Value::as_str) { bufs.push(false, d.to_string()).await; },
-                    Some("stderr") => if let Some(d) = val.get("data").and_then(serde_json::Value::as_str) { bufs.push(true, d.to_string()).await; },
+                    Some("stdout") => if let Some(d) = val.get("data").and_then(serde_json::Value::as_str) { bufs.push(false, d.to_string(), target).await?; },
+                    Some("stderr") => if let Some(d) = val.get("data").and_then(serde_json::Value::as_str) { bufs.push(true, d.to_string(), target).await?; },
                     Some("done") => {
                         let mut exit_code = val.get("exit_code").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
                         let mut timed_out = val.get("timed_out").and_then(serde_json::Value::as_bool).unwrap_or(false);
@@ -1693,7 +1699,7 @@ async fn eval_json_repl(
                         return Ok(bufs.finish(exit_code, timed_out, cwd));
                     }
                     Some("error") => return Err(OrchError::internal(val.get("message").and_then(serde_json::Value::as_str).unwrap_or("REPL protocol error"))),
-                    _ => bufs.push(false, raw_line).await,
+                    _ => bufs.push(false, raw_line, target).await?,
                 }
             }
         }
@@ -1736,17 +1742,17 @@ pub fn spawn_line_reader<R: AsyncRead + Unpin + Send + 'static>(reader: R) -> mp
 }
 
 pub async fn await_session_ready(io: &mut SessionIo, timeout: Duration) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let (ready_prefix, err_cap, kind_name) = match io.kind {
         SessionKind::Shell => {
             let tok = rsandbox::crypto::random_token_hex(8).map_err(|e| OrchError::internal(format!("token gen failed: {e}")))?;
             let prefix = format!("__RSBX_READY_{tok}__:");
             let init = format!("trap ':' INT\nprintf '{prefix}%s\\n' \"$PWD\"\n");
-            write_stdin_all(&mut io.stdin, init.as_bytes()).await?;
+            write_stdin_all(&mut io.stdin, init.as_bytes(), deadline).await?;
             (Some(prefix), 1024usize, "shell")
         }
         SessionKind::Python | SessionKind::Node => (None, 2048usize, io.kind.as_str()),
     };
-    let deadline = tokio::time::Instant::now() + timeout;
     let (mut err_acc, mut stderr_closed) = (String::new(), false);
     loop {
         tokio::select! {
@@ -2043,6 +2049,17 @@ pub fn collect_attached_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unresponsive_session_stdin_respects_deadline() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("10").stdin(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let write = write_stdin_all(child.stdin.as_mut().unwrap(), &[0; 256 * 1024], deadline);
+        let err = tokio::time::timeout(Duration::from_secs(2), write).await.unwrap().unwrap_err();
+        child.kill().await.unwrap();
+        assert_eq!(err.code, crate::error::OrchErrorCode::Timeout);
+    }
 
     #[test]
     fn ring_log_buffer_incremental_cursor_has_zero_gaps() {
