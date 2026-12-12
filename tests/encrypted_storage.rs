@@ -310,6 +310,39 @@ fn test_encrypted_storage_zero_plaintext_swap_defense_key_rotate_and_cross_node_
 }
 
 #[test]
+fn encrypted_volume_cannot_reinitialize_over_committed_blobs() {
+    use rsandbox::storage::encrypted_ws::{
+        EncryptedWorkspaceIndex, flush_tmpfs_to_encrypted_dir, populate_tmpfs_from_encrypted_dir,
+    };
+    let tmp = TempDir::new().unwrap();
+    let live = tmp.path().join("live");
+    let blobs = tmp.path().join("blobs");
+    let index = tmp.path().join(".encrypted_index.json");
+    let saved = tmp.path().join("saved");
+    let dek = Dek::generate().unwrap();
+    fs::create_dir(&live).unwrap();
+    fs::write(live.join("data"), b"committed").unwrap();
+    let flush = |dir: &Path, prev: &EncryptedWorkspaceIndex| flush_tmpfs_to_encrypted_dir("vol", &blobs, &index, &dek, dir, prev);
+    let mount = |dir: &Path| populate_tmpfs_from_encrypted_dir("vol", &blobs, &index, &dek, dir);
+    flush(&live, &EncryptedWorkspaceIndex::default()).unwrap();
+    let running = tmp.path().join("running");
+    let previous = mount(&running).unwrap();
+    fs::write(running.join("new"), b"pending").unwrap();
+    for missing in [&index, &blobs] {
+        fs::rename(missing, &saved).unwrap();
+        assert!(mount(&tmp.path().join("fresh")).is_err());
+        assert!(flush(&running, &previous).is_err());
+        assert!(!missing.exists());
+        fs::rename(&saved, missing).unwrap();
+    }
+    flush(&running, &previous).unwrap();
+    let fresh = tmp.path().join("recovered");
+    mount(&fresh).unwrap();
+    assert_eq!(fs::read(fresh.join("data")).unwrap(), b"committed");
+    assert_eq!(fs::read(fresh.join("new")).unwrap(), b"pending");
+}
+
+#[test]
 fn encrypted_writeback_preserves_file_directory_replacements() {
     use rsandbox::storage::encrypted_ws::{
         EncryptedWorkspaceIndex, flush_tmpfs_to_encrypted_dir, populate_tmpfs_from_encrypted_dir,

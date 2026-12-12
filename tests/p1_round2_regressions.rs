@@ -593,6 +593,93 @@ int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpa
     assert_eq!(err_missing.code, ErrorCode::FileNotFound);
 }
 
+#[test]
+fn missing_workspace_or_index_cannot_publish_an_empty_revision() {
+    for (encrypted, lose_index) in [(false, false), (true, false), (true, true)] {
+        let tmp = TempDir::new().unwrap();
+        let bucket = tmp.path().join("bucket");
+        fs::create_dir_all(&bucket).unwrap();
+        let kek = encrypted.then(|| Kek::from_raw_material(&[17; 32]).unwrap());
+        let ctx = make_ctx(tmp.path().join("home"), Some(bucket.clone()), kek.clone());
+        import_tiny_image(&ctx, &tmp);
+        let manager = SandboxManager::new(ctx.clone()).unwrap();
+        let (cfg, _) = manager.create(&default_create_args(None, encrypted)).unwrap();
+        let layout = SandboxLayout::new(&ctx, &cfg.id);
+        manager.fs_write(&cfg.id, "state", b"last-good", false, true, None).unwrap();
+        manager.sync_push(&cfg.id, false).unwrap();
+
+        let ram = tmp.path().join("running");
+        let active = cfg.encryption.as_ref().map(|enc| {
+            let dek = Dek::unwrap(enc, kek.as_ref().unwrap(), &cfg.id).unwrap();
+            let before = rsandbox::storage::encrypted_ws::populate_tmpfs_from_encrypted_cache(&layout, &dek, &ram).unwrap();
+            fs::write(ram.join("added"), b"changed during exec").unwrap();
+            (dek, before)
+        });
+        let missing = if lose_index { layout.encrypted_index_path() } else { layout.workspace_dir() };
+        fs::rename(&missing, tmp.path().join("unavailable")).unwrap();
+        let index_before = fs::read(layout.encrypted_index_path()).ok();
+        if let Some((dek, before)) = active {
+            // A process finishing after the loss must not build a new index from just its dirty files.
+            assert!(rsandbox::storage::encrypted_ws::flush_tmpfs_to_encrypted_cache(&layout, &dek, &ram, &before).is_err());
+        }
+        let pushed = manager.sync_push(&cfg.id, false);
+        let other = make_ctx(tmp.path().join("other"), Some(bucket.clone()), kek);
+        import_tiny_image(&other, &tmp);
+        let reader = SandboxManager::new(other).unwrap();
+        reader.sync_pull(&cfg.id, false).unwrap();
+        assert_eq!(reader.fs_read(&cfg.id, "state", 128, None, None).unwrap().1.content, "last-good");
+        assert!(pushed.is_err());
+        assert!(manager.sync_push(&cfg.id, true).is_err());
+        assert!(manager.sync_pull(&cfg.id, false).is_err());
+        assert!(manager.fs_ls(&cfg.id, "/workspace").is_err());
+        assert!(manager.fs_mkdir(&cfg.id, "dir").is_err());
+        assert!(manager.fs_write(&cfg.id, "new", b"x", false, true, None).is_err());
+        assert!(!missing.exists());
+        assert_eq!(fs::read(layout.encrypted_index_path()).ok(), index_before);
+        // An interrupted repair must not turn a missing workspace into an empty, publishable one.
+        let blobs = bucket.join(format!("sandboxes/{}/_objects/files", cfg.id));
+        let offline = tmp.path().join("offline-blobs");
+        fs::rename(&blobs, &offline).unwrap();
+        assert!(manager.sync_pull(&cfg.id, true).is_err());
+        fs::rename(offline, blobs).unwrap();
+        assert!(manager.sync_push(&cfg.id, false).is_err());
+        manager.sync_pull(&cfg.id, true).unwrap();
+        assert_eq!(manager.fs_read(&cfg.id, "state", 128, None, None).unwrap().1.content, "last-good");
+    }
+}
+
+#[test]
+fn snapshot_repair_cannot_discard_an_unsynced_upper() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_ctx(tmp.path().join("home"), Some(tmp.path().join("bucket")), None);
+    import_tiny_image(&ctx, &tmp);
+    let mgr = SandboxManager::new(ctx.clone()).unwrap();
+    let mut args = default_create_args(None, false);
+    args.writable_rootfs = true;
+    let (cfg, _) = mgr.create(&args).unwrap();
+    let layout = SandboxLayout::new(&ctx, &cfg.id);
+    fs::write(layout.upper_dir().join("local"), b"original").unwrap();
+    mgr.fs_write(&cfg.id, "state", b"before", false, true, None).unwrap();
+    mgr.snapshot_create(&cfg.id, "snap").unwrap();
+    mgr.fs_write(&cfg.id, "state", b"after", false, true, None).unwrap();
+    fs::write(layout.upper_dir().join("local"), b"live").unwrap();
+    let snap = layout.snapshots_dir().join("snap");
+    let marker = snap.join(".remote_meta.json");
+    let original_marker = fs::read(&marker).unwrap();
+    fs::remove_file(&marker).unwrap();
+    assert!(mgr.snapshot_restore(&cfg.id, "snap").is_err());
+    assert_eq!(fs::read(snap.join("upper/local")).unwrap(), b"original");
+    fs::write(marker, original_marker).unwrap();
+    fs::remove_file(snap.join("workspace/state")).unwrap();
+    assert!(mgr.snapshot_restore(&cfg.id, "snap").is_err());
+    assert_eq!(fs::read(snap.join("upper/local")).unwrap(), b"original");
+    assert_eq!(fs::read(layout.upper_dir().join("local")).unwrap(), b"live");
+    assert_eq!(mgr.fs_read(&cfg.id, "state", 128, None, None).unwrap().1.content, "after");
+    fs::write(snap.join("workspace/state"), b"before").unwrap();
+    mgr.snapshot_restore(&cfg.id, "snap").unwrap();
+    assert_eq!(fs::read(layout.upper_dir().join("local")).unwrap(), b"original");
+}
+
 /// R2 P1 #5: Overwriting or deleting a remote snapshot on Node A must invalidate Node B's stale
 /// local snapshot cache for `restore`, `fork --from-snapshot`, and `list`.
 #[test]
@@ -617,10 +704,31 @@ fn r2_p1_05_remote_snapshot_overwrite_and_delete_invalidate_stale_local_cache() 
     mgr_a.snapshot_create(&id, "snap").unwrap();
 
     // Node B pulls sandbox and caches "snap" locally at v1
+    let cached = SandboxLayout::new(&mgr_b.ctx, &id).snapshots_dir().join("snap/workspace");
     mgr_b.sync_pull(&id, false).unwrap();
     mgr_b.snapshot_restore(&id, "snap").unwrap();
     let (_, rb1, _) = mgr_b.fs_read(&id, "/workspace/ver.txt", 1024, None, None).unwrap();
     assert_eq!(rb1.content, "v1");
+
+    // The remote generation is unchanged, but the local cache lost a payload file.
+    fs::remove_file(cached.join("ver.txt")).unwrap();
+    mgr_b.snapshot_restore(&id, "snap").unwrap();
+    assert_eq!(mgr_b.fs_read(&id, "ver.txt", 1024, None, None).unwrap().1.content, "v1");
+    fs::write(cached.join("ver.txt"), b"xx").unwrap();
+    mgr_b.snapshot_restore(&id, "snap").unwrap();
+    assert_eq!(mgr_b.fs_read(&id, "ver.txt", 1024, None, None).unwrap().1.content, "v1");
+
+    // Legacy caches have no per-copy digest. Rehydrate from the authoritative generation once.
+    let snap = cached.parent().unwrap();
+    for (file, field) in [("meta.json", "payload_sha256"), (".remote_meta.json", "local_only_upper")] {
+        let path = snap.join(file);
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove(field);
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+    fs::write(cached.join("ver.txt"), b"xx").unwrap();
+    mgr_b.snapshot_restore(&id, "snap").unwrap();
+    assert_eq!(mgr_b.fs_read(&id, "ver.txt", 1024, None, None).unwrap().1.content, "v1");
 
     // Node A overwrites "snap" to v2
     mgr_a.fs_write(&id, "/workspace/ver.txt", b"v2", false, true, None).unwrap();

@@ -200,6 +200,7 @@ pub fn resolve_fork_source(
         if !snap_dir.join("meta.json").is_file() {
             return Err(SandboxError::snap_not_found(format!("snapshot '{snap_name}' not found for sandbox '{}'", parent_layout.id)));
         }
+        crate::storage::snapshot::read_snapshot_meta(&snap_dir, snap_name, parent_dek.is_some(), store.is_some())?;
         let snapshot_keychain_b64 = match fs::read_to_string(snap_dir.join("keychain.db.b64")) {
             Ok(data) => Some(data),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -214,6 +215,7 @@ pub fn resolve_fork_source(
         parent_layout.recover_storage()?;
         if parent_dek.is_some() { recover_flush(parent_layout)?; }
         else { let _ = crate::storage::vfs::sync_vfs_changes_to_upper_with_store(parent_layout, store)?; }
+        crate::storage::check_workspace(&parent_layout.root, parent_dek.is_some())?;
         Ok(ForkSourcePaths {
             workspace_dir: parent_layout.workspace_dir(), encrypted_index_path: parent_layout.encrypted_index_path(),
             upper_dir: parent_layout.upper_dir(), upper_enc_path: parent_layout.upper_enc_path(),
@@ -234,7 +236,7 @@ pub fn populate_fork_storage(
             }
         }
         (None, None) => {
-            if source.workspace_dir.is_dir() { copy_workspace_cow(&source.workspace_dir, &child_layout.workspace_dir())?; }
+            copy_workspace_cow(&source.workspace_dir, &child_layout.workspace_dir())?;
             if writable_rootfs {
                 if source.upper_dir.is_dir() { copy_dir_rootless_with_whiteouts(&source.upper_dir, &child_layout.upper_dir())?; }
                 if let Some(ref vfs_src) = source.vfs_rootfs_dir && vfs_src.is_dir() {

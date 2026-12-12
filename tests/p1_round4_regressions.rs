@@ -174,6 +174,22 @@ fn r4_p1_01_encrypted_rollback_eio_preserves_backup_and_recovers() {
     fs::write(layout.encrypted_index_path(), &v1_idx_bytes).unwrap();
     fs::write(&pending_idx, &v2_idx_bytes).unwrap();
 
+    let additions = layout.root.join("workspace.delta_added.json");
+    let uncommitted = ws.join("added.txt");
+    fs::write(&uncommitted, &v1_ct_bytes).unwrap();
+    for bad in [r#"["added.txt""#, r#"["added.txt", ""]"#] {
+        fs::write(&additions, bad).unwrap();
+        assert!(mgr.fs_read(&id, "secret.txt", 1024, None, None).is_err());
+        assert_eq!(fs::read_to_string(&additions).unwrap(), bad);
+        assert!(uncommitted.exists() && pending_idx.exists() && delta_bak.join("secret.txt").exists());
+    }
+    fs::write(&additions, r#"["added.txt"]"#).unwrap();
+    let unavailable = tmp.path().join("unavailable");
+    fs::rename(&ws, &unavailable).unwrap();
+    assert!(mgr.fs_read(&id, "secret.txt", 1024, None, None).is_err());
+    assert!(!ws.exists() && pending_idx.exists() && delta_bak.join("secret.txt").exists());
+    fs::rename(unavailable, &ws).unwrap();
+
     // Inject EIO on `rename`/`renameat`/`renameat2` into `workspace/secret.txt` during first recovery.
     let so_path = compile_ld_preload(
         tmp.path(),
@@ -235,6 +251,7 @@ int renameat2(int od, const char *o, int nd, const char *n, unsigned int f) {
     let (_, read_out, _) = mgr.fs_read(&id, "/workspace/secret.txt", 1024, None, None).unwrap();
     assert_eq!(stat.size, Some(12));
     assert_eq!(read_out.content, "committed-v1");
+    assert!(!uncommitted.exists() && !additions.exists());
     assert!(!delta_bak.exists(), "backup should be cleaned up once recovery succeeds");
     assert!(!pending_idx.exists(), "pending marker should be cleaned up once recovery succeeds");
     let _ = dek;

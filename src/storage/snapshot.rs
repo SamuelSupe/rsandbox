@@ -2,19 +2,95 @@ use crate::crypto::Dek;
 use crate::error::{Result, SandboxError};
 use crate::image::import::{copy_dir_rootless, copy_dir_rootless_with_whiteouts};
 use crate::image::{count_tree_stats, force_remove_dir_all, validate_identifier};
-use crate::storage::object_store::{ObjectStore, sync::SyncEngine};
+use crate::storage::object_store::{ObjectStore, sync::{SyncEngine, compute_dir_tree_digest}};
 use crate::storage::{
     SandboxLayout, SandboxLock, StagedDirCommit, StagedFileCommit, StagedFileContent,
-    atomic_write_file, commit_sandbox_state_atomic, copy_file_atomic, swap_tempdir_atomic,
+    atomic_write_file, check_workspace, commit_sandbox_state_atomic, copy_file_atomic, swap_tempdir_atomic,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMeta { pub name: String, pub created_at: DateTime<Utc>, pub file_count: usize, pub total_bytes: u64 }
+
+// The digest describes this local copy. A remote snapshot may omit a local-only writable upper.
+#[derive(Serialize, Deserialize)]
+struct LocalSnapshotMeta {
+    #[serde(flatten)]
+    meta: SnapshotMeta,
+    payload_sha256: Option<String>,
+}
+
+fn payload_sha256(root: &Path) -> Result<String> {
+    let file_hash = |name: &str| -> Result<Option<String>> {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => crate::crypto::sha256_file(&path).map(Some),
+            Ok(_) => Err(SandboxError::io_err(format!("invalid snapshot file '{name}'"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let hashes = [
+        compute_dir_tree_digest(&root.join("workspace"))?,
+        compute_dir_tree_digest(&root.join("upper"))?,
+        file_hash("upper.enc")?,
+        file_hash(".encrypted_index.json")?,
+        file_hash("keychain.db.b64")?,
+    ];
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&hashes)?)))
+}
+
+pub(crate) fn write_snapshot_meta(root: &Path, meta: &SnapshotMeta) -> Result<()> {
+    let stored = LocalSnapshotMeta { meta: meta.clone(), payload_sha256: Some(payload_sha256(root)?) };
+    atomic_write_file(&root.join("meta.json"), &serde_json::to_vec_pretty(&stored)?, None, false)
+}
+
+fn verify_ciphertext(id: &str, index: &Path, workspace: &Path, dek: &Dek) -> Result<()> {
+    use crate::storage::encrypted_ws::{EncryptedEntryMeta, read_encrypted_index_at};
+
+    for (rel, entry) in read_encrypted_index_at(id, index, dek)?.entries {
+        if let EncryptedEntryMeta::File { cipher_sha256, .. } = entry {
+            crate::storage::validate_safe_rel(&rel)?;
+            let blob = workspace.join(&rel);
+            if !fs::symlink_metadata(&blob)?.is_file() || crate::crypto::sha256_file(&blob)? != cipher_sha256 {
+                return Err(SandboxError::crypto_auth(format!("snapshot ciphertext mismatch for '{rel}'")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_stats(root: &Path) -> Result<(usize, u64)> {
+    let (files, bytes) = count_tree_stats(&root.join("workspace"));
+    let (upper_files, upper_bytes) = match fs::symlink_metadata(root.join("upper.enc")) {
+        Ok(meta) if meta.is_file() => (1, meta.len()),
+        Ok(_) => return Err(SandboxError::io_err("invalid snapshot upper.enc")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => count_tree_stats(&root.join("upper")),
+        Err(e) => return Err(e.into()),
+    };
+    Ok((files + upper_files, bytes.saturating_add(upper_bytes)))
+}
+
+pub(crate) fn read_snapshot_meta(root: &Path, name: &str, encrypted: bool, verified_by_sync: bool) -> Result<SnapshotMeta> {
+    let LocalSnapshotMeta { meta, payload_sha256: expected } = serde_json::from_slice(&fs::read(root.join("meta.json"))?)?;
+    check_workspace(root, encrypted)?;
+    let valid = if verified_by_sync {
+        true // The caller still holds the lock used for cache validation or verified download.
+    } else if let Some(hash) = expected {
+        hash == payload_sha256(root)?
+    } else {
+        snapshot_stats(root)? == (meta.file_count, meta.total_bytes)
+    };
+    if meta.name != name || !valid {
+        return Err(SandboxError::io_err(format!("incomplete or inconsistent snapshot '{name}'")));
+    }
+    Ok(meta)
+}
 
 pub fn create_snapshot(
     layout: &SandboxLayout, name: &str, include_local_upper: bool, sync_remote_upper: bool, store: Option<&dyn ObjectStore>, dek: Option<&Dek>,
@@ -25,7 +101,8 @@ pub fn create_snapshot(
     fs::create_dir_all(&snaps_root)?;
     layout.recover_storage()?;
 
-    if layout.encrypted_index_path().is_file() && let Some(d) = dek {
+    check_workspace(&layout.root, dek.is_some())?;
+    if let Some(d) = dek {
         let mut idx = crate::storage::encrypted_ws::load_encrypted_index(layout, d)?;
         let _ = crate::storage::sqlite::checkpoint_encrypted_sqlite_in_cache(layout, d, &mut idx)?;
     }
@@ -33,17 +110,16 @@ pub fn create_snapshot(
     let (stage_path, snap_ws, snap_up) = (stage.path(), stage.path().join("workspace"), stage.path().join("upper"));
     fs::create_dir_all(&snap_ws)?;
     copy_dir_rootless(&layout.workspace_dir(), &snap_ws)?;
-    if !layout.encrypted_index_path().is_file() {
+    if let Some(d) = dek {
+        let index = stage_path.join(".encrypted_index.json");
+        fs::copy(layout.encrypted_index_path(), &index)?;
+        verify_ciphertext(&layout.id, &index, &snap_ws, d)?;
+    } else {
         crate::storage::sqlite::checkpoint_sqlite_wals_in_dir(&snap_ws);
     }
-    if layout.encrypted_index_path().is_file() { fs::copy(layout.encrypted_index_path(), stage_path.join(".encrypted_index.json"))?; }
-    let (mut upper_enc_files, mut upper_enc_bytes) = (0usize, 0u64);
     if include_local_upper {
         if layout.upper_enc_path().is_file() {
-            let dst = stage_path.join("upper.enc");
-            fs::copy(layout.upper_enc_path(), &dst)?;
-            upper_enc_files = 1;
-            upper_enc_bytes = fs::metadata(&dst).map_or(0, |m| m.len());
+            fs::copy(layout.upper_enc_path(), stage_path.join("upper.enc"))?;
         } else {
             let _ = crate::storage::vfs::sync_vfs_changes_to_upper_with_store(layout, store)?;
             if layout.upper_dir().exists() {
@@ -55,12 +131,9 @@ pub fn create_snapshot(
     if let Some(data) = layout.load_config()?.keychain_db {
         atomic_write_file(&stage_path.join("keychain.db.b64"), data.as_bytes(), Some(0o600), false)?;
     }
-    let ((ws_files, ws_bytes), (up_files, up_bytes)) = (count_tree_stats(&snap_ws), count_tree_stats(&snap_up));
-    let meta = SnapshotMeta {
-        name: name.to_string(), created_at: Utc::now(), file_count: ws_files + up_files + upper_enc_files,
-        total_bytes: ws_bytes.saturating_add(up_bytes).saturating_add(upper_enc_bytes),
-    };
-    atomic_write_file(&stage_path.join("meta.json"), &serde_json::to_vec_pretty(&meta)?, None, false)?;
+    let (file_count, total_bytes) = snapshot_stats(stage_path)?;
+    let meta = SnapshotMeta { name: name.to_string(), created_at: Utc::now(), file_count, total_bytes };
+    write_snapshot_meta(stage_path, &meta)?;
     swap_tempdir_atomic(stage, &snaps_root.join(name))?;
     if let Some(st) = store { SyncEngine::push_snapshot(layout, name, sync_remote_upper, st, dek)?; }
     Ok(meta)
@@ -100,10 +173,13 @@ pub fn restore_snapshot(
     if !meta_path.is_file() {
         return Err(SandboxError::snap_not_found(format!("snapshot '{name}' not found for sandbox '{}'", layout.id)));
     }
-    let meta: SnapshotMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+    let meta = read_snapshot_meta(&snap_dir, name, dek.is_some(), store.is_some())?;
 
     let ws_stage = tempfile::Builder::new().prefix(".rsbx_restore_ws_").tempdir_in(&layout.root)?;
-    if snap_dir.join("workspace").is_dir() { copy_dir_rootless(&snap_dir.join("workspace"), ws_stage.path())?; }
+    copy_dir_rootless(&snap_dir.join("workspace"), ws_stage.path())?;
+    if let Some(d) = dek {
+        verify_ciphertext(&layout.id, &snap_dir.join(".encrypted_index.json"), ws_stage.path(), d)?;
+    }
     let up_stage = tempfile::Builder::new().prefix(".rsbx_restore_up_").tempdir_in(&layout.root)?;
     if writable_rootfs && !snap_dir.join("upper.enc").is_file() && snap_dir.join("upper").is_dir() {
         copy_dir_rootless_with_whiteouts(&snap_dir.join("upper"), up_stage.path())?;
@@ -129,7 +205,7 @@ pub fn restore_snapshot(
     let cfg_bytes = serde_json::to_vec_pretty(&cfg)?;
 
     let mut file_commits = Vec::with_capacity(3);
-    if snap_dir.join(".encrypted_index.json").is_file() {
+    if dek.is_some() {
         file_commits.push(StagedFileCommit {
             target_name: ".encrypted_index.json",
             content: StagedFileContent::Bytes(fs::read(snap_dir.join(".encrypted_index.json"))?),

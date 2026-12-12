@@ -4,10 +4,10 @@ use crate::error::{ErrorCode, Result, SandboxError};
 use crate::image::bootstrap::build_filtered_command_rootfs_with_extra_dirs;
 use crate::image::oci::safe_readonly_path_dirs;
 use crate::image::{ImageManager, force_remove_dir_all, pack_dir_targz_with_sha256, sha256_file, unpack_overlay_upper_targz, unpack_targz_to_dir};
-use crate::storage::encrypted_ws::{EncryptedWorkspaceIndex, load_encrypted_index, load_encrypted_index_at};
+use crate::storage::encrypted_ws::{EncryptedWorkspaceIndex, load_encrypted_index, read_encrypted_index_at};
 use crate::storage::object_store::{ObjectStore, copy_file_and_sha256};
-use crate::storage::snapshot::SnapshotMeta;
-use crate::storage::{SandboxLayout, atomic_write_file, rel_to_str, swap_tempdir_atomic, validate_safe_rel, validate_safe_symlink_target};
+use crate::storage::snapshot::{SnapshotMeta, read_snapshot_meta, write_snapshot_meta};
+use crate::storage::{SandboxLayout, atomic_write_file, check_workspace, rel_to_str, swap_tempdir_atomic, validate_safe_rel, validate_safe_symlink_target};
 use crate::util::lock_unpoisoned;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -118,6 +118,8 @@ struct LocalRemoteSnapshotMarker {
     created_at: DateTime<Utc>,
     file_count: usize,
     total_bytes: u64,
+    // Earlier releases did not record whether the local upper can be downloaded again.
+    local_only_upper: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1183,6 +1185,7 @@ impl SyncEngine {
         layout.recover_storage()?;
         let local_state = Self::load_local_sync_state(&layout);
         if let Some(ls) = &local_state && layout.config_path().is_file() && ls.synced_revision >= remote_manifest.revision && !force {
+            check_workspace(&layout.root, remote_manifest.encrypted)?;
             return Ok(Some(SyncTransferSummary::noop(sandbox_id, ls.synced_revision)));
         }
 
@@ -1242,7 +1245,9 @@ impl SyncEngine {
             }
         } else { (BTreeMap::new(), None, None) };
 
-        layout.ensure_dirs()?;
+        // Only the atomic commit may install workspace/. A failed repair must leave a missing
+        // workspace missing, otherwise the next checkpoint could publish an empty revision.
+        layout.ensure_auxiliary_dirs()?;
 
         let prev_cfg_opt = layout.load_config().ok();
         let (_, base_rootfs) = ImageManager::resolve_generation(ctx, &cfg.image, cfg.image_digest.as_deref(), Some(store))?;
@@ -1442,8 +1447,9 @@ impl SyncEngine {
         Ok(count)
     }
 
-    pub fn push_snapshot(layout: &SandboxLayout, snap_name: &str, writable_rootfs: bool, store: &dyn ObjectStore, dek: Option<&Dek>) -> Result<()> {
+    pub fn push_snapshot(layout: &SandboxLayout, snap_name: &str, sync_upper: bool, store: &dyn ObjectStore, dek: Option<&Dek>) -> Result<()> {
         let (snap_dir, base_prefix) = (layout.snapshots_dir().join(snap_name), format!("sandboxes/{}/_snapshots/{snap_name}", layout.id));
+        check_workspace(&snap_dir, dek.is_some())?;
         let snap_ws = snap_dir.join("workspace");
         let meta_key = format!("{base_prefix}/meta.json");
         let read_remote_meta = || -> Result<(Option<RemoteSnapshotMeta>, Option<String>)> {
@@ -1453,10 +1459,7 @@ impl SyncEngine {
             }
         };
         let (mut prev_meta_opt, mut prev_etag) = read_remote_meta()?;
-        let snap_enc_index = match dek {
-            Some(d) if snap_dir.join(".encrypted_index.json").is_file() => Some(load_encrypted_index_at(&layout.id, &snap_dir.join(".encrypted_index.json"), d)?),
-            _ => None,
-        };
+        let snap_enc_index = dek.map(|d| read_encrypted_index_at(&layout.id, &snap_dir.join(".encrypted_index.json"), d)).transpose()?;
         let scan = scan_ws_dir(&snap_ws, None, dek.is_some(), snap_enc_index.as_ref())?;
         let upload_files: Vec<(String, String)> = scan.entries.iter().filter_map(|(rel, e)| match e {
             ManifestEntry::File { sha256, .. } => Some((rel.clone(), sha256.clone())), _ => None,
@@ -1486,7 +1489,7 @@ impl SyncEngine {
             let entries_sha256 = if let Some(d) = dek {
                 let encrypted_index_sha256 = upload_optional_file(store, format!("{gen_prefix}/encrypted_index.enc"), &snap_dir.join(".encrypted_index.json"), &mut written_set)?;
                 if encrypted_index_sha256.is_some() { lock_unpoisoned(&written_gen_keys).push(format!("{gen_prefix}/encrypted_index.enc")); }
-                let upper_sha256 = if writable_rootfs { upload_optional_file(store, format!("{gen_prefix}/upper.enc"), &snap_dir.join("upper.enc"), &mut written_set)? } else { None };
+                let upper_sha256 = if sync_upper { upload_optional_file(store, format!("{gen_prefix}/upper.enc"), &snap_dir.join("upper.enc"), &mut written_set)? } else { None };
                 if upper_sha256.is_some() { lock_unpoisoned(&written_gen_keys).push(format!("{gen_prefix}/upper.enc")); }
                 let snap_idx = SnapshotIndexV2 { format_version: 2, entries: scan.entries, encrypted_index_sha256, upper_sha256, keychain_sha256 };
                 let (ct, k) = (seal_json(d, &snapshot_index_domain_aad(&layout.id, snap_name), &snap_idx)?, format!("{gen_prefix}/entries.enc"));
@@ -1495,7 +1498,7 @@ impl SyncEngine {
                 lock_unpoisoned(&written_gen_keys).push(k);
                 sha
             } else {
-                let upper_sha256 = if writable_rootfs && snap_dir.join("upper").is_dir() {
+                let upper_sha256 = if sync_upper && snap_dir.join("upper").is_dir() {
                     let tmp = tempfile::NamedTempFile::new_in(layout.snapshots_dir())?;
                     let (tar_sha, k) = (pack_dir_targz_with_sha256(&snap_dir.join("upper"), tmp.path())?, format!("{gen_prefix}/upper.tar.gz"));
                     store.put_file_with_sha256(&k, tmp.path(), Some(&tar_sha))?;
@@ -1591,6 +1594,7 @@ impl SyncEngine {
             created_at: local_meta.created_at,
             file_count: local_meta.file_count,
             total_bytes: local_meta.total_bytes,
+            local_only_upper: Some(!sync_upper && (snap_dir.join("upper.enc").is_file() || snap_dir.join("upper").is_dir())),
         };
         let _ = atomic_write_file(&snap_dir.join(".remote_meta.json"), &serde_json::to_vec(&marker)?, None, false);
 
@@ -1614,22 +1618,43 @@ impl SyncEngine {
         Ok(())
     }
 
-    fn local_snapshot_matches_remote(snap_dir: &Path, remote_meta: &RemoteSnapshotMeta, meta_etag: Option<&str>) -> bool {
+    fn local_snapshot_matches_remote(snap_dir: &Path, remote_meta: &RemoteSnapshotMeta, meta_etag: Option<&str>, encrypted: bool) -> Result<bool> {
         let marker_path = snap_dir.join(".remote_meta.json");
-        if snap_dir.join("meta.json").is_file()
-            && let Ok(raw_marker) = fs::read_to_string(&marker_path)
-            && let Ok(local_marker) = serde_json::from_str::<LocalRemoteSnapshotMarker>(&raw_marker)
-        {
-            if remote_meta.generation.is_some() {
-                return local_marker.generation == remote_meta.generation && local_marker.entries_sha256 == remote_meta.entries_sha256;
+        let marker = match fs::read(&marker_path) {
+            Ok(raw) => serde_json::from_slice::<LocalRemoteSnapshotMarker>(&raw).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let has_upper = || -> Result<bool> {
+            Ok(snap_dir.join("upper.enc").try_exists()? || snap_dir.join("upper").try_exists()?)
+        };
+        let Some(local_marker) = marker else {
+            if has_upper()? {
+                return Err(SandboxError::io_err("cannot verify snapshot upper without a valid cache marker"));
             }
-            return local_marker.generation.is_none()
+            return Ok(false);
+        };
+        let same_generation = if remote_meta.generation.is_some() {
+            local_marker.generation == remote_meta.generation && local_marker.entries_sha256 == remote_meta.entries_sha256
+        } else {
+            local_marker.generation.is_none()
                 && (meta_etag.is_none() || local_marker.meta_etag.as_deref() == meta_etag)
                 && local_marker.created_at == remote_meta.meta.created_at
                 && local_marker.file_count == remote_meta.meta.file_count
-                && local_marker.total_bytes == remote_meta.meta.total_bytes;
+                && local_marker.total_bytes == remote_meta.meta.total_bytes
+        };
+        if !same_generation { return Ok(false); }
+        // Refresh legacy caches once to obtain a digest, unless a refresh could discard a local upper.
+        let local_only = match local_marker.local_only_upper {
+            Some(value) => value,
+            None if has_upper()? => true,
+            None => return Ok(false),
+        };
+        match read_snapshot_meta(snap_dir, &remote_meta.meta.name, encrypted, false) {
+            Ok(_) => Ok(true),
+            Err(e) if local_only => Err(e),
+            Err(_) => Ok(false),
         }
-        false
     }
 
     /// Synchronizes local snapshot cache with the remote authoritative snapshot `meta.json`.
@@ -1642,7 +1667,7 @@ impl SyncEngine {
             return Ok(false);
         };
         let remote_meta: RemoteSnapshotMeta = serde_json::from_slice(&meta_bytes)?;
-        if Self::local_snapshot_matches_remote(&snap_dir, &remote_meta, meta_etag.as_deref()) {
+        if Self::local_snapshot_matches_remote(&snap_dir, &remote_meta, meta_etag.as_deref(), dek.is_some())? {
             return Ok(true);
         }
         Self::pull_snapshot_with_remote_meta(layout, snap_name, &base_prefix, &remote_meta, meta_etag, store, dek)?;
@@ -1667,7 +1692,7 @@ impl SyncEngine {
             }
             Some((meta_bytes, meta_etag)) => {
                 let remote_meta: RemoteSnapshotMeta = serde_json::from_slice(&meta_bytes)?;
-                if Self::local_snapshot_matches_remote(&snap_dir, &remote_meta, meta_etag.as_deref()) {
+                if Self::local_snapshot_matches_remote(&snap_dir, &remote_meta, meta_etag.as_deref(), dek.is_some())? {
                     return Ok((true, shared));
                 }
             }
@@ -1746,6 +1771,7 @@ impl SyncEngine {
                 let _ = fs::set_permissions(&kc_dst, fs::Permissions::from_mode(0o600));
             }
         }
+        check_workspace(stage_dir, dek.is_some())?;
         let marker = LocalRemoteSnapshotMarker {
             generation: remote_meta.generation.clone(),
             entries_sha256: remote_meta.entries_sha256.clone(),
@@ -1753,9 +1779,10 @@ impl SyncEngine {
             created_at: remote_meta.meta.created_at,
             file_count: remote_meta.meta.file_count,
             total_bytes: remote_meta.meta.total_bytes,
+            local_only_upper: Some(false),
         };
         atomic_write_file(&stage_dir.join(".remote_meta.json"), &serde_json::to_vec(&marker)?, None, false)?;
-        atomic_write_file(&stage_dir.join("meta.json"), &serde_json::to_vec_pretty(&remote_meta.meta)?, None, false)?;
+        write_snapshot_meta(stage_dir, &remote_meta.meta)?;
         swap_tempdir_atomic(stage, &snaps_root.join(snap_name))?;
         Ok(())
     }
@@ -1917,11 +1944,9 @@ struct WsScanCtx<'a> {
 
 fn scan_ws_dir(ws: &Path, prev_cache: Option<&BTreeMap<String, CachedFileStat>>, is_encrypted: bool, enc_index: Option<&EncryptedWorkspaceIndex>) -> Result<WorkspaceScanResult> {
     let mut out = WorkspaceScanResult::default();
-    if ws.is_dir() {
-        let now = Utc::now();
-        let mut ctx = WsScanCtx { ws_root: ws, prev_cache, is_encrypted, enc_index, now_sec: now.timestamp(), now_nsec: now.timestamp_subsec_nanos(), out: &mut out };
-        scan_ws_iterative(ws, &mut ctx)?;
-    }
+    let now = Utc::now();
+    let mut ctx = WsScanCtx { ws_root: ws, prev_cache, is_encrypted, enc_index, now_sec: now.timestamp(), now_nsec: now.timestamp_subsec_nanos(), out: &mut out };
+    scan_ws_iterative(ws, &mut ctx)?;
     Ok(out)
 }
 
@@ -1945,6 +1970,8 @@ fn capture_local_snapshot(
     if is_encrypted && dek.is_none() {
         return Err(SandboxError::crypto_key(format!("sandbox '{}' is encrypted: supply --key-file or RSANDBOX_MASTER_KEY to sync", layout.id)));
     }
+    // An unavailable workspace must never become a valid deletion of every remote file.
+    check_workspace(&layout.root, is_encrypted)?;
     if checkpoint_wals && !is_encrypted { crate::storage::sqlite::checkpoint_sqlite_wals_in_dir(&layout.workspace_dir()); }
     let encrypted_index = match dek {
         Some(d) if is_encrypted => {
@@ -2344,7 +2371,7 @@ fn purge_untracked_workspace_entries(root: &Path, cur: &Path, skip_path: &Path, 
     }
 }
 
-fn compute_dir_tree_digest(dir: &Path) -> Result<Option<String>> { compute_dir_tree_digest_with_overlay(dir, &[], &[]) }
+pub(in crate::storage) fn compute_dir_tree_digest(dir: &Path) -> Result<Option<String>> { compute_dir_tree_digest_with_overlay(dir, &[], &[]) }
 
 fn compute_dir_tree_digest_with_overlay(dir: &Path, extra_whiteouts: &[String], extra_opaque: &[String]) -> Result<Option<String>> {
     if !dir.is_dir() && extra_whiteouts.is_empty() && extra_opaque.is_empty() { return Ok(None); }

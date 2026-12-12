@@ -158,7 +158,8 @@ pub fn workspace_rel_path(user_path: &str) -> Result<(String, PathBuf)> {
 enum WorkComp { Normal(OsString), Parent }
 
 pub fn resolve_confined_in_workspace(workspace_root: &Path, rel: &Path, allow_nonexistent_leaf: bool, mkdirs: bool) -> Result<PathBuf> {
-    fs::create_dir_all(workspace_root)?;
+    // Only sandbox creation or recovery may initialize the root. Even a read could otherwise
+    // make a lost workspace look like an intentional deletion at the next checkpoint.
     let canon_root = fs::canonicalize(workspace_root)?;
     if rel.as_os_str().is_empty() { return Ok(canon_root); }
 

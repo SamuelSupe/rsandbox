@@ -59,6 +59,96 @@ fn default_create_args(name: Option<&str>, encrypted: bool) -> CreateArgs {
 }
 
 #[test]
+fn incomplete_snapshot_cannot_replace_live_data_or_create_an_empty_fork() {
+    for encrypted in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_ctx(&tmp, encrypted);
+        let mgr = SandboxManager::new(ctx.clone()).unwrap();
+        let (cfg, _) = mgr.create(&default_create_args(None, encrypted)).unwrap();
+        let id = &cfg.id;
+        let snapshot = SandboxLayout::new(&ctx, id).snapshots_dir().join("backup");
+        mgr.fs_write(id, "data", b"backup", false, true, None).unwrap();
+        mgr.snapshot_create(id, "backup").unwrap();
+        mgr.fs_write(id, "data", b"live", false, true, None).unwrap();
+        let options = ForkOptions {
+            name: None, from_snapshot: Some("backup".into()), copy_keychain: false,
+            quota_bytes_override: None,
+        };
+        let reject = || {
+            assert!(mgr.snapshot_restore(id, "backup").is_err());
+            assert!(mgr.fork(id, &options).is_err());
+            assert_eq!(mgr.fs_read(id, "data", 128, None, None).unwrap().1.content, "live");
+        };
+        for name in ["workspace", "workspace/data", "keychain.db.b64", ".encrypted_index.json"] {
+            if !encrypted && name == ".encrypted_index.json" { continue; }
+            fs::rename(snapshot.join(name), tmp.path().join("saved")).unwrap();
+            reject();
+            fs::rename(tmp.path().join("saved"), snapshot.join(name)).unwrap();
+        }
+        let blob = snapshot.join("workspace/data");
+        let original = fs::read(&blob).unwrap();
+        let moved = snapshot.join("workspace/moved");
+        fs::rename(&blob, &moved).unwrap();
+        reject();
+        fs::rename(moved, &blob).unwrap();
+        fs::write(&blob, vec![0; original.len()]).unwrap();
+        reject();
+        fs::write(&blob, &original).unwrap();
+        mgr.snapshot_restore(id, "backup").unwrap();
+        assert_eq!(mgr.fs_read(id, "data", 128, None, None).unwrap().1.content, "backup");
+
+        // A v0.5.4 snapshot stores just the public metadata. It still has the legacy size check.
+        let old_meta = mgr.snapshot_list(id).unwrap().1.pop().unwrap();
+        fs::write(snapshot.join("meta.json"), serde_json::to_vec(&old_meta).unwrap()).unwrap();
+        mgr.fs_write(id, "data", b"live", false, true, None).unwrap();
+        fs::write(&blob, b"").unwrap();
+        reject();
+        fs::write(blob, original).unwrap();
+        mgr.snapshot_restore(id, "backup").unwrap();
+        assert_eq!(mgr.fs_read(id, "data", 128, None, None).unwrap().1.content, "backup");
+    }
+}
+
+#[test]
+fn interrupted_restore_keeps_journal_until_recovery_is_possible() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_ctx(&tmp, false);
+    let mgr = SandboxManager::new(ctx.clone()).unwrap();
+    let (cfg, _) = mgr.create(&default_create_args(None, false)).unwrap();
+    let layout = SandboxLayout::new(&ctx, &cfg.id);
+    let ws = layout.workspace_dir();
+    let journal = layout.restore_txn_path();
+    fs::write(ws.join("state"), "committed").unwrap();
+    let old_ino = fs::metadata(&ws).unwrap().ino();
+    let saved = tmp.path().join("saved");
+    fs::rename(&ws, &saved).unwrap();
+    fs::create_dir(&ws).unwrap();
+    fs::write(ws.join("state"), "uncommitted").unwrap();
+    let pending = ".rsbx_txn_commit_pending";
+    fs::write(layout.root.join(pending), b"commit\n").unwrap();
+    let record = serde_json::json!({
+        "version": 2, "commit_pending_name": pending, "commit_done_name": ".rsbx_txn_commit_done",
+        "dirs": [{"target_name": "workspace", "stage_name": ".rsbx_txn_stage_workspace",
+            "bak_name": ".rsbx_txn_bak_workspace", "old_ino": old_ino,
+            "new_ino": fs::metadata(&ws).unwrap().ino()}],
+        "files": []
+    });
+    let mut unknown = record.clone();
+    unknown["version"] = 3.into();
+    for bytes in [b"{".to_vec(), serde_json::to_vec(&unknown).unwrap(), serde_json::to_vec(&record).unwrap()] {
+        fs::write(&journal, &bytes).unwrap();
+        assert!(mgr.fs_read(&cfg.id, "state", 128, None, None).is_err());
+        assert_eq!(fs::read(&journal).unwrap(), bytes);
+        assert!(layout.root.join(pending).exists());
+    }
+    fs::rename(saved, layout.root.join(".rsbx_txn_bak_workspace")).unwrap();
+    assert_eq!(mgr.fs_read(&cfg.id, "state", 128, None, None).unwrap().1.content, "committed");
+    assert!(!journal.exists());
+}
+
+#[test]
 fn plain_and_encrypted_fs_patch_glob_grep_and_binary_mime() {
     for encrypted in [false, true] {
         let tmp = TempDir::new().unwrap();

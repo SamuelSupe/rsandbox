@@ -158,10 +158,20 @@ pub fn encode_encrypted_index_bytes(scope_id: &str, dek: &Dek, index: &Encrypted
 }
 pub fn load_encrypted_index(layout: &SandboxLayout, dek: &Dek) -> Result<EncryptedWorkspaceIndex> {
     recover_flush(layout)?;
-    load_encrypted_index_at(&layout.id, &layout.encrypted_index_path(), dek)
+    let index = layout.encrypted_index_path();
+    // Direct SQLite initialization can precede sandbox creation. A configured sandbox always
+    // has an index, even when it contains only directories and no ciphertext files.
+    if !index.try_exists()? && !layout.config_path().try_exists()? && fs::read_dir(layout.workspace_dir())?.next().is_none() {
+        return Ok(EncryptedWorkspaceIndex::default());
+    }
+    crate::storage::check_workspace(&layout.root, true)?;
+    read_encrypted_index_at(&layout.id, &index, dek)
 }
 pub fn load_encrypted_index_at(scope_id: &str, idx_path: &Path, dek: &Dek) -> Result<EncryptedWorkspaceIndex> {
-    if !idx_path.is_file() { return Ok(EncryptedWorkspaceIndex::default()); }
+    if !idx_path.try_exists()? { return Ok(EncryptedWorkspaceIndex::default()); }
+    read_encrypted_index_at(scope_id, idx_path, dek)
+}
+pub(crate) fn read_encrypted_index_at(scope_id: &str, idx_path: &Path, dek: &Dek) -> Result<EncryptedWorkspaceIndex> {
     let pt = Zeroizing::new(decrypt_bytes(dek, &local_index_domain_aad(scope_id), &fs::read(idx_path)?)?);
     Ok(serde_json::from_slice(&pt)?)
 }
@@ -195,11 +205,26 @@ fn decrypt_file_atomic(dek: &Dek, aad: &str, src_ct: &Path, dst_plain: &Path, mo
 }
 
 pub fn populate_tmpfs_from_encrypted_cache(layout: &SandboxLayout, dek: &Dek, tmpfs_dir: &Path) -> Result<EncryptedWorkspaceIndex> {
+    recover_flush(layout)?;
+    crate::storage::check_workspace(&layout.root, true)?;
     populate_tmpfs_from_encrypted_dir(&layout.id, &layout.workspace_dir(), &layout.encrypted_index_path(), dek, tmpfs_dir)
 }
 
-pub fn populate_tmpfs_from_encrypted_dir(scope_id: &str, ct_root: &Path, index_path: &Path, dek: &Dek, tmpfs_dir: &Path) -> Result<EncryptedWorkspaceIndex> {
+fn recover_encrypted_dir(ct_root: &Path, index_path: &Path, has_baseline: bool) -> Result<()> {
     recover_flush_paths(ct_root, index_path)?;
+    // Empty volumes can be initialized on their first write. Existing ciphertext or a
+    // nonempty mounted generation is evidence that the index was lost instead.
+    if !index_path.try_exists()? && (has_baseline || (ct_root.try_exists()? && fs::read_dir(ct_root)?.next().is_some())) {
+        return Err(SandboxError::crypto_auth(format!("missing encrypted index '{}'", index_path.display())));
+    }
+    if has_baseline && !ct_root.is_dir() {
+        return Err(SandboxError::io_err(format!("missing ciphertext directory '{}'", ct_root.display())));
+    }
+    Ok(())
+}
+
+pub fn populate_tmpfs_from_encrypted_dir(scope_id: &str, ct_root: &Path, index_path: &Path, dek: &Dek, tmpfs_dir: &Path) -> Result<EncryptedWorkspaceIndex> {
+    recover_encrypted_dir(ct_root, index_path, false)?;
     let mut index = load_encrypted_index_at(scope_id, index_path, dek)?;
     fs::create_dir_all(tmpfs_dir)?;
     for (rel, meta) in &index.entries {
@@ -250,7 +275,7 @@ pub fn populate_tmpfs_from_encrypted_dir(scope_id: &str, ct_root: &Path, index_p
 }
 
 pub fn flush_tmpfs_to_encrypted_cache(layout: &SandboxLayout, dek: &Dek, tmpfs_dir: &Path, prev_index: &EncryptedWorkspaceIndex) -> Result<()> {
-    flush_tmpfs_to_encrypted_dir(&layout.id, &layout.workspace_dir(), &layout.encrypted_index_path(), dek, tmpfs_dir, prev_index)
+    flush_tmpfs_to_encrypted_cache_returning_index(layout, dek, tmpfs_dir, prev_index).map(|_| ())
 }
 
 fn open_anchored_tmpfs_dir(tmpfs_root: &Path, rel: &str) -> Result<(Option<fs::File>, PathBuf)> {
@@ -479,6 +504,10 @@ fn remove_confined_tmpfs_entry(tmpfs_root: &Path, rel: &str) -> Result<()> {
 }
 
 pub fn flush_tmpfs_to_encrypted_cache_returning_index(layout: &SandboxLayout, dek: &Dek, tmpfs_dir: &Path, prev_index: &EncryptedWorkspaceIndex) -> Result<EncryptedWorkspaceIndex> {
+    // A command can outlive its on-disk cache. Merging only the dirty paths into an empty
+    // index would make all of its previously committed, unchanged files disappear.
+    recover_flush(layout)?;
+    crate::storage::check_workspace(&layout.root, true)?;
     flush_tmpfs_to_encrypted_dir_returning_index(&layout.id, &layout.workspace_dir(), &layout.encrypted_index_path(), dek, tmpfs_dir, prev_index)
 }
 
@@ -596,7 +625,7 @@ pub fn flush_tmpfs_to_encrypted_dir_returning_index(
     tmpfs_dir: &Path,
     prev_index: &EncryptedWorkspaceIndex,
 ) -> Result<EncryptedWorkspaceIndex> {
-    recover_flush_paths(ct_root, index_path)?;
+    recover_encrypted_dir(ct_root, index_path, !prev_index.entries.is_empty())?;
     struct TmpfsDirModeRestore(Vec<(PathBuf, u32)>);
     impl Drop for TmpfsDirModeRestore {
         fn drop(&mut self) {
@@ -843,38 +872,40 @@ fn restore_delta_backup_recursive(bak_root: &Path, cur: &Path, ct_root: &Path) -
 
 pub fn recover_flush_paths(ct_root: &Path, index_path: &Path) -> Result<()> {
     let (pending, legacy_pending) = (append_path_suffix(index_path, ".pending"), index_path.with_extension("pending"));
-    let has_pending = pending.exists() || legacy_pending.exists();
+    let has_pending = pending.try_exists()? || legacy_pending.try_exists()?;
     let (backup, delta_bak, delta_added, stage) = (
         append_path_suffix(ct_root, ".previous"),
         append_path_suffix(ct_root, ".delta_bak"),
         append_path_suffix(ct_root, ".delta_added.json"),
         append_path_suffix(ct_root, ".staging"),
     );
-    if backup.exists() {
-        if has_pending { if ct_root.exists() { force_remove_dir_all(ct_root)?; } fs::rename(&backup, ct_root)?; }
+    if backup.try_exists()? {
+        if has_pending { if ct_root.try_exists()? { force_remove_dir_all(ct_root)?; } fs::rename(&backup, ct_root)?; }
         else { force_remove_dir_all(&backup)?; }
     }
-    if delta_added.exists() {
+    if has_pending && (delta_bak.try_exists()? || delta_added.try_exists()?) && !ct_root.is_dir() {
+        return Err(SandboxError::io_err("cannot restore a partial ciphertext backup without its workspace"));
+    }
+    if delta_added.try_exists()? {
         if has_pending {
-            let raw = fs::read_to_string(&delta_added)?;
-            if let Ok(rels) = serde_json::from_str::<Vec<String>>(&raw) {
-                for rel in rels {
-                    if validate_safe_rel(&rel).is_ok() {
-                        let dst = ct_root.join(&rel);
-                        match fs::remove_file(&dst) {
-                            Ok(()) => {
-                                if let Some(par) = dst.parent() { prune_empty_dirs(ct_root, par); }
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e.into()),
-                        }
+            let rels: Vec<String> = serde_json::from_slice(&fs::read(&delta_added)?)
+                .map_err(|e| SandboxError::io_err(format!("invalid encrypted delta journal '{}': {e}", delta_added.display())))?;
+            // Validate the entire journal before deleting even the first uncommitted file.
+            for rel in &rels { validate_safe_rel(rel)?; }
+            for rel in rels {
+                let dst = ct_root.join(rel);
+                match fs::remove_file(&dst) {
+                    Ok(()) => {
+                        if let Some(par) = dst.parent() { prune_empty_dirs(ct_root, par); }
                     }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
         }
         fs::remove_file(&delta_added)?;
     }
-    if delta_bak.exists() {
+    if delta_bak.try_exists()? {
         if has_pending {
             // Propagate rollback errors instead of deleting `.delta_bak` and `.pending`:
             // losing the backup after a transient EIO would permanently discard the last committed ciphertext.
@@ -882,8 +913,8 @@ pub fn recover_flush_paths(ct_root: &Path, index_path: &Path) -> Result<()> {
         }
         force_remove_dir_all(&delta_bak)?;
     }
-    if pending.exists() { fs::remove_file(&pending)?; }
-    if legacy_pending != pending && legacy_pending.exists() { fs::remove_file(&legacy_pending)?; }
+    if pending.try_exists()? { fs::remove_file(&pending)?; }
+    if legacy_pending != pending && legacy_pending.try_exists()? { fs::remove_file(&legacy_pending)?; }
     if stage.exists() { let _ = force_remove_dir_all(&stage); }
     Ok(())
 }
@@ -904,7 +935,7 @@ pub(crate) fn commit_encrypted_delta_with_deletes(
     let ct_root = layout.workspace_dir();
     let index_path = layout.encrypted_index_path();
     recover_flush_paths(&ct_root, &index_path)?;
-    fs::create_dir_all(&ct_root)?;
+    if !ct_root.is_dir() { return Err(SandboxError::io_err("missing encrypted workspace")); }
 
     let pending = append_path_suffix(&index_path, ".pending");
     let delta_bak = append_path_suffix(&ct_root, ".delta_bak");
@@ -1956,7 +1987,7 @@ pub fn reencrypt_workspace_for_fork(
     dst_layout: &SandboxLayout, dst_dek: &Dek,
 ) -> Result<EncryptedWorkspaceIndex> {
     recover_flush_paths(src_ws_dir, src_index_path)?;
-    let src_index = load_encrypted_index_at(src_scope_id, src_index_path, src_dek)?;
+    let src_index = read_encrypted_index_at(src_scope_id, src_index_path, src_dek)?;
     let (mut dst_entries, mut files) = (BTreeMap::new(), Vec::new());
     for (rel, meta) in &src_index.entries {
         validate_safe_rel(rel)?;
