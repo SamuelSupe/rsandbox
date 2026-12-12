@@ -110,6 +110,7 @@ jobs:
       release: ${{ steps.candidate.outputs.release }}
       tag_object: ${{ steps.candidate.outputs.tag_object }}
       source_commit: ${{ steps.candidate.outputs.source_commit }}
+      tag_commit: ${{ steps.candidate.outputs.tag_commit }}
     steps:
       - name: Retrieve the archives from this build
         if: github.event_name == 'push'
@@ -131,6 +132,10 @@ jobs:
           repo="repos/$GITHUB_REPOSITORY"
           tag_ref=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object)
           tag_object=$(jq -er .sha <<< "$tag_ref")
+          while [[ $(jq -er .type <<< "$tag_ref") == tag ]]; do
+            tag_ref=$(gh api "$repo/git/tags/$(jq -er .sha <<< "$tag_ref")" --jq .object)
+          done
+          tag_commit=$(jq -er 'select(.type == "commit") | .sha' <<< "$tag_ref")
           source_commit=$GITHUB_SHA
           find_release() {
             gh api --paginate --slurp "$repo/releases?per_page=100" |
@@ -140,11 +145,8 @@ jobs:
           }
           release=$(find_release)
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            while [[ $(jq -er .type <<< "$tag_ref") == tag ]]; do
-              tag_ref=$(gh api "$repo/git/tags/$(jq -er .sha <<< "$tag_ref")" --jq .object)
-            done
-            source_commit=$(jq -er 'select(.type == "commit") | .sha' <<< "$tag_ref")
-            test "$source_commit" = "$BUILT_COMMIT"
+            test "$tag_commit" = "$BUILT_COMMIT"
+            source_commit=$tag_commit
 
             cd dist/release
             files=("rsandbox-$RELEASE_TAG-linux-amd64.tar.gz" "rsandbox-$RELEASE_TAG-linux-arm64.tar.gz" SHA256SUMS)
@@ -183,40 +185,166 @@ jobs:
             elif $publish and (.draft | not) then error("publish requires a draft release")
             else . end' <<< "$release" | jq -c "$RELEASE_SNAPSHOT")
           jq -e 'all(.assets[]; .state == "uploaded" and (.digest | test("^sha256:[0-9a-f]{64}$")))' <<< "$release"
-          printf 'release=%s\ntag_object=%s\nsource_commit=%s\n' \
-            "$release" "$tag_object" "$source_commit" >> "$GITHUB_OUTPUT"
+          printf 'release=%s\ntag_object=%s\nsource_commit=%s\ntag_commit=%s\n' \
+            "$release" "$tag_object" "$source_commit" "$tag_commit" >> "$GITHUB_OUTPUT"
 
-  verify:
-    name: Native ${{ matrix.package_arch }} offline Python through MCP
+  regression:
+    name: Full regression (${{ matrix.profile }})
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - package_arch: amd64
+        profile: [debug, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: rsandbox-test
+          POSTGRES_DB: audit
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 12
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUST_TEST_THREADS: '3'
+    steps:
+      - name: Check out the exact candidate source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.tag_commit }}
+          persist-credentials: false
+
+      # A manual preview can exercise a tag that predates these checks.
+      - name: Check out the gate from the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.source_commit }}
+          path: .gate
+          sparse-checkout: |
+            .github/workflows
+            scripts
+            tests
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Test and build the console and prepare locked Rust dependencies
+        shell: bash
+        run: |
+          if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true) == 1 ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustc --version
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+          # The Linux session fixtures import the interpreter from this path into a fresh rootfs.
+          if [[ ! -x /usr/bin/node ]]; then
+            sudo install -m 755 "$(command -v node)" /usr/bin/node
+          fi
+          npm --prefix ui ci
+          npm --prefix ui run typecheck
+          npm --prefix ui test
+          npm --prefix ui run build
+
+      - name: Exercise draft handling and release vetoes without GitHub writes
+        if: matrix.profile == 'debug'
+        shell: bash
+        working-directory: .gate
+        run: |
+          python3 -m venv "$RUNNER_TEMP/workflow-tests"
+          "$RUNNER_TEMP/workflow-tests/bin/python" -m pip install PyYAML==6.0.2
+          "$RUNNER_TEMP/workflow-tests/bin/python" tests/release_draft.py
+          "$RUNNER_TEMP/workflow-tests/bin/python" tests/release_gate.py
+
+      - name: Verify the previous stable Linux package for rolling upgrades
+        if: matrix.profile == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          previous=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
+            jq -ce --arg tag "$RELEASE_TAG" '
+              def version: ltrimstr("v") | split("-")[0] | split(".") | map(tonumber);
+              [.[][] | select(.draft == false and .prerelease == false) |
+                select(.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$")) |
+                select((.tag_name | version) < ($tag | version))] | max_by(.tag_name | version)')
+          old_tag=$(jq -er .tag_name <<< "$previous")
+          name="rsandbox-$old_tag-linux-amd64.tar.gz"
+          asset=$(jq -ce --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded")' <<< "$previous")
+          cd "$RUNNER_TEMP"
+          gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$(jq -er .id <<< "$asset")" > "$name"
+          printf '%s  %s\n' "$(jq -er '.digest | ltrimstr("sha256:")' <<< "$asset")" "$name" | sha256sum --check
+          tar -xzf "$name"
+          printf 'PREVIOUS_BIN_DIR=%s\n' "$RUNNER_TEMP/${name%.tar.gz}" >> "$GITHUB_ENV"
+
+      - name: Run workspace, PostgreSQL, kernel and storage regressions
+        shell: bash
+        env:
+          PROFILE: ${{ matrix.profile }}
+          RSANDBOXD_TEST_POSTGRES_URL: postgres://postgres:rsandbox-test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+          RSANDBOXD_TEST_DATABASE_URL: postgres://postgres:rsandbox-test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/audit
+        run: bash .gate/scripts/test-release-regression.sh "$PROFILE"
+
+  verify:
+    name: Native ${{ matrix.target.arch }} ${{ matrix.check.name }}
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - arch: amd64
             runner: ubuntu-24.04
             runner_arch: X64
             machine: x86_64
-          - package_arch: arm64
+          - arch: arm64
             runner: ubuntu-24.04-arm
             runner_arch: ARM64
             machine: aarch64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+        check:
+          - id: offline
+            name: offline Python through MCP
+          - id: concurrency
+            name: concurrent workload
+          - id: recovery
+            name: fault recovery
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 90
     permissions:
       contents: write
     env:
-      ARCHIVE: rsandbox-${{ inputs.tag || github.ref_name }}-linux-${{ matrix.package_arch }}.tar.gz
+      ARCHIVE: rsandbox-${{ inputs.tag || github.ref_name }}-linux-${{ matrix.target.arch }}.tar.gz
     steps:
+      - name: Check out the gate from the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.source_commit }}
+          sparse-checkout: |
+            scripts
+            tests
+          persist-credentials: false
+
       - name: Download and verify the recorded release artifacts
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ needs.prepare.outputs.release }}
-          SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
-          EXPECTED_RUNNER_ARCH: ${{ matrix.runner_arch }}
-          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_RUNNER_ARCH: ${{ matrix.target.runner_arch }}
+          EXPECTED_MACHINE: ${{ matrix.target.machine }}
         run: |
           test "$RUNNER_ARCH" = "$EXPECTED_RUNNER_ARCH"
           test "$(uname -m)" = "$EXPECTED_MACHINE"
@@ -234,32 +362,50 @@ jobs:
           done
           digest=$(jq -er --arg name "$ARCHIVE" '.assets[] | select(.name == $name) | .digest | ltrimstr("sha256:")' <<< "$RELEASE")
           test "$(awk -v name="$ARCHIVE" '$2 == name {print $1}' SHA256SUMS)" = "$digest"
-          gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/tests/offline_release.py?ref=$SOURCE_COMMIT" > offline_release.py
-          chmod 644 "$ARCHIVE" offline_release.py
+          chmod 644 "$ARCHIVE"
           printf 'CANDIDATE_DIR=%s\n' "$stage" >> "$GITHUB_ENV"
 
-      - name: Install and execute Python with only loopback available
+      - name: Install the candidate and run the native suite with only loopback
         shell: bash
+        env:
+          SUITE: ${{ matrix.check.id }}
         run: |
-          cd "$CANDIDATE_DIR"
           if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true) == 1 ]]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          sudo -n unshare --net -- bash -ec '
-            ip link set lo up
-            ip -br address show
-            test -z "$(ip -4 route show)"
-            test -z "$(ip -6 route show default)"
-            if ip -4 route get 192.0.2.1; then exit 1; fi
-            exec setpriv --reuid nobody --regid nogroup --clear-groups --no-new-privs \
-              env -i PATH=/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin python3 "$1" "$2"
-          ' offline-release "$CANDIDATE_DIR/offline_release.py" \
-            "$CANDIDATE_DIR/$ARCHIVE"
+          bash scripts/test-release-package.sh "$SUITE" "$CANDIDATE_DIR/$ARCHIVE"
+
+      - name: Check out the SDKs at the tested tag
+        if: matrix.check.id == 'offline'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.tag_commit }}
+          path: source
+          sparse-checkout: sdks
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: matrix.check.id == 'offline'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Run TypeScript and Python SDK unit and live suites against the candidate
+        if: matrix.check.id == 'offline'
+        shell: bash
+        run: |
+          npm --prefix source/sdks/typescript ci
+          npm --prefix source/sdks/typescript run build
+          python3 -m venv "$RUNNER_TEMP/sdk"
+          "$RUNNER_TEMP/sdk/bin/python" -m pip install httpx==0.28.1 pytest==8.4.2 pytest-asyncio==1.5.0
+          "$RUNNER_TEMP/sdk/bin/python" tests/release_sdk.py "$CANDIDATE_DIR/$ARCHIVE" source/sdks
 
   publish:
     name: ${{ (github.event_name == 'push' || inputs.publish) && 'Publish verified draft' || 'Preview release notes' }}
-    needs: [prepare, verify]
-    if: ${{ !cancelled() && needs.verify.result == 'success' }}
+    needs: [prepare, regression, verify]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.regression.result == 'success' && needs.verify.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -276,15 +422,23 @@ jobs:
           VERIFIED_TAG_OBJECT: ${{ needs.prepare.outputs.tag_object }}
         run: |
           repo="repos/$GITHUB_REPOSITORY"
-          # A partial rerun can inherit a successful architecture job from an earlier attempt.
+          # A partial rerun can inherit successful jobs from an earlier attempt.
           jobs=$(gh api --paginate --slurp "$repo/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100")
           acceptance_log() {
-            jq -er --arg name "Native $1 offline Python through MCP" '
+            jq -er --arg name "$1" '
               [.[].jobs[] | select(.name == $name)] | max_by([.run_attempt, .id]) |
-              select(.conclusion == "success") | .html_url' <<< "$jobs"
+              if .conclusion == "success" and .html_url then .html_url
+              else error($name + ": " + (.conclusion // "missing result")) end' <<< "$jobs"
           }
-          arm64_log=$(acceptance_log arm64)
-          amd64_log=$(acceptance_log amd64)
+          arm64_log=$(acceptance_log "Native arm64 offline Python through MCP")
+          amd64_log=$(acceptance_log "Native amd64 offline Python through MCP")
+          for profile in debug release; do
+            acceptance_log "Full regression ($profile)"
+          done
+          for arch in amd64 arm64; do
+            acceptance_log "Native $arch concurrent workload"
+            acceptance_log "Native $arch fault recovery"
+          done
 
           stage=$(mktemp -d)
           gh api -H 'Accept: application/vnd.github.raw+json' \
@@ -303,7 +457,8 @@ jobs:
             jq -j '.body // ""' <<< "$release" > "$draft"
           fi
           python3 "$stage/render-release-notes.py" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            "$RELEASE_TAG" "$arm64_log" "$amd64_log" < "$draft" > "$stage/notes.md"
+            "$RELEASE_TAG" "$arm64_log" "$amd64_log" \
+            --stability-run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" < "$draft" > "$stage/notes.md"
           if [[ "$PUBLISH" == true ]]; then
             gh api --method PATCH "$repo/releases/$id" -F draft=false \
               -F "body=@$stage/notes.md" --jq .html_url

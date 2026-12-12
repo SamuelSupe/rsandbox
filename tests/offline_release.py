@@ -1,6 +1,7 @@
 """Verify a Linux release archive in a network namespace with only loopback."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -66,7 +67,8 @@ def check_cli(bin_dir, root):
     print("CLI bootstrap, concurrent first use, and preservation of an existing default passed", flush=True)
 
 
-def check_mcp(bin_dir, root):
+@contextmanager
+def standalone(bin_dir, root):
     admin_token, mcp_token = secrets.token_hex(24), secrets.token_hex(24)
     data = root / "fresh-daemon"
     with socket.socket() as listener:
@@ -101,6 +103,22 @@ def check_mcp(bin_dir, root):
 
         profile = admin("/v1/profiles", {"name": "default"})
         assert profile["image"] == "default" and profile["network_policy"] == "isolated"
+        yield base, admin, admin_token, mcp_token
+    except BaseException:
+        print(log.read_text(), file=sys.stderr)
+        raise
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+            try:
+                daemon.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait()
+
+
+def check_mcp(bin_dir, root):
+    with standalone(bin_dir, root) as (base, admin, _, mcp_token):
         presets = admin("/v1/types/presets?profile=default")
         template = next(p["template"] for p in presets if p["id"] == "coding_agent")
         admin("/v1/types", template)
@@ -133,17 +151,6 @@ def check_mcp(bin_dir, root):
         result = call(3, "shell_exec", {"code": "python3 /workspace/task.py"})["structuredContent"]
         assert result["exit_code"] == 0 and result["stdout"].strip() == "120", result
         print("MCP executed task.py on the implicit default profile", flush=True)
-    except BaseException:
-        print(log.read_text(), file=sys.stderr)
-        raise
-    finally:
-        if daemon.poll() is None:
-            daemon.terminate()
-            try:
-                daemon.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                daemon.kill()
-                daemon.wait()
 
 
 if __name__ == "__main__":

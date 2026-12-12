@@ -43,11 +43,17 @@ git tag -a "$tag" -m "rsandbox $tag"
 git push origin "$tag"
 ```
 
-Each native Linux runner downloads its package from the draft, verifies its checksum, installs it with only loopback available, and runs a Python script through MCP. After both AMD64 and ARM64 pass, the workflow rechecks the tag and assets, adds versioned download links, architecture-aware offline installation commands, and both acceptance logs, and publishes the release. A failure leaves any staged release as a draft.
+The draft must pass [eight release checks](docs/E2E_TEST_CHECKLIST.md#release-stability). Two AMD64 jobs test the tagged workspace in debug and release mode, including the console, PostgreSQL, kernel limits, storage and upgrades. Each native Linux architecture adds three jobs using the verified draft archive.
+
+- Install from scratch with only loopback available and run a Python script through MCP. Then run the TypeScript and Python SDK suites against the installed binaries.
+- Exercise concurrent writes, snapshots, persistent Shell and Python sessions, and a sustained mixed workload.
+- Interrupt restores, fill an isolated filesystem and restart the service 30 times. Verify files, SQLite and Keychain after recovery.
+
+Publication requires every job's latest result to be successful. A failed, missing, skipped or cancelled check leaves the release in draft. The workflow rechecks the tag and assets before adding versioned download links, architecture-aware installation commands, both native acceptance logs and the stability run to the release notes.
 
 If GitHub takes time to list a new draft, the workflow retries the lookup with up to 63 seconds of backoff. If the lookup still fails, rerun the failed jobs to reuse the original build. To rebuild the packages, rerun all jobs for the tag.
 
-For an existing draft or public release, run `gh workflow run release-linux.yml -f tag="$tag"` from the default branch to verify the uploaded assets and preview the generated notes. Add `-f publish=true` to publish an existing draft after both checks pass.
+For an existing draft or public release, run `gh workflow run release-linux.yml --ref main -f tag="$tag" -f publish=false` to run the same checks and preview the notes. The workflow uses the gate from the default branch and the source, SDKs and archives for the specified tag. Set `publish=true` only to publish an existing draft after all checks pass.
 
 ## Run a sandbox
 

@@ -52,6 +52,42 @@ cargo test --release -p rsandbox-orch --lib bench_secret_redactor -- --ignored -
 
 PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权限的测试实例。审计分页另需 `RSANDBOXD_TEST_DATABASE_URL` 指向独立的空测试数据库。内核硬限额测试要求当前进程位于实际委派的 cgroup 子树，并可在其下创建含 cpu、memory、pids 控制器的子组。检查测试输出中的 `skipping` / `SKIP`，以及 SDK 报告的跳过数。
 
+<a id="release-stability"></a>
+
+### 0.3 标签发布的稳定性门禁
+
+[Publish Linux Release](../.github/workflows/release-linux.yml) 在推送新版本标签后构建两个架构并上传草稿。候选包确定后，以下 8 个作业并行执行。各项使用独立运行器，单项失败后保留其余测试输出，禁止公开发布。
+
+| 作业 | 环境和输入 | 必须通过的检查 |
+| --- | --- | --- |
+| Full regression (debug) | AMD64，标签源码，Rust 1.100.1，全特性 | 工作区所有目标、文档测试、Clippy、控制台类型检查与单测、PostgreSQL 17 高可用和独立空库审计、委派 cgroup v2 硬限制、发布门禁模拟。 |
+| Full regression (release) | AMD64，标签源码，默认特性优化构建 | 工作区所有目标、文档测试、控制台、PostgreSQL 和内核验证。另跑 4 项基准、5 项存储回归各 20 轮、3 项会话与 PTY 回归各 5 轮。RustFS 和 MinIO 各执行 20 轮真实条件操作。校验上一个稳定版的包摘要后，验证两版 CLI 双向快照兼容性，以及文件桶、RustFS、MinIO 上明文及加密滚动升级。 |
+| Native … offline Python through MCP × 2 | 原生 AMD64 和 ARM64，各自的候选包 | 从空目录断网安装，检查并发首次启动、保留已有默认镜像和 MCP 脚本执行。另用标签中的 SDK 跑 TypeScript 和 Python 单测及实机测试，跳过用例也会失败。 |
+| Native … concurrent workload × 2 | 同上，每个架构独立完成全部负载 | 明文和加密各 600 次唯一追加、12 次并发快照。6 和 4 个客户端共轮换 570 个持久会话、31,140 次普通和流式执行。6 个沙箱再连续完成 11,520 轮混合操作，最后强制重启并回读。 |
+| Native … fault recovery × 2 | 同上，独立挂载命名空间 | 快照提交标记切换前后各强制终止 20 次，验证回滚或完成提交。48 MiB 临时文件系统内验证 6 次空间不足及重试。8 个沙箱完成 24,000 轮混合操作，含 6,000 次快照恢复、4,800 次 MCP 脚本执行。交替 `SIGKILL` 和 `SIGTERM` 共重启 30 次，逐次核对文件、SQLite 和 Keychain。 |
+
+三类原生作业按准备阶段记录的附件 ID 下载，交叉校验 GitHub 摘要与 `SHA256SUMS`。安装、并发及故障测试在仅有回环接口的网络命名空间内降权运行。SDK 依赖安装和服务端到端验证单独执行。并发追加和快照创建仅在 `SANDBOX_BUSY` 明确表示尚未开始时退避重试。生产 Kubernetes、真实 AWS S3 和生产 Vault 配置仍需按 L3 单独验收。
+
+发布作业同时检查两组矩阵的结论和本次运行中每个必需作业的最新结果。部分重跑可以复用已通过的作业。缺失、失败、超时、跳过或取消均阻断发布。发布前再次核验标签对象和附件，防止验收后被替换。使用 `gh workflow run release-linux.yml --ref main -f tag=v0.5.5 -f publish=false` 可在不改动 Release 的情况下复验已有附件和标签源码。
+
+在与目标架构一致的 OrbStack Linux 中，从仓库根目录运行下列命令可复测候选包。先按发行说明校验摘要。脚本要求 Bash、GNU 工具、iproute2、Python 3、C 编译器、允许非特权用户命名空间和可使用 `sudo -n` 的测试环境。仅恢复测试会在独立挂载命名空间内填充临时文件系统。
+
+```bash
+set -euo pipefail
+case "$(uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=arm64 ;;
+  *) exit 1 ;;
+esac
+tag=v0.5.5
+archive="dist/$tag/rsandbox-$tag-linux-$arch.tar.gz"
+for suite in offline concurrency recovery; do
+    bash scripts/test-release-package.sh "$suite" "$archive"
+done
+```
+
+源码回归由 `scripts/test-release-regression.sh debug` 与 `scripts/test-release-regression.sh release` 执行。先构建控制台并预取锁定的 Cargo 依赖，按 0.2 节为两轮分别设置测试库。使用 systemd 的 `Delegate=yes` 与 `DelegateSubgroup=supervisor` 让父组能向下委派 CPU、内存及进程数限制。优化构建另需设置 `PREVIOUS_BIN_DIR` 指向解压的上一个稳定版，使用 Docker 启动按摘要固定的临时 RustFS 和 MinIO 实例。PostgreSQL、内核硬限制或对象存储验证缺失时失败。
+
 ---
 
 本轮第一列记录 2026-12-08 的结果。「回归通过」指该行映射的仓库套件在本轮通过，「实机通过」还包括第 14 节记录的实际环境验证。复合用例的证据以实际执行的断言为准。
@@ -66,7 +102,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | 回归通过 | **E2E-IMG-04** | OCI 安全 Fail-Closed：校验 Digest 篡改、默认拒绝明文 `http://`（除非显式 `--insecure-http`）、错误平台匹配、软链逃逸、解压炸弹 (`--max-unpacked-mb`)、自硬链 tar 项 | 任一恶意包均 fail-closed 终止且不污染本地镜像库；自硬链不误删目标文件（不变量 **I-15**）。 | `AUTO-ALL` · `tests/oci_image_pull.rs` · `tests/property_tests.rs` |
 | 实机通过 | **E2E-IMG-05** | 编排层镜像拉取与对象存储分发：`POST /v1/images/pull`、`POST /v1/images/pull/stream`（NDJSON 进度）、`DELETE /v1/images/{name}`、S3 分发到远端 Worker | Controller 拉取后自动上传对象存储；流式接口持续推送阶段进度；Worker 节点按需从 S3 拉取镜像并校验摘要。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/orchestrator_e2e.rs` · `ui_api_e2e.rs` |
 | 实机通过 | **E2E-IMG-06** | 真实公网/私网 OCI Registry（Docker Hub / GHCR / Harbor）端到端拉取并启动沙箱执行命令 | 拉取 `alpine:3.20` 或 `python:3.12-slim` 后创建沙箱运行 `/bin/sh -c 'uname -a && python3 --version'` 成功。 | `LIVE-INFRA` |
-| 发布门禁 | **E2E-IMG-07** | 在原生 AMD64、ARM64 运行器分别下载并校验同一草稿中对应的安装包，在仅有回环接口的 Linux 命名空间里从空目录安装。 | CLI 首次创建自动初始化 Python 默认镜像并保留已有默认镜像。新启动的单机 Worker 自动初始化默认镜像，MCP `fs_write` 与 `shell_exec` 写入并执行 Python 文件。两种架构都通过后复核草稿和附件再发布，任一失败时跳过发布作业。 | [GitHub Actions 发布工作流](../.github/workflows/release-linux.yml) · `tests/offline_release.py <archive>` |
+| 发布门禁 | **E2E-IMG-07** | 在原生 AMD64、ARM64 运行器分别下载并校验同一草稿中对应的安装包，在仅有回环接口的 Linux 命名空间里从空目录安装。 | CLI 首次创建自动初始化 Python 默认镜像并保留已有默认镜像。新启动的单机 Worker 自动初始化默认镜像，MCP `fs_write` 与 `shell_exec` 写入并执行 Python 文件。两种架构的离线验收及 0.3 节中的其余检查全部通过后，才可复核并公开草稿。 | [GitHub Actions 发布工作流](../.github/workflows/release-linux.yml) · `tests/offline_release.py <archive>` |
 
 ---
 
@@ -141,7 +177,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | 实机通过 | **E2E-SESS-01** | 持久化 Shell / Python 会话：`POST /sessions` -> 多次 `sessions/{sid}/exec`（验证环境变量、工作目录、内存状态跨调用保持）-> 流式 `exec/stream` -> `interrupt` (SIGINT) -> `DELETE /sessions/{sid}` | 上下文持续保留；加密沙箱自动在每次 eval 前后执行 `SYNC_IN`/`FLUSH_NOW`；中断长时间命令后会话可恢复。 | `AUTO-LINUX` · `crates/rsandbox-orch/tests/agent_platform_e2e.rs` |
 | 回归通过 | **E2E-SESS-02** | 会话取消防卡死（`Busy -> Failed`）：在持久化会话 `eval` 执行中途取消请求 Future / 断开客户端 | `BusyCancelGuard` 确保会话状态从 `Busy` 恢复为 `Failed`，永不永久锁死（不变量 **I-28**）。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/property_tests.rs` |
 | 实机通过 | **E2E-SESS-03** | 后台托管服务：`POST /services` 启动长驻进程 -> `GET /services` -> `GET /services/{name}/logs?since_seq=&tail=`（环形日志缓冲游标分页）-> `DELETE /services/{name}` | 日志游标不重不漏（与朴素过滤等价）；停服后进程彻底退出；沙箱休眠/销毁时自动收敛后台服务。 | `AUTO-LINUX` + `AUTO-ALL` · `agent_platform_e2e.rs` · `property_tests.rs` |
-| 实机通过 | **E2E-SESS-04** | WebSocket PTY 交互终端：`POST /pty/ticket` 签发短期票据 -> 连接 `GET /v1/sandboxes/{id}/pty?ticket=...` -> 交互输入命令、发送窗口 resize 控制帧、校验回显与断开清理 | `PtyTicket` 与 `LeaseTicket` 严格 HMAC 域分离不可混用（不变量 **I-24**）；非法/过期/篡改票据拒绝升级。 | `AUTO-LINUX` + `AUTO-ALL` · `ui_api_e2e.rs` · `property_tests.rs` |
+| 实机通过 | **E2E-SESS-04** | WebSocket PTY 交互终端：`POST /pty/ticket` 签发短期票据 -> 连接 `GET /v1/sandboxes/{id}/pty?ticket=...` -> 交互输入命令、发送窗口 resize 控制帧、校验回显与断开清理。PTY 启动先等待子进程释放启动锁，再验证终端保持打开时可立即写入、执行和创建检查点。 | `PtyTicket` 与 `LeaseTicket` 严格 HMAC 域分离不可混用（不变量 **I-24**）；非法/过期/篡改票据拒绝升级。 | `AUTO-LINUX` + `AUTO-ALL` · `ui_api_e2e.rs` · `p1_orch_regressions.rs` · `property_tests.rs` |
 | 回归通过 | **E2E-SESS-05** | 停止消费会话输出直至队列满，或让进程停止读取标准输入。另在首次检查点之后让持久 Shell 的后台任务再次写文件。 | 输入和输出阻塞受执行时限约束，检查点可继续执行。没有后续 API 写入时，下一轮周期检查点也能同步后台写入。 | `AUTO-LINUX` · `crates/rsandbox-orch/src/session_mgr.rs` · `crates/rsandbox-orch/tests/p1_orch_regressions.rs` |
 
 ---
@@ -216,6 +252,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 | 实机通过 | **E2E-GATE-02** | Vault 热路径性能不退化（`--release`） | `resolve_str_arc` < `50 ns/op`；`CompiledVaultAllowlist` < `100 ns/op`；128 线程冷风暴 Vault HTTP 命中 `= 1`；`S3ObjectStore::snapshot_auth_for_date` < `60 ns/op`。 | `cargo test --release --test vault_perf_benchmark -- --ignored --nocapture` |
 | 实机通过 | **E2E-GATE-03** | 核心存储与编排性能基准不退化（`--release`） | Delta Flush、SIMD Grep、Wu-Manber Redactor、Audit 索引过滤无数量级回退。 | `cargo test --release --test perf_benchmark -- --ignored --nocapture` · `cargo test --release -p rsandbox-orch --test perf_benchmark -- --ignored --nocapture` |
 | 未签核 | **E2E-GATE-04** | 已知架构边界（**C1 .. C7**）发布前合规确认 | 确认生产部署已按 [INVARIANTS_AND_PROOFS.md](./INVARIANTS_AND_PROOFS.md) 配置：`PR_SET_DUMPABLE=0` / 禁 swap（C6）、合理的 `--vault-cache-ttl-secs` 与 `stale_grace`（C7）、非 loopback 强制配置独立强 `cluster_token` / `api_token` / `mcp_token`、PG HA 启用 Vault 托管 `default_keychain_kek_sha256`。 | 人工运维核验 |
+| 发布门禁 | **E2E-GATE-05** | 推送标签或人工复验版本 | 八个必需作业均成功，标签和附件未变化才允许公开草稿。预览不写入 Release。 | [0.3 节](#release-stability) · `python3 tests/release_draft.py` · `python3 tests/release_gate.py` |
 
 ---
 

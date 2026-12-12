@@ -8,8 +8,9 @@ START = "<!-- rsandbox:linux-release:start -->"
 END = "<!-- rsandbox:linux-release:end -->"
 
 
-def render(body, repository, tag, arm64_log, amd64_log):
+def render(body, repository, tag, arm64_log, amd64_log, stability_run=None):
     downloads = f"{repository}/releases/download/{tag}"
+    stability = f"- [Full regression, concurrency and recovery logs]({stability_run})\n" if stability_run else ""
     block = f"""{START}
 ## Linux downloads
 
@@ -48,7 +49,7 @@ Both Linux archives passed installation and Python script execution through MCP 
 
 - [ARM64 acceptance log]({arm64_log})
 - [AMD64 acceptance log]({amd64_log})
-{END}"""
+{stability}{END}"""
     start, end = body.find(START), body.find(END)
     if start == end == -1:
         gap = ""
@@ -66,7 +67,8 @@ if __name__ == "__main__":
     parser.add_argument("tag")
     parser.add_argument("arm64_log")
     parser.add_argument("amd64_log")
+    parser.add_argument("--stability-run")
     args = parser.parse_args()
     body = sys.stdin.buffer.read().decode("utf-8")
-    notes = render(body, args.repository, args.tag, args.arm64_log, args.amd64_log)
+    notes = render(body, args.repository, args.tag, args.arm64_log, args.amd64_log, args.stability_run)
     sys.stdout.buffer.write(notes.encode("utf-8"))
