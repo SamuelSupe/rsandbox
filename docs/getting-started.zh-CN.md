@@ -11,10 +11,10 @@ lang: zh-CN
 
 在允许非特权用户命名空间且具有 glibc 2.39 或以上版本的 Linux 主机或虚拟机上运行。离线安装前，先在有网机器上下载对应架构的发行包和同版本的 `SHA256SUMS`，再把两个文件复制到离线机器的同一个目录。
 
-下面的命令会自动判断 CPU 架构。示例使用 [v0.5.5](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5)。安装其他版本时，请将 `version` 改为实际下载的标签。
+安装 [v0.5.6](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.6) 时，下载 [AMD64 包](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.6/rsandbox-v0.5.6-linux-amd64.tar.gz) 或 [ARM64 包](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.6/rsandbox-v0.5.6-linux-arm64.tar.gz)，并下载 [SHA256SUMS](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.6/SHA256SUMS)。下面的命令会自动识别 CPU 架构。安装其他版本时，请将 `version` 改为实际下载的标签。
 
 ```sh
-version=v0.5.5
+version=v0.5.6
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
   aarch64) arch=arm64 ;;

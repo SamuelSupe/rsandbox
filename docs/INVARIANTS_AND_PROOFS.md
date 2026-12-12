@@ -711,9 +711,10 @@ Covered by `tests/fs_and_fork.rs`, `tests/encrypted_storage.rs`, `tests/p1_audit
 5. *(Periodic session checkpoints)* With object storage and a nonzero checkpoint interval, open persistent sessions remain eligible for periodic checkpoints. Background jobs can write after an evaluation has returned and after the previous checkpoint cleared earlier changes.
 6. *(Bounded session I/O)* Persistent sessions apply the evaluation deadline while writing input and waiting for space in the output queue. The Worker reserves capacity for the terminal event so reporting a timeout cannot hold the sandbox lock indefinitely.
 7. *(HTTP connection reuse)* A checkpoint, snapshot restore, drain, uncordon, kill or interrupt request can carry an empty body or `{}`. These handlers consume the bounded request body before replying, so another operation on the same HTTP/1.1 connection cannot lose its response because the preceding request was left unread.
+8. *(Interactive terminal startup)* Since `v0.5.6`, the Worker keeps its operation guard until the PTY child acknowledges the initial flush. The child handles this request only after releasing the sandbox's shared startup lock. This prevents a file write immediately after startup from conflicting with that lock. The guard does not span the interactive session.
 
 **Verification**:
-Covered by `crates/rsandbox-orch/tests/p1_orch_regressions.rs` (snapshot invalidation, mixed-version operations, periodic checkpoints, blocked session I/O and REPL output) and `crates/rsandbox-orch/tests/pg_ha_e2e.rs` (PostgreSQL HA including crash-interrupted fork with `start=true` and `start=false`). $\square$
+Covered by `crates/rsandbox-orch/tests/p1_orch_regressions.rs` (snapshot invalidation, mixed-version operations, periodic checkpoints, blocked session I/O, PTY startup ordering and REPL output) and `crates/rsandbox-orch/tests/pg_ha_e2e.rs` (PostgreSQL HA including crash-interrupted fork with `start=true` and `start=false`). $\square$
 
 ---
 

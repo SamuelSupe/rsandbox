@@ -68,7 +68,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 
 三类原生作业按准备阶段记录的附件 ID 下载，交叉校验 GitHub 摘要与 `SHA256SUMS`。安装、并发及故障测试在仅有回环接口的网络命名空间内降权运行。SDK 依赖安装和服务端到端验证单独执行。并发追加和快照创建仅在 `SANDBOX_BUSY` 明确表示尚未开始时退避重试。生产 Kubernetes、真实 AWS S3 和生产 Vault 配置仍需按 L3 单独验收。
 
-发布作业同时检查两组矩阵的结论和本次运行中每个必需作业的最新结果。部分重跑可以复用已通过的作业。缺失、失败、超时、跳过或取消均阻断发布。发布前再次核验标签对象和附件，防止验收后被替换。使用 `gh workflow run release-linux.yml --ref main -f tag=v0.5.5 -f publish=false` 可在不改动 Release 的情况下复验已有附件和标签源码。
+发布作业同时检查两组矩阵的结论和本次运行中每个必需作业的最新结果。部分重跑可以复用已通过的作业。缺失、失败、超时、跳过或取消均阻断发布。发布前再次核验标签对象和附件，防止验收后被替换。使用 `gh workflow run release-linux.yml --ref main -f tag=v0.5.6 -f publish=false` 可在不改动 Release 的情况下复验已有附件和标签源码。
 
 在与目标架构一致的 OrbStack Linux 中，从仓库根目录运行下列命令可复测候选包。先按发行说明校验摘要。脚本要求 Bash、GNU 工具、iproute2、Python 3、C 编译器、允许非特权用户命名空间和可使用 `sudo -n` 的测试环境。仅恢复测试会在独立挂载命名空间内填充临时文件系统。
 
@@ -79,7 +79,7 @@ case "$(uname -m)" in
   aarch64) arch=arm64 ;;
   *) exit 1 ;;
 esac
-tag=v0.5.5
+tag=v0.5.6
 archive="dist/$tag/rsandbox-$tag-linux-$arch.tar.gz"
 for suite in offline concurrency recovery; do
     bash scripts/test-release-package.sh "$suite" "$archive"
@@ -382,3 +382,17 @@ cargo +1.100.1 test --offline --locked --workspace --all-targets --release --no-
 [首次准备草稿](https://github.com/SamuelSupe/rsandbox/actions/runs/48912811267/job/150435330593)时，创建成功后的立即查询未能确认草稿，流水线在上传前停止。随后[重跑失败作业](https://github.com/SamuelSupe/rsandbox/actions/runs/48912811267/job/150435830104)，复用同一次构建上传并通过验收。后续版本会在新草稿尚未出现在列表中时重试读取，累计退避最多 63 秒。
 
 在安装了 Bash、jq、GNU sha256sum 和 PyYAML 的 Linux 环境，从仓库根目录执行 `python3 tests/release_draft.py`。该测试直接运行工作流中的候选包准备步骤，模拟 GitHub 返回结果。延迟可见时只创建、上传各一次，持续不可见时停止上传。另验证已有草稿可复用、已发布版本或预发布类型不符时拒绝覆盖、附件摘要不符时不向验收作业传递候选包。
+
+## 16. v0.5.6 终端启动与发布验收
+
+打开交互终端后立即写文件时，旧版 Worker 可能在子进程仍持有沙箱共享锁时就报告就绪，第一次写入因锁冲突返回“沙箱忙”。[修复](https://github.com/SamuelSupe/rsandbox/commit/ebce021)让 Worker 等待子进程确认已完成启动同步，再放行后续写入。交互终端的整个生命周期无需持有操作锁。
+
+在 OrbStack 原生 ARM64 Linux 上，旧实现独立运行 25 轮出现 1 次写入冲突。回归用例主动持有沙箱锁，让子进程停在启动阶段，确认旧实现过早返回。释放锁后，测试要求终端保持打开，同时在 8 秒内完成写文件、读回、执行命令和创建检查点。修复后的优化构建连续 25 轮通过。
+
+```sh
+cargo +1.100.1 build --locked --workspace --bins
+cargo +1.100.1 test --locked -p rsandbox-orch --test p1_orch_regressions \
+  r7_orch_pty_does_not_starve_concurrent_ops -- --exact
+```
+
+[八项发布门禁](#release-stability)使用标签源码和草稿中的实际安装包。优化构建还会在后台会话写入、流式输出阻塞与 PTY 启动三项回归上各重复 5 轮。跨版本快照与滚动升级基线为 [v0.5.5](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.5)。

@@ -48,12 +48,12 @@ export PATH="$PWD/target/release:$PATH"
 
 #### 发布 Linux 发行包
 
-向 GitHub 推送新的版本标签（例如 `v0.5.6`）。标签须与该提交中 `rsandbox` 和 `rsandbox-orch` 的 Cargo 版本一致。[Publish Linux Release 工作流](.github/workflows/release-linux.yml) 会构建控制台，用 Rust 1.100.1 构建两个 Linux 架构的二进制，打包固定摘要的 Python 镜像，并将两个安装包和 `SHA256SUMS` 上传到 GitHub Release 草稿。
+先更新 `rsandbox` 和 `rsandbox-orch` 的 Cargo 版本，再向 GitHub 推送对应标签。以下示例使用下一个补丁版本 `v0.5.7`。[Publish Linux Release 工作流](.github/workflows/release-linux.yml) 会构建控制台，用 Rust 1.100.1 构建两个 Linux 架构的二进制，打包固定摘要的 Python 镜像，并将两个安装包和 `SHA256SUMS` 上传到 GitHub Release 草稿。
 
 先用 `git remote -v` 确认 GitHub 远端名称。以下示例假定 `origin` 指向 GitHub。如果使用其他名称，请在 `git push` 中替换 `origin`。
 
 ```sh
-tag=v0.5.6
+tag=v0.5.7
 git tag -a "$tag" -m "rsandbox $tag"
 git push origin "$tag"
 ```
@@ -306,6 +306,8 @@ rsandboxd worker \
 Controller 和 Worker 默认只监听回环地址。对外提供服务时须设置私有集群令牌，Controller 和 standalone 还需要配置管理 API 令牌（`--api-token`）或 OIDC 登录（`--oidc-issuer-url`）。非回环监听仅在配置独立的 `RSANDBOXD_MCP_TOKEN` 后开放 MCP 端点，工具令牌仅可访问 MCP。仅监听回环地址的旧部署仍可用管理令牌连接 MCP。
 
 集群控制台的交互式终端通过 WebSocket 直连目标 Worker。浏览器需要能够访问该 Worker 的公布地址。控制台通过 HTTPS 提供时，Worker 的公布地址也应使用 HTTPS，以便浏览器建立 WSS 连接。
+
+从 [v0.5.6](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.6) 起，Worker 会等交互终端（PTY）释放启动锁后再报告就绪，修复了打开终端后首次写文件偶发的“沙箱忙”错误。终端保持打开时，可以同时读写文件、执行命令和创建检查点。集群需要更新 Worker 上的二进制，单机部署则使用新版本重新启动服务。
 
 可写对象卷需要独立前缀，系统保留 `sandboxes/` 和 `images/`。Worker 将待写批次登记在租约清单上，接手节点会先完成遗留批次。对象存储持续不可写时，交接会返回错误，修复存储后可重试。
 

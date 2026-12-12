@@ -33,12 +33,12 @@ To assemble Linux release archives, build both Linux targets and pass their bina
 
 ### Publish a Linux release
 
-Push a new version tag such as `v0.5.6` to GitHub. The tag must match the `rsandbox` and `rsandbox-orch` Cargo versions at the tagged commit. The [Publish Linux Release workflow](.github/workflows/release-linux.yml) builds the console and both Linux targets with Rust 1.100.1, bundles the pinned Python images, and uploads both archives and `SHA256SUMS` to a GitHub Release draft.
+Update the `rsandbox` and `rsandbox-orch` Cargo versions, then push the matching tag to GitHub. The example below uses `v0.5.7` for the next patch release. The [Publish Linux Release workflow](.github/workflows/release-linux.yml) builds the console and both Linux targets with Rust 1.100.1, bundles the pinned Python images, and uploads both archives and `SHA256SUMS` to a GitHub Release draft.
 
 Check `git remote -v` first. The example assumes `origin` points to GitHub. If your GitHub remote has a different name, use that name in `git push`.
 
 ```sh
-tag=v0.5.6
+tag=v0.5.7
 git tag -a "$tag" -m "rsandbox $tag"
 git push origin "$tag"
 ```
@@ -97,6 +97,8 @@ rsandboxd ctl sandbox exec agent-01 --stream -- /bin/sh -c 'echo ready'
 ```
 
 Open `http://127.0.0.1:8080/ui/` and sign in with the admin token. The workbench supports files, SQLite, snapshots, interactive terminals, persistent sessions, and background services. The default SQLite database is `/workspace/data.db`. Sessions preserve their working directory and environment between calls. A fork starts with the chosen workspace or snapshot and can be modified independently. Keychain entries are excluded by default.
+
+In [v0.5.6](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.6), the Worker waits for the interactive terminal (PTY) to release its startup lock before reporting it ready. This fixes an intermittent “sandbox is busy” error on the first file write. You can read and write files, run commands and take checkpoints while the terminal stays open. Upgrade the Worker binaries, or restart standalone mode with the new binaries, to pick up the fix.
 
 For multi-node deployments, run `rsandboxd controller` and `rsandboxd worker` separately. Configure the same private cluster token and object store on the Controller and Workers. An externally bound Controller requires an API token or OIDC, and its MCP endpoints require a separate MCP token. To use a browser terminal, make each Worker's advertised address reachable from the browser. Serve the Worker over HTTPS when the console uses HTTPS so the terminal can connect over WSS.
 
