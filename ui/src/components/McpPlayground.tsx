@@ -3,7 +3,7 @@ import {
   AlertTriangle, CheckCircle2, Code2, ExternalLink, FileCode, FolderOpen, KeyRound,
   Play, RefreshCw, SlidersHorizontal, Sparkles, Square, Wrench,
 } from 'lucide-react';
-import { api, describeError, getApiToken, isAbortError } from '../api/client';
+import { ApiError, api, describeError, getApiToken, isAbortError } from '../api/client';
 import { readLineStream } from '../api/stream';
 import type { McpResourceItem, McpResourceTemplate, McpRpcOutcome, McpToolDef } from '../api/types';
 import { useAuth } from '../state/auth';
@@ -34,6 +34,7 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
   const [activeView, setActiveView] = useState<'tools' | 'resources'>('tools');
   const [mcpToken, setMcpToken] = useState('');
   const [debouncedToken, setDebouncedToken] = useState('');
+  const [mcpAuthRequired, setMcpAuthRequired] = useState(false);
   const [tools, setTools] = useState<McpToolDef[]>([]);
   const [loadingTools, setLoadingTools] = useState(false);
   const [toolsError, setToolsError] = useState<string | null>(null);
@@ -65,17 +66,21 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
   }, [mcpToken]);
 
   useEffect(() => {
-    setOutcome(null); setResOutcome(null); setResourceUri(''); setToolsError(null); setResError(null);
+    setOutcome(null); setResOutcome(null); setResourceUri(''); setToolsError(null); setResError(null); setMcpAuthRequired(false);
     return () => { Object.values(aborts.current).forEach((c) => c?.abort()); };
   }, [endpoint]);
+
+  const effectiveDebouncedToken = debouncedToken.trim() ? debouncedToken.trim() : undefined;
+  const effectiveLiveToken = mcpToken.trim() ? mcpToken.trim() : undefined;
 
   const loadTools = useCallback(async () => {
     aborts.current.tools?.abort();
     const ac = (aborts.current.tools = new AbortController());
     setLoadingTools(true); setToolsError(null);
     try {
-      const res = await api.mcpRpc(endpoint, 'tools/list', {}, debouncedToken, undefined, ac.signal);
+      const res = await api.mcpRpc(endpoint, 'tools/list', {}, effectiveDebouncedToken, undefined, ac.signal);
       if (ac.signal.aborted) return;
+      setMcpAuthRequired(false);
       if (res.rpcError) { setToolsError(`${res.rpcError.message} (code ${res.rpcError.code})`); setTools([]); return; }
       const list = ((res.result?.tools as McpToolDef[] | undefined) ?? []).filter((x) => typeof x?.name === 'string');
       setTools(list);
@@ -83,11 +88,19 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
         (initialToolName && list.some((x) => x.name === initialToolName) ? initialToolName : prev && list.some((x) => x.name === prev) ? prev : list[0]?.name ?? ''),
       );
     } catch (err) {
-      if (!ac.signal.aborted && !isAbortError(err)) setToolsError(describeError(err));
+      if (!ac.signal.aborted && !isAbortError(err)) {
+        if (err instanceof ApiError && err.status === 401) {
+          setMcpAuthRequired(true);
+          setTools([]);
+          setToolsError(null);
+        } else {
+          setToolsError(describeError(err));
+        }
+      }
     } finally {
       if (!ac.signal.aborted) setLoadingTools(false);
     }
-  }, [endpoint, initialToolName, debouncedToken]);
+  }, [endpoint, initialToolName, effectiveDebouncedToken]);
 
   const loadResources = useCallback(async () => {
     aborts.current.res?.abort();
@@ -95,10 +108,11 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
     setLoadingRes(true); setResError(null);
     try {
       const [listRes, tplRes] = await Promise.all([
-        api.mcpRpc(endpoint, 'resources/list', {}, debouncedToken, undefined, ac.signal),
-        api.mcpRpc(endpoint, 'resources/templates/list', {}, debouncedToken, undefined, ac.signal),
+        api.mcpRpc(endpoint, 'resources/list', {}, effectiveDebouncedToken, undefined, ac.signal),
+        api.mcpRpc(endpoint, 'resources/templates/list', {}, effectiveDebouncedToken, undefined, ac.signal),
       ]);
       if (ac.signal.aborted) return;
+      setMcpAuthRequired(false);
       const rpcErr = listRes.rpcError ?? tplRes.rpcError;
       if (rpcErr) setResError(`${rpcErr.message} (code ${rpcErr.code})`);
       const items = (listRes.result?.resources as McpResourceItem[] | undefined) ?? [];
@@ -106,11 +120,21 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
       setTemplates((tplRes.result?.resourceTemplates as McpResourceTemplate[] | undefined) ?? []);
       setResourceUri((prev) => prev || items[0]?.uri || '');
     } catch (err) {
-      if (!ac.signal.aborted && !isAbortError(err)) { setResError(describeError(err)); pushError('Failed to list MCP resources', err); }
+      if (!ac.signal.aborted && !isAbortError(err)) {
+        if (err instanceof ApiError && err.status === 401) {
+          setMcpAuthRequired(true);
+          setResources([]);
+          setTemplates([]);
+          setResError(null);
+        } else {
+          setResError(describeError(err));
+          pushError('Failed to list MCP resources', err);
+        }
+      }
     } finally {
       if (!ac.signal.aborted) setLoadingRes(false);
     }
-  }, [endpoint, debouncedToken, pushError]);
+  }, [endpoint, effectiveDebouncedToken, pushError]);
 
   const canCallMcp = isAdmin || Boolean(debouncedToken.trim());
 
@@ -119,10 +143,16 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
     if (!uri || !canCallMcp) return;
     setResourceUri(uri); setReadingRes(true);
     try {
-      const res = await api.mcpRpc(endpoint, 'resources/read', { uri }, mcpToken);
+      const res = await api.mcpRpc(endpoint, 'resources/read', { uri }, effectiveLiveToken);
+      setMcpAuthRequired(false);
       setResOutcome(res);
       if (res.rpcError) pushError('MCP resources/read error', res.rpcError.message);
-    } catch (err) { if (!isAbortError(err)) pushError('MCP resources/read failed', err); }
+    } catch (err) {
+      if (!isAbortError(err)) {
+        if (err instanceof ApiError && err.status === 401) setMcpAuthRequired(true);
+        else pushError('MCP resources/read failed', err);
+      }
+    }
     finally { setReadingRes(false); }
   };
 
@@ -163,7 +193,7 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
     const reqId = activeRpcIdRef.current;
     if (!reqId) return;
     try {
-      await api.mcpNotify(endpoint, 'notifications/cancelled', { requestId: reqId, reason: 'Cancelled from Web UI' }, mcpToken);
+      await api.mcpNotify(endpoint, 'notifications/cancelled', { requestId: reqId, reason: 'Cancelled from Web UI' }, effectiveLiveToken);
       pushSuccess('Cancellation sent', `notifications/cancelled (id=${reqId})`);
     } catch (err) { pushError('Failed to send cancellation', err); }
   };
@@ -201,12 +231,16 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
     })();
 
     try {
-      const res = await api.mcpRpc(endpoint, 'tools/call', { name: selectedTool.name, arguments: args, _meta: { progressToken } }, mcpToken, rpcId, callAc.signal);
+      const res = await api.mcpRpc(endpoint, 'tools/call', { name: selectedTool.name, arguments: args, _meta: { progressToken } }, effectiveLiveToken, rpcId, callAc.signal);
       if (callAc.signal.aborted) return;
+      setMcpAuthRequired(false);
       setOutcome(res);
       if (res.rpcError) pushError(`MCP error on ${selectedTool.name}`, res.rpcError.message);
     } catch (err) {
-      if (!callAc.signal.aborted && !isAbortError(err)) pushError(`MCP call failed (${selectedTool.name})`, err);
+      if (!callAc.signal.aborted && !isAbortError(err)) {
+        if (err instanceof ApiError && err.status === 401) setMcpAuthRequired(true);
+        else pushError(`MCP call failed (${selectedTool.name})`, err);
+      }
     } finally {
       sseAc.abort();
       if (aborts.current.sse === sseAc) aborts.current.sse = undefined;
@@ -252,6 +286,15 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
       {!canCallMcp && (
         <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
           {t('role.mcpViewerNotice')}
+        </div>
+      )}
+
+      {canCallMcp && mcpAuthRequired && (
+        <div role="alert" className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+          <KeyRound className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            MCP endpoint returned <code>401 Unauthorized</code>. This controller appears to enforce a separate <code>--mcp-token</code>; enter your MCP Bearer token in the override field above (your admin session stays signed in).
+          </span>
         </div>
       )}
 

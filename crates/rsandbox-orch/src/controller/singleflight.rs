@@ -212,15 +212,24 @@ impl ControllerEngine {
                     }
                     let rpc_res = async {
                         let kek_b64 = self.resolve_kek_from_profile(&profile).await?;
-                        if let (Some(store), Some(rsbx_id)) = (&self.store_backend, &sbx.rsandbox_id) {
-                            let (st_c, rid, nid) = (Arc::clone(store), rsbx_id.clone(), chosen_node.node_id.clone());
-                            tokio::task::spawn_blocking(move || SyncEngine::write_fence(&rid, &nid, new_epoch, st_c.as_ref()))
-                                .await.map_err(|e| OrchError::internal(format!("fence write join error: {e}")))??;
+                        if let Some(ref store) = self.store_backend {
+                            if let Some(ref rsbx_id) = sbx.rsandbox_id {
+                                let (st_c, rid, nid) = (Arc::clone(store), rsbx_id.clone(), chosen_node.node_id.clone());
+                                tokio::task::spawn_blocking(move || SyncEngine::write_fence(&rid, &nid, new_epoch, st_c.as_ref()))
+                                    .await.map_err(|e| OrchError::internal(format!("fence write join error: {e}")))??;
+                            }
+                            // Fence all RW volumes BEFORE worker hydration so any departed/zombie sandbox is blocked at object storage.
+                            let pre_owner = sbx.rsandbox_id.as_deref().unwrap_or(sbx.id.as_str());
+                            self.write_rw_volume_fences(&mounts, pre_owner, new_epoch).await?;
                         }
-                        self.transport_for_node(&chosen_node).wake(WorkerWakeRequest {
+                        let resp = self.transport_for_node(&chosen_node).wake(WorkerWakeRequest {
                             sandbox_id: sbx.id.clone(), rsandbox_id: sbx.rsandbox_id.clone(), profile: profile.clone(),
-                            lease_epoch: new_epoch, mounts, env: sbx.env.clone(), kek_b64,
-                        }).await
+                            lease_epoch: new_epoch, mounts: mounts.clone(), env: sbx.env.clone(), kek_b64,
+                        }).await?;
+                        if sbx.rsandbox_id.as_deref() != Some(resp.rsandbox_id.as_str()) {
+                            self.write_rw_volume_fences(&mounts, &resp.rsandbox_id, new_epoch).await?;
+                        }
+                        Ok::<_, OrchError>(resp)
                     }.await;
 
                     match rpc_res {
@@ -263,6 +272,7 @@ impl ControllerEngine {
                 (id.clone(), c)
             }).collect()
         };
+        let profile = self.get_profile(&sbx.profile).await?;
         let mut require_versioned_blobs = sbx.requires_versioned_blobs
             || old_node
                 .as_ref()
@@ -273,11 +283,33 @@ impl ControllerEngine {
             && let (Some(store), Some(rsbx_id)) = (&self.store_backend, sbx.rsandbox_id.clone())
         {
             let st_c = Arc::clone(store);
-            if let Ok(Ok(Some(rm))) = tokio::task::spawn_blocking(move || {
-                rsandbox::storage::object_store::sync::SyncEngine::fetch_remote_manifest(&rsbx_id, st_c.as_ref())
+            let kek_opt = if profile.encrypted { self.resolve_kek_from_profile(&profile).await.ok().flatten() } else { None };
+            if let Ok(true) = tokio::task::spawn_blocking(move || {
+                let Ok(Some(rm)) = SyncEngine::fetch_remote_manifest(&rsbx_id, st_c.as_ref()) else {
+                    return false;
+                };
+                if !rm.blob_gens.is_empty() {
+                    return true;
+                }
+                if rm.encrypted
+                    && let Some(ref b64_ct) = rm.ciphertext_manifest_b64
+                    && let Some(ref kek_b64) = kek_opt
+                    && let Ok(raw_kek) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, kek_b64)
+                    && let Ok(kek) = rsandbox::crypto::Kek::from_raw_material(&raw_kek)
+                    && let Ok(Some(cfg_raw)) = st_c.get(&format!("sandboxes/{rsbx_id}/_meta/config.json"))
+                    && let Ok(cfg) = serde_json::from_slice::<rsandbox::config::SandboxConfig>(&cfg_raw)
+                    && let Some(ref enc_cfg) = cfg.encryption
+                    && let Ok(dek) = rsandbox::crypto::Dek::unwrap(enc_cfg, &kek, &rsbx_id)
+                    && let Ok(ct) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_ct)
+                    && let Ok(plain) = rsandbox::crypto::decrypt_bytes(&dek, &rsandbox::crypto::manifest_domain_aad(&rm.sandbox_id, rm.revision), &ct)
+                    && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain)
+                    && val.get("file_blob_gens").and_then(|v| v.as_object()).is_some_and(|m| !m.is_empty())
+                {
+                    return true;
+                }
+                false
             })
             .await
-                && !rm.blob_gens.is_empty()
             {
                 require_versioned_blobs = true;
             }
@@ -294,7 +326,6 @@ impl ControllerEngine {
                 )));
             }
         }
-        let profile = self.get_profile(&sbx.profile).await?;
         let expected_digest = self.published_image_digest(&profile.image).await.ok().flatten();
         let req_cg = profile.limits.required_controllers();
         Scheduler::select_node(&nodes_map, &PlacementRequest {

@@ -338,35 +338,35 @@ async def test_property_keychain_key_path_encoding_no_double_slashes() -> None:
     from urllib.parse import quote
 
     rng = random.Random(0x5EED2026)
-    special_alphabet = list("abcXYZ019-_~ .?#%&+=:@;!$,()[]") + ["é", "中", "🚀"]
+    valid_alphabet = list("abcXYZ019-_.:")
     captured: list[tuple[str, bytes, bytes, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append((request.method, request.url.raw_path, request.url.query, request.url.fragment))
         return httpx.Response(200, json={"ok": True})
 
-    # 150 deterministic seeded cases with 0..5 leading slashes, 1..4 nested segments, special chars
+    # 150 deterministic seeded valid cases with 0..4 leading slashes, 1..4 nested segments
     cases: list[tuple[str, list[str], str]] = [
-        # Explicit edge cases first
         ("/secret", ["secret"], "get"),
         ("/////a/b/c", ["a", "b", "c"], "set"),
-        ("/prod/db password/v1?x=1#frag%20", ["prod", "db password", "v1?x=1#frag%20"], "delete"),
+        ("/prod/db_password/v1:primary", ["prod", "db_password", "v1:primary"], "delete"),
         ("plain_key", ["plain_key"], "get"),
-        ("///nested//empty///seg", ["nested", "empty", "seg"], "set"),
+        ("ns/api-key.v2", ["ns", "api-key.v2"], "set"),
     ]
     ops = ("get", "set", "delete")
     while len(cases) < 150:
-        lead = "/" * rng.randint(0, 5)
+        lead = "/" * rng.randint(0, 4)
         n_segs = rng.randint(1, 4)
         segs: list[str] = []
         for _ in range(n_segs):
             length = rng.randint(1, 10)
-            seg = "".join(rng.choice(special_alphabet) for _ in range(length))
-            # Avoid bare RFC 3986 dot-segments "." / ".." which HTTP clients normalize before wire
-            if seg in (".", ".."):
-                seg = f"k{seg}k"
+            seg = "".join(rng.choice(valid_alphabet) for _ in range(length))
+            while ".." in seg or seg == ".":
+                seg = seg.replace("..", "_").replace(".", "a")
             segs.append(seg)
         sep_join = "/".join(segs)
+        if len(sep_join) > 128:
+            continue
         cases.append((f"{lead}{sep_join}", segs, rng.choice(ops)))
 
     with RSandboxClient(
@@ -397,7 +397,7 @@ async def test_property_keychain_key_path_encoding_no_double_slashes() -> None:
                 f"case {idx} ({raw_key!r}): got {raw_path!r}, expected suffix {expected_suffix!r}"
             )
 
-    # Also verify AsyncRSandboxClient across get/set/delete with leading slashes and special chars
+    # Also verify AsyncRSandboxClient across get/set/delete with leading slashes and colons
     async with AsyncRSandboxClient(
         "http://ctrl.local:8080",
         direct_worker=False,
@@ -569,3 +569,439 @@ def test_lease_ticket_cache_striped_locks_bounded() -> None:
         results = [f.result() for f in futs]
     assert calls == 1
     assert all(r is not None and r.ticket == "tok-race" for r in results)
+
+
+@pytest.mark.asyncio
+async def test_or01_path_segment_keychain_validation_and_narrow_403_fallback() -> None:
+    from rsandbox.errors import ForbiddenError
+
+    http_calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        http_calls.append((request.method, url))
+        if url.endswith("/v1/sandboxes/sbx-1"):
+            return httpx.Response(200, json={"id": "sbx-1", "profile": "p1", "state": "running", "encrypted": False})
+        if url.endswith("/lease-ticket"):
+            return httpx.Response(200, json={
+                "sandbox_id": "sbx-1", "node_id": "node-1", "lease_epoch": 1,
+                "worker_direct_url": "http://worker.local:9100", "ticket": "tk-1",
+                "expires_at": "2099-01-01T00:00:00Z",
+            })
+        if url == "http://worker.local:9100/worker/v1/sandboxes/sbx-1/fs/read":
+            return httpx.Response(403, json={"error": {"code": "FORBIDDEN", "message": "lease ticket is scoped to sandbox 'sbx-1', not 'sbx-2'"}})
+        if url == "http://worker.local:9100/worker/v1/sandboxes/sbx-1/fs/list":
+            return httpx.Response(403, json={"error": {"code": "FORBIDDEN", "message": "lease ticket is scoped to node 'node-1', not 'node-2'"}})
+        if url == "http://ctrl.local:8080/v1/sandboxes/sbx-1/fs/list":
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"unexpected request: {request.method} {url}")
+
+    bad_segments = ["", ".", "..", "a/b", "a\\b", "a?x=1", "a#frag", "a%20b", "bad\x00id", "bad\nid", "bad\x7fid"]
+    bad_keys = [
+        "", "/", "///", ".", "..", "../secret", "../../sbx2/keychain/secret", "a/./b", "a/../b",
+        "a..b", "a//b", "a/b/", " leading", "trailing ", "a b", "a?x=1", "a#f", "a%2fb", "a\\b",
+        "a\x00b", "a\nb", "x" * 129,
+    ]
+
+    with RSandboxClient("http://ctrl.local:8080", direct_worker=True, http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        for bad in bad_segments:
+            with pytest.raises(ValueError):
+                client.get_sandbox(bad)
+            with pytest.raises(ValueError):
+                client.session_close("sbx-1", bad)
+            with pytest.raises(ValueError):
+                client.service_stop("sbx-1", bad)
+            with pytest.raises(ValueError):
+                client.service_start("sbx-1", bad, ["/bin/true"])
+            with pytest.raises(ValueError):
+                client.snapshot_delete("sbx-1", bad)
+            with pytest.raises(ValueError):
+                client.kill_exec("sbx-1", bad)
+        for bad_k in bad_keys:
+            with pytest.raises(ValueError):
+                client.keychain_get("sbx-1", bad_k)
+            with pytest.raises(ValueError):
+                client.keychain_set("sbx-1", bad_k, "val")
+            with pytest.raises(ValueError):
+                client.keychain_delete("sbx-1", bad_k)
+        # No network call should have been sent for any invalid path segment or keychain key
+        assert http_calls == []
+
+        # Adapter must block LLM service_manage(action="stop", name="..")
+        sbx = client.sandbox("sbx-1")
+        oai = build_openai_tools(sbx, include_services=True, include_shell=False, include_sqlite=False)
+        res = json.loads(oai.execute_tool_call("service_manage", {"action": "stop", "name": ".."}))
+        assert "error" in res
+
+        # 403 sandbox scope mismatch MUST NOT fall back to controller
+        http_calls.clear()
+        with pytest.raises(ForbiddenError):
+            client.fs_read("sbx-1", "/workspace/a.txt")
+        assert not any(u == "http://ctrl.local:8080/v1/sandboxes/sbx-1/fs/read" for _, u in http_calls)
+
+        # 403 node mismatch MUST fall back to controller
+        http_calls.clear()
+        assert client.fs_list("sbx-1") == []
+        assert any(u == "http://ctrl.local:8080/v1/sandboxes/sbx-1/fs/list" for _, u in http_calls)
+
+    # Async client rejects traversal too
+    async with AsyncRSandboxClient("http://ctrl.local:8080", direct_worker=False, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))) as aclient:
+        with pytest.raises(ValueError):
+            await aclient.keychain_delete("sbx-1", "../../sbx2/keychain/secret")
+        with pytest.raises(ValueError):
+            await aclient.session_close("sbx-1", "..")
+
+
+def test_or13_non_idempotent_direct_fallback_blocks_503_and_post_exec_409() -> None:
+    from rsandbox.errors import ConflictError, LeaseFencedError, ServerError
+
+    worker_response: dict[str, Any] = {"status": 503, "json": {"error": {"code": "WORKER_UNAVAILABLE", "message": "busy"}}}
+    ctrl_exec_hits = 0
+    ctrl_read_hits = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal ctrl_exec_hits, ctrl_read_hits
+        url = str(request.url)
+        if url.endswith("/lease-ticket"):
+            return httpx.Response(200, json={
+                "sandbox_id": "sbx-13", "node_id": "n1", "lease_epoch": 1,
+                "worker_direct_url": "http://w.local:9100", "ticket": "tk-13",
+                "expires_at": "2099-01-01T00:00:00Z",
+            })
+        if url.startswith("http://w.local:9100/"):
+            return httpx.Response(worker_response["status"], json=worker_response["json"])
+        if url == "http://ctrl.local:8080/v1/sandboxes/sbx-13/exec":
+            ctrl_exec_hits += 1
+            return httpx.Response(200, json={
+                "sandbox_id": "sbx-13", "exec_id": "ex-1", "node_id": "n1", "lease_epoch": 2,
+                "exit_code": 0, "signal": None, "timed_out": False, "oom_killed": False,
+                "duration_ms": 1, "stdout": "ok", "stderr": "",
+            })
+        if url == "http://ctrl.local:8080/v1/sandboxes/sbx-13/fs/read":
+            ctrl_read_hits += 1
+            return httpx.Response(200, json={"path": "/workspace/a", "size_bytes": 2, "truncated": False, "encoding": "utf-8", "content": "ok"})
+        raise AssertionError(f"unexpected: {url}")
+
+    with RSandboxClient("http://ctrl.local:8080", direct_worker=True, http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        # Non-idempotent exec MUST NOT fall back on 503
+        worker_response = {"status": 503, "json": {"error": {"code": "WORKER_UNAVAILABLE", "message": "worker unavailable"}}}
+        with pytest.raises(ServerError):
+            client.exec("sbx-13", ["/bin/echo", "hi"])
+        assert ctrl_exec_hits == 0
+
+        # Idempotent fs_read MAY still fall back on 503
+        assert client.fs_read("sbx-13", "/workspace/a").content == "ok"
+        assert ctrl_read_hits == 1
+
+        # Non-idempotent exec MUST NOT fall back on self-fenced / post-exec 409 LEASE_FENCED or closing/shutting down
+        for err_body in (
+            {"error": {"code": "LEASE_FENCED", "message": "worker 'n1' became self-fenced while spawning exec"}},
+            {"error": {"code": "LEASE_FENCED", "message": "worker 'n1' is self-fenced after losing controller heartbeat"}},
+            {"error": {"code": "LEASE_FENCED", "message": "stale fence on sync_push"}},
+            {"error": {"code": "CONFLICT", "message": "sandbox 'sbx-13' started shutting down while spawning exec"}},
+            {"error": {"code": "CONFLICT", "message": "sandbox 'sbx-13' is closing on worker 'n1'"}},
+        ):
+            worker_response = {"status": 409, "json": err_body}
+            with pytest.raises((LeaseFencedError, ConflictError)):
+                client.exec("sbx-13", ["/bin/echo", "hi"])
+        assert ctrl_exec_hits == 0
+
+        # Confirmed pre-exec rejections (401, 404 slot not loaded, pre-exec 409 lease epoch mismatch) DO fall back
+        for status, body in (
+            (401, {"error": {"code": "UNAUTHORIZED", "message": "expired ticket"}}),
+            (404, {"error": {"code": "NOT_FOUND", "message": "sandbox 'sbx-13' is not loaded on worker 'n1'"}}),
+            (409, {"error": {"code": "LEASE_FENCED", "message": "lease epoch mismatch for sandbox 'sbx-13': request=1, worker=2"}}),
+        ):
+            worker_response = {"status": status, "json": body}
+            out = client.exec("sbx-13", ["/bin/echo", "hi"])
+            assert out.stdout == "ok"
+        assert ctrl_exec_hits == 3
+
+
+@pytest.mark.asyncio
+async def test_or10_vault_keychain_routing_and_keychain_keys() -> None:
+    calls: list[tuple[str, str, Any]] = []
+    ticket_has_vault = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode()) if request.content else None
+        calls.append((request.method, url, body))
+        if url.endswith("/lease-ticket"):
+            return httpx.Response(200, json={
+                "sandbox_id": "sbx-v10", "node_id": "n1", "lease_epoch": 1,
+                "worker_direct_url": "http://w.local:9100", "ticket": f"tk-{'v' if ticket_has_vault else 'p'}",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "has_vault_keychain": ticket_has_vault,
+            })
+        if url == "http://w.local:9100/worker/v1/sandboxes/sbx-v10/fs/read":
+            return httpx.Response(200, json={"path": "/workspace/a", "size_bytes": 1, "truncated": False, "encoding": "utf-8", "content": "x"})
+        if url == "http://w.local:9100/worker/v1/sandboxes/sbx-v10/exec":
+            return httpx.Response(403, json={"error": {"code": "FORBIDDEN", "message": "sandbox uses Vault keychain references and requires the Controller API"}})
+        if url == "http://ctrl.local:8080/v1/sandboxes/sbx-v10/exec":
+            return httpx.Response(200, json={
+                "sandbox_id": "sbx-v10", "exec_id": "ex-1", "node_id": "n1", "lease_epoch": 1,
+                "exit_code": 0, "signal": None, "timed_out": False, "oom_killed": False,
+                "duration_ms": 1, "stdout": "ctrl-exec", "stderr": "",
+            })
+        if url == "http://ctrl.local:8080/v1/sandboxes/sbx-v10/exec/stream":
+            ndjson = json.dumps({"event": "exit", "exec_id": "ex-s", "exit_code": 0, "timed_out": False, "duration_ms": 1}) + "\n"
+            return httpx.Response(200, content=ndjson.encode("utf-8"), headers={"Content-Type": "application/x-ndjson"})
+        if url == "http://ctrl.local:8080/v1/sandboxes/sbx-v10/sessions":
+            return httpx.Response(201, json={
+                "session_id": "sess-v", "sandbox_id": "sbx-v10", "kind": "shell", "status": "running",
+                "keychain_isolated": True,
+            })
+        if url == "http://ctrl.local:8080/v1/sandboxes/sbx-v10/services":
+            return httpx.Response(201, json={
+                "name": "svc-v", "sandbox_id": "sbx-v10", "command": ["/bin/true"], "status": "running",
+                "keychain_isolated": True,
+            })
+        if request.method == "DELETE" and url == "http://ctrl.local:8080/v1/sandboxes/sbx-v10/keychain/app/tok":
+            return httpx.Response(200, json={"key": "app/tok", "deleted": True})
+        raise AssertionError(f"unexpected: {request.method} {url}")
+
+    with RSandboxClient("http://ctrl.local:8080", direct_worker=True, http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        # With has_vault_keychain=True, fs_read still goes direct, while exec/exec_stream/session_create/service_start/keychain_delete route to Controller
+        assert client.fs_read("sbx-v10", "/workspace/a").content == "x"
+        ex = client.exec("sbx-v10", ["/bin/echo", "hi"], keychain_keys=["app/tok"])
+        assert ex.stdout == "ctrl-exec"
+        stream_evs = list(client.exec_stream("sbx-v10", ["/bin/echo", "hi"], keychain_keys=[]))
+        assert stream_evs[0]["event"] == "exit"
+        sess = client.session_create("sbx-v10", keychain_keys=[])
+        assert sess.keychain_isolated is True
+        svc = client.service_start("sbx-v10", "svc-v", ["/bin/true"], keychain_keys=[])
+        assert svc.keychain_isolated is True
+        client.keychain_delete("sbx-v10", "app/tok")
+
+        # Verify keychain_keys payloads
+        exec_call = [c for c in calls if c[1].endswith("/v1/sandboxes/sbx-v10/exec")][0]
+        assert exec_call[2]["keychain_keys"] == ["app/tok"]
+        stream_call = [c for c in calls if c[1].endswith("/v1/sandboxes/sbx-v10/exec/stream")][0]
+        assert stream_call[2]["keychain_keys"] == []
+        sess_call = [c for c in calls if c[1].endswith("/v1/sandboxes/sbx-v10/sessions")][0]
+        assert sess_call[2]["keychain_keys"] == []
+        svc_call = [c for c in calls if c[1].endswith("/v1/sandboxes/sbx-v10/services")][0]
+        assert svc_call[2]["keychain_keys"] == []
+
+        # Also test stale ticket (has_vault_keychain=False) where direct worker returns 403 "requires the Controller API"
+        ticket_has_vault = False
+        calls.clear()
+        ex2 = client.exec("sbx-v10", ["/bin/echo", "hi"])
+        assert ex2.stdout == "ctrl-exec"
+        assert any(u == "http://w.local:9100/worker/v1/sandboxes/sbx-v10/exec" for _, u, _ in calls)
+        assert any(u == "http://ctrl.local:8080/v1/sandboxes/sbx-v10/exec" for _, u, _ in calls)
+
+    # Also verify AsyncRSandboxClient with has_vault_keychain=True
+    ticket_has_vault = True
+    calls.clear()
+    async with AsyncRSandboxClient("http://ctrl.local:8080", direct_worker=True, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))) as aclient:
+        aex = await aclient.exec("sbx-v10", ["/bin/echo", "hi"], keychain_keys=["app/tok"])
+        assert aex.stdout == "ctrl-exec"
+        aevs = [ev async for ev in aclient.exec_stream("sbx-v10", ["/bin/echo", "hi"], keychain_keys=[])]
+        assert aevs[0]["event"] == "exit"
+        assert (await aclient.session_create("sbx-v10", keychain_keys=[])).keychain_isolated is True
+        assert (await aclient.service_start("sbx-v10", "svc-v", ["/bin/true"], keychain_keys=[])).keychain_isolated is True
+        await aclient.keychain_delete("sbx-v10", "app/tok")
+    assert not any(u.startswith("http://w.local:9100/") for _, u, _ in calls)
+
+
+def test_or24_adapters_error_prefix_null_args_clamp_and_locked_session_close() -> None:
+    import concurrent.futures
+    import time
+    from rsandbox.adapters._common import build_sandbox_tool_definitions
+    from rsandbox.adapters.langgraph import _build_pydantic_args_schema, _make_langgraph_runner
+
+    created_sessions: list[str] = []
+    closed_sessions: list[str] = []
+    seen_timeouts: list[int | None] = []
+    seen_glob_max: list[int] = []
+    seen_list_paths: list[str] = []
+    exec_mode = {"exit_code": 1, "timed_out": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode()) if request.content else None
+        if url.endswith("/v1/sandboxes/sbx-ad"):
+            return httpx.Response(200, json={"id": "sbx-ad", "profile": "p1", "state": "running", "encrypted": False})
+        if request.method == "POST" and url.endswith("/v1/sandboxes/sbx-ad/sessions"):
+            time.sleep(0.03)
+            sid = f"sess-{len(created_sessions) + 1}"
+            created_sessions.append(sid)
+            return httpx.Response(200, json={"session_id": sid, "sandbox_id": "sbx-ad", "kind": body["kind"], "status": "running"})
+        if request.method == "POST" and "/sessions/" in url and url.endswith("/exec"):
+            seen_timeouts.append(body.get("timeout_ms"))
+            return httpx.Response(200, json={
+                "session_id": "sess-1", "sandbox_id": "sbx-ad",
+                "exit_code": exec_mode["exit_code"], "stdout": "", "stderr": "",
+                "stdout_truncated": False, "stderr_truncated": False,
+                "timed_out": exec_mode["timed_out"], "cwd": "/workspace", "duration_ms": 5,
+            })
+        if request.method == "DELETE" and "/sessions/" in url:
+            closed_sessions.append(url.rsplit("/", 1)[-1])
+            return httpx.Response(200, json={"closed": True})
+        if url.endswith("/fs/glob"):
+            seen_glob_max.append(body["max_results"])
+            return httpx.Response(200, json={"base_path": "/workspace", "pattern": body["pattern"], "entries": [], "truncated": False})
+        if url.endswith("/fs/list"):
+            seen_list_paths.append(body["path"])
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"unexpected: {request.method} {url}")
+
+    with RSandboxClient("http://ctrl.local:8080", direct_worker=False, http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        sbx = client.sandbox("sbx-ad")
+        with build_openai_tools(sbx, include_shell=True, include_sqlite=True) as oai:
+            # Non-zero exit with empty output MUST NOT return "(ok)"
+            out_err = oai.execute_tool_call("shell_exec", {"code": "false", "timeout_ms": 9_999_999})
+            assert out_err != "(ok)"
+            assert "exit_code=1" in out_err and out_err.startswith("[error")
+            assert seen_timeouts[-1] == 300_000  # clamped to MAX_TIMEOUT_MS
+
+            # Timed out with empty output MUST NOT return "(ok)"
+            exec_mode["timed_out"] = True
+            out_to = oai.execute_tool_call("shell_exec", {"code": "sleep 10", "timeout_ms": 1})
+            assert out_to != "(ok)"
+            assert "timed out" in out_to and out_to.startswith("[error")
+            assert seen_timeouts[-1] == 100  # clamped to MIN_TIMEOUT_MS
+
+            # Explicit JSON null optional args must not crash
+            assert oai.execute_tool_call("fs_glob", {"pattern": "*", "max_results": None, "base_path": None, "include_dirs": None}) == "(no matches)"
+            assert seen_glob_max[-1] == 500
+            assert oai.execute_tool_call("fs_list", {"path": None}) == "[]"
+            assert seen_list_paths[-1] == "/workspace"
+            oai.execute_tool_call("shell_exec", {"code": "echo 1", "timeout_ms": None, "reset": None})
+            assert seen_timeouts[-1] is None
+        # Toolkit context exit closes cached session
+        assert closed_sessions == ["sess-1"]
+
+        # Concurrent shell_exec calls create only ONE session
+        created_sessions.clear()
+        closed_sessions.clear()
+        exec_mode["exit_code"] = 0
+        exec_mode["timed_out"] = False
+        defs = build_sandbox_tool_definitions(sbx, include_shell=True, include_sqlite=False)
+        shell_tool = next(t for t in defs if t.name == "shell_exec")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [ex.submit(shell_tool.handler, {"code": "true"}) for _ in range(6)]
+            for f in futs:
+                assert f.result().text == "(ok)"
+        assert len(created_sessions) == 1
+        defs.close()
+        assert closed_sessions == [created_sessions[0]]
+
+        # LangGraph runner propagates error prefix on non-zero exit & builds schema without `Any | None`
+        exec_mode["exit_code"] = 2
+        lg_defs = build_sandbox_tool_definitions(sbx, include_shell=True, include_sqlite=True)
+        lg_shell = next(t for t in lg_defs if t.name == "shell_exec")
+        lg_out = _make_langgraph_runner(lg_shell)(code="exit 2")
+        assert isinstance(lg_out, str) and lg_out.startswith("[error") and "exit_code=2" in lg_out
+        lg_sql = next(t for t in lg_defs if t.name == "sqlite_query")
+        # Exercise _build_pydantic_args_schema with a lightweight stub pydantic module to verify Optional[Any] (Py 3.10 compat)
+        import sys, types
+        fake_pydantic = types.ModuleType("pydantic")
+        captured_fields: dict[str, Any] = {}
+        fake_pydantic.Field = lambda default=..., **kw: (default, kw)  # type: ignore[attr-defined]
+        fake_pydantic.create_model = lambda name, **f: (captured_fields.update(f), name)[1]  # type: ignore[attr-defined]
+        old_pydantic = sys.modules.get("pydantic")
+        sys.modules["pydantic"] = fake_pydantic
+        try:
+            assert _build_pydantic_args_schema(lg_sql) == "SqliteQueryInput"
+            assert "params" in captured_fields and "sql" in captured_fields
+        finally:
+            if old_pydantic is None:
+                sys.modules.pop("pydantic", None)
+            else:
+                sys.modules["pydantic"] = old_pydantic
+        lg_defs.close()
+
+
+@pytest.mark.asyncio
+async def test_or25_async_stream_early_break_closes_underlying_http_stream() -> None:
+    import contextlib
+
+    closed_count = 0
+
+    class TrackedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield (json.dumps({"event": "started", "exec_id": "ex-1", "sandbox_id": "sbx-s", "node_id": "n1", "lease_epoch": 1}) + "\n").encode()
+            yield (json.dumps({"event": "stdout", "data": "chunk1\n"}) + "\n").encode()
+            yield (json.dumps({"event": "stdout", "data": "chunk2\n"}) + "\n").encode()
+
+        async def aclose(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=TrackedStream(), headers={"Content-Type": "application/x-ndjson"})
+
+    async with AsyncRSandboxClient(
+        "http://ctrl.local:8080", direct_worker=False, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ) as aclient:
+        async with contextlib.aclosing(aclient.exec_stream("sbx-s", ["/bin/echo", "hi"])) as stream:
+            async for ev in stream:
+                assert ev["event"] == "started"
+                break
+        assert closed_count == 1
+
+        async with contextlib.aclosing(aclient.session_exec_stream("sbx-s", "sess-1", "echo hi")) as stream:
+            async for ev in stream:
+                assert ev["event"] == "started"
+                break
+        assert closed_count == 2
+
+
+def test_or28_lease_lru_cap_and_mint_400_409_backoff() -> None:
+    cache = LeaseTicketCache(refresh_margin_secs=15.0, max_entries=2)
+    now = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+    exp = (now + timedelta(seconds=120)).isoformat()
+    for sid in ("sbx-a", "sbx-b"):
+        cache.put(sid, LeaseTicket(sid, "n1", 1, "http://w:9000", f"t-{sid}", exp), now=now.timestamp())
+    # Touch sbx-a so sbx-b becomes LRU
+    assert cache.get("sbx-a", now=now.timestamp()) is not None
+    cache.put("sbx-c", LeaseTicket("sbx-c", "n1", 1, "http://w:9000", "t-sbx-c", exp), now=now.timestamp())
+    assert cache.get("sbx-b", now=now.timestamp()) is None
+    assert cache.get("sbx-a", now=now.timestamp()) is not None
+    assert cache.get("sbx-c", now=now.timestamp()) is not None
+
+    # Backoff map is also bounded by max_entries
+    for i in range(10):
+        cache.mark_unreachable(f"sbx-dead-{i}", backoff_secs=60.0)
+    assert len(cache._backoff_until) == 2
+
+    # 400/409 mint failure sets short backoff and prevents repeated POST /lease-ticket
+    mint_hits = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal mint_hits
+        url = str(request.url)
+        if url.endswith("/lease-ticket"):
+            mint_hits += 1
+            return httpx.Response(400, json={"error": {"code": "BAD_REQUEST", "message": "worker has no direct_url"}})
+        if url.endswith("/fs/list"):
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"unexpected: {url}")
+
+    with RSandboxClient("http://ctrl.local:8080", direct_worker=True, http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        for _ in range(5):
+            assert client.fs_list("sbx-nd") == []
+    assert mint_hits == 1
+
+
+def test_or31_create_new_and_fs_download() -> None:
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/fs/write"):
+            seen_bodies.append(json.loads(request.content.decode()))
+            return httpx.Response(200, json={"path": "/workspace/new.txt", "bytes_written": 3, "mode": "create_new"})
+        if url.endswith("/fs/download"):
+            return httpx.Response(200, content=b"\x00\x01\x02bin", headers={"Content-Type": "application/octet-stream"})
+        raise AssertionError(f"unexpected: {url}")
+
+    with RSandboxClient("http://ctrl.local:8080", direct_worker=False, http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        client.fs_write("sbx-31", "/workspace/new.txt", "abc", create_new=True)
+        client.fs_write("sbx-31", "/workspace/over.txt", "abc")
+        assert seen_bodies[0]["create_new"] is True
+        assert "create_new" not in seen_bodies[1]
+        assert client.fs_download("sbx-31", "/workspace/blob.bin") == b"\x00\x01\x02bin"

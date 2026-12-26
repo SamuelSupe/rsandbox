@@ -17,6 +17,27 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(dir)?;
+        if let Err(e) = f.sync_all()
+            && !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EROFS | libc::EOPNOTSUPP))
+        {
+            return Err(e.into());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
 fn write_tmp_atomic(dst: &Path, mode: Option<u32>, fsync: bool, f: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
@@ -29,6 +50,7 @@ fn write_tmp_atomic(dst: &Path, mode: Option<u32>, fsync: bool, f: impl FnOnce(&
     f(tmp.as_file_mut())?;
     if fsync { tmp.as_file().sync_all()?; }
     tmp.persist(dst).map_err(|e| e.error)?;
+    if fsync { sync_dir(parent)?; }
     Ok(())
 }
 
@@ -535,8 +557,11 @@ pub(crate) fn commit_sandbox_state_atomic(
                 fs::remove_file(&target)?;
             }
         }
-        // Phase 2: Single atomic commit point — publish `.rsbx_txn_commit_done`.
+        // Phase 2: Ensure all Phase 1 renames/unlinks are durable on the parent directory
+        // BEFORE publishing `.rsbx_txn_commit_done`, then fsync the commit marker directory entry.
+        sync_dir(&layout.root)?;
         fs::rename(&pending_path, &done_path)?;
+        sync_dir(&layout.root)?;
         Ok(())
     })();
 
@@ -563,6 +588,7 @@ pub(crate) fn commit_sandbox_state_atomic(
     }
     // Never remove the commit marker if the journal could still be replayed.
     fs::remove_file(layout.restore_txn_path())?;
+    let _ = sync_dir(&layout.root);
     if done_path.exists() { let _ = fs::remove_file(&done_path); }
     Ok(())
 }
@@ -732,38 +758,62 @@ impl SandboxLayout {
         Ok(())
     }
 
-    fn usage_mtimes(&self) -> [i64; 6] {
+    fn usage_mtimes(&self) -> [i64; 10] {
         let mt = |p: PathBuf| fs::symlink_metadata(p).map(|m| (m.mtime(), m.mtime_nsec())).unwrap_or((0, 0));
-        let ((a, b), (c, d), (e, f)) = (mt(self.workspace_dir()), mt(self.upper_dir()), mt(self.config_path()));
-        [a, b, c, d, e, f]
+        let ((a, b), (c, d), (e, f), (g, h), (i, j)) = (
+            mt(self.workspace_dir()),
+            mt(self.upper_dir()),
+            mt(self.config_path()),
+            mt(self.upper_enc_path()),
+            mt(self.vfs_rootfs_dir()),
+        );
+        [a, b, c, d, e, f, g, h, i, j]
     }
 
-    fn load_usage_cache_raw(&self) -> Option<(u64, [i64; 6])> {
+    fn now_epoch_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+    }
+
+    fn load_usage_cache_raw(&self) -> Option<(u64, u64, [i64; 10])> {
         let raw = fs::read_to_string(self.usage_cache_path()).ok()?;
         let mut it = raw.split_ascii_whitespace();
         let bytes: u64 = it.next()?.parse().ok()?;
-        let mut mtimes = [0i64; 6];
+        let cached_at_ms: u64 = it.next()?.parse().ok()?;
+        let mut mtimes = [0i64; 10];
         for slot in &mut mtimes { *slot = it.next()?.parse().ok()?; }
-        Some((bytes, mtimes))
+        Some((bytes, cached_at_ms, mtimes))
     }
 
     fn load_valid_usage_cache(&self) -> Option<u64> {
-        let (bytes, mtimes) = self.load_usage_cache_raw()?;
-        (mtimes == self.usage_mtimes()).then_some(bytes)
+        const USAGE_CACHE_TTL_MS: u64 = 1_000;
+        let (bytes, cached_at_ms, mtimes) = self.load_usage_cache_raw()?;
+        let now_ms = Self::now_epoch_ms();
+        let fresh = now_ms >= cached_at_ms && now_ms.saturating_sub(cached_at_ms) <= USAGE_CACHE_TTL_MS;
+        (fresh && mtimes == self.usage_mtimes()).then_some(bytes)
     }
 
     fn store_usage_cache(&self, bytes: u64) {
         let m = self.usage_mtimes();
-        let payload = format!("{bytes} {} {} {} {} {} {}\n", m[0], m[1], m[2], m[3], m[4], m[5]);
+        let now_ms = Self::now_epoch_ms();
+        let payload = format!(
+            "{bytes} {now_ms} {} {} {} {} {} {} {} {} {} {}\n",
+            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9]
+        );
         let _ = atomic_write_file(&self.usage_cache_path(), payload.as_bytes(), None, false);
     }
 
     pub fn record_usage_delta(&self, old_bytes: u64, new_bytes: u64) {
-        if let Some((prev, mtimes)) = self.load_usage_cache_raw() {
+        if let Some((prev, cached_at_ms, mtimes)) = self.load_usage_cache_raw() {
+            const USAGE_CACHE_TTL_MS: u64 = 1_000;
+            let now_ms = Self::now_epoch_ms();
+            let fresh = now_ms >= cached_at_ms && now_ms.saturating_sub(cached_at_ms) <= USAGE_CACHE_TTL_MS;
             let cur = self.usage_mtimes();
-            // Only preserve the cached baseline if `upper/` and `config.json` mtimes still match
-            // (workspace top-level mtime may legitimately advance from the write itself).
-            if mtimes[2..6] == cur[2..6] {
+            // Only preserve the cached baseline if still within TTL and `upper/`, `config.json`,
+            // `upper.enc`, and `vfs_rootfs/` mtimes still match (workspace top-level mtime may
+            // legitimately advance from the write itself).
+            if fresh && mtimes[2..10] == cur[2..10] {
                 self.store_usage_cache(prev.saturating_sub(old_bytes).saturating_add(new_bytes));
             } else {
                 self.invalidate_usage_cache();
@@ -778,6 +828,20 @@ impl SandboxLayout {
         let current = self.writable_usage_bytes();
         self.store_usage_cache(current);
         self.check_quota_with_current(current, additional_bytes, quota_bytes)
+    }
+
+    /// Fast-path writable usage lookup for `db_exec` (`PE-02`): reuses the short-TTL hardened
+    /// `.usage_cache.json` when safely below 90% of quota, falling back to a full tree walk
+    /// whenever the cache is missing/expired/invalidated or near quota.
+    pub(crate) fn cached_or_fresh_usage_for_quota(&self, quota_bytes: u64) -> u64 {
+        if let Some(cached) = self.load_valid_usage_cache()
+            && cached <= quota_bytes.saturating_mul(9) / 10
+        {
+            return cached;
+        }
+        let current = self.writable_usage_bytes();
+        self.store_usage_cache(current);
+        current
     }
 }
 

@@ -3,13 +3,15 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::Sha256;
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 const TICKET_KEY_DOMAIN: &[u8] = b"rsandbox-orch-lease-ticket-hmac-v1";
 const PTY_TICKET_DOMAIN_PREFIX: &[u8] = b"pty.";
+const MAX_TRACKED_PTY_JTIS: usize = 8192;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseTicketClaims {
@@ -30,11 +32,14 @@ pub struct PtyTicketClaims {
     pub exp_unix: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct TicketSigner {
     key: Option<Arc<Zeroizing<[u8; 32]>>>,
+    used_pty_jtis: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl std::fmt::Debug for TicketSigner {
@@ -47,14 +52,14 @@ impl TicketSigner {
     pub fn new(secret: impl AsRef<[u8]>) -> Self {
         let raw = secret.as_ref();
         if raw.is_empty() {
-            return Self { key: None };
+            return Self { key: None, used_pty_jtis: Arc::new(Mutex::new(HashMap::new())) };
         }
         // Derive a dedicated 32-byte domain-separated HMAC key so raw cluster_token is never reused directly.
         let mut mac = HmacSha256::new_from_slice(TICKET_KEY_DOMAIN).expect("static HMAC key");
         mac.update(raw);
         let mut derived = Zeroizing::new([0u8; 32]);
         derived.copy_from_slice(&mac.finalize().into_bytes());
-        Self { key: Some(Arc::new(derived)) }
+        Self { key: Some(Arc::new(derived)), used_pty_jtis: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     fn key_bytes(&self) -> Result<&[u8; 32]> {
@@ -121,10 +126,12 @@ impl TicketSigner {
         allowed_origin: Option<String>,
     ) -> Result<(String, DateTime<Utc>)> {
         let exp = Utc::now() + Duration::seconds(ttl_secs.clamp(5, 120) as i64);
+        let jti = rsandbox::crypto::random_token_hex(16)
+            .map_err(|e| OrchError::internal(format!("CSPRNG failed generating PTY ticket jti: {e}")))?;
         let claims = PtyTicketClaims {
             purpose: "pty".to_string(), sandbox_id: sandbox_id.to_string(),
             rsandbox_id: rsandbox_id.to_string(), node_id: node_id.to_string(),
-            lease_epoch, exp_unix: exp.timestamp(), allowed_origin,
+            lease_epoch, exp_unix: exp.timestamp(), allowed_origin, jti: Some(jti),
         };
         Ok((self.sign_claims(PTY_TICKET_DOMAIN_PREFIX, &claims)?, exp))
     }
@@ -138,6 +145,27 @@ impl TicketSigner {
             return Err(OrchError::unauthorized("PTY ticket expired"));
         }
         Ok(claims)
+    }
+
+    /// Marks a verified PTY ticket's `jti` (or token digest fallback) as consumed so it cannot be replayed.
+    pub fn consume_pty_ticket(&self, token: &str, claims: &PtyTicketClaims) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let replay_key = match claims.jti.as_deref().filter(|s| !s.is_empty()) {
+            Some(jti) => jti.to_string(),
+            None => hex::encode(Sha256::digest(token.as_bytes())),
+        };
+        let mut used = self.used_pty_jtis.lock().unwrap_or_else(|e| e.into_inner());
+        used.retain(|_, exp| *exp >= now);
+        if used.contains_key(&replay_key) {
+            return Err(OrchError::unauthorized("PTY ticket has already been used"));
+        }
+        if used.len() >= MAX_TRACKED_PTY_JTIS
+            && let Some(oldest_k) = used.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| k.clone())
+        {
+            used.remove(&oldest_k);
+        }
+        used.insert(replay_key, claims.exp_unix);
+        Ok(())
     }
 }
 
@@ -158,5 +186,15 @@ mod tests {
         let wrong = TicketSigner::new("other-secret");
         assert!(wrong.verify(&tok).is_err());
         assert!(signer.verify(&format!("{tok}x")).is_err());
+    }
+
+    #[test]
+    fn pty_ticket_has_jti_and_rejects_replay() {
+        let signer = TicketSigner::new("super-cluster-secret");
+        let (tok, _) = signer.sign_pty("orch_1", "sbx_abc", "worker-a", 4, 30).unwrap();
+        let claims = signer.verify_pty(&tok).unwrap();
+        assert!(claims.jti.as_deref().is_some_and(|j| j.len() == 32));
+        signer.consume_pty_ticket(&tok, &claims).unwrap();
+        assert!(signer.consume_pty_ticket(&tok, &claims).is_err());
     }
 }

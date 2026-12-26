@@ -129,6 +129,22 @@ pub fn split_kv_mount_and_subpath<'a>(raw_path: &'a str, explicit_mount: Option<
         .ok_or_else(|| SandboxError::invalid_arg(format!("Vault path '{raw_path}' must contain '<mount>/<path>'")))
 }
 #[inline]
+fn is_kv2_control_subpath(sub: &str) -> bool {
+    let first = sub.split('/').next().unwrap_or("");
+    matches!(first, "metadata" | "config" | "subkeys" | "delete" | "undelete" | "destroy")
+}
+
+#[inline]
+fn is_mount_data_prefix(clean: &str, explicit_mount: Option<&str>) -> bool {
+    matches!(split_kv_mount_and_subpath(clean, explicit_mount), Ok((_, "data")))
+}
+
+#[inline]
+fn target_has_kv2_control_subpath(clean: &str, explicit_mount: Option<&str>) -> bool {
+    split_kv_mount_and_subpath(clean, explicit_mount).is_ok_and(|(_, sub)| is_kv2_control_subpath(sub))
+}
+
+#[inline]
 fn logical_pair<'a>(clean: &'a str, explicit_mount: Option<&str>, strip_data: bool) -> (&'a str, &'a str) {
     if !strip_data { return (clean, ""); }
     match split_kv_mount_and_subpath(clean, explicit_mount) {
@@ -168,41 +184,78 @@ pub fn normalize_vault_path_for_match(raw_path: &str, explicit_mount: Option<&st
 
 /// Pre-compiled prefix allowlist for ~15 ns zero-allocation checks on hot paths.
 #[derive(Debug, Clone, Default)]
-pub struct CompiledVaultAllowlist { v2_prefixes: Vec<String>, v1_prefixes: Vec<String> }
+pub struct CompiledVaultAllowlist {
+    v2_prefixes: Vec<(String, bool)>,
+    v1_prefixes: Vec<String>,
+}
 impl CompiledVaultAllowlist {
     pub fn compile(allowed_prefixes: &[String], explicit_mount: Option<&str>) -> Self {
         let (mut v2_prefixes, mut v1_prefixes) = (Vec::with_capacity(allowed_prefixes.len()), Vec::with_capacity(allowed_prefixes.len()));
         for pfx in allowed_prefixes {
             if let Ok(clean) = validate_safe_vault_segments_borrowed(pfx, "Vault prefix") {
                 v1_prefixes.push(clean.to_string());
+                let from_mount_data = is_mount_data_prefix(clean, explicit_mount);
                 let (a, b) = logical_pair(clean, explicit_mount, true);
-                v2_prefixes.push(if b.is_empty() { a.to_string() } else { format!("{a}/{b}") });
+                let norm = if b.is_empty() { a.to_string() } else { format!("{a}/{b}") };
+                v2_prefixes.push((norm, from_mount_data));
             }
         }
         Self { v2_prefixes, v1_prefixes }
     }
     #[inline]
-    pub fn matches(&self, raw_path: &str, kv_version: VaultKvVersion, explicit_mount: Option<&str>) -> bool {
-        let strip = kv_version != VaultKvVersion::V1;
-        let list = if strip { &self.v2_prefixes } else { &self.v1_prefixes };
-        if list.is_empty() { return false; }
+    pub fn matches_v1(&self, raw_path: &str) -> bool {
+        if self.v1_prefixes.is_empty() { return false; }
         let Ok(clean_t) = validate_safe_vault_segments_borrowed(raw_path, "Vault path") else { return false; };
-        let (ta, tb) = logical_pair(clean_t, explicit_mount, strip);
-        list.iter().any(|p| pair_starts_with_segment(ta, tb, p, ""))
+        self.v1_prefixes.iter().any(|p| pair_starts_with_segment(clean_t, "", p, ""))
+    }
+    #[inline]
+    pub fn matches_v2(&self, raw_path: &str, explicit_mount: Option<&str>) -> bool {
+        if self.v2_prefixes.is_empty() { return false; }
+        let Ok(clean_t) = validate_safe_vault_segments_borrowed(raw_path, "Vault path") else { return false; };
+        let is_ctrl = target_has_kv2_control_subpath(clean_t, explicit_mount);
+        let (ta, tb) = logical_pair(clean_t, explicit_mount, true);
+        self.v2_prefixes.iter().any(|(p, from_mount_data)| {
+            !(is_ctrl && *from_mount_data) && pair_starts_with_segment(ta, tb, p, "")
+        })
+    }
+    #[inline]
+    pub fn matches(&self, raw_path: &str, kv_version: VaultKvVersion, explicit_mount: Option<&str>) -> bool {
+        match kv_version {
+            VaultKvVersion::V1 => self.matches_v1(raw_path),
+            VaultKvVersion::V2 => self.matches_v2(raw_path, explicit_mount),
+            VaultKvVersion::Auto => self.matches_v2(raw_path, explicit_mount) || self.matches_v1(raw_path),
+        }
     }
 }
-/// Zero-allocation, fail-closed, KV-version-aware prefix allowlist matcher (V-BUG-2 fix).
+/// Zero-allocation, fail-closed, KV-version-aware prefix allowlist matcher (V-BUG-2 + RT-05/FM-01 fix).
 pub fn vault_ref_matches_allowed_prefixes(raw_path: &str, kv_version: VaultKvVersion, explicit_mount: Option<&str>, allowed_prefixes: &[String]) -> bool {
     if allowed_prefixes.is_empty() { return false; }
     let Ok(clean_t) = validate_safe_vault_segments_borrowed(raw_path, "Vault path") else { return false; };
-    let strip = kv_version != VaultKvVersion::V1;
-    let (ta, tb) = logical_pair(clean_t, explicit_mount, strip);
-    allowed_prefixes.iter().any(|pfx| {
-        validate_safe_vault_segments_borrowed(pfx, "Vault prefix").ok().is_some_and(|cp| {
-            let (pa, pb) = logical_pair(cp, explicit_mount, strip);
-            pair_starts_with_segment(ta, tb, pa, pb)
+    let match_v1 = || {
+        allowed_prefixes.iter().any(|pfx| {
+            validate_safe_vault_segments_borrowed(pfx, "Vault prefix")
+                .ok()
+                .is_some_and(|cp| pair_starts_with_segment(clean_t, "", cp, ""))
         })
-    })
+    };
+    let match_v2 = || {
+        let is_ctrl = target_has_kv2_control_subpath(clean_t, explicit_mount);
+        let (ta, tb) = logical_pair(clean_t, explicit_mount, true);
+        allowed_prefixes.iter().any(|pfx| {
+            validate_safe_vault_segments_borrowed(pfx, "Vault prefix").ok().is_some_and(|cp| {
+                if is_ctrl && is_mount_data_prefix(cp, explicit_mount) {
+                    return false;
+                }
+                let (pa, pb) = logical_pair(cp, explicit_mount, true);
+                pair_starts_with_segment(ta, tb, pa, pb)
+            })
+        })
+    };
+    match kv_version {
+        VaultKvVersion::V1 => match_v1(),
+        VaultKvVersion::V2 => match_v2(),
+        VaultKvVersion::Auto => match_v2() || match_v1(),
+    }
 }
 #[inline]
 pub fn vault_path_matches_allowed_prefixes(raw_path: &str, explicit_mount: Option<&str>, allowed_prefixes: &[String]) -> bool {
@@ -363,10 +416,12 @@ fn bytes_to_zeroizing_utf8(mut raw: Zeroizing<Vec<u8>>, path: &Path, label: &str
 pub fn read_secret_file_raw(path: &Path, label: &str) -> Result<Zeroizing<Vec<u8>>> { Ok(open_read_with_fp(path, label)?.0) }
 pub fn read_secret_file_utf8(path: &Path, label: &str) -> Result<Zeroizing<String>> { bytes_to_zeroizing_utf8(read_secret_file_raw(path, label)?, path, label) }
 
+type BundleMap = HashMap<String, Arc<Zeroizing<String>>, FxBuildHasher>;
+
 struct CachedFileEntry {
     fp: FileFingerprint, raw_utf8: Arc<Zeroizing<String>>,
     parsed_json: OnceLock<std::result::Result<Arc<ZeroizingDoc>, String>>,
-    parsed_bundle: OnceLock<std::result::Result<Arc<HashMap<String, Arc<Zeroizing<String>>, FxBuildHasher>>, String>>,
+    parsed_bundle: OnceLock<std::result::Result<Arc<BundleMap>, String>>,
 }
 
 #[derive(Default)]
@@ -403,7 +458,7 @@ impl FileSecretStore {
         doc.get_field_arc(field, &fref.path.display().to_string())
     }
     pub fn resolve_bytes(&self, fref: &FileSecretRef) -> Result<Zeroizing<Vec<u8>>> { fref.decode_value_bytes(&self.resolve_arc(fref)?) }
-    fn load_bundle_arc(&self, path: &Path) -> Result<Arc<HashMap<String, Arc<Zeroizing<String>>, FxBuildHasher>>> {
+    fn load_bundle_arc(&self, path: &Path) -> Result<Arc<BundleMap>> {
         let ent = self.load_entry(path, "secret bundle file")?;
         ent.parsed_bundle.get_or_init(|| parse_bundle(&ent.raw_utf8, path).map(Arc::new))
             .as_ref().map(Arc::clone).map_err(|m| SandboxError::invalid_arg(m.clone()))
@@ -412,7 +467,7 @@ impl FileSecretStore {
     pub fn load_bundle(&self, path: &Path) -> Result<BTreeMap<String, Zeroizing<String>>> { Ok(self.load_bundle_arc(path)?.iter().map(|(k, v)| (k.clone(), (**v).clone())).collect()) }
 }
 
-fn parse_bundle(content: &str, path: &Path) -> std::result::Result<HashMap<String, Arc<Zeroizing<String>>, FxBuildHasher>, String> {
+fn parse_bundle(content: &str, path: &Path) -> std::result::Result<BundleMap, String> {
     if content.trim_start().starts_with('{') {
         let parsed: Value = serde_json::from_str(content).map_err(|e| format!("bundle '{}' invalid JSON: {e}", path.display()))?;
         if !parsed.is_object() { return Err(format!("bundle '{}' must be JSON object", path.display())); }
@@ -561,12 +616,14 @@ impl VaultCliArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)] struct KvCacheKey { canonical_path: String, kv_version: VaultKvVersion, version: Option<u64> }
 struct CachedKvDoc { doc: Arc<ZeroizingDoc>, fetched_at: Instant }
-type InFlightSlot = Arc<(Mutex<Option<std::result::Result<Arc<ZeroizingDoc>, String>>>, Condvar)>;
+type UriCacheMap = HashMap<String, (Arc<Zeroizing<String>>, Instant), FxBuildHasher>;
+type InFlightResult = std::result::Result<Arc<ZeroizingDoc>, String>;
+type InFlightSlot = Arc<(Mutex<Option<InFlightResult>>, Condvar)>;
 pub struct SecretResolver {
     vault_cfg: Option<VaultClientConfig>, vault_config_error: Option<String>,
     vault_client: Mutex<Option<Arc<VaultClient>>>, file_store: FileSecretStore,
     kv_cache: RwLock<HashMap<KvCacheKey, CachedKvDoc, FxBuildHasher>>,
-    uri_cache: RwLock<HashMap<String, (Arc<Zeroizing<String>>, Instant), FxBuildHasher>>,
+    uri_cache: RwLock<UriCacheMap>,
     in_flight: Mutex<HashMap<(KvCacheKey, u64), InFlightSlot>>,
     cache_epoch: AtomicU64,
     cache_ttl: Duration, secret_path: Option<String>, secret_file: Option<PathBuf>,
@@ -617,9 +674,25 @@ impl SecretResolver {
         Ok(c)
     }
     fn fetch_vault_doc_with_grace(&self, raw_path: &str, kv_version: VaultKvVersion, version: Option<u64>, stale_grace: Duration) -> Result<(Arc<ZeroizingDoc>, Instant)> {
+        self.fetch_vault_doc_with_policy(raw_path, kv_version, version, stale_grace, None, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_vault_doc_with_policy(
+        &self,
+        raw_path: &str,
+        kv_version: VaultKvVersion,
+        version: Option<u64>,
+        stale_grace: Duration,
+        allow_v2_path: Option<&dyn Fn(&str) -> bool>,
+        allow_v1_path: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<(Arc<ZeroizingDoc>, Instant)> {
         let clean = validate_vault_secret_path(raw_path)?;
         let eff_kv = self.eff_kv(kv_version);
-        let canonical_path = if eff_kv == VaultKvVersion::V1 { clean.clone() } else { normalize_vault_path_for_match(&clean, self.explicit_kv_mount())? };
+        let canonical_path = if eff_kv == VaultKvVersion::V2 {
+            normalize_vault_path_for_match(&clean, self.explicit_kv_mount())?
+        } else {
+            clean.clone()
+        };
         let key = KvCacheKey { canonical_path, kv_version: eff_kv, version };
         let (now, mut stale_candidate) = (Instant::now(), None);
         if (!self.cache_ttl.is_zero() || !stale_grace.is_zero()) && let Some(ent) = rw_read(&self.kv_cache).get(&key) {
@@ -658,7 +731,10 @@ impl SecretResolver {
         }
         let mut guard = FlightGuard { map: &self.in_flight, key: flight_key, slot: Arc::clone(&slot), done: false };
         metrics::counter!("rsandbox_vault_cache_events_total", "result" => "miss", "source" => "vault").increment(1);
-        match self.get_or_init_vault_client().and_then(|c| c.read_kv_secret(&clean, kv_version, version)).map(|v| Arc::new(ZeroizingDoc::new(v))) {
+        match self.get_or_init_vault_client()
+            .and_then(|c| c.read_kv_secret_checked(&clean, eff_kv, version, allow_v2_path, allow_v1_path))
+            .map(|v| Arc::new(ZeroizingDoc::new(v)))
+        {
             Ok(doc) => {
                 let ts = Instant::now();
                 if (!self.cache_ttl.is_zero() || !stale_grace.is_zero())
@@ -681,7 +757,7 @@ impl SecretResolver {
             Err(err) => {
                 *lock_unpoisoned(&slot.0) = Some(Err(err.message.clone()));
                 guard.done = true; slot.1.notify_all();
-                stale_candidate.map(|s| { metrics::counter!("rsandbox_vault_cache_events_total", "result" => "stale_fallback", "source" => "vault").increment(1); s }).ok_or(err)
+                stale_candidate.inspect(|_| { metrics::counter!("rsandbox_vault_cache_events_total", "result" => "stale_fallback", "source" => "vault").increment(1); }).ok_or(err)
             }
         }
     }
@@ -743,29 +819,87 @@ impl SecretResolver {
         }
     }
 
-    fn validate_vref_with(&self, uri: &str, scope: &str, check: impl FnOnce(&VaultSecretRef, VaultKvVersion) -> bool) -> Result<VaultSecretRef> {
+    fn validate_vref_with(
+        &self,
+        uri: &str,
+        scope: &str,
+        check_v2: impl FnOnce(&VaultSecretRef) -> bool,
+        check_v1: impl FnOnce(&VaultSecretRef) -> bool,
+    ) -> Result<VaultSecretRef> {
         if is_file_ref_str(uri) { return Err(SandboxError::cmd_denied(format!("file:// secret references are forbidden in {scope}"))); }
-        let vref = VaultSecretRef::parse(uri)?;
-        if !check(&vref, self.eff_kv(vref.kv_version)) {
-            return Err(SandboxError::cmd_denied(format!("Vault reference '{}' denied for {scope}", vref.canonical_uri())));
+        let mut vref = VaultSecretRef::parse(uri)?;
+        let eff_kv = self.eff_kv(vref.kv_version);
+        match eff_kv {
+            VaultKvVersion::V1 => {
+                if !check_v1(&vref) {
+                    return Err(SandboxError::cmd_denied(format!("Vault reference '{}' denied for {scope}", vref.canonical_uri())));
+                }
+            }
+            VaultKvVersion::V2 => {
+                if !check_v2(&vref) {
+                    return Err(SandboxError::cmd_denied(format!("Vault reference '{}' denied for {scope}", vref.canonical_uri())));
+                }
+            }
+            VaultKvVersion::Auto => {
+                let (ok_v2, ok_v1) = (check_v2(&vref), check_v1(&vref));
+                if !ok_v2 && !ok_v1 {
+                    return Err(SandboxError::cmd_denied(format!("Vault reference '{}' denied for {scope}", vref.canonical_uri())));
+                }
+                // Narrow `Auto` whenever only one KV version's path matches the allowlist so
+                // `/data/` stripping can NEVER silently fall back to KV v1 on an unauthorized path.
+                if ok_v2 && !ok_v1 {
+                    vref.kv_version = VaultKvVersion::V2;
+                } else if !ok_v2 && ok_v1 {
+                    vref.kv_version = VaultKvVersion::V1;
+                }
+            }
         }
         Ok(vref)
     }
     pub fn validate_vault_ref_allowed(&self, uri: &str, allowed: &[String], scope: &str) -> Result<VaultSecretRef> {
-        self.validate_vref_with(uri, scope, |v, kv| vault_ref_matches_allowed_prefixes(&v.raw_path, kv, self.explicit_kv_mount(), allowed))
+        let em = self.explicit_kv_mount();
+        self.validate_vref_with(
+            uri,
+            scope,
+            |v| vault_ref_matches_allowed_prefixes(&v.raw_path, VaultKvVersion::V2, em, allowed),
+            |v| vault_ref_matches_allowed_prefixes(&v.raw_path, VaultKvVersion::V1, em, allowed),
+        )
     }
     pub fn validate_keychain_vault_ref(&self, uri: &str) -> Result<VaultSecretRef> {
-        self.validate_vref_with(uri, "sandbox keychain", |v, kv| self.compiled_kc_allowlist.matches(&v.raw_path, kv, self.explicit_kv_mount()))
+        let em = self.explicit_kv_mount();
+        self.validate_vref_with(
+            uri,
+            "sandbox keychain",
+            |v| self.compiled_kc_allowlist.matches_v2(&v.raw_path, em),
+            |v| self.compiled_kc_allowlist.matches_v1(&v.raw_path),
+        )
     }
     pub fn resolve_vault_ref_checked(&self, uri: &str, allowed: &[String], scope: &str) -> Result<Zeroizing<String>> { self.resolve_vault_ref_checked_with_grace(uri, allowed, scope, Duration::ZERO) }
     pub fn resolve_vault_ref_checked_with_grace(&self, uri: &str, allowed: &[String], scope: &str, grace: Duration) -> Result<Zeroizing<String>> {
-        self.resolve_vault_ref_with_grace(&self.validate_vault_ref_allowed(uri, allowed, scope)?, grace)
+        let vref = self.validate_vault_ref_allowed(uri, allowed, scope)?;
+        let em = self.explicit_kv_mount();
+        let allow_v2 = |p: &str| vault_ref_matches_allowed_prefixes(p, VaultKvVersion::V2, em, allowed);
+        let allow_v1 = |p: &str| vault_ref_matches_allowed_prefixes(p, VaultKvVersion::V1, em, allowed);
+        let (doc, _) = self.fetch_vault_doc_with_policy(&vref.raw_path, vref.kv_version, vref.version, grace, Some(&allow_v2), Some(&allow_v1))?;
+        let raw = doc.get_field_arc(&vref.field, &format!("vault://{}", vref.raw_path))?;
+        Ok((*Self::decode_utf8_if_b64(raw, vref.encoding, &vref.canonical_uri())?).clone())
     }
     pub fn resolve_vault_ref_bytes_checked_with_grace(&self, uri: &str, allowed: &[String], scope: &str, grace: Duration) -> Result<Zeroizing<Vec<u8>>> {
-        self.resolve_vault_ref_bytes_with_grace(&self.validate_vault_ref_allowed(uri, allowed, scope)?, grace)
+        let vref = self.validate_vault_ref_allowed(uri, allowed, scope)?;
+        let em = self.explicit_kv_mount();
+        let allow_v2 = |p: &str| vault_ref_matches_allowed_prefixes(p, VaultKvVersion::V2, em, allowed);
+        let allow_v1 = |p: &str| vault_ref_matches_allowed_prefixes(p, VaultKvVersion::V1, em, allowed);
+        let (doc, _) = self.fetch_vault_doc_with_policy(&vref.raw_path, vref.kv_version, vref.version, grace, Some(&allow_v2), Some(&allow_v1))?;
+        vref.decode_value_bytes(&doc.get_field_arc(&vref.field, &format!("vault://{}", vref.raw_path))?)
     }
     pub fn resolve_keychain_vault_ref(&self, uri: &str) -> Result<Zeroizing<String>> {
-        self.resolve_vault_ref_with_grace(&self.validate_keychain_vault_ref(uri)?, Duration::ZERO)
+        let vref = self.validate_keychain_vault_ref(uri)?;
+        let em = self.explicit_kv_mount();
+        let allow_v2 = |p: &str| self.compiled_kc_allowlist.matches_v2(p, em);
+        let allow_v1 = |p: &str| self.compiled_kc_allowlist.matches_v1(p);
+        let (doc, _) = self.fetch_vault_doc_with_policy(&vref.raw_path, vref.kv_version, vref.version, Duration::ZERO, Some(&allow_v2), Some(&allow_v1))?;
+        let raw = doc.get_field_arc(&vref.field, &format!("vault://{}", vref.raw_path))?;
+        Ok((*Self::decode_utf8_if_b64(raw, vref.encoding, &vref.canonical_uri())?).clone())
     }
 
     pub fn resolve_bundle_str(&self, key: &str) -> Result<Option<Zeroizing<String>>> { self.resolve_bundle_str_with_grace(key, Duration::ZERO) }

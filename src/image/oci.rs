@@ -299,8 +299,16 @@ fn pull_oci_image_inner<F: Fn(OciPullProgress) + Send + Sync>(
     let client = OciRegistryClient::new(reference.registry.clone(), creds, opts.insecure_http, opts.use_docker_config, deadline);
 
     let (manifest_digest, image_manifest) = client.fetch_manifest_by_ref(reference, reference.manifest_ref(), reference.digest.as_deref(), platform, 0)?;
+    const MAX_OCI_LAYERS: usize = 256;
     if image_manifest.layers.is_empty() {
         return Err(SandboxError::registry(format!("OCI manifest for '{}' contains no filesystem layers", reference.canonical_string())));
+    }
+    if image_manifest.layers.len() > MAX_OCI_LAYERS {
+        return Err(SandboxError::registry(format!(
+            "OCI manifest for '{}' exceeds maximum supported layer count ({} > {MAX_OCI_LAYERS})",
+            reference.canonical_string(),
+            image_manifest.layers.len()
+        )));
     }
     let config_digest = normalize_sha256_digest(&image_manifest.config.digest)?;
     let config_bytes = client.fetch_blob_bytes(&reference.repository, &config_digest, MAX_CONFIG_BYTES)?;
@@ -803,7 +811,7 @@ impl OciRegistryClient {
     }
 
     fn exchange_bearer_token(&self, challenge: &BearerChallenge) -> Result<Zeroizing<String>> {
-        enforce_https_unless_insecure(&challenge.realm, self.insecure_http)?;
+        validate_public_remote_url(&challenge.realm, self.insecure_http)?;
         let mut token_url = challenge.realm.clone();
         let mut has_q = token_url.contains('?');
         for (k, val) in [("service", &challenge.service), ("scope", &challenge.scope)] {
@@ -851,7 +859,7 @@ impl OciRegistryClient {
             if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
                 let loc = resp.header("location").ok_or_else(|| SandboxError::registry(format!("registry returned HTTP {} without Location header", resp.status())))?;
                 let next_url = resolve_redirect_url(&current_url, loc)?;
-                enforce_https_unless_insecure(&next_url, self.insecure_http)?;
+                validate_public_remote_url(&next_url, self.insecure_http)?;
                 current_url = next_url;
                 continue;
             }
@@ -1047,6 +1055,79 @@ fn enforce_https_unless_insecure(url: &str, insecure_http: bool) -> Result<()> {
     Err(SandboxError::invalid_arg(format!("unsupported URL scheme in '{url}'")))
 }
 
+fn is_forbidden_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                // CGNAT / shared address space (100.64.0.0/10, including cloud metadata 100.100.100.200)
+                || (a == 100 && (b & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(mapped));
+            }
+            if let Some(compat) = v6.to_ipv4() {
+                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(compat));
+            }
+            let s0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (s0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+pub(super) fn validate_public_remote_url(url: &str, insecure_http: bool) -> Result<()> {
+    enforce_https_unless_insecure(url, insecure_http)?;
+    if insecure_http {
+        return Ok(());
+    }
+    let origin = parse_url_origin(url)?;
+    let host_trim = origin.host.trim_end_matches('.');
+    if host_trim.eq_ignore_ascii_case("localhost") || host_trim.ends_with(".localhost") {
+        return Err(SandboxError::registry(format!(
+            "refusing redirect/auth URL '{url}' targeting loopback host '{}'",
+            origin.host
+        )));
+    }
+    if let Ok(ip) = host_trim.parse::<std::net::IpAddr>() {
+        if is_forbidden_ssrf_ip(ip) {
+            return Err(SandboxError::registry(format!(
+                "refusing redirect/auth URL '{url}' targeting non-public IP address '{ip}'"
+            )));
+        }
+        return Ok(());
+    }
+    use std::net::ToSocketAddrs;
+    let addrs = (host_trim, origin.port).to_socket_addrs().map_err(|e| {
+        SandboxError::registry(format!("failed to resolve remote host '{}' for '{url}': {e}", origin.host))
+    })?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_forbidden_ssrf_ip(addr.ip()) {
+            return Err(SandboxError::registry(format!(
+                "refusing redirect/auth URL '{url}' resolving to non-public IP address '{}'",
+                addr.ip()
+            )));
+        }
+    }
+    if !saw_any {
+        return Err(SandboxError::registry(format!("remote host '{}' resolved to no addresses", origin.host)));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlOrigin { pub scheme: String, pub host: String, pub port: u16 }
 
@@ -1066,7 +1147,7 @@ pub fn parse_url_origin(url: &str) -> Result<UrlOrigin> {
     Ok(UrlOrigin { scheme: scheme_lower, host, port })
 }
 
-fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
+pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
     let loc = location.trim();
     if loc.bytes().any(|b| b == b'\\' || b.is_ascii_control() || b.is_ascii_whitespace()) {
         return Err(SandboxError::registry(format!("malformed redirect Location '{loc}'")));
@@ -1204,5 +1285,33 @@ mod tests {
         for blocked in ["LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "OPENSSL_CONF", "http_proxy", "HTTPS_PROXY", "RSANDBOX_KEYCHAIN_TOKEN", "SANDBOX_ID"] {
             assert!(!env.contains_key(blocked), "{blocked} must be stripped");
         }
+    }
+
+    #[test]
+    fn phase2_validate_public_remote_url_blocks_ssrf_targets() {
+        for bad in [
+            "https://127.0.0.1/token",
+            "https://localhost/token",
+            "https://foo.localhost/token",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/token",
+            "https://172.16.1.1/token",
+            "https://192.168.1.1/token",
+            "https://100.100.100.200/latest/meta-data/",
+            "https://[::1]/token",
+            "https://[fe80::1]/token",
+            "https://[fc00::1]/token",
+            "https://[::ffff:169.254.169.254]/token",
+            "http://example.com/token",
+        ] {
+            assert!(
+                validate_public_remote_url(bad, false).is_err(),
+                "SSRF / plain-HTTP URL '{bad}' must be rejected when insecure_http=false"
+            );
+        }
+        // When insecure_http=true (local mock registry), loopback HTTP is permitted.
+        assert!(validate_public_remote_url("http://127.0.0.1:5000/v2/", true).is_ok());
+        // Public IP literal over HTTPS is permitted.
+        assert!(validate_public_remote_url("https://1.1.1.1/token", false).is_ok());
     }
 }

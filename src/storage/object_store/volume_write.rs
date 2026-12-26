@@ -5,9 +5,10 @@ use crate::crypto::random_token_hex;
 use crate::error::{ErrorCode, Result, SandboxError};
 use crate::image::sha256_file;
 use crate::util::lock_unpoisoned;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -21,9 +22,32 @@ struct VolumePlan { batch_id: String, changes: Vec<Change> }
 #[serde(untagged)]
 enum StoredVolumePlan { V2(VolumePlan), Legacy(Vec<Change>) }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VolumeFenceRecord {
+    pub prefix: String,
+    pub owner_sandbox_id: String,
+    pub owner_lease_epoch: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn normalize_volume_prefix(prefix: &str) -> String {
+    prefix
+        .trim()
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn normalize_and_validate_key(prefix: &str) -> Result<String> {
-    let norm = normalize_object_key("", prefix)?;
-    if norm.is_empty() || matches!(norm.split('/').next(), Some("sandboxes" | "images" | ".rsandbox-cas.lock" | "_rsandbox_checks")) {
+    let raw_norm = normalize_object_key("", prefix.trim())?;
+    let norm = normalize_volume_prefix(&raw_norm);
+    if norm.is_empty()
+        || matches!(
+            norm.split('/').next(),
+            Some("sandboxes" | "images" | ".rsandbox-cas.lock" | "_rsandbox_checks" | "_volumes")
+        )
+    {
         return Err(SandboxError::invalid_arg("RW volume requires its own object prefix outside sandbox and image metadata"));
     }
     Ok(norm)
@@ -31,6 +55,287 @@ fn normalize_and_validate_key(prefix: &str) -> Result<String> {
 
 pub fn validate_prefix(prefix: &str) -> Result<()> {
     normalize_and_validate_key(prefix).map(|_| ())
+}
+
+pub fn volume_fence_key(prefix: &str) -> String {
+    let norm = normalize_volume_prefix(prefix);
+    let hash = hex::encode(Sha256::digest(norm.as_bytes()));
+    format!("_volumes/{hash}/fence.json")
+}
+
+pub fn read_volume_fence(store: &dyn ObjectStore, prefix: &str) -> Result<Option<VolumeFenceRecord>> {
+    let norm = normalize_and_validate_key(prefix)?;
+    let key = volume_fence_key(&norm);
+    let Some(raw) = store.get(&key)? else {
+        return Ok(None);
+    };
+    let rec: VolumeFenceRecord = serde_json::from_slice(&raw)
+        .map_err(|e| SandboxError::obj_store(format!("corrupt volume fence record at '{key}': {e}")))?;
+    Ok(Some(rec))
+}
+
+fn strict_ancestor_prefixes(norm: &str) -> Vec<String> {
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(segs.len() - 1);
+    let mut cur = String::new();
+    for seg in &segs[..segs.len() - 1] {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        out.push(cur.clone());
+    }
+    out
+}
+
+fn is_strict_descendant(candidate: &str, parent: &str) -> bool {
+    let cand_norm = normalize_volume_prefix(candidate);
+    let parent_norm = normalize_volume_prefix(parent);
+    if parent_norm.is_empty() {
+        return !cand_norm.is_empty();
+    }
+    cand_norm.len() > parent_norm.len()
+        && cand_norm.starts_with(&parent_norm)
+        && cand_norm.as_bytes()[parent_norm.len()] == b'/'
+}
+
+struct OverlappingFence {
+    key: String,
+    record: VolumeFenceRecord,
+    etag: Option<String>,
+}
+
+fn find_overlapping_volume_fences(store: &dyn ObjectStore, norm: &str) -> Result<Vec<OverlappingFence>> {
+    let self_key = volume_fence_key(norm);
+    let mut checked_keys: HashSet<String> = HashSet::new();
+    checked_keys.insert(self_key);
+
+    let found = Mutex::new(Vec::new());
+    let ancestors = strict_ancestor_prefixes(norm);
+    let mut anc_keys = Vec::with_capacity(ancestors.len());
+    for anc in ancestors {
+        let k = volume_fence_key(&anc);
+        if checked_keys.insert(k.clone()) {
+            anc_keys.push(k);
+        }
+    }
+    if !anc_keys.is_empty() {
+        run_parallel_bounded(&anc_keys, 8, |k| {
+            let Some((raw, etag)) = store.get_with_etag(k)? else {
+                return Ok(());
+            };
+            let record: VolumeFenceRecord = serde_json::from_slice(&raw)
+                .map_err(|e| SandboxError::obj_store(format!("corrupt volume fence record at '{k}': {e}")))?;
+            lock_unpoisoned(&found).push(OverlappingFence { key: k.clone(), record, etag });
+            Ok(())
+        })?;
+    }
+
+    let desc_candidates: Vec<String> = store
+        .list("_volumes/")?
+        .into_iter()
+        .map(|o| o.key)
+        .filter(|k| k.ends_with("/fence.json") && !checked_keys.contains(k))
+        .collect();
+    if !desc_candidates.is_empty() {
+        run_parallel_bounded(&desc_candidates, 8, |k| {
+            let Some((raw, etag)) = store.get_with_etag(k)? else {
+                return Ok(());
+            };
+            let Ok(record) = serde_json::from_slice::<VolumeFenceRecord>(&raw) else {
+                return Ok(());
+            };
+            if is_strict_descendant(&record.prefix, norm) {
+                lock_unpoisoned(&found).push(OverlappingFence { key: k.clone(), record, etag });
+            }
+            Ok(())
+        })?;
+    }
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn fence_superseded_volume_owner(store: &dyn ObjectStore, old_rec: &VolumeFenceRecord) -> Result<()> {
+    let has_manifest = store.head(&SyncEngine::manifest_key(&old_rec.owner_sandbox_id))?.is_some();
+    let existing_fence = SyncEngine::read_fence(&old_rec.owner_sandbox_id, store)?;
+    if !has_manifest && existing_fence.is_none() {
+        // Prior owner has no remote manifest or fence (already deleted or transient pre-fence ID),
+        // so it can never pass `publish()`'s manifest check; avoid creating orphan metadata.
+        return Ok(());
+    }
+    let target_epoch = old_rec.owner_lease_epoch.saturating_add(1);
+    match SyncEngine::write_fence(&old_rec.owner_sandbox_id, "volume-fence-handoff", target_epoch, store) {
+        Ok(_) => Ok(()),
+        // Already fenced at an equal or newer epoch by another actor.
+        Err(e) if e.code == ErrorCode::LeaseFenced => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn delete_volume_fence_if_unchanged(
+    store: &dyn ObjectStore,
+    key: &str,
+    expected: &VolumeFenceRecord,
+    etag: Option<&str>,
+) -> Result<()> {
+    if let Some(tag) = etag
+        && store.supports_conditional_delete().unwrap_or(false)
+    {
+        return match store.delete_conditional(key, tag) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code == ErrorCode::SyncConflict => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    let Some(raw) = store.get(key)? else {
+        return Ok(());
+    };
+    if let Ok(cur) = serde_json::from_slice::<VolumeFenceRecord>(&raw)
+        && cur.owner_sandbox_id == expected.owner_sandbox_id
+        && cur.owner_lease_epoch == expected.owner_lease_epoch
+    {
+        let _ = store.delete(key);
+    }
+    Ok(())
+}
+
+pub fn write_volume_fence(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    owner_sandbox_id: &str,
+    owner_lease_epoch: u64,
+) -> Result<()> {
+    let norm = normalize_and_validate_key(prefix)?;
+    if owner_sandbox_id.trim().is_empty() {
+        return Err(SandboxError::invalid_arg("volume fence owner_sandbox_id must not be empty"));
+    }
+
+    // Pre-check: reject same-sandbox epoch regressions across overlapping strict ancestor/descendant fences
+    // before mutating any state.
+    for ov in find_overlapping_volume_fences(store, &norm)? {
+        if ov.record.owner_sandbox_id == owner_sandbox_id && ov.record.owner_lease_epoch > owner_lease_epoch {
+            return Err(SandboxError::fenced(format!(
+                "RW volume prefix '{norm}' overlaps '{}' already fenced by sandbox '{owner_sandbox_id}' at newer epoch {} (attempted {owner_lease_epoch})",
+                ov.record.prefix, ov.record.owner_lease_epoch
+            )));
+        }
+    }
+
+    // Step 1: Publish the new owner's fence at `norm` FIRST via CAS so any concurrent `settle()` on
+    // a superseded owner immediately sees the new owner and aborts stale pending writes to `norm`.
+    let key = volume_fence_key(&norm);
+    let mut committed = false;
+    for _ in 0..8 {
+        let (existing, tag) = match store.get_with_etag(&key)? {
+            Some((raw, etag)) => {
+                let cur: VolumeFenceRecord = serde_json::from_slice(&raw)
+                    .map_err(|e| SandboxError::obj_store(format!("corrupt volume fence record at '{key}': {e}")))?;
+                (Some(cur), etag)
+            }
+            None => (None, None),
+        };
+        if let Some(cur) = existing
+            && cur.owner_sandbox_id == owner_sandbox_id
+        {
+            if cur.owner_lease_epoch > owner_lease_epoch {
+                return Err(SandboxError::fenced(format!(
+                    "RW volume prefix '{norm}' already fenced by sandbox '{owner_sandbox_id}' at newer epoch {} (attempted {owner_lease_epoch})",
+                    cur.owner_lease_epoch
+                )));
+            }
+            if cur.owner_lease_epoch == owner_lease_epoch {
+                // Still proceed to Step 2/3 so retries heal any crash between Step 1 and Step 3.
+                committed = true;
+                break;
+            }
+        }
+        let rec = VolumeFenceRecord {
+            prefix: norm.clone(),
+            owner_sandbox_id: owner_sandbox_id.to_string(),
+            owner_lease_epoch,
+            updated_at: Utc::now(),
+        };
+        match store.put_conditional(&key, &serde_json::to_vec(&rec)?, tag.as_deref()) {
+            Ok(_) => {
+                committed = true;
+                break;
+            }
+            Err(e) if e.code == ErrorCode::SyncConflict => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if !committed {
+        return Err(SandboxError::conflict(format!(
+            "write_volume_fence for prefix '{norm}' exceeded CAS retry limit"
+        )));
+    }
+
+    // Step 2 & 3: Fence superseded owners of strict ancestor/descendant prefixes at their sandbox
+    // manifest (`old_epoch + 1`) BEFORE conditionally removing the stale overlapping `_volumes/*/fence.json`,
+    // preventing both split-brain writes from partitioned prior owners and permanent false fencing of
+    // parent->child, concurrent sibling, or child->parent volume handoffs.
+    for ov in find_overlapping_volume_fences(store, &norm)? {
+        if ov.record.owner_sandbox_id != owner_sandbox_id {
+            fence_superseded_volume_owner(store, &ov.record)?;
+            delete_volume_fence_if_unchanged(store, &ov.key, &ov.record, ov.etag.as_deref())?;
+        } else if ov.record.owner_lease_epoch < owner_lease_epoch {
+            delete_volume_fence_if_unchanged(store, &ov.key, &ov.record, ov.etag.as_deref())?;
+        } else if ov.record.owner_lease_epoch > owner_lease_epoch {
+            return Err(SandboxError::fenced(format!(
+                "RW volume prefix '{norm}' overlaps '{}' fenced by sandbox '{owner_sandbox_id}' at newer epoch {} (attempted {owner_lease_epoch})",
+                ov.record.prefix, ov.record.owner_lease_epoch
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn collect_candidate_volume_prefixes<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut prefixes = BTreeSet::new();
+    for key in keys {
+        let segs: Vec<&str> = key.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        let limit = if segs.len() > 1 { segs.len() - 1 } else { 1 };
+        let mut cur = String::new();
+        for seg in &segs[..limit] {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            prefixes.insert(cur.clone());
+        }
+    }
+    prefixes.into_iter().collect()
+}
+
+fn check_volume_fences(
+    sandbox_id: &str,
+    expected_epoch: u64,
+    prefixes: &[String],
+    store: &dyn ObjectStore,
+) -> Result<()> {
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    run_parallel_bounded(prefixes, 8, |prefix| {
+        let key = volume_fence_key(prefix);
+        let Some(raw) = store.get(&key)? else {
+            return Ok(());
+        };
+        let fence: VolumeFenceRecord = serde_json::from_slice(&raw)
+            .map_err(|e| SandboxError::obj_store(format!("corrupt volume fence record at '{key}': {e}")))?;
+        if fence.owner_sandbox_id != sandbox_id || fence.owner_lease_epoch > expected_epoch {
+            return Err(SandboxError::fenced(format!(
+                "RW volume prefix '{}' is fenced by sandbox '{}' at epoch {} (caller '{}' epoch {})",
+                fence.prefix, fence.owner_sandbox_id, fence.owner_lease_epoch, sandbox_id, expected_epoch
+            )));
+        }
+        Ok(())
+    })
 }
 
 fn object(id: &str, kind: &str, hash: &str) -> String { format!("sandboxes/{id}/_objects/{kind}/{hash}") }
@@ -80,6 +385,11 @@ pub fn publish(id: &str, epoch: u64, uploads: &[(String, PathBuf)], deletes: &[S
         norm_deletes.push(norm);
     }
 
+    let vol_prefixes = collect_candidate_volume_prefixes(
+        norm_uploads.iter().map(|(k, _)| k.as_str()).chain(norm_deletes.iter().map(String::as_str)),
+    );
+    check_volume_fences(id, epoch, &vol_prefixes, store)?;
+
     let (batch_id, staged_files, uploaded_staging_keys, local_by_digest, changes) = (
         random_token_hex(8)?, Mutex::new(Vec::new()), Mutex::new(Vec::new()), Mutex::new(HashMap::new()),
         Mutex::new(Vec::with_capacity(norm_uploads.len() + norm_deletes.len())),
@@ -112,6 +422,10 @@ pub fn publish(id: &str, epoch: u64, uploads: &[(String, PathBuf)], deletes: &[S
 
     let mut plan = changes.into_inner().unwrap_or_else(|e| e.into_inner());
     if plan.is_empty() { return Ok(()); }
+    if let Err(e) = check_volume_fences(id, epoch, &vol_prefixes, store) {
+        delete_keys_best_effort(uploaded_staging_keys, store);
+        return Err(e);
+    }
     plan.sort_by(|a, b| a.key.cmp(&b.key));
     let stored_plan = VolumePlan { batch_id: batch_id.clone(), changes: plan };
     let bytes = serde_json::to_vec(&stored_plan)?;
@@ -147,7 +461,7 @@ pub fn publish(id: &str, epoch: u64, uploads: &[(String, PathBuf)], deletes: &[S
         }
     };
     let local_map = local_by_digest.into_inner().unwrap_or_else(|e| e.into_inner());
-    let res = apply(id, committed_doc, committed_etag, Some(&local_map), store);
+    let res = apply(id, committed_doc, committed_etag, Some(&local_map), store, false);
     drop(staged_files);
     res
 }
@@ -156,7 +470,7 @@ pub(super) fn settle(id: &str, store: &dyn ObjectStore) -> Result<()> {
     let Some((bytes, tag)) = store.get_with_etag(&SyncEngine::manifest_key(id))? else { return Ok(()) };
     let doc: serde_json::Value = serde_json::from_slice(&bytes)?;
     if doc["volume_write"].is_null() { return Ok(()); }
-    apply(id, doc, tag, None, store)
+    apply(id, doc, tag, None, store, true)
 }
 
 fn verify_target_matches_intended(change: &Change, store: &dyn ObjectStore) -> Result<bool> {
@@ -171,7 +485,47 @@ fn verify_target_matches_intended(change: &Change, store: &dyn ObjectStore) -> R
     })
 }
 
-fn apply(id: &str, mut doc: serde_json::Value, tag: Option<String>, local_by_digest: Option<&HashMap<String, PathBuf>>, store: &dyn ObjectStore) -> Result<()> {
+struct ReservationCleanup<'a> {
+    id: &'a str,
+    manifest_key: &'a str,
+    hash: &'a str,
+    plan_key: &'a str,
+    batch_id: Option<&'a str>,
+    plan: &'a [Change],
+}
+
+fn clear_volume_write_reservation(
+    mut doc: serde_json::Value,
+    tag: Option<&str>,
+    cleanup: &ReservationCleanup<'_>,
+    store: &dyn ObjectStore,
+) -> Result<()> {
+    doc.as_object_mut()
+        .ok_or_else(|| SandboxError::obj_store("RW volume lease manifest root must be a JSON object"))?
+        .remove("volume_write");
+    let nonce = random_token_hex(8).unwrap_or_else(|_| "0".to_string());
+    let marker = format!("{}:{nonce}", cleanup.hash);
+    doc["last_volume_write"] = serde_json::json!(&marker);
+    if let Err(e) = store.put_conditional(cleanup.manifest_key, &serde_json::to_vec(&doc)?, tag) {
+        // Check if our finalization commit actually succeeded despite a lost response.
+        let committed = store.get(cleanup.manifest_key).ok().flatten()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|cur| cur["last_volume_write"].as_str() == Some(marker.as_str()));
+        if !committed { return Err(e); }
+    }
+    let _ = store.delete(cleanup.plan_key);
+    if let Some(bid) = cleanup.batch_id { cleanup_staged_blobs(cleanup.id, bid, cleanup.plan, store); }
+    Ok(())
+}
+
+fn apply(
+    id: &str,
+    doc: serde_json::Value,
+    tag: Option<String>,
+    local_by_digest: Option<&HashMap<String, PathBuf>>,
+    store: &dyn ObjectStore,
+    abort_if_fenced: bool,
+) -> Result<()> {
     let key = SyncEngine::manifest_key(id);
     let hash = doc["volume_write"].as_str().ok_or_else(|| SandboxError::invalid_arg("invalid RW volume intent"))?.to_owned();
     let plan_key = object(id, "volume-plans", &hash);
@@ -185,6 +539,24 @@ fn apply(id: &str, mut doc: serde_json::Value, tag: Option<String>, local_by_dig
         StoredVolumePlan::V2(vp) => (Some(vp.batch_id), vp.changes),
         StoredVolumePlan::Legacy(changes) => (None, changes),
     };
+    let cleanup = ReservationCleanup {
+        id,
+        manifest_key: &key,
+        hash: &hash,
+        plan_key: &plan_key,
+        batch_id: batch_id.as_deref(),
+        plan: &plan,
+    };
+    if let Some(owner_epoch) = doc["owner"]["lease_epoch"].as_u64() {
+        let plan_prefixes = collect_candidate_volume_prefixes(plan.iter().map(|c| c.key.as_str()));
+        if let Err(e) = check_volume_fences(id, owner_epoch, &plan_prefixes, store) {
+            if e.code == ErrorCode::LeaseFenced {
+                let _ = clear_volume_write_reservation(doc, tag.as_deref(), &cleanup, store);
+                return if abort_if_fenced { Ok(()) } else { Err(e) };
+            }
+            return Err(e);
+        }
+    }
     let has_deletes = plan.iter().any(|c| c.content.is_none() && c.previous.is_some());
     let (use_cond_delete, externally_modified) = (!has_deletes || store.supports_conditional_delete().unwrap_or(false), AtomicBool::new(false));
 
@@ -225,19 +597,7 @@ fn apply(id: &str, mut doc: serde_json::Value, tag: Option<String>, local_by_dig
         }
     })?;
 
-    doc.as_object_mut().ok_or_else(|| SandboxError::obj_store("RW volume lease manifest root must be a JSON object"))?.remove("volume_write");
-    let nonce = random_token_hex(8).unwrap_or_else(|_| "0".to_string());
-    let marker = format!("{hash}:{nonce}");
-    doc["last_volume_write"] = serde_json::json!(&marker);
-    if let Err(e) = store.put_conditional(&key, &serde_json::to_vec(&doc)?, tag.as_deref()) {
-        // Check if our finalization commit actually succeeded despite a lost response.
-        let committed = store.get(&key).ok().flatten()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|cur| cur["last_volume_write"].as_str() == Some(marker.as_str()));
-        if !committed { return Err(e); }
-    }
-    let _ = store.delete(&plan_key);
-    if let Some(bid) = batch_id.as_deref() { cleanup_staged_blobs(id, bid, &plan, store); }
+    clear_volume_write_reservation(doc, tag.as_deref(), &cleanup, store)?;
     if externally_modified.load(Ordering::Relaxed) {
         return Err(SandboxError::conflict("RW volume changed outside the recorded operation"));
     }

@@ -46,7 +46,7 @@ export function AccessMcpTab({ sandbox }: { sandbox: SandboxInstance }) {
     },
   }, null, 2);
   const directCurl = ticket
-    ? `curl -sS -X POST "${ticket.worker_direct_url}/worker/v1/sandboxes/${sandbox.id}/exec" \\\n  -H "X-Lease-Ticket: ${ticket.ticket}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"command":["/bin/sh","-c","uname -a"]}'`
+    ? `curl -sS -X POST "${ticket.worker_direct_url}/worker/v1/sandboxes/${encodeURIComponent(sandbox.id)}/exec" \\\n  -H "X-Lease-Ticket: ${ticket.ticket}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"command":["/bin/sh","-c","uname -a"]}'`
     : '';
 
   return (

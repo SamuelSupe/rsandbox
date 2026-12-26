@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 pub const MAX_SESSIONS_PER_SANDBOX: usize = 4;
 pub const MAX_SERVICES_PER_SANDBOX: usize = 4;
@@ -28,8 +28,10 @@ pub const SERVICE_LOG_MAX_BYTES: usize = 512 * 1024;
 pub const SERVICE_LOG_MAX_LINES: usize = 4096;
 pub const MAX_ATTACHED_IMAGES: usize = 4;
 pub const MAX_ATTACHED_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_STREAM_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SESSION_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SERVICE_LINE_READ_BYTES: usize = 32 * 1024;
+const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Compact zero-dependency Python 3 persistent REPL driver running inside Stage 2.
 ///
@@ -1183,12 +1185,61 @@ impl SessionMeta {
     }
 }
 
+pub struct SessionLineRx {
+    rx: mpsc::Receiver<(String, OwnedSemaphorePermit)>,
+}
+
+impl SessionLineRx {
+    pub async fn recv(&mut self) -> Option<String> {
+        self.rx.recv().await.map(|(line, _permit)| line)
+    }
+
+    pub fn drain_pending(&mut self) {
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
+struct EvalActiveGuard {
+    active: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl EvalActiveGuard {
+    fn activate(active: &Arc<AtomicBool>, notify: &Arc<Notify>) -> Self {
+        active.store(true, Ordering::Release);
+        Self { active: Arc::clone(active), notify: Arc::clone(notify) }
+    }
+}
+
+impl Drop for EvalActiveGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+struct ResetBoolOnDrop(Arc<AtomicBool>);
+impl Drop for ResetBoolOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct SessionIo {
     pub kind: SessionKind,
     pub stdin: ChildStdin,
-    pub stdout_rx: mpsc::Receiver<String>,
-    pub stderr_rx: mpsc::Receiver<String>,
+    pub stdout_rx: SessionLineRx,
+    pub stderr_rx: SessionLineRx,
+    pub eval_active: Arc<AtomicBool>,
+    pub eval_notify: Arc<Notify>,
     pub child: Child,
+}
+
+impl SessionIo {
+    fn drain_pending(&mut self) {
+        self.stdout_rx.drain_pending();
+        self.stderr_rx.drain_pending();
+    }
 }
 
 pub struct PersistentSessionHandle {
@@ -1248,8 +1299,43 @@ impl PersistentSessionHandle {
         self.reap_if_exited().await
     }
 
+    pub async fn wait_teardown(&self) {
+        if !self.tearing_down.load(Ordering::Acquire) {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(if self.encrypted { 22 } else { 6 });
+        while self.tearing_down.load(Ordering::Acquire) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, self.io.lock()).await {
+                Ok(guard) => {
+                    let done = !self.tearing_down.load(Ordering::Acquire);
+                    drop(guard);
+                    if done {
+                        break;
+                    }
+                    // Yield briefly if we raced ahead of the spawned cancel teardown task before
+                    // it acquired `self.io`.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     pub async fn flush_encrypted(&self) -> Result<()> {
-        if !self.encrypted || matches!(self.meta.lock().await.status, SessionStatus::Exited | SessionStatus::Failed) {
+        if !self.encrypted {
+            return Ok(());
+        }
+        if self.tearing_down.load(Ordering::Acquire) {
+            self.wait_teardown().await;
+            if self.tearing_down.load(Ordering::Acquire) {
+                return Err(OrchError::internal("Stage 1 encrypted session teardown timed out before flush"));
+            }
+        }
+        if matches!(self.meta.lock().await.status, SessionStatus::Exited | SessionStatus::Failed) {
             return Ok(());
         }
         if self.reap_if_exited().await {
@@ -1258,6 +1344,13 @@ impl PersistentSessionHandle {
         match send_encrypted_ctrl(self.encrypted, &self.sync_ctrl, b'F', "session FLUSH_NOW").await {
             Ok(()) => Ok(()),
             Err(err) => {
+                if self.tearing_down.load(Ordering::Acquire) {
+                    self.wait_teardown().await;
+                    if !self.tearing_down.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
                 if matches!(self.meta.lock().await.status, SessionStatus::Exited | SessionStatus::Failed)
                     || self.reap_if_exited().await
                 {
@@ -1341,10 +1434,14 @@ impl PersistentSessionHandle {
                         m.last_active_at = Utc::now();
                     }
                 };
-                if let Ok(mut m) = meta.try_lock() { mark_failed(&mut m); }
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    // Mark `tearing_down` synchronously BEFORE transitioning status to Failed so
+                    // concurrent `flush_encrypted()` / `wait_teardown()` cannot observe Failed
+                    // while Stage 1 is still alive or flushing.
+                    tearing_down.store(true, Ordering::Release);
+                    if let Ok(mut m) = meta.try_lock() { mark_failed(&mut m); }
                     rt.spawn(async move {
-                        tearing_down.store(true, Ordering::Release);
+                        let _reset_on_unwind = ResetBoolOnDrop(Arc::clone(&tearing_down));
                         mark_failed(&mut *meta.lock().await);
                         let mut guard = io.lock().await;
                         if let Some(mut session_io) = guard.take() {
@@ -1354,9 +1451,11 @@ impl PersistentSessionHandle {
                         }
                         sync_ctrl.close();
                         remove_cgroup_leaf(cg_mgr, leaf).await;
-                        drop(guard);
                         tearing_down.store(false, Ordering::Release);
+                        drop(guard);
                     });
+                } else if let Ok(mut m) = meta.try_lock() {
+                    mark_failed(&mut m);
                 }
             }
         }
@@ -1378,10 +1477,14 @@ impl PersistentSessionHandle {
             return Err(OrchError::conflict(format!("session '{session_id}' has already closed")));
         };
 
+        io.drain_pending();
+        let active_guard = EvalActiveGuard::activate(&io.eval_active, &io.eval_notify);
         let eval_res = match kind {
             SessionKind::Shell => eval_shell(io, &self.sync_ctrl, code, timeout_ms, max_output_bytes, stream_tx.as_ref()).await,
             SessionKind::Python | SessionKind::Node => eval_json_repl(io, &self.sync_ctrl, code, timeout_ms, max_output_bytes, stream_tx.as_ref()).await,
         };
+        drop(active_guard);
+        io.drain_pending();
         let duration_ms = started.elapsed().as_millis() as u64;
 
         match eval_res {
@@ -1393,6 +1496,7 @@ impl PersistentSessionHandle {
                     self.mark_failed(&err.message).await;
                     busy_guard.armed = false;
                     self.tearing_down.store(true, Ordering::Release);
+                    let _reset = ResetBoolOnDrop(Arc::clone(&self.tearing_down));
                     self.teardown_taken_io(broken, 0).await;
                     self.tearing_down.store(false, Ordering::Release);
                     drop(guard);
@@ -1419,6 +1523,7 @@ impl PersistentSessionHandle {
                 // Keep `io_guard` held across child teardown so a concurrent `close_gracefully`
                 // waits for Stage 1 to finish flushing instead of SIGKILLing mid-flush.
                 self.tearing_down.store(true, Ordering::Release);
+                let _reset = ResetBoolOnDrop(Arc::clone(&self.tearing_down));
                 self.teardown_taken_io(broken, 0).await;
                 self.tearing_down.store(false, Ordering::Release);
                 drop(io_guard);
@@ -1469,6 +1574,7 @@ impl PersistentSessionHandle {
             let taken = guard.take();
             let graceful_secs = if cmd == b'T' { if self.encrypted { 15 } else { 3 } } else { 0 };
             self.tearing_down.store(true, Ordering::Release);
+            let _reset = ResetBoolOnDrop(Arc::clone(&self.tearing_down));
             self.teardown_taken_io(taken, graceful_secs).await;
             self.tearing_down.store(false, Ordering::Release);
             drop(guard);
@@ -1479,7 +1585,8 @@ impl PersistentSessionHandle {
 
     pub async fn close_gracefully(&self) {
         if self.tearing_down.load(Ordering::Acquire) {
-            let wait_secs = if self.encrypted { 22 } else { 6 };
+            self.wait_teardown().await;
+            let wait_secs = if self.encrypted { 5 } else { 2 };
             if let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(wait_secs), self.io.lock()).await {
                 let taken = guard.take();
                 if taken.is_some() {
@@ -1546,6 +1653,9 @@ impl<'a> EvalBuffers<'a> {
     }
 
     async fn push(&mut self, is_err: bool, mut data: String, deadline: tokio::time::Instant) -> Result<()> {
+        if self.stream_tx.is_some_and(|tx| tx.is_closed()) {
+            return Err(OrchError::conflict("session output stream client disconnected"));
+        }
         let (buf, trunc) = if is_err { (&mut self.stderr, &mut self.stderr_trunc) } else { (&mut self.stdout, &mut self.stdout_trunc) };
         if *trunc || data.is_empty() { return Ok(()); }
         let mut end = data.len().min(self.max_bytes.saturating_sub(buf.len()));
@@ -1556,9 +1666,15 @@ impl<'a> EvalBuffers<'a> {
         buf.push_str(&data);
         if let Some(tx) = self.stream_tx {
             let ev = if is_err { SessionStreamEvent::Stderr { data } } else { SessionStreamEvent::Stdout { data } };
-            // Once inside a select branch the outer timer is no longer polled.
-            let _ = tokio::time::timeout_at(deadline, tx.send(ev)).await
-                .map_err(|_| OrchError::timeout("session output stream stalled"))?;
+            // Bound each streaming send independently of the overall eval deadline (up to 600s)
+            // and treat SendError / send timeout as stream cancellation so stalled/disconnected
+            // clients cannot pin `op_lock` for 10 minutes.
+            let send_deadline = deadline.min(tokio::time::Instant::now() + STREAM_SEND_TIMEOUT);
+            match tokio::time::timeout_at(send_deadline, tx.send(ev)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err(OrchError::conflict("session output stream client disconnected")),
+                Err(_) => return Err(OrchError::timeout("session output stream stalled")),
+            }
         }
         Ok(())
     }
@@ -1593,6 +1709,13 @@ async fn step_eval_deadline(
     Ok(target)
 }
 
+async fn wait_stream_closed(stream_tx: Option<&mpsc::Sender<SessionStreamEvent>>) {
+    match stream_tx {
+        Some(tx) => tx.closed().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn eval_shell(
     io: &mut SessionIo, sync_ctrl: &Stage1SyncCtrl, code: &str,
     timeout_ms: u64, max_output_bytes: usize, stream_tx: Option<&mpsc::Sender<SessionStreamEvent>>,
@@ -1609,12 +1732,20 @@ async fn eval_shell(
 
     let mut bufs = EvalBuffers::new(max_output_bytes, stream_tx);
     let (mut out_done, mut err_done, mut exit_code, mut cwd) = (false, false, 0i32, "/workspace".to_string());
-    let (mut hard_deadline, mut interrupt_sent) = (deadline + Duration::from_secs(2), false);
+    let (mut hard_deadline, mut interrupt_sent, mut stream_closed) = (deadline + Duration::from_secs(2), false, false);
 
     while !out_done || !err_done {
         let target = step_eval_deadline(sync_ctrl, deadline, &mut hard_deadline, &mut interrupt_sent, 2, "shell session timed out and did not respond to interrupt").await?;
         tokio::select! {
             _ = tokio::time::sleep_until(target) => continue,
+            _ = wait_stream_closed(stream_tx), if !stream_closed => {
+                stream_closed = true;
+                if !interrupt_sent {
+                    interrupt_sent = true;
+                    let _ = sync_ctrl.send_cmd(b'I', Duration::from_secs(2)).await;
+                    hard_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                }
+            }
             maybe_out = io.stdout_rx.recv(), if !out_done => match maybe_out {
                 Some(line) => if let Some(rest) = line.trim_end_matches(['\r', '\n']).strip_prefix(&out_sentinel) {
                     if let Some((ec_s, cwd_s)) = rest.split_once(':') {
@@ -1651,12 +1782,20 @@ async fn eval_json_repl(
     write_stdin_all(&mut io.stdin, line.as_bytes(), deadline).await?;
 
     let (mut bufs, mut stderr_closed) = (EvalBuffers::new(max_output_bytes, stream_tx), false);
-    let (mut hard_deadline, mut interrupt_sent) = (deadline + Duration::from_secs(3), false);
+    let (mut hard_deadline, mut interrupt_sent, mut stream_closed) = (deadline + Duration::from_secs(3), false, false);
 
     loop {
         let target = step_eval_deadline(sync_ctrl, deadline, &mut hard_deadline, &mut interrupt_sent, 3, "REPL session timed out and did not respond to interrupt").await?;
         tokio::select! {
             _ = tokio::time::sleep_until(target) => continue,
+            _ = wait_stream_closed(stream_tx), if !stream_closed => {
+                stream_closed = true;
+                if !interrupt_sent {
+                    interrupt_sent = true;
+                    let _ = sync_ctrl.send_cmd(b'I', Duration::from_secs(2)).await;
+                    hard_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                }
+            }
             maybe_err = io.stderr_rx.recv(), if !stderr_closed => match maybe_err {
                 Some(raw_err) => bufs.push(true, raw_err, target).await?,
                 None => stderr_closed = true,
@@ -1728,20 +1867,116 @@ async fn read_bounded_line_async<R: tokio::io::AsyncBufRead + Unpin>(reader: &mu
     }
 }
 
-pub fn spawn_line_reader<R: AsyncRead + Unpin + Send + 'static>(reader: R) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel::<String>(256);
+async fn read_bounded_line_if_active<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    eval_active: &AtomicBool,
+) -> std::io::Result<Option<Option<bool>>> {
+    buf.clear();
+    let mut capturing = false;
+    let mut saw_any = false;
+    let mut exceeded = false;
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            return Ok(Some(capturing.then_some(exceeded)));
+        }
+        saw_any = true;
+        if !capturing && eval_active.load(Ordering::Acquire) {
+            capturing = true;
+        }
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(avail.len(), |i| i + 1);
+        if capturing && !exceeded {
+            if buf.len().saturating_add(take) > max_bytes {
+                let room = max_bytes.saturating_sub(buf.len());
+                buf.extend_from_slice(&avail[..room]);
+                exceeded = true;
+            } else {
+                buf.extend_from_slice(&avail[..take]);
+            }
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            return Ok(Some(capturing.then_some(exceeded)));
+        }
+    }
+}
+
+pub fn spawn_line_reader<R: AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    eval_active: Arc<AtomicBool>,
+    eval_notify: Arc<Notify>,
+) -> SessionLineRx {
+    let (tx, rx) = mpsc::channel::<(String, OwnedSemaphorePermit)>(256);
+    let budget = Arc::new(Semaphore::new(MAX_STREAM_PENDING_BYTES));
     tokio::spawn(async move {
         let (mut br, mut buf) = (BufReader::new(reader), Vec::with_capacity(4096));
-        while let Ok(Some(exceeded)) = read_bounded_line_async(&mut br, &mut buf, MAX_SESSION_LINE_BYTES).await {
+        while let Ok(Some(maybe_exceeded)) =
+            read_bounded_line_if_active(&mut br, &mut buf, MAX_SESSION_LINE_BYTES, &eval_active).await
+        {
+            let Some(exceeded) = maybe_exceeded else {
+                continue;
+            };
             let mut s = String::from_utf8_lossy(&buf).into_owned();
-            if exceeded { s.push_str("...[line truncated]\n"); }
-            if tx.send(s).await.is_err() { break; }
+            if exceeded {
+                s.push_str("...[line truncated]\n");
+            }
+            if buf.capacity() > 64 * 1024 {
+                buf = Vec::with_capacity(4096);
+            }
+            let cost = s.len().clamp(1, MAX_STREAM_PENDING_BYTES) as u32;
+            let permit = loop {
+                let notified = eval_notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if !eval_active.load(Ordering::Acquire) {
+                    break None;
+                }
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = &mut notified => continue,
+                    res = Arc::clone(&budget).acquire_many_owned(cost) => match res {
+                        Ok(p) => break Some(p),
+                        Err(_) => return,
+                    }
+                }
+            };
+            let Some(permit) = permit else {
+                continue;
+            };
+            loop {
+                let notified = eval_notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if !eval_active.load(Ordering::Acquire) {
+                    break;
+                }
+                let reserve_res = tokio::select! {
+                    biased;
+                    _ = &mut notified => continue,
+                    res = tx.reserve() => res,
+                };
+                match reserve_res {
+                    Ok(slot) => {
+                        slot.send((s, permit));
+                        break;
+                    }
+                    Err(_) => return,
+                }
+            }
         }
     });
-    rx
+    SessionLineRx { rx }
 }
 
 pub async fn await_session_ready(io: &mut SessionIo, timeout: Duration) -> Result<String> {
+    let active_guard = EvalActiveGuard::activate(&io.eval_active, &io.eval_notify);
     let deadline = tokio::time::Instant::now() + timeout;
     let (ready_prefix, err_cap, kind_name) = match io.kind {
         SessionKind::Shell => {
@@ -1769,12 +2004,18 @@ pub async fn await_session_ready(io: &mut SessionIo, timeout: Duration) -> Resul
                 Some(line) => {
                     if let Some(ref prefix) = ready_prefix {
                         if let Some(cwd) = line.trim_end_matches(['\r', '\n']).strip_prefix(prefix.as_str()) {
-                            return Ok(if cwd.is_empty() { "/workspace".to_string() } else { cwd.to_string() });
+                            let cwd = if cwd.is_empty() { "/workspace".to_string() } else { cwd.to_string() };
+                            drop(active_guard);
+                            io.drain_pending();
+                            return Ok(cwd);
                         }
                     } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
                         && v.get("event").and_then(serde_json::Value::as_str) == Some("ready")
                     {
-                        return Ok(v.get("cwd").and_then(serde_json::Value::as_str).unwrap_or("/workspace").to_string());
+                        let cwd = v.get("cwd").and_then(serde_json::Value::as_str).unwrap_or("/workspace").to_string();
+                        drop(active_guard);
+                        io.drain_pending();
+                        return Ok(cwd);
                     }
                 }
                 None => {

@@ -475,6 +475,13 @@ mod imp {
         shutdown: &Arc<ShutdownSignal>,
         send_502_on_dial_err: bool,
     ) -> io::Result<()> {
+        // Re-verify caller ownership right before dialing upstream (covering plain HTTP proxy,
+        // `AnyTcp`, and post-L7 inspection) and again right after upstream connect completes
+        // before flushing `initial_tx`, closing any `SCM_RIGHTS` FD swap window during connect.
+        if firewall.reverify_active_caller(&auth).is_err() {
+            let _ = client.shutdown(Shutdown::Both);
+            return Ok(());
+        }
         let upstream = match connect_nonblocking_with_shutdown(auth.remote_addr, auth.connect_timeout, shutdown) {
             Ok(s) => s,
             Err(e) => {
@@ -482,6 +489,10 @@ mod imp {
                 return Err(e);
             }
         };
+        if firewall.reverify_active_caller(&auth).is_err() {
+            shutdown_pair(&client, &upstream);
+            return Ok(());
+        }
         firewall.record_connection_allowed(&auth);
         pump_bidirectional(client, upstream, &auth, firewall, shutdown, initial_tx, http_body_gate)
     }
@@ -597,6 +608,12 @@ mod imp {
         let mut gate_finished = http_body_gate.as_ref().is_some_and(HttpRequestBodyGate::is_finished);
         let (mut half_closed_since, mut scratch) = (None::<Instant>, [0u8; 16 * 1024]);
         let (read_flags, write_flags) = (PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR, PollFlags::POLLOUT | PollFlags::POLLERR | PollFlags::POLLHUP);
+        // Continuously re-verify client socket ownership to block post-auth `SCM_RIGHTS` FD
+        // reclamation by unbound sandbox processes while keeping short connections low-overhead.
+        const REVERIFY_INTERVAL: Duration = Duration::from_millis(15);
+        let mut client_reads_verified: u32 = 0;
+        let mut first_rx_verified = false;
+        let mut last_reverify = Instant::now();
 
         loop {
             if shutdown.is_stopped() { shutdown_pair(&dirs[0].stream, &dirs[1].stream); break; }
@@ -665,6 +682,14 @@ mod imp {
                 let peer = 1 - i;
                 let (src, dst) = { let [d0, d1] = &mut dirs; if i == 0 { (d0, d1) } else { (d1, d0) } };
                 let did_read = if revs[i].intersects(read_flags) && !src.eof {
+                    if i == 0 && (client_reads_verified < 4 || last_reverify.elapsed() >= REVERIFY_INTERVAL) {
+                        if firewall.reverify_active_caller(auth).is_err() {
+                            shutdown_pair(&src.stream, &dst.stream);
+                            return Ok(());
+                        }
+                        client_reads_verified = client_reads_verified.saturating_add(1);
+                        last_reverify = Instant::now();
+                    }
                     let gate = (i == 0).then_some((&mut http_body_gate, &mut gate_finished));
                     let Some(r) = drain_into_buf(src, &mut scratch, auth, firewall, i == 0, gate, &mut half_closed_since) else {
                         shutdown_pair(&src.stream, &dst.stream);
@@ -673,6 +698,17 @@ mod imp {
                     r
                 } else { false };
                 if !src.rx_buf.is_empty() && !dst.write_closed && (did_read || revs[peer].intersects(write_flags)) {
+                    // Always re-verify caller ownership before forwarding upstream response bytes,
+                    // even when `dst.eof` is set (`shutdown(SHUT_WR)` half-close), so an unbound
+                    // process cannot reclaim a half-closed FD via `SCM_RIGHTS` and read the response.
+                    if i == 1 && (!first_rx_verified || last_reverify.elapsed() >= REVERIFY_INTERVAL) {
+                        if firewall.reverify_active_caller(auth).is_err() {
+                            shutdown_pair(&src.stream, &dst.stream);
+                            return Ok(());
+                        }
+                        first_rx_verified = true;
+                        last_reverify = Instant::now();
+                    }
                     flush_buf_to_stream(src, dst, &mut half_closed_since);
                 }
             }

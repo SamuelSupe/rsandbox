@@ -211,6 +211,7 @@ mod imp {
     /// RAII handle for an authorized outbound TCP flow; releases the CLI's connection slot on drop.
     pub struct AuthorizedTarget {
         pub cli_path: String,
+        pub sock_inode: u64,
         pub target_host: String,
         pub target_port: u16,
         pub target_desc: String,
@@ -229,6 +230,8 @@ mod imp {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ListenerBindState { Binding, Bound }
+
+    type GatewayTask = (&'static str, Box<dyn FnOnce(Arc<PerCliNetFirewall>, Arc<ShutdownSignal>) + Send>);
 
     struct SyntheticRouteState {
         next_idx: u32,
@@ -295,12 +298,32 @@ mod imp {
             local_ip: Ipv4Addr,
             local_port: u16,
             target_desc: &str,
-        ) -> Option<(String, Arc<CliNetBinding>)> {
+        ) -> Option<(String, Arc<CliNetBinding>, u64)> {
             match self.verifier.verify_caller(proto, peer_ip, peer_port, local_ip, local_port) {
-                CallerCheckResult::Authorized { cli_path, binding } => Some((cli_path, binding)),
+                CallerCheckResult::Authorized { cli_path, binding, sock_inode } => Some((cli_path, binding, sock_inode)),
                 CallerCheckResult::Unbound { caller_label } => { self.record_block(&caller_label, target_desc, "CLI_HAS_NO_NET_BINDING"); None }
                 CallerCheckResult::Tampered { caller_label, reason } => { self.record_block(&caller_label, target_desc, reason); None }
                 CallerCheckResult::UnresolvedSocket => { self.record_block("unknown", target_desc, "CALLER_SOCKET_UNRESOLVED"); None }
+            }
+        }
+
+        /// Re-verifies that `auth.sock_inode` is still exclusively held by untampered `auth.cli_path`
+        /// processes, blocking post-authorization `SCM_RIGHTS` FD reclamation by unbound processes.
+        pub fn reverify_active_caller(&self, auth: &AuthorizedTarget) -> std::result::Result<(), &'static str> {
+            match self.verifier.verify_socket_inode(auth.sock_inode, Some(&auth.cli_path)) {
+                CallerCheckResult::Authorized { .. } => Ok(()),
+                CallerCheckResult::Tampered { caller_label, reason } => {
+                    self.record_block(&caller_label, &auth.target_desc, reason);
+                    Err(reason)
+                }
+                CallerCheckResult::Unbound { caller_label } => {
+                    self.record_block(&caller_label, &auth.target_desc, "CLI_HAS_NO_NET_BINDING");
+                    Err("CLI_HAS_NO_NET_BINDING")
+                }
+                CallerCheckResult::UnresolvedSocket => {
+                    self.record_block(&auth.cli_path, &auth.target_desc, "CALLER_SOCKET_OWNER_LOST");
+                    Err("CALLER_SOCKET_OWNER_LOST")
+                }
             }
         }
 
@@ -321,7 +344,7 @@ mod imp {
             socks_proxy: TcpListener,
         ) -> Result<Vec<std::thread::JoinHandle<()>>> {
             let (listeners, wake) = (Arc::clone(&self.dynamic_listeners), Arc::clone(&self.dynamic_wakeup));
-            let tasks: [(&str, Box<dyn FnOnce(Arc<Self>, Arc<ShutdownSignal>) + Send>); 5] = [
+            let tasks: [GatewayTask; 5] = [
                 ("rsbx-tcp-mux", Box::new(move |fw, sd| proxy::run_multiplexed_transparent_listeners(listeners, wake, fw, sd))),
                 ("rsbx-dns-udp", Box::new(move |fw, sd| dns::run_udp_dns_loop(dns_udp, fw, sd))),
                 ("rsbx-dns-tcp", Box::new(move |fw, sd| dns::run_tcp_dns_loop(dns_tcp, fw, sd))),
@@ -358,7 +381,7 @@ mod imp {
             if domain.is_empty() { return None; }
             if domain == "localhost" { return Some(allocate_a_record.then_some(Ipv4Addr::LOCALHOST)); }
             let dns_target = format!("dns:{domain}");
-            let (cli_path, binding) = self.verify_or_record_block(proto, peer_ip, peer_port, local_ip, local_port, &dns_target)?;
+            let (cli_path, binding, _) = self.verify_or_record_block(proto, peer_ip, peer_port, local_ip, local_port, &dns_target)?;
 
             let mut allowed_ports = Vec::new();
             for rule in &binding.rules {
@@ -403,16 +426,46 @@ mod imp {
                 (ip, is_new)
             };
 
-            for port in to_bind {
-                let bound_ok = if let Some(listener) = self.request_stage1_tcp_bind(synthetic_ip, port) {
+            // Bind all newly requested ports atomically: if ANY allowed port fails (e.g. squatted
+            // by an untrusted sandbox process on port >= 1024), drop all partial listeners and
+            // fail closed so DNS never hands out an IP with an unbound/hijackable port.
+            let mut newly_bound: Vec<(u16, TcpListener)> = Vec::with_capacity(to_bind.len());
+            let mut bind_failed = false;
+            for &port in &to_bind {
+                if let Some(listener) = self.request_stage1_tcp_bind(synthetic_ip, port) {
                     let _ = listener.set_nonblocking(true);
-                    lock_unpoisoned(&self.dynamic_listeners).push((listener, domain.clone(), port));
-                    let _ = nix::unistd::write(self.dynamic_wakeup.as_fd(), &1u64.to_ne_bytes());
-                    true
-                } else { false };
+                    newly_bound.push((port, listener));
+                } else {
+                    bind_failed = true;
+                    break;
+                }
+            }
+            if !to_bind.is_empty() {
+                if bind_failed {
+                    drop(newly_bound);
+                    let mut routes = lock_unpoisoned(&self.routes);
+                    for &port in &to_bind {
+                        routes.listener_states.remove(&(synthetic_ip, port));
+                    }
+                    if newly_allocated && !routes.listener_states.keys().any(|&(ip, _)| ip == synthetic_ip) {
+                        routes.domain_to_ip.remove(&domain);
+                    }
+                    self.route_cv.notify_all();
+                    drop(routes);
+                    self.record_block(&cli_path, &dns_target, "DYNAMIC_BIND_FAILED");
+                    return None;
+                }
+                {
+                    let mut listeners = lock_unpoisoned(&self.dynamic_listeners);
+                    for (port, listener) in newly_bound {
+                        listeners.push((listener, domain.clone(), port));
+                    }
+                }
+                let _ = nix::unistd::write(self.dynamic_wakeup.as_fd(), &1u64.to_ne_bytes());
                 let mut routes = lock_unpoisoned(&self.routes);
-                if bound_ok { routes.listener_states.insert((synthetic_ip, port), ListenerBindState::Bound); }
-                else { routes.listener_states.remove(&(synthetic_ip, port)); }
+                for &port in &to_bind {
+                    routes.listener_states.insert((synthetic_ip, port), ListenerBindState::Bound);
+                }
                 self.route_cv.notify_all();
             }
 
@@ -428,15 +481,15 @@ mod imp {
                 }
             }
 
-            let any_bound = {
+            let all_bound = {
                 let mut routes = lock_unpoisoned(&self.routes);
-                let ok = allowed_ports.iter().any(|&p| routes.listener_states.get(&(synthetic_ip, p)) == Some(&ListenerBindState::Bound));
+                let ok = allowed_ports.iter().all(|&p| routes.listener_states.get(&(synthetic_ip, p)) == Some(&ListenerBindState::Bound));
                 if !ok && newly_allocated && !routes.listener_states.keys().any(|&(ip, _)| ip == synthetic_ip) {
                     routes.domain_to_ip.remove(&domain);
                 }
                 ok
             };
-            if !any_bound {
+            if !all_bound {
                 self.record_block(&cli_path, &dns_target, "DYNAMIC_BIND_FAILED");
                 return None;
             }
@@ -454,7 +507,7 @@ mod imp {
         ) -> Option<AuthorizedTarget> {
             let clean_host = target_host.trim_end_matches('.').to_ascii_lowercase();
             let target_desc = format!("{clean_host}:{target_port}");
-            let (cli_path, binding) = self.verify_or_record_block(SocketProto::Tcp, peer_ip, peer_port, local_ip, local_port, &target_desc)?;
+            let (cli_path, binding, sock_inode) = self.verify_or_record_block(SocketProto::Tcp, peer_ip, peer_port, local_ip, local_port, &target_desc)?;
 
             let matching_rules: Vec<&NetRule> = match clean_host.parse::<IpAddr>() {
                 Ok(ip) => binding.rules.iter().filter(|r| r.matches_ip(ip, target_port)).collect(),
@@ -500,7 +553,7 @@ mod imp {
                 Err(reason) => { self.record_block(&cli_path, &target_desc, reason); return None; }
             };
             Some(AuthorizedTarget {
-                cli_path, target_host: clean_host, target_port, target_desc, remote_addr,
+                cli_path, sock_inode, target_host: clean_host, target_port, target_desc, remote_addr,
                 connect_timeout, max_bytes: binding.limits.max_bytes, allowed_l7,
                 counters: slot_guard.0.take().expect("slot guard populated"),
                 quota_block_recorded: AtomicBool::new(false),

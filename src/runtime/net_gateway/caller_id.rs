@@ -23,9 +23,108 @@ pub fn is_allowed_cli_exec_mapping(mapped_path: &str, bound_cli_path: &str) -> b
         || LOCKED_RO_LIB_PREFIXES.iter().any(|p| mapped_path.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
 }
 
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
+        {
+            out.push(((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Checks `/proc/<pid>/mountinfo` to verify whether the topmost mount covering `mapped_path`
+/// has the `ro` flag (either mount-level or superblock-level). Fails closed (`false`) if no
+/// matching read-only mount exists.
+pub fn is_mountinfo_path_readonly(mountinfo: &str, mapped_path: &str) -> bool {
+    if !mapped_path.starts_with('/') { return false; }
+    let norm_path = if mapped_path == "/" { "/" } else { mapped_path.trim_end_matches('/') };
+    let mut best: Option<(usize, bool)> = None;
+    for line in mountinfo.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else { continue };
+        let mut pre_fields = pre.split(' ');
+        let Some(raw_mp) = pre_fields.nth(4) else { continue };
+        let Some(mnt_opts) = pre_fields.next() else { continue };
+        let Some(super_opts) = post.split(' ').nth(2) else { continue };
+        let mp = unescape_mountinfo_field(raw_mp);
+        let norm_mp = if mp == "/" { "/" } else { mp.trim_end_matches('/') };
+        let matches = norm_path == norm_mp
+            || norm_mp == "/"
+            || (norm_path.starts_with(norm_mp) && norm_path.as_bytes().get(norm_mp.len()) == Some(&b'/'));
+        if !matches { continue; }
+        let is_ro = mnt_opts.split(',').any(|o| o == "ro") || super_opts.split(',').any(|o| o == "ro");
+        let len = norm_mp.len();
+        if best.is_none_or(|(best_len, _)| len >= best_len) {
+            best = Some((len, is_ro));
+        }
+    }
+    best.is_some_and(|(_, is_ro)| is_ro)
+}
+
+/// Pure-Rust `/proc/<pid>/smaps` validator rejecting RWX, `MAP_SHARED` executable,
+/// anonymous-executable, COW-modified file-backed executable VMAs (`Anonymous > 0` or `Swap > 0`),
+/// and executable mappings outside read-only allowlisted paths.
+/// Note: Linux reports `Private_Dirty > 0` with `Anonymous == 0` for clean, unmodified file-backed
+/// pages whose underlying page-cache folio has not yet been written back (or lives on `tmpfs`).
+/// Copy-on-Write writes into a `MAP_PRIVATE` executable VMA always convert the page to an
+/// anonymous (or swapped-out anonymous) folio (`Anonymous > 0 || Swap > 0`).
+pub fn check_smaps_exec_mappings(
+    smaps: &str,
+    bound_cli_path: &str,
+    mut is_ro_mapping: impl FnMut(&str, &str) -> bool,
+) -> Option<&'static str> {
+    let mut in_checked_exec_vma = false;
+    let mut saw_any_vma = false;
+    for line in smaps.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(first) = fields.next() else { continue };
+        let is_vma_header = !first.ends_with(':') && first.contains('-');
+        if is_vma_header {
+            saw_any_vma = true;
+            in_checked_exec_vma = false;
+            let Some(perms) = fields.next() else { continue };
+            if !perms.contains('x') { continue; }
+            if perms.contains('w') { return Some("CLI_TAMPERED_RWX_MAPPING"); }
+            // Extract optional 6th column (pathname, preserving internal spaces).
+            let mut rest = line.trim_start();
+            let mut has_path = true;
+            for _ in 0..5 {
+                match rest.find(char::is_whitespace) {
+                    Some(ws) => rest = rest[ws..].trim_start(),
+                    None => { has_path = false; break; }
+                }
+            }
+            let mapped_path = if has_path { rest } else { "" };
+            if mapped_path.is_empty() || matches!(mapped_path, "[heap]" | "[stack]") || mapped_path.starts_with("[anon:") {
+                return Some("CLI_TAMPERED_ANON_EXEC_MAPPING");
+            }
+            if matches!(mapped_path, "[vdso]" | "[vsyscall]") { continue; }
+            if perms.contains('s') { return Some("CLI_TAMPERED_DIRTY_EXEC_MAPPING"); }
+            if !is_ro_mapping(first, mapped_path) || !is_allowed_cli_exec_mapping(mapped_path, bound_cli_path) {
+                return Some("CLI_TAMPERED_WRITABLE_SHARED_OBJECT");
+            }
+            in_checked_exec_vma = true;
+        } else if in_checked_exec_vma && matches!(first, "Anonymous:" | "Swap:") {
+            let kb = fields.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+            if kb > 0 { return Some("CLI_TAMPERED_DIRTY_EXEC_MAPPING"); }
+        }
+    }
+    if !saw_any_vma { return Some("CLI_PROC_UNREADABLE"); }
+    None
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::is_allowed_cli_exec_mapping;
+    use super::{check_smaps_exec_mappings, is_mountinfo_path_readonly};
     use crate::config::CliNetBinding;
     use crate::image::sha256_file;
     use crate::util::lock_unpoisoned;
@@ -42,7 +141,7 @@ mod imp {
 
     #[derive(Debug, Clone)]
     pub enum CallerCheckResult {
-        Authorized { cli_path: String, binding: Arc<CliNetBinding> },
+        Authorized { cli_path: String, binding: Arc<CliNetBinding>, sock_inode: u64 },
         Unbound { caller_label: String },
         Tampered { caller_label: String, reason: &'static str },
         UnresolvedSocket,
@@ -85,7 +184,12 @@ mod imp {
                 found
             });
             let Some(inode) = sock_inode else { return CallerCheckResult::UnresolvedSocket; };
+            self.verify_socket_inode(inode, None)
+        }
 
+        /// Verifies that every live sandbox PID currently holding `socket:[inode]` is an untampered
+        /// instance of the same bound CLI (and matches `expected_cli_path` when supplied).
+        pub fn verify_socket_inode(&self, inode: u64, expected_cli_path: Option<&str>) -> CallerCheckResult {
             let socket_link = format!("socket:[{inode}]");
             let (mut owner_pids, mut denied_pid) = (Vec::new(), None);
             for pid in collect_sandbox_pids(self.stage2_host_pid) {
@@ -101,10 +205,13 @@ mod imp {
             }
             let Some(&caller_pid) = owner_pids.first() else { return CallerCheckResult::UnresolvedSocket; };
 
-            let primary = self.verify_single_pid(caller_pid);
+            let primary = self.verify_single_pid(caller_pid, inode);
             if let CallerCheckResult::Authorized { ref cli_path, .. } = primary {
+                if let Some(expected) = expected_cli_path && cli_path != expected {
+                    return CallerCheckResult::Unbound { caller_label: cli_path.clone() };
+                }
                 for &extra_pid in &owner_pids[1..] {
-                    match self.verify_single_pid(extra_pid) {
+                    match self.verify_single_pid(extra_pid, inode) {
                         CallerCheckResult::Authorized { cli_path: other, .. } if &other == cli_path => {}
                         tampered @ CallerCheckResult::Tampered { .. } => return tampered,
                         CallerCheckResult::Unbound { caller_label } => return CallerCheckResult::Unbound { caller_label },
@@ -115,7 +222,7 @@ mod imp {
             primary
         }
 
-        fn verify_single_pid(&self, pid: i32) -> CallerCheckResult {
+        fn verify_single_pid(&self, pid: i32, sock_inode: u64) -> CallerCheckResult {
             let exe_proc_path = PathBuf::from(format!("/proc/{pid}/exe"));
             let Ok(exe_meta) = fs::metadata(&exe_proc_path) else { return CallerCheckResult::UnresolvedSocket; };
             let dev_ino = (exe_meta.dev(), exe_meta.ino());
@@ -153,7 +260,7 @@ mod imp {
             if let Some(reason) = check_process_tampering(pid, &cli_path) {
                 return CallerCheckResult::Tampered { caller_label: cli_path, reason };
             }
-            CallerCheckResult::Authorized { cli_path, binding: Arc::clone(binding) }
+            CallerCheckResult::Authorized { cli_path, binding: Arc::clone(binding), sock_inode }
         }
     }
 
@@ -311,34 +418,20 @@ mod imp {
             }
         }
 
-        let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else { return Some("CLI_PROC_UNREADABLE"); };
-        for line in maps.lines() {
-            let mut fields = line.split_whitespace();
-            let (Some(addr_range), Some(perms)) = (fields.next(), fields.next()) else { continue; };
-            if !perms.contains('x') { continue; }
-            if perms.contains('w') { return Some("CLI_TAMPERED_RWX_MAPPING"); }
-            // Extract optional 6th column (pathname, preserving internal spaces).
-            let mut rest = line.trim_start();
-            let mut has_path = true;
-            for _ in 0..5 {
-                match rest.find(char::is_whitespace) {
-                    Some(ws) => rest = rest[ws..].trim_start(),
-                    None => { has_path = false; break; }
+        let Ok(smaps) = fs::read_to_string(format!("/proc/{pid}/smaps")) else { return Some("CLI_PROC_UNREADABLE"); };
+        let mut mountinfo_cache: Option<Option<String>> = None;
+        check_smaps_exec_mappings(&smaps, bound_cli_path, |addr_range, mapped_path| {
+            let map_file = format!("/proc/{pid}/map_files/{addr_range}");
+            match nix::sys::statvfs::statvfs(map_file.as_str()) {
+                Ok(vfs) => vfs.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY),
+                Err(_) => {
+                    // Fail closed when `/proc/<pid>/map_files` is unreadable (rootless userns EACCES):
+                    // verify read-only mount status via `/proc/<pid>/mountinfo`.
+                    let mi = mountinfo_cache.get_or_insert_with(|| fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok());
+                    mi.as_deref().is_some_and(|raw| is_mountinfo_path_readonly(raw, mapped_path))
                 }
             }
-            let mapped_path = if has_path { rest } else { "" };
-            if mapped_path.is_empty() || matches!(mapped_path, "[heap]" | "[stack]") || mapped_path.starts_with("[anon:") {
-                return Some("CLI_TAMPERED_ANON_EXEC_MAPPING");
-            }
-            if matches!(mapped_path, "[vdso]" | "[vsyscall]") { continue; }
-            let map_file = format!("/proc/{pid}/map_files/{addr_range}");
-            let ro_ok = nix::sys::statvfs::statvfs(map_file.as_str())
-                .map_or(true, |vfs| vfs.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY));
-            if !ro_ok || !is_allowed_cli_exec_mapping(mapped_path, bound_cli_path) {
-                return Some("CLI_TAMPERED_WRITABLE_SHARED_OBJECT");
-            }
-        }
-        None
+        })
     }
 
     fn describe_pid(pid: i32) -> String {
@@ -352,3 +445,86 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 pub use imp::{CallerCheckResult, CallerVerifier, SocketProto};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_readonly_detection_handles_overmounts_and_escapes() {
+        let mi = "\
+10 1 0:30 / / rw,relatime - overlay overlay rw,lowerdir=/l,upperdir=/u,workdir=/w
+11 10 0:30 /usr /usr ro,nosuid,relatime - overlay overlay rw
+12 10 0:31 /cli /usr/local/bin/my\\040cli ro,nosuid - ext4 /dev/vda1 rw
+13 10 0:32 / /workspace rw,nosuid,nodev - tmpfs tmpfs rw
+14 11 0:33 / /usr/local/lib rw,nosuid - tmpfs tmpfs rw
+";
+        assert!(!is_mountinfo_path_readonly(mi, "/etc/foo"));
+        assert!(is_mountinfo_path_readonly(mi, "/usr/lib/libc.so.6"));
+        assert!(is_mountinfo_path_readonly(mi, "/usr/local/bin/my cli"));
+        assert!(!is_mountinfo_path_readonly(mi, "/usr/local/lib/evil.so"));
+        assert!(!is_mountinfo_path_readonly(mi, "/workspace/evil.so"));
+        assert!(!is_mountinfo_path_readonly("", "/usr/lib/libc.so.6"));
+    }
+
+    #[test]
+    fn smaps_rejects_cow_dirty_or_anonymous_exec_vmas() {
+        // Freshly written / tmpfs file-backed pages may have Private_Dirty > 0 while Anonymous == 0 && Swap == 0.
+        let clean = "\
+7f000000-7f010000 r-xp 00000000 00:26 100 /usr/lib/libc.so.6
+Size:                 64 kB
+Private_Clean:        52 kB
+Private_Dirty:        12 kB
+Anonymous:             0 kB
+Swap:                  0 kB
+7f020000-7f030000 rw-p 00010000 00:26 100 /usr/lib/libc.so.6
+Private_Dirty:         8 kB
+Anonymous:             8 kB
+";
+        assert_eq!(check_smaps_exec_mappings(clean, "/usr/local/bin/cli", |_, _| true), None);
+
+        let cow_dirty = "\
+7f000000-7f010000 r-xp 00000000 00:26 100 /usr/lib/libc.so.6
+Size:                 64 kB
+Private_Dirty:         4 kB
+Anonymous:             4 kB
+Swap:                  0 kB
+";
+        assert_eq!(
+            check_smaps_exec_mappings(cow_dirty, "/usr/local/bin/cli", |_, _| true),
+            Some("CLI_TAMPERED_DIRTY_EXEC_MAPPING")
+        );
+
+        let cow_swapped = "\
+7f000000-7f010000 r-xp 00000000 00:26 100 /usr/lib/libc.so.6
+Anonymous:             0 kB
+Swap:                  4 kB
+";
+        assert_eq!(
+            check_smaps_exec_mappings(cow_swapped, "/usr/local/bin/cli", |_, _| true),
+            Some("CLI_TAMPERED_DIRTY_EXEC_MAPPING")
+        );
+
+        let shared_exec = "\
+7f000000-7f010000 r-xs 00000000 00:26 100 /usr/lib/libc.so.6
+Anonymous:             0 kB
+";
+        assert_eq!(
+            check_smaps_exec_mappings(shared_exec, "/usr/local/bin/cli", |_, _| true),
+            Some("CLI_TAMPERED_DIRTY_EXEC_MAPPING")
+        );
+
+        let nameless_exec = "\
+7f000000-7f010000 r-xp 00000000 00:00 0
+Anonymous:             4 kB
+";
+        assert_eq!(
+            check_smaps_exec_mappings(nameless_exec, "/usr/local/bin/cli", |_, _| true),
+            Some("CLI_TAMPERED_ANON_EXEC_MAPPING")
+        );
+        assert_eq!(
+            check_smaps_exec_mappings(clean, "/usr/local/bin/cli", |_, _| false),
+            Some("CLI_TAMPERED_WRITABLE_SHARED_OBJECT")
+        );
+    }
+}

@@ -1,14 +1,14 @@
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { copyToClipboard } from '../utils/fileOps';
 
 export function CopyButton({ value, label, className = '' }: { value: string; label?: string; className?: string }) {
   const [copied, setCopied] = useState(false);
   const onCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
+    if (await copyToClipboard(value)) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
-    } catch { /* ignore */ }
+    }
   };
   return (
     <button

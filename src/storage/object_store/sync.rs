@@ -105,6 +105,8 @@ struct RemoteSnapshotMeta {
     generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entries_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_remote_upper: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,9 +227,12 @@ fn diff_manifest_entries(cur: &BTreeMap<String, ManifestEntry>, prev: Option<&BT
             if !matches!(prev.and_then(|p| p.get(rel)), Some(ManifestEntry::File { sha256: old, .. }) if old == sha256) => Some(rel.clone()),
         _ => None,
     }).collect();
-    let deletes = prev.map(|p| p.iter().filter_map(|(rel, old)| {
-        (matches!(old, ManifestEntry::File { .. }) && !matches!(cur.get(rel), Some(ManifestEntry::File { .. }))).then(|| rel.clone())
-    }).collect()).unwrap_or_default();
+    let deletes = prev.map(|p| {
+        p.iter()
+            .filter(|(rel, old)| matches!(old, ManifestEntry::File { .. }) && !matches!(cur.get(*rel), Some(ManifestEntry::File { .. })))
+            .map(|(rel, _)| rel.clone())
+            .collect()
+    }).unwrap_or_default();
     (uploads, deletes)
 }
 
@@ -664,7 +669,9 @@ impl SyncEngine {
             (Self::manifest_key(&layout.id), Self::load_local_sync_state(layout), None, false);
         for _ in 0..8 {
             let (remote_manifest, base_tag, has_volume_write) = Self::fetch_remote_manifest_with_etag(&layout.id, store)?;
-            let current_owner = Self::check_fence(&layout.id, expected_epoch, remote_manifest.as_ref(), store, local_state.is_some())?;
+            // ST-05 / FM-03: Whenever a lease epoch is supplied, unconditionally require an
+            // existing remote fence/manifest so a sandbox deleted before its first push cannot resurrect.
+            let current_owner = Self::check_fence(&layout.id, expected_epoch, remote_manifest.as_ref(), store, expected_epoch.is_some())?;
             if has_volume_write {
                 ignore_conflict(super::volume_write::settle(&layout.id, store))?;
                 continue;
@@ -683,7 +690,6 @@ impl SyncEngine {
         }
         let (base_tag, remote_manifest, mut current_owner) = settled_state
             .ok_or_else(|| SandboxError::conflict(format!("push for sandbox '{}' exceeded remote state settlement retry limit", layout.id)))?;
-        let had_initial_fence = current_owner.is_some();
 
         let base_revision = match (&local_state, &remote_manifest) {
             (Some(ls), Some(rm)) => {
@@ -866,16 +872,31 @@ impl SyncEngine {
             if !keys.is_empty() { let _ = run_parallel_bounded(&keys, 8, |k| store.delete(k)); }
         };
         // Temporarily ensure restricted workspace directories (e.g. `chmod 000`) are traversable
-        // across parallel blob staging & mirroring, then restore original modes bottom-up on drop.
-        struct WsReadableDirGuard(Vec<(PathBuf, u32)>);
+        // across parallel blob staging & mirroring, then restore original modes bottom-up via `fchmod(fd)` (ST-02).
+        struct WsReadableDirGuard {
+            #[cfg(target_os = "linux")]
+            dirs: Vec<(fs::File, u32)>,
+            #[cfg(not(target_os = "linux"))]
+            dirs: Vec<(PathBuf, u32)>,
+        }
         impl Drop for WsReadableDirGuard {
             fn drop(&mut self) {
-                for (p, m) in self.0.drain(..).rev() {
-                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    for (f, m) in self.dirs.drain(..).rev() {
+                        let _ = unsafe { libc::fchmod(f.as_raw_fd(), m as libc::mode_t) };
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    for (p, m) in self.dirs.drain(..).rev() {
+                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
+                    }
                 }
             }
         }
-        let mut ws_dir_guard = WsReadableDirGuard(Vec::new());
+        let mut ws_dir_guard = WsReadableDirGuard { dirs: Vec::new() };
         {
             let mut restricted_dirs: Vec<(&String, u32)> = snap.entries.iter().filter_map(|(rel, e)| match e {
                 ManifestEntry::Dir { mode } if (*mode & 0o700) != 0o700 => Some((rel, *mode & 0o777)),
@@ -883,12 +904,45 @@ impl SyncEngine {
             }).collect();
             restricted_dirs.sort_by_key(|(rel, _)| rel.len());
             let ws_root = layout.workspace_dir();
-            for (rel, _) in restricted_dirs {
-                let p = ws_root.join(rel);
-                if let Ok(sm) = fs::symlink_metadata(&p) && !sm.file_type().is_symlink() && sm.is_dir() {
-                    let orig = sm.permissions().mode() & 0o7777;
-                    if (orig & 0o700) != 0o700 && fs::set_permissions(&p, fs::Permissions::from_mode(orig | 0o700)).is_ok() {
-                        ws_dir_guard.0.push((p, orig));
+            #[cfg(target_os = "linux")]
+            {
+                use std::ffi::CString;
+                use std::os::unix::fs::OpenOptionsExt;
+                use std::os::unix::io::AsRawFd;
+                if let Ok(root_f) = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&ws_root)
+                {
+                    for (rel, _) in restricted_dirs {
+                        if let Ok(mut cur) = root_f.try_clone() {
+                            let mut ok = true;
+                            for seg in rel.split('/') {
+                                let Ok(cseg) = CString::new(seg.as_bytes()) else { ok = false; break; };
+                                match crate::image::linux_open_dir_at_lifting_mode(cur.as_raw_fd(), &cseg, 0o700, 0o700) {
+                                    Ok((next_f, lifted)) => {
+                                        if let Some(orig) = lifted && let Ok(dup) = next_f.try_clone() {
+                                            ws_dir_guard.dirs.push((dup, orig));
+                                        }
+                                        cur = next_f;
+                                    }
+                                    Err(_) => { ok = false; break; }
+                                }
+                            }
+                            let _ = ok;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                for (rel, _) in restricted_dirs {
+                    let p = ws_root.join(rel);
+                    if let Ok(sm) = fs::symlink_metadata(&p) && !sm.file_type().is_symlink() && sm.is_dir() {
+                        let orig = sm.permissions().mode() & 0o7777;
+                        if (orig & 0o700) != 0o700 && fs::set_permissions(&p, fs::Permissions::from_mode(orig | 0o700)).is_ok() {
+                            ws_dir_guard.dirs.push((p, orig));
+                        }
                     }
                 }
             }
@@ -973,7 +1027,7 @@ impl SyncEngine {
         // Phase 2: Re-verify storage fence right before committing `workspace_manifest.json`
         if expected_epoch.is_some() {
             let latest_rm = Self::fetch_remote_manifest(&layout.id, store)?;
-            current_owner = Self::check_fence(&layout.id, expected_epoch, latest_rm.as_ref(), store, local_state.is_some() || had_initial_fence)?;
+            current_owner = Self::check_fence(&layout.id, expected_epoch, latest_rm.as_ref(), store, true)?;
             if let Some(rm) = latest_rm && rm.revision > base_revision && !force {
                 cleanup_uncommitted_blobs(&newly_uploaded_blobs);
                 return Err(SandboxError::conflict(format!("remote sandbox '{}' advanced to revision {} during push (base={base_revision})", layout.id, rm.revision)));
@@ -1475,7 +1529,7 @@ impl SyncEngine {
             if !list.is_empty() { let _ = run_parallel_bounded(&list, 8, |k| store.delete(k)); }
         };
 
-        let stage_res: Result<String> = (|| {
+        let stage_res: Result<(String, bool)> = (|| {
             run_parallel_bounded(&upload_files, 8, |(rel, sha)| {
                 let key = format!("{gen_prefix}/workspace/{rel}");
                 store.put_file_with_sha256(&key, &snap_ws.join(rel), Some(sha.as_str()))?;
@@ -1486,17 +1540,18 @@ impl SyncEngine {
             let mut written_set: HashSet<String> = lock_unpoisoned(&written_gen_keys).iter().cloned().collect();
             let keychain_sha256 = upload_optional_file(store, format!("{gen_prefix}/keychain.db.b64"), &snap_dir.join("keychain.db.b64"), &mut written_set)?;
             if keychain_sha256.is_some() { lock_unpoisoned(&written_gen_keys).push(format!("{gen_prefix}/keychain.db.b64")); }
-            let entries_sha256 = if let Some(d) = dek {
+            let (entries_sha256, uploaded_upper) = if let Some(d) = dek {
                 let encrypted_index_sha256 = upload_optional_file(store, format!("{gen_prefix}/encrypted_index.enc"), &snap_dir.join(".encrypted_index.json"), &mut written_set)?;
                 if encrypted_index_sha256.is_some() { lock_unpoisoned(&written_gen_keys).push(format!("{gen_prefix}/encrypted_index.enc")); }
                 let upper_sha256 = if sync_upper { upload_optional_file(store, format!("{gen_prefix}/upper.enc"), &snap_dir.join("upper.enc"), &mut written_set)? } else { None };
-                if upper_sha256.is_some() { lock_unpoisoned(&written_gen_keys).push(format!("{gen_prefix}/upper.enc")); }
+                let has_up = upper_sha256.is_some();
+                if has_up { lock_unpoisoned(&written_gen_keys).push(format!("{gen_prefix}/upper.enc")); }
                 let snap_idx = SnapshotIndexV2 { format_version: 2, entries: scan.entries, encrypted_index_sha256, upper_sha256, keychain_sha256 };
                 let (ct, k) = (seal_json(d, &snapshot_index_domain_aad(&layout.id, snap_name), &snap_idx)?, format!("{gen_prefix}/entries.enc"));
                 let sha = hex::encode(Sha256::digest(&ct));
                 store.put(&k, &ct, Some("application/octet-stream"))?;
                 lock_unpoisoned(&written_gen_keys).push(k);
-                sha
+                (sha, has_up)
             } else {
                 let upper_sha256 = if sync_upper && snap_dir.join("upper").is_dir() {
                     let tmp = tempfile::NamedTempFile::new_in(layout.snapshots_dir())?;
@@ -1505,18 +1560,19 @@ impl SyncEngine {
                     lock_unpoisoned(&written_gen_keys).push(k);
                     Some(tar_sha)
                 } else { None };
+                let has_up = upper_sha256.is_some();
                 let snap_idx = SnapshotIndexV2 { format_version: 2, entries: scan.entries, encrypted_index_sha256: None, upper_sha256, keychain_sha256 };
                 let raw = serde_json::to_vec_pretty(&snap_idx)?;
                 let sha = hex::encode(Sha256::digest(&raw));
                 let k = format!("{gen_prefix}/entries.json");
                 store.put(&k, &raw, Some("application/json"))?;
                 lock_unpoisoned(&written_gen_keys).push(k);
-                sha
+                (sha, has_up)
             };
-            Ok(entries_sha256)
+            Ok((entries_sha256, uploaded_upper))
         })();
 
-        let entries_sha256 = match stage_res {
+        let (entries_sha256, uploaded_upper) = match stage_res {
             Ok(v) => v,
             Err(e) => {
                 cleanup_failed_gen(&written_gen_keys);
@@ -1529,6 +1585,7 @@ impl SyncEngine {
             meta: local_meta.clone(),
             generation: Some(generation.clone()),
             entries_sha256: Some(entries_sha256.clone()),
+            has_remote_upper: Some(uploaded_upper),
         };
         let meta_bytes = serde_json::to_vec_pretty(&remote_meta)?;
 
@@ -1596,7 +1653,7 @@ impl SyncEngine {
             total_bytes: local_meta.total_bytes,
             local_only_upper: Some(!sync_upper && (snap_dir.join("upper.enc").is_file() || snap_dir.join("upper").is_dir())),
         };
-        let _ = atomic_write_file(&snap_dir.join(".remote_meta.json"), &serde_json::to_vec(&marker)?, None, false);
+        atomic_write_file(&snap_dir.join(".remote_meta.json"), &serde_json::to_vec(&marker)?, None, true)?;
 
         // Reclaim ONLY the single generation strictly superseded by our winning CAS.
         if let Some(old_meta) = superseded_meta {
@@ -1629,7 +1686,9 @@ impl SyncEngine {
             Ok(snap_dir.join("upper.enc").try_exists()? || snap_dir.join("upper").try_exists()?)
         };
         let Some(local_marker) = marker else {
-            if has_upper()? {
+            // ST-09: If the remote snapshot authoritatively carries `upper`, allow safe re-pull
+            // self-healing instead of permanently wedging when `.remote_meta.json` was not written.
+            if has_upper()? && remote_meta.has_remote_upper != Some(true) {
                 return Err(SandboxError::io_err("cannot verify snapshot upper without a valid cache marker"));
             }
             return Ok(false);
@@ -2020,6 +2079,7 @@ fn snapshot_matches_manifest(snap: &LocalSyncSnapshot, manifest: &WorkspaceManif
         && manifest.upper_sha256 == snap.upper_sha256 && manifest_entries == &snap.entries && manifest_enc_index == &snap.encrypted_index
 }
 
+#[cfg(not(target_os = "linux"))]
 fn is_stat_cache_valid(cached: &CachedFileStat, m: &fs::Metadata, mode: u32) -> bool {
     let (mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) = (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
     if cached.size != m.len() || cached.mtime_sec != mtime_sec || cached.mtime_nsec != mtime_nsec || cached.mode != mode
@@ -2037,97 +2097,303 @@ fn is_stat_cache_valid(cached: &CachedFileStat, m: &fs::Metadata, mode: u32) -> 
 }
 
 fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
-    struct ScanModeRestore(Vec<(PathBuf, u32)>);
-    impl Drop for ScanModeRestore {
-        fn drop(&mut self) {
-            for (p, m) in self.0.drain(..).rev() {
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        struct DirRestoreHandle {
+            file: fs::File,
+            orig_mode: Option<u32>,
+        }
+        impl Drop for DirRestoreHandle {
+            fn drop(&mut self) {
+                if let Some(orig) = self.orig_mode {
+                    let _ = unsafe { libc::fchmod(self.file.as_raw_fd(), orig as libc::mode_t) };
+                }
             }
         }
-    }
-    let mut restore = ScanModeRestore(Vec::new());
-    let mut stack: Vec<(PathBuf, usize)> = vec![(start.to_path_buf(), 0)];
-    while let Some((cur, depth)) = stack.pop() {
-        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
-            return Err(SandboxError::invalid_arg(format!(
-                "workspace directory nesting exceeds maximum supported depth ({})",
-                crate::storage::MAX_WORKSPACE_DEPTH
-            )));
+        fn readlinkat_os(dir_fd: libc::c_int, cname: &std::ffi::CStr) -> Result<String> {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let n = unsafe { libc::readlinkat(dir_fd, cname.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+                if n < 0 { return Err(std::io::Error::last_os_error().into()); }
+                let n = n as usize;
+                if n < buf.len() {
+                    buf.truncate(n);
+                    return Ok(std::ffi::OsString::from_vec(buf).to_string_lossy().into_owned());
+                }
+                if buf.len() >= 64 * 1024 {
+                    return Err(SandboxError::invalid_arg("symlink target exceeds 64 KiB"));
+                }
+                buf.resize(buf.len() * 2, 0);
+            }
         }
-        if let Ok(sm) = fs::symlink_metadata(&cur)
-            && !sm.file_type().is_symlink()
-            && sm.is_dir()
-            && (sm.permissions().mode() & 0o500) != 0o500
-        {
-            let orig = sm.permissions().mode() & 0o7777;
-            fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
-            restore.0.push((cur.clone(), orig));
+        fn read_names(dir_fd: libc::c_int) -> Result<Vec<(String, CString)>> {
+            let mut out = Vec::new();
+            for entry in fs::read_dir(format!("/proc/self/fd/{dir_fd}"))? {
+                let entry = entry?;
+                let os_name = entry.file_name();
+                let s = os_name.to_string_lossy().into_owned();
+                let c = CString::new(os_name.as_bytes())
+                    .map_err(|_| SandboxError::invalid_arg("NUL byte in workspace filename"))?;
+                out.push((s, c));
+            }
+            Ok(out)
         }
-        let entries: Vec<_> = match fs::read_dir(&cur) {
-            Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                let sm = fs::symlink_metadata(&cur)?;
-                if !sm.file_type().is_symlink() && sm.is_dir() {
-                    let orig = sm.permissions().mode() & 0o7777;
-                    fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
-                    restore.0.push((cur.clone(), orig));
-                    fs::read_dir(&cur)?.collect::<std::io::Result<Vec<_>>>()?
+        fn sha256_fd_file(dir_fd: libc::c_int, cname: &std::ffi::CStr, mode: u32) -> Result<String> {
+            let fd = unsafe { libc::openat(dir_fd, cname.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                let f = unsafe { fs::File::from_raw_fd(fd) };
+                return crate::crypto::sha256_reader(f);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EACCES) && (mode & 0o400) == 0 {
+                let pfd = unsafe { libc::openat(dir_fd, cname.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+                if pfd < 0 { return Err(std::io::Error::last_os_error().into()); }
+                let pfile = unsafe { fs::File::from_raw_fd(pfd) };
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(pfile.as_raw_fd(), &mut st) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(SandboxError::invalid_arg("expected regular file during sync scan"));
+                }
+                let orig = (st.st_mode as u32) & 0o7777;
+                crate::image::linux_chmod_opath_fd(pfile.as_raw_fd(), orig | 0o400)?;
+                let proc_fd = CString::new(format!("/proc/self/fd/{}", pfile.as_raw_fd()))
+                    .map_err(|_| SandboxError::invalid_arg("NUL in fd path"))?;
+                let rfd = unsafe { libc::open(proc_fd.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+                if rfd < 0 {
+                    let e2 = std::io::Error::last_os_error();
+                    let _ = crate::image::linux_chmod_opath_fd(pfile.as_raw_fd(), orig);
+                    return Err(e2.into());
+                }
+                let f = unsafe { fs::File::from_raw_fd(rfd) };
+                let _ = unsafe { libc::fchmod(f.as_raw_fd(), orig as libc::mode_t) };
+                return crate::crypto::sha256_reader(f);
+            }
+            Err(err.into())
+        }
+
+        struct ScanFrame {
+            dir_h: DirRestoreHandle,
+            prefix: String,
+            names: Vec<(String, CString)>,
+            depth: usize,
+        }
+        let cstart = CString::new(start.as_os_str().as_bytes())
+            .map_err(|_| SandboxError::invalid_arg("NUL byte in workspace root"))?;
+        let (root_f, root_orig) = crate::image::linux_open_dir_at_lifting_mode(libc::AT_FDCWD, &cstart, 0o500, 0o700)?;
+        let root_h = DirRestoreHandle { file: root_f, orig_mode: root_orig };
+        let root_names = read_names(root_h.file.as_raw_fd())?;
+        let start_prefix = rel_to_str(start.strip_prefix(ctx.ws_root).unwrap_or(Path::new("")))?;
+        let mut stack: Vec<ScanFrame> = vec![ScanFrame {
+            dir_h: root_h,
+            prefix: start_prefix,
+            names: root_names,
+            depth: 0,
+        }];
+
+        while let Some(ScanFrame { dir_h, prefix, mut names, depth }) = stack.pop() {
+            if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+                return Err(SandboxError::invalid_arg(format!(
+                    "workspace directory nesting exceeds maximum supported depth ({})",
+                    crate::storage::MAX_WORKSPACE_DEPTH
+                )));
+            }
+            while let Some((fname_str, cname)) = names.pop() {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstatat(dir_h.file.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::NotFound { continue; }
+                    return Err(err.into());
+                }
+                let ftype = st.st_mode & libc::S_IFMT;
+                let mode = (st.st_mode as u32) & 0o0777;
+                let rel = if prefix.is_empty() { fname_str.clone() } else { format!("{prefix}/{fname_str}") };
+                if !ctx.is_encrypted {
+                    let is_transient = if let Some(base) = fname_str.strip_suffix("-shm") {
+                        is_sqlite_database_file_at(dir_h.file.as_raw_fd(), base)
+                    } else if let Some(base) = fname_str.strip_suffix("-wal").or_else(|| fname_str.strip_suffix("-journal")) {
+                        ftype == libc::S_IFREG && st.st_size == 0 && is_sqlite_database_file_at(dir_h.file.as_raw_fd(), base)
+                    } else {
+                        false
+                    };
+                    if is_transient { continue; }
                 } else {
-                    return Err(e.into());
-                }
-            }
-            Err(e) => return Err(e.into()),
-        };
-        for entry in entries {
-            let (fname, path) = (entry.file_name(), entry.path());
-            let fname_str = fname.to_string_lossy();
-            if !ctx.is_encrypted && is_transient_sqlite_sidecar(&fname_str, &path) { continue; }
-            let rel = rel_to_str(path.strip_prefix(ctx.ws_root).unwrap())?;
-            if ctx.is_encrypted {
-                let tracked = ctx.enc_index.is_some_and(|idx| idx.entries.contains_key(&rel));
-                if !tracked {
-                    if fname_str.starts_with(".rsbx_enc_") || fname_str.starts_with(".rsbx_pull_") || fname_str.starts_with(".rsbx_tmp_") {
-                        continue;
-                    }
-                    if ctx.enc_index.is_some() && fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_dir()) {
-                        continue;
+                    let tracked = ctx.enc_index.is_some_and(|idx| idx.entries.contains_key(&rel));
+                    if !tracked {
+                        if fname_str.starts_with(".rsbx_enc_") || fname_str.starts_with(".rsbx_pull_") || fname_str.starts_with(".rsbx_tmp_") {
+                            continue;
+                        }
+                        if ctx.enc_index.is_some() && ftype != libc::S_IFDIR {
+                            continue;
+                        }
                     }
                 }
-            }
-            let meta = fs::symlink_metadata(&path)?;
-            let (ft, mode) = (meta.file_type(), meta.permissions().mode() & 0o0777);
-            if ft.is_dir() {
-                ctx.out.entries.insert(rel, ManifestEntry::Dir { mode });
-                stack.push((path, depth + 1));
-            } else if ft.is_symlink() {
-                let target = fs::read_link(&path)?.to_string_lossy().into_owned();
-                if validate_safe_symlink_target(&rel, &target).is_ok() { ctx.out.entries.insert(rel, ManifestEntry::Symlink { target }); }
-            } else if ft.is_file() {
-                let (sha256, c_sec, c_nsec) = match ctx.prev_cache.and_then(|c| c.get(&rel)) {
-                    Some(cached) if is_stat_cache_valid(cached, &meta, mode) => (cached.sha256.clone(), cached.cached_at_sec, cached.cached_at_nsec),
-                    _ => {
-                        ctx.out.rehashed_any = true;
-                        let hash = match sha256_file(&path) {
-                            Ok(h) => h,
-                            Err(e) if e.code == ErrorCode::IoError && (mode & 0o400) == 0 => {
-                                let orig = meta.permissions().mode() & 0o7777;
-                                fs::set_permissions(&path, fs::Permissions::from_mode(orig | 0o400))?;
-                                let res = sha256_file(&path);
-                                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(orig));
-                                res?
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        (hash, ctx.now_sec, ctx.now_nsec)
+                if ftype == libc::S_IFDIR {
+                    ctx.out.entries.insert(rel.clone(), ManifestEntry::Dir { mode });
+                    let (child_f, child_orig) = crate::image::linux_open_dir_at_lifting_mode(dir_h.file.as_raw_fd(), &cname, 0o500, 0o700)?;
+                    let child_h = DirRestoreHandle { file: child_f, orig_mode: child_orig };
+                    let child_names = read_names(child_h.file.as_raw_fd())?;
+                    stack.push(ScanFrame { dir_h, prefix, names, depth });
+                    stack.push(ScanFrame { dir_h: child_h, prefix: rel, names: child_names, depth: depth + 1 });
+                    break;
+                } else if ftype == libc::S_IFLNK {
+                    let target = readlinkat_os(dir_h.file.as_raw_fd(), &cname)?;
+                    if validate_safe_symlink_target(&rel, &target).is_ok() {
+                        ctx.out.entries.insert(rel, ManifestEntry::Symlink { target });
                     }
-                };
-                ctx.out.file_cache.insert(rel.clone(), CachedFileStat::from_meta(&meta, c_sec, c_nsec, sha256.clone()));
-                ctx.out.entries.insert(rel, ManifestEntry::File { size: meta.len(), sha256, mode });
+                } else if ftype == libc::S_IFREG {
+                    let size = st.st_size.max(0) as u64;
+                    let stat_matches = |cached: &CachedFileStat| -> bool {
+                        if cached.size != size || cached.mtime_sec != st.st_mtime || cached.mtime_nsec != st.st_mtime_nsec
+                            || cached.mode != mode || cached.ino != st.st_ino || cached.ctime_sec != st.st_ctime
+                            || cached.ctime_nsec != st.st_ctime_nsec
+                        {
+                            return false;
+                        }
+                        if cached.cached_at_sec == 0 { return false; }
+                        if st.st_mtime_nsec != 0 || st.st_ctime_nsec != 0 {
+                            let cached_ns = (cached.cached_at_sec as i128) * 1_000_000_000 + (cached.cached_at_nsec as i128);
+                            let safe_ns = cached_ns - 20_000_000;
+                            let mtime_ns = (st.st_mtime as i128) * 1_000_000_000 + (st.st_mtime_nsec as i128);
+                            let ctime_ns = (st.st_ctime as i128) * 1_000_000_000 + (st.st_ctime_nsec as i128);
+                            mtime_ns < safe_ns && ctime_ns < safe_ns
+                        } else {
+                            let safe_sec = cached.cached_at_sec.saturating_sub(1);
+                            st.st_mtime < safe_sec && st.st_ctime < safe_sec
+                        }
+                    };
+                    let (sha256, c_sec, c_nsec) = match ctx.prev_cache.and_then(|c| c.get(&rel)) {
+                        Some(cached) if stat_matches(cached) => (cached.sha256.clone(), cached.cached_at_sec, cached.cached_at_nsec),
+                        _ => {
+                            ctx.out.rehashed_any = true;
+                            let hash = sha256_fd_file(dir_h.file.as_raw_fd(), &cname, mode)?;
+                            (hash, ctx.now_sec, ctx.now_nsec)
+                        }
+                    };
+                    ctx.out.file_cache.insert(rel.clone(), CachedFileStat {
+                        size, mtime_sec: st.st_mtime, mtime_nsec: st.st_mtime_nsec, mode,
+                        ino: st.st_ino, ctime_sec: st.st_ctime, ctime_nsec: st.st_ctime_nsec,
+                        cached_at_sec: c_sec, cached_at_nsec: c_nsec, sha256: sha256.clone(),
+                    });
+                    ctx.out.entries.insert(rel, ManifestEntry::File { size, sha256, mode });
+                }
             }
         }
+        Ok(())
     }
-    drop(restore);
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        struct ScanModeRestore(Vec<(PathBuf, u32)>);
+        impl Drop for ScanModeRestore {
+            fn drop(&mut self) {
+                for (p, m) in self.0.drain(..).rev() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
+                }
+            }
+        }
+        let mut restore = ScanModeRestore(Vec::new());
+        let mut stack: Vec<(PathBuf, usize)> = vec![(start.to_path_buf(), 0)];
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+                return Err(SandboxError::invalid_arg(format!(
+                    "workspace directory nesting exceeds maximum supported depth ({})",
+                    crate::storage::MAX_WORKSPACE_DEPTH
+                )));
+            }
+            if let Ok(sm) = fs::symlink_metadata(&cur)
+                && !sm.file_type().is_symlink()
+                && sm.is_dir()
+                && (sm.permissions().mode() & 0o500) != 0o500
+            {
+                let orig = sm.permissions().mode() & 0o7777;
+                fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
+                restore.0.push((cur.clone(), orig));
+            }
+            let entries: Vec<_> = match fs::read_dir(&cur) {
+                Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let sm = fs::symlink_metadata(&cur)?;
+                    if !sm.file_type().is_symlink() && sm.is_dir() {
+                        let orig = sm.permissions().mode() & 0o7777;
+                        fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
+                        restore.0.push((cur.clone(), orig));
+                        fs::read_dir(&cur)?.collect::<std::io::Result<Vec<_>>>()?
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let (fname, path) = (entry.file_name(), entry.path());
+                let fname_str = fname.to_string_lossy();
+                if !ctx.is_encrypted && is_transient_sqlite_sidecar(&fname_str, &path) { continue; }
+                let rel = rel_to_str(path.strip_prefix(ctx.ws_root).unwrap())?;
+                if ctx.is_encrypted {
+                    let tracked = ctx.enc_index.is_some_and(|idx| idx.entries.contains_key(&rel));
+                    if !tracked {
+                        if fname_str.starts_with(".rsbx_enc_") || fname_str.starts_with(".rsbx_pull_") || fname_str.starts_with(".rsbx_tmp_") {
+                            continue;
+                        }
+                        if ctx.enc_index.is_some() && fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_dir()) {
+                            continue;
+                        }
+                    }
+                }
+                let meta = fs::symlink_metadata(&path)?;
+                let (ft, mode) = (meta.file_type(), meta.permissions().mode() & 0o0777);
+                if ft.is_dir() {
+                    ctx.out.entries.insert(rel, ManifestEntry::Dir { mode });
+                    stack.push((path, depth + 1));
+                } else if ft.is_symlink() {
+                    let target = fs::read_link(&path)?.to_string_lossy().into_owned();
+                    if validate_safe_symlink_target(&rel, &target).is_ok() { ctx.out.entries.insert(rel, ManifestEntry::Symlink { target }); }
+                } else if ft.is_file() {
+                    let (sha256, c_sec, c_nsec) = match ctx.prev_cache.and_then(|c| c.get(&rel)) {
+                        Some(cached) if is_stat_cache_valid(cached, &meta, mode) => (cached.sha256.clone(), cached.cached_at_sec, cached.cached_at_nsec),
+                        _ => {
+                            ctx.out.rehashed_any = true;
+                            let hash = match sha256_file(&path) {
+                                Ok(h) => h,
+                                Err(e) if e.code == ErrorCode::IoError && (mode & 0o400) == 0 => {
+                                    let orig = meta.permissions().mode() & 0o7777;
+                                    fs::set_permissions(&path, fs::Permissions::from_mode(orig | 0o400))?;
+                                    let res = sha256_file(&path);
+                                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(orig));
+                                    res?
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            (hash, ctx.now_sec, ctx.now_nsec)
+                        }
+                    };
+                    ctx.out.file_cache.insert(rel.clone(), CachedFileStat::from_meta(&meta, c_sec, c_nsec, sha256.clone()));
+                    ctx.out.entries.insert(rel, ManifestEntry::File { size: meta.len(), sha256, mode });
+                }
+            }
+        }
+        drop(restore);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_sqlite_database_file_at(dir_fd: libc::c_int, base_name: &str) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::io::FromRawFd;
+    let Ok(cbase) = CString::new(base_name.as_bytes()) else { return false };
+    let fd = unsafe { libc::openat(dir_fd, cbase.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if fd < 0 { return false; }
+    let mut f = unsafe { fs::File::from_raw_fd(fd) };
+    let mut hdr = [0u8; 16];
+    f.metadata().is_ok_and(|m| m.file_type().is_file() && m.len() >= 16)
+        && f.read_exact(&mut hdr).is_ok()
+        && &hdr == b"SQLite format 3\0"
 }
 
 fn is_sqlite_database_file(path: &Path) -> bool {
@@ -2136,6 +2402,7 @@ fn is_sqlite_database_file(path: &Path) -> bool {
     meta.file_type().is_file() && meta.len() >= 16 && fs::File::open(path).and_then(|mut f| f.read_exact(&mut hdr)).is_ok() && &hdr == b"SQLite format 3\0"
 }
 
+#[cfg(not(target_os = "linux"))]
 fn is_transient_sqlite_sidecar(fname: &str, path: &Path) -> bool {
     let base_name = if let Some(b) = fname.strip_suffix("-shm") { b }
     else if let Some(b) = fname.strip_suffix("-wal").or_else(|| fname.strip_suffix("-journal")) {

@@ -335,6 +335,7 @@ async fn test_native_mcp_server_types_isolation_sse_ephemeral_and_stdio_bridge()
 
     // 2) Connect SSE client to GET /mcp BEFORE registering types to verify live `listChanged`!
     let sse_url = format!("{base_url}/mcp");
+    let (sse_ready_tx, sse_ready_rx) = tokio::sync::oneshot::channel::<()>();
     let sse_handle = tokio::task::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new()
             .timeout_read(Duration::from_secs(10))
@@ -347,9 +348,15 @@ async fn test_native_mcp_server_types_isolation_sse_ephemeral_and_stdio_bridge()
             .expect("GET /mcp SSE failed");
         assert_eq!(resp.status(), 200);
         let reader = BufReader::new(resp.into_reader());
+        let mut ready_tx = Some(sse_ready_tx);
         let mut saw_list_changed = false;
         for line in reader.lines().take(12) {
             let line = line.unwrap();
+            if line.starts_with(": connected")
+                && let Some(tx) = ready_tx.take()
+            {
+                let _ = tx.send(());
+            }
             if line.contains("notifications/tools/list_changed") {
                 saw_list_changed = true;
                 break;
@@ -357,7 +364,10 @@ async fn test_native_mcp_server_types_isolation_sse_ephemeral_and_stdio_bridge()
         }
         saw_list_changed
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(5), sse_ready_rx)
+        .await
+        .expect("timed out waiting for GET /mcp SSE :connected handshake")
+        .expect("SSE ready sender dropped");
 
     // 3) Register Stateful SandboxType `doc_analyst` (with FsWrite/FsRead/FsList + Linux ExecArgv)
     #[allow(unused_mut)]
@@ -1436,6 +1446,8 @@ async fn test_mcp_strict_protocol_security_concurrency_and_cancellation() {
 
     // Open pinned SSE on notes-1; mutate `ephem_app` (should NOT trigger), then mutate `notes_app` (MUST trigger!)
     let pinned_sse_url = format!("{base_url}/mcp/sandboxes/{}", notes_sbx.id);
+    let (pinned_ready_tx, pinned_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (pinned_ev_tx, mut pinned_ev_rx) = tokio::sync::mpsc::channel::<String>(8);
     let pinned_sse_task = tokio::task::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new()
             .timeout_read(Duration::from_secs(10))
@@ -1447,18 +1459,28 @@ async fn test_mcp_strict_protocol_security_concurrency_and_cancellation() {
             .expect("pinned SSE connect");
         assert_eq!(resp.status(), 200);
         let reader = BufReader::new(resp.into_reader());
+        let mut ready_tx = Some(pinned_ready_tx);
         let mut events = 0usize;
-        for line in reader.lines().take(6) {
+        for line in reader.lines().take(12) {
             let l = line.unwrap();
+            if l.starts_with(": connected")
+                && let Some(tx) = ready_tx.take()
+            {
+                let _ = tx.send(());
+            }
             if l.contains("notifications/tools/list_changed") {
                 events += 1;
+                let _ = pinned_ev_tx.blocking_send(l);
                 break;
             }
         }
         events
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    // Trigger unrelated type update first
+    tokio::time::timeout(Duration::from_secs(5), pinned_ready_rx)
+        .await
+        .expect("timed out waiting for pinned SSE :connected handshake")
+        .expect("pinned SSE ready sender dropped");
+    // Trigger unrelated type update first and assert NO event is emitted for it!
     let (st, _, _) = http_post_raw(
         format!("{base_url}/v1/types"),
         serde_json::to_value(&ephem_type).unwrap(),
@@ -1466,7 +1488,10 @@ async fn test_mcp_strict_protocol_security_concurrency_and_cancellation() {
     )
     .await;
     assert_eq!(st, 200);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), pinned_ev_rx.recv()).await.is_err(),
+        "updating unrelated ephem_type must NOT emit tools/list_changed on notes-1 pinned SSE"
+    );
     // Now trigger matching type update
     let (st, _, _) = http_post_raw(
         format!("{base_url}/v1/types"),
@@ -1475,6 +1500,11 @@ async fn test_mcp_strict_protocol_security_concurrency_and_cancellation() {
     )
     .await;
     assert_eq!(st, 200);
+    let ev = tokio::time::timeout(Duration::from_secs(5), pinned_ev_rx.recv())
+        .await
+        .expect("timed out waiting for notes_type list_changed event")
+        .expect("pinned SSE event channel closed");
+    assert!(ev.contains("notifications/tools/list_changed"));
     assert_eq!(pinned_sse_task.await.unwrap(), 1);
 
     // 5) Parallel ordered JSON-RPC batch write -> Hibernate -> 8-way concurrent MCP Singleflight wake storm!
@@ -3759,6 +3789,7 @@ async fn mcp_progress_cancel_and_coding_agent_session_linux_e2e() {
 
     // 1) Open SSE stream to capture `notifications/progress`
     let sse_url = pinned_mcp.clone();
+    let (sse_ready_tx, sse_ready_rx) = tokio::sync::oneshot::channel::<()>();
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel::<Value>(16);
     let sse_task = tokio::task::spawn_blocking(move || {
         use std::io::{BufRead, BufReader};
@@ -3767,7 +3798,13 @@ async fn mcp_progress_cancel_and_coding_agent_session_linux_e2e() {
             .call()
             .unwrap();
         let reader = BufReader::new(resp.into_reader());
+        let mut ready_tx = Some(sse_ready_tx);
         for line in reader.lines().map_while(std::result::Result::ok) {
+            if line.starts_with(": connected")
+                && let Some(tx) = ready_tx.take()
+            {
+                let _ = tx.send(());
+            }
             if let Some(data) = line.strip_prefix("data: ")
                 && let Ok(v) = serde_json::from_str::<Value>(data)
                 && v["method"] == "notifications/progress"
@@ -3777,7 +3814,10 @@ async fn mcp_progress_cancel_and_coding_agent_session_linux_e2e() {
             }
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sse_ready_rx)
+        .await
+        .expect("timed out waiting for progress SSE :connected handshake")
+        .expect("progress SSE ready sender dropped");
 
     // 2) Start a 25-second ExecArgv call with progressToken and cancel it mid-flight via notifications/cancelled!
     let call_url = pinned_mcp.clone();

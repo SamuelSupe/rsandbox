@@ -28,6 +28,7 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const ticketReqRef = useRef<AbortController | null>(null);
+  const intentionalCloseRef = useRef(false);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -63,12 +64,17 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
   }, [sandboxId]);
 
   const disconnect = useCallback(() => {
+    intentionalCloseRef.current = true;
     wsRef.current?.close(1000, 'user_disconnect');
     setConnState('disconnected'); setStatusNote('Disconnected');
   }, []);
 
   const connect = useCallback(async () => {
-    if (wsRef.current) { wsRef.current.close(1000, 'reconnect'); wsRef.current = null; }
+    if (wsRef.current) {
+      intentionalCloseRef.current = true;
+      wsRef.current.close(1000, 'reconnect');
+      wsRef.current = null;
+    }
     const term = termRef.current;
     if (!term) return;
     try { fitRef.current?.fit(); } catch { /* ignore */ }
@@ -84,12 +90,17 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
       const baseWs = res.direct_ws_url || `${proto}//${window.location.host}${res.ws_path}`;
       const sp = new URLSearchParams({ ticket: res.ticket, cols: String(cols), rows: String(rows), shell: shell.trim() || '/bin/sh', workdir: workdir.trim() || '/workspace' });
       setStatusNote(`Connecting to ${res.node_id} (epoch #${res.lease_epoch})…`);
+      intentionalCloseRef.current = false;
       const ws = new WebSocket(`${baseWs}?${sp.toString()}`);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
 
+      let opened = false;
+      let hadError = false;
+
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
+        opened = true;
         setConnState('connected'); setStatusNote(`Attached · ${res.node_id} · epoch #${res.lease_epoch}`);
         term.writeln(`\r\n\x1b[32m[connected to ${sandboxId} on ${res.node_id} (${cols}x${rows})]\x1b[0m\r\n`);
         term.focus();
@@ -99,13 +110,33 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
         if (ev.data instanceof ArrayBuffer) term.write(new Uint8Array(ev.data));
         else if (typeof ev.data === 'string') term.write(ev.data);
       };
-      ws.onerror = () => { if (wsRef.current === ws) { setConnState('error'); setStatusNote('WebSocket error'); } };
+      ws.onerror = () => {
+        if (wsRef.current === ws) {
+          hadError = true;
+          setConnState('error');
+          setStatusNote('WebSocket error');
+        }
+      };
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
-        wsRef.current = null; setConnState('disconnected');
+        wsRef.current = null;
+        const intentional = intentionalCloseRef.current;
+        intentionalCloseRef.current = false;
+        const abnormal = !intentional && (hadError || !opened || !ev.wasClean || (ev.code !== 1000 && ev.code !== 1001));
         const reason = ev.reason ? ` (${ev.reason})` : '';
-        setStatusNote(`Session closed${reason}`);
-        term.writeln(`\r\n\x1b[90m[PTY session closed${reason}]\x1b[0m`);
+        const codeTag = ev.code ? ` code=${ev.code}` : '';
+        if (abnormal) {
+          const msg = !opened
+            ? `PTY connection failed${codeTag}${reason}`
+            : `PTY connection closed abnormally${codeTag}${reason}`;
+          setConnState('error');
+          setStatusNote(msg);
+          term.writeln(`\r\n\x1b[31m[${msg}]\x1b[0m`);
+        } else {
+          setConnState('disconnected');
+          setStatusNote(`Session closed${reason}`);
+          term.writeln(`\r\n\x1b[90m[PTY session closed${reason}]\x1b[0m`);
+        }
         if (onSessionClosed) void onSessionClosed();
       };
     } catch (err) {

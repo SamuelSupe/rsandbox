@@ -525,3 +525,152 @@ fn test_pass3_encrypted_cp_out_subtree_symlink_escape_coarse_mtime_and_journal_s
     assert!(ok, "hydrate -journal on node_b failed: {read_b}");
     assert_eq!(read_b["data"]["content"], "KEEP_MY_JOURNAL_PAYLOAD");
 }
+
+#[test]
+fn test_phase2_encrypted_isolated_wal_flush_0000_dir_symlink_db_and_grep_cap() {
+    use rsandbox::config::{AppContext, SyncMode};
+    use rsandbox::storage::SandboxLayout;
+    use rsandbox::storage::encrypted_ws::{
+        EncryptedWorkspaceIndex, enc_fs_grep, enc_fs_stat, enc_fs_write,
+        flush_tmpfs_to_encrypted_cache, populate_tmpfs_from_encrypted_cache, save_encrypted_index,
+    };
+    use rsandbox::storage::patch::{FsGrepOptions, MAX_GREP_OUTPUT_BYTES};
+    use rsandbox::storage::sqlite::{db_exec, db_query};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new().unwrap();
+    let ctx = AppContext {
+        home_dir: tmp.path().to_path_buf(),
+        sync_mode: SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    let layout = SandboxLayout::new(&ctx, "sbx_p2_enc");
+    layout.ensure_dirs().unwrap();
+    let dek = Dek::generate().unwrap();
+    save_encrypted_index(&layout, &dek, &EncryptedWorkspaceIndex::default()).unwrap();
+
+    // 1) ST-01: WAL checkpoint during encrypted flush MUST run in isolated `/dev/shm` stage
+    //    without mutating live `tmpfs_dir`, AND `0000` dir + `0000` file flush cleanly via OwnedFd `fchmod`.
+    let live = TempDir::new().unwrap();
+    let conn = rusqlite::Connection::open(live.path().join("app.db")).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; \
+         PRAGMA wal_autocheckpoint = 0; \
+         CREATE TABLE items(v TEXT); \
+         INSERT INTO items VALUES ('wal_committed_row');",
+    )
+    .unwrap();
+    // Keep WAL file non-empty by closing raw without explicit checkpoint if possible, or verify live WAL stays intact.
+    assert!(live.path().join("app.db-wal").is_file());
+    let wal_before = fs::read(live.path().join("app.db-wal")).unwrap();
+    assert!(!wal_before.is_empty(), "expected non-empty live WAL before flush");
+
+    let locked_dir = live.path().join("locked_dir");
+    fs::create_dir(&locked_dir).unwrap();
+    let locked_file = locked_dir.join("secret.txt");
+    fs::write(&locked_file, b"mode-zero-secret").unwrap();
+    fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Flush while `conn` is still open holding WAL (simulates live guest!)
+    flush_tmpfs_to_encrypted_cache(&layout, &dek, live.path(), &EncryptedWorkspaceIndex::default()).unwrap();
+
+    // Live tmpfs WAL was NOT modified in-place by host flush (check BEFORE dropping `conn`,
+    // since closing the last SQLite WAL connection checkpoints & deletes `-wal`).
+    assert_eq!(
+        fs::read(live.path().join("app.db-wal")).unwrap(),
+        wal_before,
+        "flush must not run SQLite in-place on live guest tmpfs"
+    );
+    drop(conn);
+    // `locked_dir` mode restored to 0000 via fchmod(fd)
+    assert_eq!(fs::symlink_metadata(&locked_dir).unwrap().permissions().mode() & 0o777, 0o000);
+    // Lift permissions so TempDir cleanup succeeds
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Encrypted cache has checkpointed DB (zero `-wal` sidecar) and preserves `0000` file!
+    let fresh = TempDir::new().unwrap();
+    let idx_fresh = populate_tmpfs_from_encrypted_cache(&layout, &dek, fresh.path()).unwrap();
+    assert!(!idx_fresh.entries.contains_key("app.db-wal"));
+    let q = db_query(&layout, Some(&dek), "/workspace/app.db", "SELECT v FROM items", &serde_json::Value::Null, 10, None).unwrap();
+    assert_eq!(q.row_count, 1);
+    assert_eq!(q.rows[0]["v"], "wal_committed_row");
+    assert_eq!(enc_fs_stat(&layout, &dek, "/workspace/locked_dir/secret.txt").unwrap().mode.as_deref(), Some("0000"));
+
+    // 2) ST-06: Symlinked encrypted SQLite DB recovers sidecars at resolved target path!
+    let sym_layout = SandboxLayout::new(&ctx, "sbx_p2_symdb");
+    sym_layout.ensure_dirs().unwrap();
+    save_encrypted_index(&sym_layout, &dek, &EncryptedWorkspaceIndex::default()).unwrap();
+    let sym_live = TempDir::new().unwrap();
+    fs::create_dir_all(sym_live.path().join("real")).unwrap();
+    let sc = rusqlite::Connection::open(sym_live.path().join("real/target.db")).unwrap();
+    sc.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('via_symlink_wal');").unwrap();
+    symlink("real/target.db", sym_live.path().join("alias.db")).unwrap();
+    // Write raw uncheckpointed DB + WAL directly into encrypted cache to test ST-06 read/write recovery through symlink!
+    let db_bytes = fs::read(sym_live.path().join("real/target.db")).unwrap();
+    let wal_bytes = fs::read(sym_live.path().join("real/target.db-wal")).unwrap();
+    drop(sc);
+    let mut sidx = EncryptedWorkspaceIndex::default();
+    save_encrypted_index(&sym_layout, &dek, &sidx).unwrap();
+    enc_fs_write(&sym_layout, &dek, "/workspace/real/target.db", &db_bytes, false, true, None, 64 * 1024 * 1024).unwrap();
+    enc_fs_write(&sym_layout, &dek, "/workspace/real/target.db-wal", &wal_bytes, false, true, None, 64 * 1024 * 1024).unwrap();
+    sidx = rsandbox::storage::encrypted_ws::load_encrypted_index(&sym_layout, &dek).unwrap();
+    sidx.entries.insert(
+        "alias.db".to_string(),
+        rsandbox::storage::encrypted_ws::EncryptedEntryMeta::Symlink {
+            target: "real/target.db".to_string(),
+        },
+    );
+    save_encrypted_index(&sym_layout, &dek, &sidx).unwrap();
+    let q_sym = db_query(&sym_layout, Some(&dek), "/workspace/alias.db", "SELECT x FROM t", &serde_json::Value::Null, 10, None).unwrap();
+    assert_eq!(q_sym.row_count, 1);
+    assert_eq!(q_sym.rows[0]["x"], "via_symlink_wal");
+    db_exec(&sym_layout, Some(&dek), "/workspace/alias.db", Some("INSERT INTO t VALUES ('second')"), &serde_json::Value::Null, &[], None, 64 * 1024 * 1024).unwrap();
+    let q_sym2 = db_query(&sym_layout, Some(&dek), "/workspace/alias.db", "SELECT COUNT(*) AS c FROM t", &serde_json::Value::Null, 10, None).unwrap();
+    assert_eq!(q_sym2.rows[0]["c"], 2);
+
+    // 3) ST-14: `enc_fs_grep` enforces global MAX_GREP_OUTPUT_BYTES across chunks!
+    let grep_layout = SandboxLayout::new(&ctx, "sbx_p2_grep");
+    grep_layout.ensure_dirs().unwrap();
+    save_encrypted_index(&grep_layout, &dek, &EncryptedWorkspaceIndex::default()).unwrap();
+    // Create 40 files each with 100 matching 4 KiB lines (~400 KiB/file -> ~16 MiB+ total across 3 chunks)
+    let line = format!("MATCH_{}\n", "X".repeat(4000));
+    let payload = line.repeat(120);
+    for i in 0..40 {
+        enc_fs_write(
+            &grep_layout,
+            &dek,
+            &format!("/workspace/f_{i:02}.txt"),
+            payload.as_bytes(),
+            false,
+            true,
+            None,
+            256 * 1024 * 1024,
+        )
+        .unwrap();
+    }
+    let gout = enc_fs_grep(
+        &grep_layout,
+        &dek,
+        &FsGrepOptions {
+            pattern: "MATCH_".into(),
+            base_path: None,
+            glob: None,
+            fixed_strings: true,
+            case_insensitive: false,
+            context_before: 0,
+            context_after: 0,
+            max_matches: 10_000,
+            max_file_bytes: 2 * 1024 * 1024,
+        },
+    )
+    .unwrap();
+    assert!(gout.truncated, "enc_fs_grep must truncate at global MAX_GREP_OUTPUT_BYTES");
+    let approx_out_bytes: usize = gout.matches.iter().map(|m| m.path.len() + m.text.len() + 64).sum();
+    assert!(
+        approx_out_bytes <= MAX_GREP_OUTPUT_BYTES,
+        "enc_fs_grep output ({approx_out_bytes}) exceeded MAX_GREP_OUTPUT_BYTES ({MAX_GREP_OUTPUT_BYTES})"
+    );
+}

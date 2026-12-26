@@ -384,3 +384,135 @@ fn fork_plain_encrypted_snapshot_and_keychain_isolation() {
         assert_eq!(copied_kc.unwrap().value, "secret-parent-token");
     }
 }
+
+#[test]
+fn test_phase2_snapshot_swap_recovery_concurrent_0000_fork_and_vfs_base_stats() {
+    use rsandbox::config::{AppContext, SandboxConfig, StorageDriverKind, SyncMode};
+    use rsandbox::storage::fork::{populate_fork_storage, resolve_fork_source};
+    use rsandbox::storage::snapshot::{create_snapshot, restore_snapshot};
+    use rsandbox::storage::vfs::prepare_vfs_rootfs;
+    use rsandbox::storage::{SandboxLayout, swap_backup_path};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let ctx = AppContext {
+        home_dir: tmp.path().to_path_buf(),
+        sync_mode: SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+
+    // 1) ST-15: `restore_snapshot` recovers an interrupted `.snap1.rsbx_swap_bak` while holding `_snap_lock`!
+    let layout = SandboxLayout::new(&ctx, "sbx_p2_snap_rec");
+    layout.ensure_dirs().unwrap();
+    let cfg = SandboxConfig {
+        id: layout.id.clone(),
+        name: None,
+        image: "tiny".into(),
+        image_digest: None,
+        created_at: chrono::Utc::now(),
+        writable_rootfs: false,
+        sync_rootfs_upper: false,
+        sync_sealed_bins: false,
+        storage_driver: StorageDriverKind::Vfs,
+        allow_cmds: None,
+        env: Default::default(),
+        limits: Default::default(),
+        network_policy: Default::default(),
+        cli_net_bindings: Default::default(),
+        encryption: None,
+        keychain_encryption: None,
+        keychain_db: None,
+    };
+    layout.save_config(&cfg).unwrap();
+    fs::write(layout.workspace_dir().join("hello.txt"), b"from-snap1").unwrap();
+    create_snapshot(&layout, "snap1", false, false, None, None).unwrap();
+    fs::write(layout.workspace_dir().join("hello.txt"), b"mutated-live").unwrap();
+
+    // Simulate crash right after renaming `snap1 -> .snap1.rsbx_swap_bak`
+    let snap_dir = layout.snapshots_dir().join("snap1");
+    let bak_dir = swap_backup_path(&snap_dir);
+    fs::rename(&snap_dir, &bak_dir).unwrap();
+    assert!(!snap_dir.exists() && bak_dir.is_dir());
+
+    restore_snapshot(&layout, "snap1", false, None, None).unwrap();
+    assert_eq!(fs::read(layout.workspace_dir().join("hello.txt")).unwrap(), b"from-snap1");
+    assert!(snap_dir.is_dir() && !bak_dir.exists());
+
+    // 2) ST-10: Concurrent `fork --from-snapshot` on a snapshot containing `0000` dir & `0000` file
+    //    must serialize restricted-mode traversal without `EACCES` races!
+    let restricted_parent = SandboxLayout::new(&ctx, "sbx_p2_0000_parent");
+    restricted_parent.ensure_dirs().unwrap();
+    let mut rcfg = cfg.clone();
+    rcfg.id = restricted_parent.id.clone();
+    restricted_parent.save_config(&rcfg).unwrap();
+    fs::create_dir_all(restricted_parent.workspace_dir().join("zdir")).unwrap();
+    fs::write(restricted_parent.workspace_dir().join("zdir/zfile.txt"), b"restricted-payload").unwrap();
+    create_snapshot(&restricted_parent, "snap_z", false, false, None, None).unwrap();
+    // Apply 0000 permissions inside cached snapshot (as remote pull can materialize)
+    let sz_dir = restricted_parent.snapshots_dir().join("snap_z/workspace/zdir");
+    let sz_file = sz_dir.join("zfile.txt");
+    // Re-save meta.json without `payload_sha256` after chmod so stats match while testing 0000 concurrent fork
+    let raw_meta: serde_json::Value = serde_json::from_slice(&fs::read(restricted_parent.snapshots_dir().join("snap_z/meta.json")).unwrap()).unwrap();
+    let mut no_hash = raw_meta.as_object().unwrap().clone();
+    no_hash.remove("payload_sha256");
+    fs::write(restricted_parent.snapshots_dir().join("snap_z/meta.json"), serde_json::to_vec(&no_hash).unwrap()).unwrap();
+    fs::set_permissions(&sz_file, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&sz_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let ctx_arc = Arc::new(ctx.clone());
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let c = Arc::clone(&ctx_arc);
+        handles.push(std::thread::spawn(move || {
+            let p_layout = SandboxLayout::new(&c, "sbx_p2_0000_parent");
+            let c_layout = SandboxLayout::new(&c, &format!("sbx_p2_0000_child_{i}"));
+            c_layout.ensure_dirs().unwrap();
+            let src = resolve_fork_source(&p_layout, Some("snap_z"), None, None).unwrap();
+            populate_fork_storage(&p_layout, &src, false, None, &c_layout, None).unwrap();
+            let cz_file = c_layout.workspace_dir().join("zdir/zfile.txt");
+            assert_eq!(fs::read(&cz_file).unwrap(), b"restricted-payload");
+        }));
+    }
+    for h in handles {
+        h.join().expect("concurrent 0000 snapshot fork must not fail with EACCES");
+    }
+    // Source snapshot retains its original 0000 permissions after concurrent forks complete
+    assert_eq!(fs::symlink_metadata(&sz_dir).unwrap().permissions().mode() & 0o777, 0o000);
+    fs::set_permissions(&sz_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(fs::symlink_metadata(&sz_file).unwrap().permissions().mode() & 0o777, 0o000);
+    fs::set_permissions(&sz_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 3) ST-13: VFS writable_rootfs fork must preserve edits AND yield `.rsbx_vfs_base_stats.json`!
+    let base_rootfs = tmp.path().join("base_rootfs");
+    fs::create_dir_all(base_rootfs.join("etc")).unwrap();
+    fs::write(base_rootfs.join("etc/base.conf"), b"base-v1").unwrap();
+
+    let vfs_parent = SandboxLayout::new(&ctx, "sbx_p2_vfs_parent");
+    vfs_parent.ensure_dirs().unwrap();
+    let mut vcfg = cfg;
+    vcfg.id = vfs_parent.id.clone();
+    vcfg.writable_rootfs = true;
+    vcfg.storage_driver = StorageDriverKind::Vfs;
+    vfs_parent.save_config(&vcfg).unwrap();
+    prepare_vfs_rootfs(&vfs_parent, &base_rootfs, true).unwrap();
+    fs::write(vfs_parent.vfs_rootfs_dir().join("etc/custom.conf"), b"parent-vfs-edit").unwrap();
+
+    let vfs_child = SandboxLayout::new(&ctx, "sbx_p2_vfs_child");
+    vfs_child.ensure_dirs().unwrap();
+    let mut ccfg = vcfg;
+    ccfg.id = vfs_child.id.clone();
+    vfs_child.save_config(&ccfg).unwrap();
+    let src = resolve_fork_source(&vfs_parent, None, None, None).unwrap();
+    populate_fork_storage(&vfs_parent, &src, true, None, &vfs_child, None).unwrap();
+    prepare_vfs_rootfs(&vfs_child, &base_rootfs, true).unwrap();
+    assert!(
+        vfs_child.root.join(".rsbx_vfs_base_stats.json").is_file(),
+        "forked VFS sandbox must have .rsbx_vfs_base_stats.json after prepare_vfs_rootfs"
+    );
+    assert_eq!(
+        fs::read(vfs_child.vfs_rootfs_dir().join("etc/custom.conf")).unwrap(),
+        b"parent-vfs-edit"
+    );
+}

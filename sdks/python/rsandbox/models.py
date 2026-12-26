@@ -57,6 +57,7 @@ class LeaseTicket(_Model):
     worker_direct_url: str
     ticket: str
     expires_at: str
+    has_vault_keychain: bool = False
     _required: ClassVar[tuple[str, ...]] = ("sandbox_id", "node_id", "lease_epoch", "worker_direct_url", "ticket", "expires_at")
 
     @classmethod
@@ -79,6 +80,7 @@ class SandboxInfo(_Model):
     sync_revision: int | None = None
     forked_from: str | None = None
     forked_from_snapshot: str | None = None
+    has_vault_keychain: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
     _required: ClassVar[tuple[str, ...]] = ("id",)
 
@@ -193,6 +195,7 @@ class SessionInfo(_Model):
     last_active_at: str
     exit_code: int | None = None
     error: str | None = None
+    keychain_isolated: bool = False
     _required: ClassVar[tuple[str, ...]] = ("session_id", "sandbox_id", "kind", "status")
     _defaults: ClassVar[dict[str, Any]] = {"cwd": "/workspace", "idle_timeout_secs": 900}
 
@@ -226,6 +229,7 @@ class ServiceInfo(_Model):
     ready_matched: bool
     exit_code: int | None = None
     error: str | None = None
+    keychain_isolated: bool = False
     _required: ClassVar[tuple[str, ...]] = ("name", "sandbox_id", "status")
     _defaults: ClassVar[dict[str, Any]] = {"workdir": "/workspace"}
 

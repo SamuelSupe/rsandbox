@@ -85,8 +85,25 @@ pub struct WorkerConfig {
     pub cgroup_mode: CgroupMode,
 }
 
+pub const MAX_TOTAL_SERVICES_PER_SANDBOX: usize = 32;
+pub const MAX_PTYS_PER_SANDBOX: usize = 8;
+
 fn should_scrub_child_env_key(k: &str) -> bool {
     k.starts_with("RSANDBOXD_") || k.starts_with("RSANDBOX_VAULT_") || k.starts_with("VAULT_")
+}
+
+fn ensure_vault_keychain_allowed(
+    has_vault_keychain: bool,
+    resolved_keychain_values: Option<&BTreeMap<String, String>>,
+    keychain_keys: Option<&[String]>,
+) -> Result<()> {
+    let explicitly_isolated = keychain_keys.is_some_and(|ks| ks.is_empty());
+    if has_vault_keychain && resolved_keychain_values.is_none() && !explicitly_isolated {
+        return Err(OrchError::forbidden(
+            "sandbox uses Vault keychain references and requires the Controller API",
+        ));
+    }
+    Ok(())
 }
 
 fn effective_cgroup_mode(worker_mode: CgroupMode, profile_mode: CgroupMode) -> CgroupMode {
@@ -139,6 +156,7 @@ struct LocalSandboxSlot {
     pending_volumes: Vec<VolumeMountRequest>,
     resolved_mounts: Vec<DataMountSpec>,
     dirty: bool,
+    has_vault_keychain: bool,
     closing: Arc<AtomicBool>,
     last_active_at: DateTime<Utc>,
     last_checkpoint_at: Instant,
@@ -156,11 +174,11 @@ impl LocalSandboxSlot {
     fn new(
         sandbox_id: String, rsandbox_id: String, lease_epoch: u64, mount_holder_key: String,
         profile: SandboxProfile, mount_requests: Vec<VolumeMountRequest>,
-        resolved_mounts: Vec<DataMountSpec>, dirty: bool, kek_b64: Option<String>,
+        resolved_mounts: Vec<DataMountSpec>, dirty: bool, has_vault_keychain: bool, kek_b64: Option<String>,
     ) -> Self {
         Self {
             sandbox_id, rsandbox_id, lease_epoch, mount_holder_key, profile, mount_requests,
-            pending_volumes: Vec::new(), resolved_mounts, dirty,
+            pending_volumes: Vec::new(), resolved_mounts, dirty, has_vault_keychain,
             closing: Arc::new(AtomicBool::new(false)), last_active_at: Utc::now(),
             last_checkpoint_at: Instant::now(), kek_b64: kek_b64.map(Zeroizing::new),
             op_lock: Arc::new(RwLock::new(())), active_execs: Arc::new(Mutex::new(HashMap::new())),
@@ -190,6 +208,7 @@ struct LockedSlot {
     resolved_mounts: Vec<DataMountSpec>,
     mount_requests: Vec<VolumeMountRequest>,
     checkpoint_mounts: Vec<VolumeMountRequest>,
+    has_vault_keychain: bool,
     slot_kek: Option<Zeroizing<String>>,
     guards: OpLockGuards,
 }
@@ -283,6 +302,8 @@ pub struct PtySessionHandle {
     sync_ctrl: Stage1SyncCtrl,
     pty_closing: Arc<AtomicBool>,
     pty_discarded: Arc<AtomicBool>,
+    slot_closing: Arc<AtomicBool>,
+    slot_kek: Option<Zeroizing<String>>,
     ptys: PtyCtrlMap,
     op_lock: Arc<RwLock<()>>,
     slot_mtx: Arc<Mutex<LocalSandboxSlot>>,
@@ -311,18 +332,20 @@ impl Drop for PtySessionHandle {
 impl PtySessionHandle {
     pub async fn terminate_and_finish(mut self, worker: &WorkerEngine) -> Option<i32> {
         self.pty_closing.store(true, Ordering::Release);
-        self.ptys.lock().await.remove(&self.active_guard.exec_id);
+        // Keep this entry registered in `self.ptys` until Stage 1 `child.wait()` completes so
+        // concurrent `snapshot_restore`/`shutdown`/`quarantine` calling
+        // `discard_all_slot_sessions_and_services` still discovers and kills the exiting PTY.
         let mut force_killed = false;
         let flush_wait_secs = if self.encrypted || self.write_through { 15 } else { 3 };
         let exit_code = match tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await {
             Ok(Ok(status)) => status.code(),
             _ => {
-                // First ask Stage 1 to SIGTERM Stage 2 so Stage 1 stays alive to finish encrypted flush / write-through sync.
+                // First ask Stage 1 to SIGTERM Stage 2 so Stage 1 stays alive to finish encrypted flush.
                 let _ = self.sync_ctrl.send_cmd(b'T', Duration::from_secs(2)).await;
                 match tokio::time::timeout(Duration::from_secs(flush_wait_secs), self.child.wait()).await {
                     Ok(Ok(status)) => status.code(),
                     _ => {
-                        // Escalate to SIGKILL on Stage 2 ONLY via sync_ctrl so Stage 1 can still flush tmpfs & sync before exiting.
+                        // Escalate to SIGKILL on Stage 2 ONLY via sync_ctrl so Stage 1 can still flush tmpfs before exiting.
                         let _ = self.sync_ctrl.send_cmd(b'K', Duration::from_secs(2)).await;
                         match tokio::time::timeout(Duration::from_secs(flush_wait_secs), self.child.wait()).await {
                             Ok(Ok(status)) => status.code(),
@@ -338,28 +361,41 @@ impl PtySessionHandle {
                 }
             }
         };
+        self.ptys.lock().await.remove(&self.active_guard.exec_id);
         self.sync_ctrl.close();
         self.active_guard.disarm();
         self.active_guard.active_execs.lock().await.remove(&self.active_guard.exec_id);
-        let mut rw_sync_ok = true;
-        let was_discarded = self.pty_discarded.load(Ordering::Acquire);
+        let mut sync_ok = true;
+        let mut was_discarded = self.pty_discarded.load(Ordering::Acquire);
         if !was_discarded && (self.encrypted || self.write_through) {
             let _op_w = self.op_lock.write().await;
-            let same_epoch = self.slot_mtx.lock().await.lease_epoch == self.lease_epoch;
-            if same_epoch && !self.pty_discarded.load(Ordering::Acquire) {
+            let (same_epoch, mounts, live_kek) = {
+                let s = self.slot_mtx.lock().await;
+                (s.lease_epoch == self.lease_epoch, s.checkpoint_mounts(), s.kek_b64.clone())
+            };
+            was_discarded = self.pty_discarded.load(Ordering::Acquire);
+            if !worker.is_fenced() && !self.slot_closing.load(Ordering::Acquire) && same_epoch && !was_discarded {
                 if self.encrypted {
                     let _ = sync_slot_encrypted_children(&self.sessions, &self.services, &self.ptys, None, false).await;
                 }
                 if self.write_through {
-                    let mounts = self.slot_mtx.lock().await.checkpoint_mounts();
                     if worker.volumes.sync_rw_volumes_inner(&self.sandbox_id, &mounts, worker.store.clone(), Some((&self.rsandbox_id, self.lease_epoch))).await.is_err() {
-                        rw_sync_ok = false;
+                        sync_ok = false;
+                    }
+                    if worker.store.is_some() {
+                        let kek = live_kek.as_deref().or(self.slot_kek.as_deref()).map(String::as_str);
+                        if worker.run_rsandbox_sync_push(&self.rsandbox_id, self.lease_epoch, kek).await.is_err() {
+                            sync_ok = false;
+                        }
                     }
                 }
+            } else {
+                sync_ok = false;
             }
         }
-        let keep_dirty = !was_discarded && (!self.write_through || force_killed || !rw_sync_ok);
-        touch_slot_epoch(&self.slot_mtx, self.lease_epoch, Some(keep_dirty)).await;
+        let dirty_update = (!was_discarded && !self.slot_closing.load(Ordering::Acquire))
+            .then_some(!self.write_through || force_killed || !sync_ok);
+        touch_slot_epoch(&self.slot_mtx, self.lease_epoch, dirty_update).await;
         if let Some(lg) = self._leaf_guard.take() {
             let _ = lg.finish_and_remove().await;
         }
@@ -577,6 +613,13 @@ impl WorkerEngine {
     pub fn metrics_enabled(&self) -> bool { self.metrics_enabled.load(Ordering::Relaxed) }
     pub fn is_fenced(&self) -> bool { self.fenced.load(Ordering::SeqCst) }
 
+    pub async fn slot_has_vault_keychain(&self, sandbox_id: &str) -> bool {
+        let Some(slot_mtx) = self.slots.read().await.get(sandbox_id).cloned() else {
+            return false;
+        };
+        slot_mtx.lock().await.has_vault_keychain
+    }
+
     pub async fn refresh_prometheus_gauges(&self) {
         crate::telemetry::refresh_worker_gauges(&self.cfg.node_id, self.slots.read().await.len(), self.volumes.cache_used_bytes().await, self.is_fenced());
     }
@@ -647,11 +690,11 @@ impl WorkerEngine {
     async fn install_woken_slot(
         &self, sandbox_id: String, rsandbox_id: String, lease_epoch: u64, holder: String,
         profile: SandboxProfile, mounts: Vec<VolumeMountRequest>, resolved: Vec<DataMountSpec>,
-        dirty: bool, kek_b64: Option<String>,
+        dirty: bool, has_vault_keychain: bool, kek_b64: Option<String>,
         fresh_guard: &mut DirCleanupGuard, mounts_guard: &mut MountsRollbackGuard, cg_guard: &mut SandboxCgroupGuard,
     ) -> Result<()> {
         self.ensure_not_fenced()?;
-        let slot = LocalSandboxSlot::new(sandbox_id.clone(), rsandbox_id, lease_epoch, holder, profile, mounts, resolved, dirty, kek_b64);
+        let slot = LocalSandboxSlot::new(sandbox_id.clone(), rsandbox_id, lease_epoch, holder, profile, mounts, resolved, dirty, has_vault_keychain, kek_b64);
         self.slots.write().await.insert(sandbox_id, Arc::new(Mutex::new(slot)));
         fresh_guard.0 = None;
         mounts_guard.disarm();
@@ -682,10 +725,11 @@ impl WorkerEngine {
         if guards.0.is_some() || guards.1.is_some() {
             self.verify_same_slot(sandbox_id, &slot_mtx, expected_rsbx, lease_epoch).await?;
         }
+        let has_vault_keychain = slot_mtx.lock().await.has_vault_keychain;
         if flush_encrypted && profile.encrypted {
             sync_slot_encrypted_children(&sessions, &services, &ptys, skip_session_id, true).await?;
         }
-        Ok(LockedSlot { slot_mtx, closing, active_execs, sessions, reaping_sessions, services, ptys, profile, resolved_mounts, mount_requests, checkpoint_mounts, slot_kek, guards })
+        Ok(LockedSlot { slot_mtx, closing, active_execs, sessions, reaping_sessions, services, ptys, profile, resolved_mounts, mount_requests, checkpoint_mounts, has_vault_keychain, slot_kek, guards })
     }
 
     pub async fn record_controller_ack(&self, sent_at: Instant, reported: &BTreeMap<String, u64>, valid: &BTreeMap<String, u64>) {
@@ -996,6 +1040,12 @@ impl WorkerEngine {
                     })
                     .await
                     .unwrap_or(false);
+                {
+                    let mut s = existing.lock().await;
+                    if s.lease_epoch == req.lease_epoch {
+                        s.has_vault_keychain = has_vault_keychain;
+                    }
+                }
                 return Ok(WorkerWakeResponse { image_digest, rsandbox_id, sync_revision: None, hydrated_from_remote: false, has_vault_keychain });
             }
             drop(slot);
@@ -1067,7 +1117,7 @@ impl WorkerEngine {
             let sbx_id = req.sandbox_id.clone();
             self.install_woken_slot(
                 sbx_id.clone(), rsandbox_id.clone(), req.lease_epoch, holder, req.profile, req.mounts,
-                resolved_mounts, dirty, req.kek_b64, &mut fresh_sbx_guard, &mut wake_mounts_guard, &mut sbx_cg_guard,
+                resolved_mounts, dirty, has_vault_keychain, req.kek_b64, &mut fresh_sbx_guard, &mut wake_mounts_guard, &mut sbx_cg_guard,
             ).await?;
             tracing::info!(sandbox_id = %sbx_id, node_id = %self.cfg.node_id, lease_epoch = req.lease_epoch, rsandbox_id = %rsandbox_id, hydrated, has_vault_keychain, "worker woke sandbox slot");
             Ok(WorkerWakeResponse { image_digest: config.image_digest, rsandbox_id, sync_revision: sync_rev, hydrated_from_remote: hydrated, has_vault_keychain })
@@ -1127,9 +1177,15 @@ impl WorkerEngine {
                     return Err(OrchError::lease_fenced(format!("source sandbox '{}' lease epoch mismatch (expected {exp}, slot {p_epoch})", req.source_sandbox_id)));
                 }
                 let guards = if req.from_snapshot.is_none() || p_enc {
-                    (Some(p_lock.write_owned().await), None)
+                    let g = tokio::time::timeout(Duration::from_secs(30), p_lock.write_owned())
+                        .await
+                        .map_err(|_| OrchError::conflict("timed out waiting for source sandbox operations before fork"))?;
+                    (Some(g), None)
                 } else {
-                    (None, Some(p_lock.read_owned().await))
+                    let g = tokio::time::timeout(Duration::from_secs(30), p_lock.read_owned())
+                        .await
+                        .map_err(|_| OrchError::conflict("timed out waiting for source sandbox operations before fork"))?;
+                    (None, Some(g))
                 };
                 // Re-verify slot identity, closing state, and lease epoch AFTER acquiring `p_lock`
                 // so a replaced or shutting-down parent slot can never be forked concurrently.
@@ -1199,7 +1255,7 @@ impl WorkerEngine {
                 .unwrap_or(false);
             self.install_woken_slot(
                 sbx_id.clone(), child_rsbx_id.clone(), req.lease_epoch, holder, req.profile, req.mounts,
-                resolved_mounts, false, req.kek_b64, &mut fresh_guard, &mut wake_mounts_guard, &mut sbx_cg_guard,
+                resolved_mounts, false, has_vault_keychain, req.kek_b64, &mut fresh_guard, &mut wake_mounts_guard, &mut sbx_cg_guard,
             ).await?;
             tracing::info!(sandbox_id = %sbx_id, source_sandbox_id = %req.source_sandbox_id, rsandbox_id = %child_rsbx_id, node_id = %self.cfg.node_id, lease_epoch = req.lease_epoch, "worker forked sandbox slot");
             Ok(WorkerWakeResponse { image_digest: child_cfg.image_digest, rsandbox_id: child_rsbx_id, sync_revision: sync_rev, hydrated_from_remote, has_vault_keychain })
@@ -1246,6 +1302,11 @@ impl WorkerEngine {
             &req.sandbox_id, Some(&req.rsandbox_id), req.lease_epoch,
             |p, m| Some(is_exclusive_exec(p, m, has_extra)), true, None,
         ).await?;
+        ensure_vault_keychain_allowed(
+            locked.has_vault_keychain,
+            req.resolved_keychain_values.as_ref(),
+            req.exec.keychain_keys.as_deref(),
+        )?;
         self.revalidate_host_mounts(&locked.mount_requests, &mut locked.resolved_mounts).await?;
 
         if has_extra {
@@ -1291,14 +1352,14 @@ impl WorkerEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_rsandbox_exec_cmd(
+    async fn build_rsandbox_exec_cmd(
         &self, rsandbox_id: &str, lease_epoch: u64, sync_mode: SyncMode, mode: ExecCmdMode, workdir: &str,
         timeout_ms: Option<u64>, max_output_bytes: Option<usize>, keychain_keys: Option<&[String]>,
         pass_stdin: bool, env: &BTreeMap<String, String>, mounts: &[DataMountSpec], command: &[String],
         kek_b64: Option<&str>, resolved_keychain_values: Option<&BTreeMap<String, String>>,
         cgroup_leaf: Option<&Path>, cgroup_mode: CgroupMode, include_trace_env: bool,
     ) -> Result<(Command, Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)> {
-        let mut cmd = self.base_rsandbox_cmd(sync_mode);
+        let mut cmd = self.base_rsandbox_cmd(sync_mode).await;
         cmd.env("RSANDBOX_OWNER_EPOCH", lease_epoch.to_string());
         if let Some(req_id) = crate::telemetry::current_request_id() { cmd.env("RSANDBOX_REQUEST_ID", req_id); }
         if include_trace_env {
@@ -1529,27 +1590,38 @@ impl WorkerEngine {
         }).await.map_err(|e| OrchError::internal(format!("in-process sandbox task join error: {e}")))?
     }
 
-    async fn run_slot_in_process_op(
+    async fn run_slot_in_process_op_inner(
         &self, sandbox_id: &str, rsandbox_id: &str, lease_epoch: u64, kek_override: Option<&str>, is_write: bool,
         op: impl FnOnce(&SandboxManager) -> rsandbox::error::Result<Value> + Send + 'static,
-    ) -> Result<Value> {
+    ) -> Result<(Value, LockedSlot)> {
         let locked = self.lock_fenced_slot(
             sandbox_id, Some(rsandbox_id), lease_epoch, |p, _| Some(is_write || p.encrypted), true, None,
         ).await?;
-        let kek = kek_override.or_else(|| locked.slot_kek.as_deref().map(String::as_str));
         let was_dirty = {
             let mut s = locked.slot_mtx.lock().await;
             let old = s.dirty;
             if is_write { s.dirty = true; }
             old
         };
-        let data = self.run_in_process(sync_mode_for(locked.profile.sync_strategy), kek, Some(lease_epoch), op).await?;
+        let data = {
+            let kek = kek_override.or_else(|| locked.slot_kek.as_deref().map(String::as_str));
+            self.run_in_process(sync_mode_for(locked.profile.sync_strategy), kek, Some(lease_epoch), op).await?
+        };
         if is_write && locked.profile.encrypted {
             let _ = sync_slot_encrypted_children(&locked.sessions, &locked.services, &locked.ptys, None, false).await;
         }
         let dirty = is_write.then_some(was_dirty || locked.profile.sync_strategy == SyncStrategy::WriteBack);
         touch_slot_epoch(&locked.slot_mtx, lease_epoch, dirty).await;
-        Ok(data)
+        Ok((data, locked))
+    }
+
+    async fn run_slot_in_process_op(
+        &self, sandbox_id: &str, rsandbox_id: &str, lease_epoch: u64, kek_override: Option<&str>, is_write: bool,
+        op: impl FnOnce(&SandboxManager) -> rsandbox::error::Result<Value> + Send + 'static,
+    ) -> Result<Value> {
+        self.run_slot_in_process_op_inner(sandbox_id, rsandbox_id, lease_epoch, kek_override, is_write, op)
+            .await
+            .map(|(data, _)| data)
     }
 
     pub async fn fs_op(&self, req: WorkerFsRpcRequest) -> Result<Value> {
@@ -1687,7 +1759,7 @@ impl WorkerEngine {
         };
         let WorkerKeychainRpcRequest { sandbox_id, rsandbox_id, lease_epoch, op, db_path, key, keys, value, vault_ref, raw_ref, kek_b64 } = req;
         let (value, rid) = (value.map(Zeroizing::new), rsandbox_id.clone());
-        self.run_slot_in_process_op(&sandbox_id, &rid, lease_epoch, kek_b64.as_deref(), is_write, move |mgr| match op.as_str() {
+        let (out, locked) = self.run_slot_in_process_op_inner(&sandbox_id, &rid, lease_epoch, kek_b64.as_deref(), is_write, move |mgr| match op.as_str() {
             "set" => {
                 let k = key.as_deref().unwrap_or_default();
                 let mut val = if let Some(ref vref) = vault_ref {
@@ -1738,7 +1810,14 @@ impl WorkerEngine {
                 Ok(val)
             }
             _ => unreachable!(),
-        }).await
+        }).await?;
+        if let Some(has_v) = out.get("_has_vault_refs").and_then(Value::as_bool) {
+            let mut s = locked.slot_mtx.lock().await;
+            if s.lease_epoch == lease_epoch {
+                s.has_vault_keychain = has_v;
+            }
+        }
+        Ok(out)
     }
 
     pub async fn snapshot_op(&self, req: WorkerSnapshotRpcRequest) -> Result<Value> {
@@ -1780,9 +1859,19 @@ impl WorkerEngine {
                 s.dirty = true;
                 old
             };
-            let data = self.run_in_process(sync_mode_for(locked.profile.sync_strategy), kek, Some(lease_epoch), move |mgr| {
-                Ok(serde_json::to_value(mgr.snapshot_restore(&rsandbox_id, &snap_name)?.1)?)
+            let (data, has_vault_kc) = self.run_in_process(sync_mode_for(locked.profile.sync_strategy), kek, Some(lease_epoch), move |mgr| {
+                let val = serde_json::to_value(mgr.snapshot_restore(&rsandbox_id, &snap_name)?.1)?;
+                let has_v = mgr
+                    .keychain_has_vault_refs(&rsandbox_id, rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH)
+                    .unwrap_or(false);
+                Ok((val, has_v))
             }).await?;
+            {
+                let mut s = locked.slot_mtx.lock().await;
+                if s.lease_epoch == lease_epoch {
+                    s.has_vault_keychain = has_vault_kc;
+                }
+            }
             touch_slot_epoch(&locked.slot_mtx, lease_epoch, Some(was_dirty || locked.profile.sync_strategy == SyncStrategy::WriteBack)).await;
             return Ok(data);
         }
@@ -1814,6 +1903,11 @@ impl WorkerEngine {
         let mut locked = self.lock_fenced_slot(
             sandbox_id, Some(rsandbox_id), lease_epoch, |p, _| Some(p.encrypted), true, None,
         ).await?;
+        if locked.ptys.lock().await.len() >= MAX_PTYS_PER_SANDBOX {
+            return Err(OrchError::too_many_requests(format!(
+                "sandbox '{sandbox_id}' reached maximum concurrent PTY sessions ({MAX_PTYS_PER_SANDBOX})"
+            )));
+        }
         let op_lock = Arc::clone(&locked.slot_mtx.lock().await.op_lock);
         self.revalidate_host_mounts(&locked.mount_requests, &mut locked.resolved_mounts).await?;
         let exec_id = self.next_exec_id();
@@ -1821,11 +1915,15 @@ impl WorkerEngine {
         let leaf_guard = self.prepare_exec_cgroup_leaf(sandbox_id, &exec_id, &locked.profile.limits, eff_cg_mode).await?;
         let (sync_ctrl, ctrl_child_fd) = crate::session_mgr::create_sync_ctrl_socketpair()?;
         let (empty_env, shell_cmd) = (BTreeMap::new(), [shell.to_string()]);
+        // Always spawn PTY with `SyncMode::Manual` (WriteThrough workspace + RW volume sync is
+        // serialized under `op_lock` in `PtySessionHandle::terminate_and_finish`) and explicit
+        // empty keychain isolation (`Some(&[])`) so Vault-backed sandboxes can open PTYs without
+        // exposing Vault secrets.
         let (mut cmd, key_pipe_r, _) = self.build_rsandbox_exec_cmd(
-            rsandbox_id, lease_epoch, sync_mode_for(locked.profile.sync_strategy), ExecCmdMode::Tty, workdir,
-            Some(3_600_000), None, None, false, &empty_env, &locked.resolved_mounts, &shell_cmd,
+            rsandbox_id, lease_epoch, SyncMode::Manual, ExecCmdMode::Tty, workdir,
+            Some(3_600_000), None, Some(&[]), false, &empty_env, &locked.resolved_mounts, &shell_cmd,
             locked.slot_kek.as_deref().map(String::as_str), None, leaf_guard.leaf_path(), eff_cg_mode, false,
-        )?;
+        ).await?;
         let dup_fd = |fd: i32| -> Result<OwnedFd> {
             let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
             if new_fd < 0 { return Err(OrchError::internal(format!("failed to dup PTY slave fd: {}", std::io::Error::last_os_error()))); }
@@ -1843,7 +1941,13 @@ impl WorkerEngine {
         let pty_discarded = Arc::new(AtomicBool::new(false));
         let child = {
             let mut active = locked.active_execs.lock().await;
+            let mut ptys_map = locked.ptys.lock().await;
             if locked.closing.load(Ordering::Acquire) { return Err(OrchError::conflict(format!("sandbox '{sandbox_id}' is shutting down"))); }
+            if ptys_map.len() >= MAX_PTYS_PER_SANDBOX {
+                return Err(OrchError::too_many_requests(format!(
+                    "sandbox '{sandbox_id}' reached maximum concurrent PTY sessions ({MAX_PTYS_PER_SANDBOX})"
+                )));
+            }
             let child = cmd.spawn().map_err(|e| OrchError::internal(format!("failed to spawn PTY rsandbox: {e}")))?;
             drop((key_pipe_r, ctrl_child_fd));
             let pid = child.id();
@@ -1855,7 +1959,7 @@ impl WorkerEngine {
                     pid, cgroup_leaf: leaf_owned.clone(),
                 });
             }
-            locked.ptys.lock().await.insert(exec_id, PtySlotEntry {
+            ptys_map.insert(exec_id, PtySlotEntry {
                 ctrl: sync_ctrl.clone(),
                 closing: Arc::clone(&pty_closing),
                 discarded: Arc::clone(&pty_discarded),
@@ -1867,7 +1971,10 @@ impl WorkerEngine {
         };
         locked.slot_mtx.lock().await.dirty = true;
         let session = PtySessionHandle {
-            child, sync_ctrl, pty_closing, pty_discarded, ptys: locked.ptys, op_lock, slot_mtx: locked.slot_mtx,
+            child, sync_ctrl, pty_closing, pty_discarded,
+            slot_closing: Arc::clone(&locked.closing),
+            slot_kek: locked.slot_kek.clone(),
+            ptys: locked.ptys, op_lock, slot_mtx: locked.slot_mtx,
             lease_epoch, write_through: locked.profile.sync_strategy == SyncStrategy::WriteThrough,
             encrypted: locked.profile.encrypted, sessions: locked.sessions, services: locked.services,
             sandbox_id: sandbox_id.to_string(), rsandbox_id: rsandbox_id.to_string(),
@@ -1906,7 +2013,7 @@ impl WorkerEngine {
         let (mut cmd, key_pipe_r, keychain_fd_r) = self.build_rsandbox_exec_cmd(
             rsandbox_id, lease_epoch, SyncMode::Manual, ExecCmdMode::Interactive, &workdir, Some(0), None,
             keychain_keys, false, env, &prep.resolved_mounts, argv, eff_kek, resolved_keychain_values, leaf_guard.leaf_path(), eff_cg_mode, false,
-        )?;
+        ).await?;
         cmd.stdin(if pipe_stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         apply_unix_pre_exec_with_fds(&mut cmd, key_pipe_r.as_ref(), Some(&ctrl_child_fd), keychain_fd_r.as_ref());
         if prep.closing.load(Ordering::Acquire) || self.is_fenced() {
@@ -1925,6 +2032,11 @@ impl WorkerEngine {
             self.ensure_not_fenced()?;
             crate::controller::validate_env_map(&req.req.env)?;
             let prep = self.prepare_interactive_slot(&req.sandbox_id, &req.rsandbox_id, req.lease_epoch).await?;
+            ensure_vault_keychain_allowed(
+                prep.has_vault_keychain,
+                req.resolved_keychain_values.as_ref(),
+                req.req.keychain_keys.as_deref(),
+            )?;
             let dead_handles = {
                 let mut smap = prep.sessions.lock().await;
                 let mut dead = Vec::new();
@@ -1957,7 +2069,17 @@ impl WorkerEngine {
             let stdin = child.stdin.take().ok_or_else(|| OrchError::internal("session child missing stdin"))?;
             let stdout = child.stdout.take().ok_or_else(|| OrchError::internal("session child missing stdout"))?;
             let stderr = child.stderr.take().ok_or_else(|| OrchError::internal("session child missing stderr"))?;
-            let mut io = SessionIo { kind: req.req.kind, stdin, stdout_rx: spawn_line_reader(stdout), stderr_rx: spawn_line_reader(stderr), child };
+            let eval_active = Arc::new(AtomicBool::new(true));
+            let eval_notify = Arc::new(tokio::sync::Notify::new());
+            let mut io = SessionIo {
+                kind: req.req.kind,
+                stdin,
+                stdout_rx: spawn_line_reader(stdout, Arc::clone(&eval_active), Arc::clone(&eval_notify)),
+                stderr_rx: spawn_line_reader(stderr, Arc::clone(&eval_active), Arc::clone(&eval_notify)),
+                eval_active,
+                eval_notify,
+                child,
+            };
 
             let ready_cwd = match await_session_ready(&mut io, Duration::from_secs(10)).await {
                 Ok(cwd) => cwd,
@@ -2084,19 +2206,50 @@ impl WorkerEngine {
 
         let timeout_ms = req.req.timeout_ms.unwrap_or(DEFAULT_SESSION_EVAL_TIMEOUT_MS).clamp(100, MAX_SESSION_EVAL_TIMEOUT_MS);
         let max_output = req.req.max_output_bytes.unwrap_or(DEFAULT_SESSION_MAX_OUTPUT_BYTES).clamp(1024, MAX_SESSION_MAX_OUTPUT_BYTES);
-        let mut resp = if let Some(ref tx) = stream_tx {
+
+        // Hold `op_lock` across asynchronous cancel teardown if unary `session_exec` is dropped
+        // mid-eval (`op_lock` outer -> `handle.io` inner preserves strict lock ordering).
+        struct SessionEvalOpGuard {
+            guards: Option<OpLockGuards>,
+            handle: Arc<PersistentSessionHandle>,
+        }
+        impl Drop for SessionEvalOpGuard {
+            fn drop(&mut self) {
+                let Some(guards) = self.guards.take() else { return };
+                let handle = Arc::clone(&self.handle);
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _hold_op_lock = guards;
+                        handle.wait_teardown().await;
+                    });
+                }
+            }
+        }
+        let mut eval_op_guard = SessionEvalOpGuard {
+            guards: Some(locked.guards),
+            handle: Arc::clone(&handle),
+        };
+        let eval_res = if let Some(ref tx) = stream_tx {
             let cancel_tx = tx.clone();
             let cancel_handle = Arc::clone(&handle);
             let cancel_watcher = tokio::spawn(async move {
                 cancel_tx.closed().await;
                 let _ = cancel_handle.interrupt().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if cancel_handle.tearing_down.load(Ordering::Acquire) { return; }
+                let _ = cancel_handle.sync_ctrl.send_cmd(b'T', Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if cancel_handle.tearing_down.load(Ordering::Acquire) { return; }
+                let _ = cancel_handle.sync_ctrl.send_cmd(b'K', Duration::from_secs(2)).await;
             });
-            let eval_res = handle.eval(&req.req.code, timeout_ms, max_output, stream_tx).await;
+            let res = handle.eval(&req.req.code, timeout_ms, max_output, stream_tx).await;
             cancel_watcher.abort();
-            eval_res?
+            res
         } else {
-            handle.eval(&req.req.code, timeout_ms, max_output, None).await?
+            handle.eval(&req.req.code, timeout_ms, max_output, None).await
         };
+        let _op_guards = eval_op_guard.guards.take();
+        let mut resp = eval_res?;
 
         if locked.profile.encrypted {
             let _ = sync_slot_encrypted_children(&locked.sessions, &locked.services, &locked.ptys, Some(&req.session_id), false).await;
@@ -2213,22 +2366,41 @@ impl WorkerEngine {
             crate::controller::validate_env_map(&req.req.env)?;
             let compiled_re = compile_service_ready_regex(req.req.ready_regex.as_deref())?;
             let prep = self.prepare_interactive_slot(&req.sandbox_id, &req.rsandbox_id, req.lease_epoch).await?;
+            ensure_vault_keychain_allowed(
+                prep.has_vault_keychain,
+                req.resolved_keychain_values.as_ref(),
+                req.req.keychain_keys.as_deref(),
+            )?;
 
-            let old_svc = {
+            let cleanup_svcs = {
                 let mut svcs = prep.services.lock().await;
-                if let Some(existing) = svcs.get(&req.req.name) {
-                    if is_service_active(existing.state.lock().await.status) {
-                        return Err(OrchError::conflict(format!("service '{}' is already running in sandbox '{}'", req.req.name, req.sandbox_id)));
-                    }
-                    svcs.remove(&req.req.name)
-                } else {
-                    None
+                if let Some(existing) = svcs.get(&req.req.name)
+                    && is_service_active(existing.state.lock().await.status)
+                {
+                    return Err(OrchError::conflict(format!("service '{}' is already running in sandbox '{}'", req.req.name, req.sandbox_id)));
                 }
+                if count_active_services(&svcs).await >= MAX_SERVICES_PER_SANDBOX {
+                    return Err(OrchError::too_many_requests(format!("sandbox '{}' reached maximum running background services ({MAX_SERVICES_PER_SANDBOX})", req.sandbox_id)));
+                }
+                let mut to_stop = Vec::new();
+                if let Some(old) = svcs.remove(&req.req.name) {
+                    to_stop.push(old);
+                }
+                if svcs.len() >= MAX_TOTAL_SERVICES_PER_SANDBOX {
+                    to_stop.extend(evict_inactive_services_for_new_slot(&mut svcs).await);
+                }
+                if svcs.len() >= MAX_TOTAL_SERVICES_PER_SANDBOX {
+                    return Err(OrchError::too_many_requests(format!(
+                        "sandbox '{}' reached maximum retained background services ({MAX_TOTAL_SERVICES_PER_SANDBOX}); checkpoint or stop services first",
+                        req.sandbox_id
+                    )));
+                }
+                to_stop
             };
-            // Synchronously finish stopping any replaced exited service while `prep.guards` is held.
-            if let Some(old) = old_svc { old.stop_gracefully().await; }
-            if count_active_services(&*prep.services.lock().await).await >= MAX_SERVICES_PER_SANDBOX {
-                return Err(OrchError::too_many_requests(format!("sandbox '{}' reached maximum running background services ({MAX_SERVICES_PER_SANDBOX})", req.sandbox_id)));
+            // Synchronously finish stopping any replaced/evicted exited services while `prep.guards` is held.
+            if !cleanup_svcs.is_empty() {
+                prep.slot_mtx.lock().await.dirty = true;
+                for old in cleanup_svcs { old.stop_gracefully().await; }
             }
 
             let leaf_id = format!("svc_{}_{}", req.req.name, rsandbox::crypto::random_token_hex(4).map_err(|e| OrchError::internal(format!("svc id gen: {e}")))?);
@@ -2253,22 +2425,51 @@ impl WorkerEngine {
                 child, state, initial_status, compiled_re, sync_ctrl, cg_mgr, cg_leaf, prep.profile.encrypted,
             ));
 
-            // Re-verify closing, fence, duplicate, and MAX_SERVICES_PER_SANDBOX cap under lock!
-            let reject: Option<OrchError> = {
+            // Re-verify closing, fence, duplicate, MAX_SERVICES_PER_SANDBOX, and MAX_TOTAL_SERVICES_PER_SANDBOX under lock!
+            let (reject, late_cleanup): (Option<OrchError>, Vec<Arc<ManagedServiceHandle>>) = {
                 let mut svcs = prep.services.lock().await;
                 if prep.closing.load(Ordering::Acquire) || self.is_fenced() {
-                    Some(OrchError::conflict(format!("sandbox '{}' closed or worker fenced while starting service", req.sandbox_id)))
+                    (Some(OrchError::conflict(format!("sandbox '{}' closed or worker fenced while starting service", req.sandbox_id))), Vec::new())
                 } else if let Some(existing) = svcs.get(&req.req.name) && is_service_active(existing.state.lock().await.status) {
-                    Some(OrchError::conflict(format!("service '{}' is already running in sandbox '{}'", req.req.name, req.sandbox_id)))
+                    (Some(OrchError::conflict(format!("service '{}' is already running in sandbox '{}'", req.req.name, req.sandbox_id))), Vec::new())
                 } else if count_active_services(&svcs).await >= MAX_SERVICES_PER_SANDBOX {
-                    Some(OrchError::too_many_requests(format!("sandbox '{}' reached maximum running background services ({MAX_SERVICES_PER_SANDBOX})", req.sandbox_id)))
+                    (Some(OrchError::too_many_requests(format!("sandbox '{}' reached maximum running background services ({MAX_SERVICES_PER_SANDBOX})", req.sandbox_id))), Vec::new())
                 } else {
-                    svcs.insert(req.req.name.clone(), Arc::clone(&handle));
-                    None
+                    let mut to_stop = Vec::new();
+                    if let Some(prev) = svcs.remove(&req.req.name) {
+                        to_stop.push(prev);
+                    }
+                    if svcs.len() >= MAX_TOTAL_SERVICES_PER_SANDBOX {
+                        to_stop.extend(evict_inactive_services_for_new_slot(&mut svcs).await);
+                    }
+                    if svcs.len() >= MAX_TOTAL_SERVICES_PER_SANDBOX {
+                        (
+                            Some(OrchError::too_many_requests(format!(
+                                "sandbox '{}' reached maximum retained background services ({MAX_TOTAL_SERVICES_PER_SANDBOX}); checkpoint or stop services first",
+                                req.sandbox_id
+                            ))),
+                            to_stop,
+                        )
+                    } else {
+                        svcs.insert(req.req.name.clone(), Arc::clone(&handle));
+                        (None, to_stop)
+                    }
                 }
             };
+            if !late_cleanup.is_empty() {
+                prep.slot_mtx.lock().await.dirty = true;
+                for h in late_cleanup { h.stop_gracefully().await; }
+            }
             if let Some(err) = reject { handle.stop_gracefully().await; return Err(err); }
             if let Err(err) = self.verify_same_slot(&req.sandbox_id, &prep.slot_mtx, Some(&req.rsandbox_id), req.lease_epoch).await {
+                prep.services.lock().await.remove(&req.req.name);
+                handle.stop_gracefully().await;
+                return Err(err);
+            }
+            // Wait for Stage 1 to drop its startup lock before releasing `op_lock` (matching
+            // `spawn_pty_session`). Ignore `Ok(false)` so short-lived services that exit early
+            // and close the control channel (EOF) do not fail `service_start`.
+            if let Err(err) = handle.sync_ctrl.send_cmd(b'F', Duration::from_secs(15)).await {
                 prep.services.lock().await.remove(&req.req.name);
                 handle.stop_gracefully().await;
                 return Err(err);
@@ -2585,7 +2786,25 @@ impl WorkerEngine {
 
     fn next_exec_id(&self) -> String { format!("ex_{}_{}", Utc::now().timestamp_millis(), self.exec_seq.fetch_add(1, Ordering::Relaxed)) }
 
-    fn base_rsandbox_cmd(&self, sync_mode: SyncMode) -> Command {
+    async fn resolve_s3_creds_nonblocking(&self) -> Option<rsandbox::config::S3Credentials> {
+        let provider = self.s3_creds_provider.as_ref().map(Arc::clone)?;
+        tokio::task::spawn_blocking(move || provider().ok())
+            .await
+            .ok()
+            .flatten()
+            .filter(|fresh| !fresh.access_key.is_empty() && !fresh.secret_key.is_empty())
+    }
+
+    async fn base_rsandbox_cmd(&self, sync_mode: SyncMode) -> Command {
+        let fresh_s3 = if self.cfg.store.is_some() {
+            self.resolve_s3_creds_nonblocking().await
+        } else {
+            None
+        };
+        self.base_rsandbox_cmd_with_s3(sync_mode, fresh_s3.as_ref())
+    }
+
+    fn base_rsandbox_cmd_with_s3(&self, sync_mode: SyncMode, fresh_s3: Option<&rsandbox::config::S3Credentials>) -> Command {
         let mut cmd = Command::new(&self.cfg.rsandbox_bin);
         cmd.kill_on_drop(true)
             .env_remove("RSANDBOX_MASTER_KEY")
@@ -2612,8 +2831,7 @@ impl WorkerEngine {
             cmd.arg("--store-url").arg(&sc.store_url);
             if let Some(ref ep) = sc.s3_endpoint { cmd.arg("--s3-endpoint").arg(ep); }
             cmd.arg("--s3-region").arg(&sc.s3_region);
-            if let Some(ref provider) = self.s3_creds_provider
-                && let Ok(fresh) = provider()
+            if let Some(fresh) = fresh_s3
                 && !fresh.access_key.is_empty()
                 && !fresh.secret_key.is_empty()
             {
@@ -2682,7 +2900,7 @@ impl WorkerEngine {
             rsandbox_id, lease_epoch, sync_mode, mode, &req.workdir, req.timeout_ms, req.max_output_bytes,
             req.keychain_keys.as_deref(), req.stdin.is_some(), &req.env, mounts, &req.command, kek_b64,
             resolved_keychain_values, cgroup_leaf, cgroup_mode, true,
-        )?;
+        ).await?;
         cmd.stdin(if req.stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         apply_unix_pre_exec_with_fds(&mut cmd, key_pipe_r.as_ref(), None, keychain_fd_r.as_ref());
 
@@ -2817,6 +3035,36 @@ async fn count_active_services(svcs: &HashMap<String, Arc<ManagedServiceHandle>>
     let mut n = 0;
     for h in svcs.values() { if is_service_active(h.state.lock().await.status) { n += 1; } }
     n
+}
+
+#[cfg(target_os = "linux")]
+async fn evict_inactive_services_for_new_slot(
+    svcs: &mut HashMap<String, Arc<ManagedServiceHandle>>,
+) -> Vec<Arc<ManagedServiceHandle>> {
+    if svcs.len() < MAX_TOTAL_SERVICES_PER_SANDBOX {
+        return Vec::new();
+    }
+    // Prefer evicting already-checkpointed exited services first; if still at cap (e.g., no-store
+    // sandboxes or rapid short-lived services before periodic checkpoint), evict oldest exited
+    // entries while caller marks `slot.dirty = true` so final writes are still checkpointed.
+    let mut candidates: Vec<(bool, DateTime<Utc>, String)> = Vec::new();
+    for (name, h) in svcs.iter() {
+        let st = h.state.lock().await;
+        if !is_service_active(st.status) {
+            candidates.push((st.exited_uncheckpointed, st.updated_at, name.clone()));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    let mut evicted = Vec::new();
+    for (_, _, name) in candidates {
+        if svcs.len() < MAX_TOTAL_SERVICES_PER_SANDBOX {
+            break;
+        }
+        if let Some(h) = svcs.remove(&name) {
+            evicted.push(h);
+        }
+    }
+    evicted
 }
 
 async fn get_or_create_transition_lock(transitions: &TransitionMap, id: &str) -> Arc<Mutex<()>> {
@@ -3209,7 +3457,7 @@ mod lease_tests {
         let slot = Arc::new(Mutex::new(LocalSandboxSlot::new(
             "instance".into(), "local".into(), 7, "instance:ep:7".into(),
             serde_json::from_value(serde_json::json!({"name": "default"})).unwrap(),
-            Vec::new(), Vec::new(), true, None,
+            Vec::new(), Vec::new(), true, false, None,
         )));
         worker.slots.write().await.insert("instance".into(), slot.clone());
         let busy = slot.lock().await;
@@ -3291,7 +3539,7 @@ mod lease_tests {
             "name": "p6-wb", "image": "p6-img", "sync_strategy": "write_back", "checkpoint_interval_secs": 1
         })).unwrap();
         let mut raw_slot = LocalSandboxSlot::new(
-            "sbx_p6".into(), "rsbx_p6".into(), 3, "sbx_p6:ep:3:1".into(), prof.clone(), Vec::new(), Vec::new(), true, None,
+            "sbx_p6".into(), "rsbx_p6".into(), 3, "sbx_p6:ep:3:1".into(), prof.clone(), Vec::new(), Vec::new(), true, false, None,
         );
         raw_slot.last_checkpoint_at = Instant::now() - Duration::from_secs(10);
         let slot = Arc::new(Mutex::new(raw_slot));
@@ -3316,8 +3564,8 @@ mod lease_tests {
         assert!(worker.get_fenced_slot("sbx_p6", 3).await.is_ok());
     }
 
-    #[test]
-    fn test_base_rsandbox_cmd_scrubs_vault_env_and_injects_live_s3_creds() {
+    #[tokio::test]
+    async fn test_base_rsandbox_cmd_scrubs_vault_env_and_injects_live_s3_creds() {
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("dump_env.sh");
         fs::write(&script, "#!/bin/sh\nenv\n").unwrap();
@@ -3359,7 +3607,7 @@ mod lease_tests {
         )
         .unwrap();
 
-        let cmd = worker.base_rsandbox_cmd(SyncMode::Manual);
+        let cmd = worker.base_rsandbox_cmd(SyncMode::Manual).await;
         // Inspect the std::process::Command env map directly via spawn output while checking scrubbed keys:
         // Explicitly verify that base_rsandbox_cmd injects live S3 creds and removes Vault vars:
         let std_cmd = cmd.as_std();

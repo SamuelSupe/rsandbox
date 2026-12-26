@@ -100,6 +100,9 @@ pub fn create_snapshot(
     let snaps_root = layout.snapshots_dir();
     fs::create_dir_all(&snaps_root)?;
     layout.recover_storage()?;
+    // ST-15: `recover_storage()` skips `name` because `_snap_lock` is already held exclusively;
+    // recover any interrupted swap backup for `name` explicitly while holding `_snap_lock`.
+    crate::storage::recover_dir_swap(&snaps_root.join(name))?;
 
     check_workspace(&layout.root, dek.is_some())?;
     if let Some(d) = dek {
@@ -164,6 +167,8 @@ pub fn restore_snapshot(
     let _snap_lock = SandboxLock::exclusive_blocking(&layout.snapshot_lock_path(name))?;
     layout.recover_storage()?;
     let snap_dir = layout.snapshots_dir().join(name);
+    // ST-15: Explicitly recover interrupted swap backup for `name` while holding `_snap_lock`.
+    crate::storage::recover_dir_swap(&snap_dir)?;
     if let Some(st) = store
         && !SyncEngine::sync_snapshot_from_remote(layout, name, st, dek)?
     {

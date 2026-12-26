@@ -1237,3 +1237,123 @@ fn test_pass7_oci_security_symlink_scan_bomb_multigz_diff_ids_and_determinism() 
         .unwrap();
     assert_eq!(sha1, sha2, "deterministic tar.gz packing must yield identical digests");
 }
+
+#[test]
+fn test_phase2_tar_nonzero_nonfile_stream_budget_layer_cap_and_hydrated_cleanup() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1) ST-04: Reject non-zero size on Directory and Fifo tar entries!
+    for (entry_type, name) in [
+        (tar::EntryType::Directory, "evil_dir"),
+        (tar::EntryType::Fifo, "evil_fifo"),
+    ] {
+        let mut tar_buf = Vec::new();
+        {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(entry_type);
+            hdr.set_mode(0o755);
+            hdr.set_size(4096);
+            hdr.set_path(name).unwrap();
+            hdr.set_cksum();
+            tar_buf.extend_from_slice(hdr.as_bytes());
+            tar_buf.extend_from_slice(&vec![0u8; 4096]);
+            tar_buf.extend_from_slice(&[0u8; 1024]);
+        }
+        let dst = tmp.path().join(format!("dst_{name}"));
+        let mut budget = rsandbox::image::import::OciUnpackBudget::new(1024 * 1024);
+        let err = rsandbox::image::import::unpack_oci_layer_reader(&tar_buf[..], &dst, &mut budget)
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::InvalidArgument,
+            "non-zero payload on {name} must be rejected: {err:?}"
+        );
+    }
+
+    // 2) ST-04: Cross-layer shared `stream_bytes_used` enforces cumulative stream cap!
+    let mut small_budget = rsandbox::image::import::OciUnpackBudget::new(64 * 1024);
+    small_budget.max_stream_bytes = 8 * 1024;
+    let mut b_layer = tar::Builder::new(Vec::new());
+    append_regular(&mut b_layer, "a.txt", 0o644, &vec![b'A'; 4096]);
+    let layer_bytes = b_layer.into_inner().unwrap();
+    let cross_dst = tmp.path().join("cross_layer_dst");
+    rsandbox::image::import::unpack_oci_layer_reader(&layer_bytes[..], &cross_dst, &mut small_budget)
+        .unwrap();
+    assert!(small_budget.stream_bytes_used > 4096);
+    // Second identical layer pushes cumulative stream_bytes_used over 8 KiB cap!
+    assert!(
+        rsandbox::image::import::unpack_oci_layer_reader(&layer_bytes[..], &cross_dst, &mut small_budget)
+            .is_err(),
+        "cross-layer stream_bytes_used must reject cumulative stream overflow"
+    );
+
+    // 3) ST-04: OCI manifest with >256 layers MUST be rejected!
+    let host_plat = OciPlatform::default_linux_host();
+    let cfg_json = serde_json::to_vec(&json!({
+        "architecture": host_plat.architecture,
+        "os": "linux",
+        "rootfs": { "type": "layers", "diff_ids": vec![format!("sha256:{}", "a".repeat(64)); 257] }
+    }))
+    .unwrap();
+    let cfg_dig = sha256_prefixed(&cfg_json);
+    let layers: Vec<serde_json::Value> = (0..257)
+        .map(|_| json!({
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "size": 1024,
+            "digest": format!("sha256:{}", "b".repeat(64))
+        }))
+        .collect();
+    let man_json = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "size": cfg_json.len(), "digest": cfg_dig },
+        "layers": layers
+    }))
+    .unwrap();
+    let man_c = man_json.clone();
+    let addr = spawn_http_server(move |path, _| {
+        if path == "/v2/test/toomany/manifests/v1" {
+            (200, vec![("Content-Type".into(), "application/vnd.oci.image.manifest.v1+json".into())], man_c.clone())
+        } else {
+            (404, vec![], b"not found".to_vec())
+        }
+    });
+    let ctx = AppContext {
+        home_dir: tmp.path().join("home_layers"),
+        sync_mode: SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    let layer_err = pull_oci_image(
+        &ctx,
+        &OciPullOptions {
+            reference: format!("oci://{addr}/test/toomany:v1"),
+            insecure_http: true,
+            use_docker_config: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(layer_err.code, ErrorCode::RegistryError);
+    assert!(layer_err.message.contains("256"), "got: {}", layer_err.message);
+
+    // 4) ST-16: `ImageManager::remove` cleans up `.hydrated/{name}` alias!
+    let img_ctx = AppContext {
+        home_dir: tmp.path().join("home_hydrated"),
+        sync_mode: SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    let src_rootfs = tmp.path().join("src_rootfs");
+    fs::create_dir_all(src_rootfs.join("bin")).unwrap();
+    fs::write(src_rootfs.join("bin/sh"), b"#!/bin/sh\n").unwrap();
+    rsandbox::image::import::import_image(&img_ctx, "hyd_img", &src_rootfs, false, None).unwrap();
+    let hyd_dir = img_ctx.images_dir().join(".hydrated");
+    fs::create_dir_all(&hyd_dir).unwrap();
+    let hyd_alias = hyd_dir.join("hyd_img");
+    fs::write(&hyd_alias, "a".repeat(64)).unwrap();
+    assert!(hyd_alias.is_file());
+    ImageManager::remove(&img_ctx, "hyd_img").unwrap();
+    assert!(!hyd_alias.exists(), "ImageManager::remove must delete .hydrated/{{name}} alias");
+}

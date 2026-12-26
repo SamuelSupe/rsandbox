@@ -146,6 +146,7 @@ mod linux_pty {
         let mut read_buf = [0u8; 8192];
         let mut pending_writes: VecDeque<Bytes> = VecDeque::new();
         let mut pending_bytes: usize = 0;
+        let mut stashed_input: Option<Bytes> = None;
         let mut ping_ticker = tokio::time::interval(Duration::from_secs(30));
         ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_ticker.tick().await;
@@ -155,14 +156,23 @@ mod linux_pty {
         loop {
             if *shutdown_rx.borrow() { break; }
             let has_pending = !pending_writes.is_empty();
-            let can_read_ws = pending_bytes < MAX_PENDING_INPUT;
+            // Keep polling `socket.recv()` even when `pending_bytes >= MAX_PENDING_INPUT` so
+            // WebSocket Ping/Pong/Close and JSON `resize` frames are still handled; only pause
+            // reading once one stdin frame is already stashed awaiting PTY drain.
+            let can_read_ws = stashed_input.is_none();
 
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() { break; }
                 }
                 _ = ping_ticker.tick() => {
-                    if last_ws_rx.elapsed() >= Duration::from_secs(90) { ws_broken = true; break; }
+                    // While `socket.recv()` is intentionally paused for stdin backpressure,
+                    // avoid falsely evicting a live client via the 90s idle-rx timeout; the
+                    // periodic Ping send below still detects dead TCP peers.
+                    if stashed_input.is_none() && last_ws_rx.elapsed() >= Duration::from_secs(90) {
+                        ws_broken = true;
+                        break;
+                    }
                     if !matches!(tokio::time::timeout(Duration::from_secs(10), socket.send(Message::Ping(Bytes::new()))).await, Ok(Ok(()))) {
                         ws_broken = true;
                         break;
@@ -189,6 +199,13 @@ mod linux_pty {
                                 _ => { fatal = true; break; }
                             }
                         }
+                    }
+                    if stashed_input.as_ref().is_some_and(|s| {
+                        pending_writes.is_empty() || pending_bytes.saturating_add(s.len()) <= MAX_PENDING_INPUT
+                    }) && let Some(stashed) = stashed_input.take() {
+                        pending_bytes = pending_bytes.saturating_add(stashed.len());
+                        pending_writes.push_back(stashed);
+                        last_ws_rx = tokio::time::Instant::now();
                     }
                     if fatal { break; }
                 }
@@ -225,8 +242,12 @@ mod linux_pty {
                         last_ws_rx = tokio::time::Instant::now();
                         if data.len() > MAX_PENDING_INPUT { break; }
                         if !data.is_empty() {
-                            pending_bytes = pending_bytes.saturating_add(data.len());
-                            pending_writes.push_back(data);
+                            if !pending_writes.is_empty() && pending_bytes.saturating_add(data.len()) > MAX_PENDING_INPUT {
+                                stashed_input = Some(data);
+                            } else {
+                                pending_bytes = pending_bytes.saturating_add(data.len());
+                                pending_writes.push_back(data);
+                            }
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
@@ -236,8 +257,12 @@ mod linux_pty {
                             set_winsize(async_master.get_ref().as_raw_fd(), c, r);
                         } else if !text.is_empty() {
                             let b: Bytes = text.into();
-                            pending_bytes = pending_bytes.saturating_add(b.len());
-                            pending_writes.push_back(b);
+                            if !pending_writes.is_empty() && pending_bytes.saturating_add(b.len()) > MAX_PENDING_INPUT {
+                                stashed_input = Some(b);
+                            } else {
+                                pending_bytes = pending_bytes.saturating_add(b.len());
+                                pending_writes.push_back(b);
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {

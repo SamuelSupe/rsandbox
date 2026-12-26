@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Layers, Download, Lock, ChevronDown, ChevronRight, CheckCircle2, AlertTriangle, Loader2, Trash2, XCircle } from 'lucide-react';
-import { ApiError, api } from '../api/client';
+import { ApiError, api, isAbortError } from '../api/client';
 import type { ImageManifest, ImagePullStreamEvent, PullImageRequest } from '../api/types';
 import { usePolledData } from '../hooks/usePolled';
 import { useAuth } from '../state/auth';
@@ -56,6 +56,9 @@ export function ImagesPage() {
   const [deleteTarget, setDeleteTarget] = useState<ImageManifest | null>(null);
   const [forceDelete, setForceDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const pullAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => { pullAbortRef.current?.abort(); }, []);
 
   useEffect(() => {
     if (!pulling) return;
@@ -77,6 +80,8 @@ export function ImagesPage() {
   const handlePull = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.reference.trim()) return;
+    pullAbortRef.current?.abort();
+    const ac = (pullAbortRef.current = new AbortController());
     setPulling(true); setPullError(null); setLastPulled(null); setPullPhase('Connecting to registry…'); setLayerTotal(0); setLayers({});
     try {
       const req: PullImageRequest = {
@@ -93,6 +98,7 @@ export function ImagesPage() {
       let completed: ImageManifest | null = null;
       let streamErr: { code: string; message: string } | null = null;
       await api.pullImageStream(req, (ev: ImagePullStreamEvent) => {
+        if (ac.signal.aborted) return;
         if (ev.stage === 'resolving') setPullPhase(`Resolving manifest ${ev.reference} (${ev.platform})…`);
         else if (ev.stage === 'manifest_resolved') {
           setLayerTotal(ev.layer_count);
@@ -104,8 +110,9 @@ export function ImagesPage() {
         } else if (ev.stage === 'publishing') setPullPhase(`Publishing '${ev.local_name}' (${ev.file_count} files, ${formatBytes(ev.total_bytes)})…`);
         else if (ev.stage === 'completed') { completed = ev.manifest; setPullPhase('Completed'); }
         else if (ev.stage === 'error') streamErr = { code: ev.code, message: ev.message };
-      });
+      }, ac.signal);
 
+      if (ac.signal.aborted) return;
       clearCreds();
       if (streamErr) {
         const { code, message } = streamErr as { code: string; message: string };
@@ -117,13 +124,24 @@ export function ImagesPage() {
         setLastPulled(m);
         pushSuccess('OCI image pulled & published', `${m.name} (${formatBytes(m.total_bytes)}, ${m.file_count} files)`);
         reload();
+        return;
       }
+      setPullError({
+        code: 'STREAM_INCOMPLETE',
+        message: 'Image pull stream ended unexpectedly before receiving a completed or error event.',
+      });
     } catch (err) {
+      if (ac.signal.aborted || isAbortError(err)) return;
       clearCreds();
       setPullError(err instanceof ApiError
         ? { code: err.code, message: err.message, hint: pullHint(err.code, err.message, err.status) }
-        : { code: 'PULL_FAILED', message: String(err) });
-    } finally { setPulling(false); }
+        : { code: 'PULL_FAILED', message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      if (pullAbortRef.current === ac) {
+        pullAbortRef.current = null;
+        setPulling(false);
+      }
+    }
   };
 
   const handleDelete = async (img: ImageManifest) => {

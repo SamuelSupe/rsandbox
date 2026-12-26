@@ -18,11 +18,14 @@ class _FsBase(_Handle):
     def read(self, path: str, *, max_bytes: int = 4 * 1024 * 1024) -> Any:
         return self._client.fs_read(self._id, path, max_bytes=max_bytes)
 
-    def write(self, path: str, content: str, *, encoding: str = "utf-8", append: bool = False) -> Any:
-        return self._client.fs_write(self._id, path, content, encoding=encoding, append=append)
+    def download(self, path: str, *, auto_wake: bool = True) -> Any:
+        return self._client.fs_download(self._id, path, auto_wake=auto_wake)
 
-    def write_bytes(self, path: str, data: bytes, *, append: bool = False) -> Any:
-        return self._client.fs_write_bytes(self._id, path, data, append=append)
+    def write(self, path: str, content: str, *, encoding: str = "utf-8", append: bool = False, create_new: bool = False) -> Any:
+        return self._client.fs_write(self._id, path, content, encoding=encoding, append=append, create_new=create_new)
+
+    def write_bytes(self, path: str, data: bytes, *, append: bool = False, create_new: bool = False) -> Any:
+        return self._client.fs_write_bytes(self._id, path, data, append=append, create_new=create_new)
 
     def patch(self, path: str, *, edits: list[dict[str, Any]] | None = None, diff: str | None = None, dry_run: bool = False) -> Any:
         return self._client.fs_patch(self._id, path, edits=edits, diff=diff, dry_run=dry_run)
@@ -120,19 +123,19 @@ class _SessionsBase(_Handle):
 
 
 class SandboxSessions(_SessionsBase):
-    def create(self, *, kind: str = "shell", workdir: str = "/workspace", env: dict[str, str] | None = None, idle_timeout_secs: int | None = None) -> SandboxSession:
-        return SandboxSession(self._client, self._id, self._client.session_create(self._id, kind=kind, workdir=workdir, env=env, idle_timeout_secs=idle_timeout_secs))
+    def create(self, *, kind: str = "shell", workdir: str = "/workspace", env: dict[str, str] | None = None, keychain_keys: list[str] | None = None, idle_timeout_secs: int | None = None) -> SandboxSession:
+        return SandboxSession(self._client, self._id, self._client.session_create(self._id, kind=kind, workdir=workdir, env=env, keychain_keys=keychain_keys, idle_timeout_secs=idle_timeout_secs))
 
 
 class AsyncSandboxSessions(_SessionsBase):
-    async def create(self, *, kind: str = "shell", workdir: str = "/workspace", env: dict[str, str] | None = None, idle_timeout_secs: int | None = None) -> AsyncSandboxSession:
-        info = await self._client.session_create(self._id, kind=kind, workdir=workdir, env=env, idle_timeout_secs=idle_timeout_secs)
+    async def create(self, *, kind: str = "shell", workdir: str = "/workspace", env: dict[str, str] | None = None, keychain_keys: list[str] | None = None, idle_timeout_secs: int | None = None) -> AsyncSandboxSession:
+        info = await self._client.session_create(self._id, kind=kind, workdir=workdir, env=env, keychain_keys=keychain_keys, idle_timeout_secs=idle_timeout_secs)
         return AsyncSandboxSession(self._client, self._id, info)
 
 
 class _ServicesBase(_Handle):
-    def start(self, name: str, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None, ready_regex: str | None = None, wait_ready_ms: int | None = None) -> Any:
-        return self._client.service_start(self._id, name, command, workdir=workdir, env=env, ready_regex=ready_regex, wait_ready_ms=wait_ready_ms)
+    def start(self, name: str, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None, keychain_keys: list[str] | None = None, ready_regex: str | None = None, wait_ready_ms: int | None = None) -> Any:
+        return self._client.service_start(self._id, name, command, workdir=workdir, env=env, keychain_keys=keychain_keys, ready_regex=ready_regex, wait_ready_ms=wait_ready_ms)
 
     def list(self) -> Any: return self._client.service_list(self._id)
     def logs(self, name: str, *, tail: int | None = None, since_seq: int | None = None) -> Any: return self._client.service_logs(self._id, name, tail=tail, since_seq=since_seq)
@@ -174,11 +177,11 @@ class _SandboxBase:
         self._auto_hibernate, self._auto_destroy = auto_hibernate, auto_destroy
         self.fs, self.db, self.sessions, self.services, self.snapshots, self.keychain = (cls(client, self.id) for cls in self._handles)
 
-    def exec(self, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None, stdin: str | None = None, timeout_ms: int | None = None) -> Any:
-        return self._client.exec(self.id, command, workdir=workdir, env=env, stdin=stdin, timeout_ms=timeout_ms)
+    def exec(self, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None, stdin: str | None = None, timeout_ms: int | None = None, keychain_keys: list[str] | None = None) -> Any:
+        return self._client.exec(self.id, command, workdir=workdir, env=env, stdin=stdin, timeout_ms=timeout_ms, keychain_keys=keychain_keys)
 
-    def exec_stream(self, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None, stdin: str | None = None, timeout_ms: int | None = None) -> Any:
-        return self._client.exec_stream(self.id, command, workdir=workdir, env=env, stdin=stdin, timeout_ms=timeout_ms)
+    def exec_stream(self, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None, stdin: str | None = None, timeout_ms: int | None = None, keychain_keys: list[str] | None = None) -> Any:
+        return self._client.exec_stream(self.id, command, workdir=workdir, env=env, stdin=stdin, timeout_ms=timeout_ms, keychain_keys=keychain_keys)
 
     def list_execs(self) -> Any: return self._client.list_execs(self.id)
     def kill_exec(self, exec_id: str) -> Any: return self._client.kill_exec(self.id, exec_id)

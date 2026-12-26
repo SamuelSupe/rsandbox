@@ -12,7 +12,7 @@ export function LoginGate() {
   const { lang, toggleLang, t } = useI18n();
   const [token, setToken] = useState('');
   const [show, setShow] = useState(false);
-  const [persistSession, setPersistSession] = useState(true);
+  const [persistSession, setPersistSession] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [redirectingOidc, setRedirectingOidc] = useState(false);
   const [tokenFallbackOpen, setTokenFallbackOpen] = useState(false);

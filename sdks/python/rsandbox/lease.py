@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import re
 import threading
 import time
@@ -12,6 +13,7 @@ from .models import LeaseTicket
 
 DEFAULT_REFRESH_MARGIN_SECS = 15.0
 DEFAULT_UNREACHABLE_BACKOFF_SECS = 5.0
+DEFAULT_MAX_ENTRIES = 1024
 _FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
 
 
@@ -28,15 +30,37 @@ class LeaseTicketCache:
     compare-and-delete invalidation, negative backoff on dead workers, and singleflight minting."""
 
     def __init__(
-        self, refresh_margin_secs: float = DEFAULT_REFRESH_MARGIN_SECS, unreachable_backoff_secs: float = DEFAULT_UNREACHABLE_BACKOFF_SECS
+        self,
+        refresh_margin_secs: float = DEFAULT_REFRESH_MARGIN_SECS,
+        unreachable_backoff_secs: float = DEFAULT_UNREACHABLE_BACKOFF_SECS,
+        *,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
     ) -> None:
         self._margin = max(1.0, refresh_margin_secs)
         self._backoff_secs = max(0.5, unreachable_backoff_secs)
+        self._max_entries = max(1, max_entries)
         self._lock = threading.Lock()
-        self._entries: dict[str, tuple[LeaseTicket, float, float]] = {}
-        self._backoff_until: dict[str, float] = {}
+        self._entries: OrderedDict[str, tuple[LeaseTicket, float, float]] = OrderedDict()
+        self._backoff_until: OrderedDict[str, float] = OrderedDict()
         self._sync_lock_stripes: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
         self._async_inflight: dict[str, asyncio.Future[LeaseTicket | None]] = {}
+
+    def _prune_expired_entries_locked(self, now_ts: float) -> None:
+        expired = [sid for sid, (_, exp, margin) in self._entries.items() if exp - now_ts <= margin]
+        for sid in expired:
+            self._entries.pop(sid, None)
+
+    def _prune_expired_backoffs_locked(self, now_m: float) -> None:
+        expired = [sid for sid, deadline in self._backoff_until.items() if now_m >= deadline]
+        for sid in expired:
+            self._backoff_until.pop(sid, None)
+
+    def prune_expired(self, *, now: float | None = None, now_mono: float | None = None) -> None:
+        now_ts = now if now is not None else datetime.now(timezone.utc).timestamp()
+        now_m = now_mono if now_mono is not None else time.monotonic()
+        with self._lock:
+            self._prune_expired_entries_locked(now_ts)
+            self._prune_expired_backoffs_locked(now_m)
 
     def get(self, sandbox_id: str, *, now: float | None = None) -> LeaseTicket | None:
         now_ts = now if now is not None else datetime.now(timezone.utc).timestamp()
@@ -48,6 +72,7 @@ class LeaseTicketCache:
             if expires_ts - now_ts <= margin:
                 self._entries.pop(sandbox_id, None)
                 return None
+            self._entries.move_to_end(sandbox_id)
             return ticket
 
     def is_in_backoff(self, sandbox_id: str, *, now_mono: float | None = None) -> bool:
@@ -65,10 +90,16 @@ class LeaseTicketCache:
         self, sandbox_id: str, *, expected_ticket: str | None = None, backoff_secs: float | None = None
     ) -> None:
         duration = self._backoff_secs if backoff_secs is None else max(0.0, backoff_secs)
+        now_m = time.monotonic()
         with self._lock:
             self._invalidate_locked(sandbox_id, expected_ticket)
             if duration > 0:
-                self._backoff_until[sandbox_id] = time.monotonic() + duration
+                if sandbox_id not in self._backoff_until and len(self._backoff_until) >= self._max_entries:
+                    self._prune_expired_backoffs_locked(now_m)
+                    while len(self._backoff_until) >= self._max_entries:
+                        self._backoff_until.popitem(last=False)
+                self._backoff_until[sandbox_id] = now_m + duration
+                self._backoff_until.move_to_end(sandbox_id)
 
     def put(self, sandbox_id: str, ticket: LeaseTicket, *, now: float | None = None) -> None:
         try:
@@ -83,7 +114,12 @@ class LeaseTicketCache:
                 cur_ticket, cur_exp, _ = existing
                 if ticket.lease_epoch < cur_ticket.lease_epoch or (ticket.lease_epoch == cur_ticket.lease_epoch and expires_ts <= cur_exp):
                     return
+            elif len(self._entries) >= self._max_entries:
+                self._prune_expired_entries_locked(now_ts)
+                while len(self._entries) >= self._max_entries:
+                    self._entries.popitem(last=False)
             self._entries[sandbox_id] = (ticket, expires_ts, effective_margin)
+            self._entries.move_to_end(sandbox_id)
             self._backoff_until.pop(sandbox_id, None)
 
     def _invalidate_locked(self, sandbox_id: str, expected_ticket: str | None) -> None:

@@ -87,6 +87,39 @@ fn test_storage_backed_lease_epoch_fencing_blocks_stale_push() {
         .unwrap();
     assert!(wr.status.success());
 
+    let store = LocalBucketStore::new(bucket.clone(), String::new()).unwrap();
+
+    // ST-05 / FM-03: Pushing with `--lease-epoch 1` BEFORE any remote fence exists MUST fail
+    // closed with exit code 11 (LEASE_FENCED) to prevent pre-first-push deletion resurrection!
+    let unfenced_push = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--store-url",
+            &store_url,
+            "--sync-mode",
+            "manual",
+            "--json",
+            "sync",
+            "push",
+            &sbx_id,
+            "--lease-epoch",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        unfenced_push.status.code(),
+        Some(11),
+        "unfenced lease-epoch push must be rejected: {}",
+        String::from_utf8_lossy(&unfenced_push.stdout)
+    );
+    let unfenced_v: Value = serde_json::from_slice(&unfenced_push.stdout).unwrap();
+    assert_eq!(unfenced_v["error"]["code"], "LEASE_FENCED");
+
+    // Controller establishes authoritative epoch 1 lease fence for worker-a
+    SyncEngine::write_fence(&sbx_id, "worker-a", 1, &store).unwrap();
+
     // Push at epoch 1 -> succeeds
     let push1 = Command::new(bin())
         .args([
@@ -108,7 +141,6 @@ fn test_storage_backed_lease_epoch_fencing_blocks_stale_push() {
     assert!(push1.status.success(), "{}", String::from_utf8_lossy(&push1.stdout));
 
     // Simulate Controller fencing the sandbox to epoch 2 owned by worker-b
-    let store = LocalBucketStore::new(bucket.clone(), String::new()).unwrap();
     SyncEngine::write_fence(&sbx_id, "worker-b", 2, &store).unwrap();
 
     // Modify locally again
@@ -439,4 +471,164 @@ fn ownership_change_recovers_a_pending_volume_write() {
             .code,
         rsandbox::error::ErrorCode::LeaseFenced
     );
+}
+
+#[test]
+fn test_phase2_volume_level_fencing_blocks_cross_sandbox_and_stale_epoch_writes() {
+    use rsandbox::error::ErrorCode;
+    use rsandbox::storage::object_store::{ObjectStore, volume_write};
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let store = LocalBucketStore::new(bucket.clone(), String::new()).unwrap();
+
+    // 1) Key normalization & reserved `_volumes` namespace protection
+    let expected_key = format!("_volumes/{}/fence.json", hex::encode(Sha256::digest(b"vols/shared")));
+    assert_eq!(volume_write::volume_fence_key("vols/shared"), expected_key);
+    assert_eq!(volume_write::volume_fence_key("/vols/shared/"), expected_key);
+    assert_eq!(volume_write::volume_fence_key("vols//shared/"), expected_key);
+    assert_eq!(
+        volume_write::validate_prefix("_volumes/evil").unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+
+    // 2) Establish sandbox fences for two distinct sandboxes `sbx_a` and `sbx_b`
+    SyncEngine::write_fence("sbx_a", "node-a", 1, &store).unwrap();
+    SyncEngine::write_fence("sbx_b", "node-b", 1, &store).unwrap();
+
+    // Establish volume fence owned by sbx_a@1; idempotent repeat succeeds; epoch downgrade fails.
+    volume_write::write_volume_fence(&store, "vols/shared/", "sbx_a", 1).unwrap();
+    volume_write::write_volume_fence(&store, "vols/shared", "sbx_a", 1).unwrap();
+    assert_eq!(
+        volume_write::write_volume_fence(&store, "vols/shared", "sbx_a", 0)
+            .unwrap_err()
+            .code,
+        ErrorCode::LeaseFenced
+    );
+    let rec = volume_write::read_volume_fence(&store, "vols/shared").unwrap().unwrap();
+    assert_eq!((rec.prefix.as_str(), rec.owner_sandbox_id.as_str(), rec.owner_lease_epoch), ("vols/shared", "sbx_a", 1));
+
+    let f_a = tmp.path().join("a.txt");
+    fs::write(&f_a, b"from-a").unwrap();
+    volume_write::publish("sbx_a", 1, &[("vols/shared/sub/a.txt".into(), f_a.clone())], &[], &store).unwrap();
+    assert_eq!(store.get("vols/shared/sub/a.txt").unwrap().unwrap(), b"from-a");
+
+    // 3) Hand off volume ownership to sbx_b@1 (sbx_a's OWN sandbox manifest is still at epoch 1!)
+    volume_write::write_volume_fence(&store, "vols/shared", "sbx_b", 1).unwrap();
+    let f_stale = tmp.path().join("stale.txt");
+    fs::write(&f_stale, b"stale-a-overwrite").unwrap();
+    let err = volume_write::publish(
+        "sbx_a",
+        1,
+        &[("vols/shared/sub/a.txt".into(), f_stale.clone())],
+        &[],
+        &store,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::LeaseFenced);
+    assert_eq!(store.get("vols/shared/sub/a.txt").unwrap().unwrap(), b"from-a");
+
+    // 4) New owner sbx_b@1 succeeds; advancing volume fence to sbx_b@2 fences stale sbx_b@1
+    let f_b = tmp.path().join("b.txt");
+    fs::write(&f_b, b"from-b").unwrap();
+    volume_write::publish("sbx_b", 1, &[("vols/shared/sub/a.txt".into(), f_b)], &[], &store).unwrap();
+    assert_eq!(store.get("vols/shared/sub/a.txt").unwrap().unwrap(), b"from-b");
+
+    volume_write::write_volume_fence(&store, "vols/shared", "sbx_b", 2).unwrap();
+    assert_eq!(
+        volume_write::publish("sbx_b", 1, &[("vols/shared/sub/c.txt".into(), f_stale)], &[], &store)
+            .unwrap_err()
+            .code,
+        ErrorCode::LeaseFenced
+    );
+    assert!(store.get("vols/shared/sub/c.txt").unwrap().is_none());
+
+    // 5) Interrupted pending reservation in sbx_a MUST NOT apply during settle after sbx_b took over!
+    SyncEngine::write_fence("sbx_c", "node-c", 1, &store).unwrap();
+    volume_write::write_volume_fence(&store, "exports2", "sbx_c", 1).unwrap();
+    fs::write(bucket.join("exports2"), "blocker").unwrap();
+    let batch_c = vec![("exports2/out.txt".to_string(), f_a)];
+    assert!(volume_write::publish("sbx_c", 1, &batch_c, &[], &store).is_err());
+    fs::remove_file(bucket.join("exports2")).unwrap();
+    // Another sandbox takes over `exports2` BEFORE `sbx_c`'s fence advances:
+    volume_write::write_volume_fence(&store, "exports2", "sbx_d", 1).unwrap();
+    SyncEngine::write_fence("sbx_c", "node-c2", 2, &store).unwrap();
+    assert!(
+        store.get("exports2/out.txt").unwrap().is_none(),
+        "fenced pending volume_write must be aborted during settle without writing to new owner's volume"
+    );
+
+    // 6) Nested prefix handoffs: parent -> concurrent siblings AND children -> parent (no false fencing!)
+    SyncEngine::write_fence("sbx_p1", "node-p1", 1, &store).unwrap();
+    SyncEngine::write_fence("sbx_c1", "node-c1", 1, &store).unwrap();
+    SyncEngine::write_fence("sbx_c2", "node-c2", 1, &store).unwrap();
+    SyncEngine::write_fence("sbx_p2", "node-p2", 1, &store).unwrap();
+
+    let f_nested = tmp.path().join("nested.txt");
+    fs::write(&f_nested, b"parent-v1").unwrap();
+    volume_write::write_volume_fence(&store, "nested/shared", "sbx_p1", 1).unwrap();
+    volume_write::publish("sbx_p1", 1, &[("nested/shared/init.txt".into(), f_nested.clone())], &[], &store).unwrap();
+
+    // Parent -> child + concurrent sibling handoff (without manual ancestor cleanup)
+    volume_write::write_volume_fence(&store, "nested/shared/sub1", "sbx_c1", 1).unwrap();
+    volume_write::write_volume_fence(&store, "nested/shared/sub2", "sbx_c2", 1).unwrap();
+    assert!(
+        volume_write::read_volume_fence(&store, "nested/shared").unwrap().is_none(),
+        "superseded parent volume fence must be cleaned up after fencing prior owner"
+    );
+    // Partitioned old parent owner sbx_p1@1 is globally fenced on sub1, sub2, AND other subpaths!
+    for bad_key in ["nested/shared/sub1/bad.txt", "nested/shared/sub2/bad.txt", "nested/shared/other/bad.txt"] {
+        assert_eq!(
+            volume_write::publish("sbx_p1", 1, &[(bad_key.into(), f_nested.clone())], &[], &store)
+                .unwrap_err()
+                .code,
+            ErrorCode::LeaseFenced,
+            "superseded parent owner must remain fenced on {bad_key}"
+        );
+    }
+    // Both siblings publish cleanly to their own subtrees and cannot cross-write each other!
+    fs::write(&f_nested, b"child-1").unwrap();
+    volume_write::publish("sbx_c1", 1, &[("nested/shared/sub1/ok.txt".into(), f_nested.clone())], &[], &store).unwrap();
+    fs::write(&f_nested, b"child-2").unwrap();
+    volume_write::publish("sbx_c2", 1, &[("nested/shared/sub2/ok.txt".into(), f_nested.clone())], &[], &store).unwrap();
+    assert_eq!(
+        volume_write::publish("sbx_c1", 1, &[("nested/shared/sub2/escape.txt".into(), f_nested.clone())], &[], &store)
+            .unwrap_err()
+            .code,
+        ErrorCode::LeaseFenced
+    );
+    assert_eq!(store.get("nested/shared/sub1/ok.txt").unwrap().unwrap(), b"child-1");
+    assert_eq!(store.get("nested/shared/sub2/ok.txt").unwrap().unwrap(), b"child-2");
+
+    // Children -> parent handoff (without manual child cleanup)
+    volume_write::write_volume_fence(&store, "nested/shared", "sbx_p2", 1).unwrap();
+    assert!(volume_write::read_volume_fence(&store, "nested/shared/sub1").unwrap().is_none());
+    assert!(volume_write::read_volume_fence(&store, "nested/shared/sub2").unwrap().is_none());
+    assert_eq!(
+        volume_write::publish("sbx_c1", 1, &[("nested/shared/sub1/late.txt".into(), f_nested.clone())], &[], &store)
+            .unwrap_err()
+            .code,
+        ErrorCode::LeaseFenced
+    );
+    assert_eq!(
+        volume_write::publish("sbx_c2", 1, &[("nested/shared/sub2/late.txt".into(), f_nested.clone())], &[], &store)
+            .unwrap_err()
+            .code,
+        ErrorCode::LeaseFenced
+    );
+    fs::write(&f_nested, b"reclaimed-by-p2").unwrap();
+    volume_write::publish(
+        "sbx_p2",
+        1,
+        &[
+            ("nested/shared/sub1/reclaimed.txt".into(), f_nested.clone()),
+            ("nested/shared/sub2/reclaimed.txt".into(), f_nested),
+        ],
+        &[],
+        &store,
+    )
+    .unwrap();
+    assert_eq!(store.get("nested/shared/sub1/reclaimed.txt").unwrap().unwrap(), b"reclaimed-by-p2");
+    assert_eq!(store.get("nested/shared/sub2/reclaimed.txt").unwrap().unwrap(), b"reclaimed-by-p2");
 }

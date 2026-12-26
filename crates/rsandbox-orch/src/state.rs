@@ -1,7 +1,7 @@
 use crate::error::{OrchError, Result};
 use crate::model::{
-    AuditEventView, AuditListQuery, AuditListResponse, AuditOutcome, NodeRecord, SandboxInstance, SandboxProfile,
-    SandboxState, SandboxType,
+    AuditEventView, AuditListQuery, AuditListResponse, AuditOutcome, NodeRecord, NodeState, SandboxInstance,
+    SandboxProfile, SandboxState, SandboxType,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,12 @@ impl StateStore {
                 sbx.state = SandboxState::Failed;
             }
         }
+        // Backfill persistent `cordoned` flag for pre-OR-12 state snapshots containing Draining nodes.
+        for node in state.nodes.values_mut() {
+            if node.state == NodeState::Draining {
+                node.cordoned = true;
+            }
+        }
         state.rebuild_name_index();
         Ok(state)
     }
@@ -215,19 +221,64 @@ impl StateStore {
             return;
         }
         let path = self.events_path();
-        if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= MAX_EVENTS_LOG_BYTES {
+        let rotated = fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= MAX_EVENTS_LOG_BYTES;
+        if rotated {
             let _ = fs::rename(&path, self.state_dir.join("events.jsonl.1"));
         }
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
+        let mut written_bytes = 0u64;
+        let mut write_ok = false;
         if let Ok(f) = open_0600(&mut opts, &path) {
             let mut w = BufWriter::new(f);
+            write_ok = true;
             for line in lines {
-                let _ = writeln!(w, "{line}");
+                if w.write_all(line.as_bytes()).is_err() || w.write_all(b"\n").is_err() {
+                    write_ok = false;
+                    break;
+                }
+                written_bytes = written_bytes.saturating_add(line.len() as u64 + 1);
             }
-            let _ = w.flush();
+            if write_ok && w.flush().is_err() {
+                write_ok = false;
+            }
         }
-        *self.audit_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if rotated || !write_ok || written_bytes == 0 {
+            *self.audit_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        }
+        let Ok(m) = fs::symlink_metadata(&path) else {
+            *self.audit_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        };
+        let new_stamp: FileStamp = (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+        let mut guard = self.audit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cache) = guard.as_mut() else { return };
+        let same_file = cache.stamp.0 == new_stamp.0 && cache.stamp.1 == new_stamp.1;
+        let expected_len = cache.stamp.2.saturating_add(written_bytes);
+        let ends_with_nl = cache.data.is_empty() || cache.data.last() == Some(&b'\n');
+        if !same_file || new_stamp.2 != expected_len || !ends_with_nl {
+            *guard = None;
+            return;
+        }
+        let data = Arc::make_mut(&mut cache.data);
+        let by_sandbox = Arc::make_mut(&mut cache.by_sandbox);
+        for line in lines {
+            let rel_start = data.len() - cache.slice_start;
+            data.extend_from_slice(line.as_bytes());
+            let rel_end = data.len() - cache.slice_start;
+            data.push(b'\n');
+            index_sandbox_line(by_sandbox, &data[cache.slice_start + rel_start..cache.slice_start + rel_end], rel_start, rel_end);
+        }
+        let active_len = data.len().saturating_sub(cache.slice_start);
+        if active_len > MAX_AUDIT_TAIL_SCAN_BYTES as usize {
+            let cut = data.len() - MAX_AUDIT_TAIL_SCAN_BYTES as usize;
+            let drop_prefix = data[cut..].iter().position(|&b| b == b'\n').map_or(data.len(), |off| cut + off + 1);
+            data.drain(..drop_prefix);
+            cache.slice_start = 0;
+            *by_sandbox = build_sandbox_line_index(data);
+        }
+        cache.stamp = new_stamp;
     }
 
     fn load_audit_tail(&self, path: &Path) -> Result<(Arc<Vec<u8>>, usize, SandboxIndex)> {
@@ -378,28 +429,32 @@ impl StateStore {
     }
 }
 
+#[inline]
+fn index_sandbox_line(map: &mut HashMap<String, Vec<(u32, u32)>>, line: &[u8], start: usize, end: usize) {
+    const KEY: &[u8] = b"\"sandbox_id\":\"";
+    if let Some(kpos) = line.windows(KEY.len()).position(|w| w == KEY) {
+        let vstart = kpos + KEY.len();
+        if let Some(vend) = line[vstart..].iter().position(|&b| b == b'"' || b == b'\\')
+            && line[vstart + vend] == b'"'
+            && let Ok(sbx) = std::str::from_utf8(&line[vstart..vstart + vend])
+            && !sbx.is_empty()
+        {
+            if let Some(vec) = map.get_mut(sbx) {
+                vec.push((start as u32, end as u32));
+            } else {
+                map.insert(sbx.to_string(), vec![(start as u32, end as u32)]);
+            }
+        }
+    }
+}
+
 /// Builds a compact `sandbox_id -> [(line_start, line_end)]` offset index in a single linear byte pass.
 fn build_sandbox_line_index(slice: &[u8]) -> HashMap<String, Vec<(u32, u32)>> {
-    const KEY: &[u8] = b"\"sandbox_id\":\"";
     let mut map: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
     let (mut start, n) = (0usize, slice.len());
     while start < n {
         let end = slice[start..].iter().position(|&b| b == b'\n').map_or(n, |off| start + off);
-        let line = &slice[start..end];
-        if let Some(kpos) = line.windows(KEY.len()).position(|w| w == KEY) {
-            let vstart = kpos + KEY.len();
-            if let Some(vend) = line[vstart..].iter().position(|&b| b == b'"' || b == b'\\')
-                && line[vstart + vend] == b'"'
-                && let Ok(sbx) = std::str::from_utf8(&line[vstart..vstart + vend])
-                && !sbx.is_empty()
-            {
-                if let Some(vec) = map.get_mut(sbx) {
-                    vec.push((start as u32, end as u32));
-                } else {
-                    map.insert(sbx.to_string(), vec![(start as u32, end as u32)]);
-                }
-            }
-        }
+        index_sandbox_line(&mut map, &slice[start..end], start, end);
         start = end.saturating_add(1);
     }
     map
@@ -439,5 +494,75 @@ mod tests {
         assert_eq!(sbx.state, SandboxState::Failed);
         assert_eq!(sbx.assigned_node.as_deref(), Some("worker-1"));
         assert_eq!(loaded.resolve_sandbox_id("agent-1").as_deref(), Some("orch_1"));
+    }
+
+    #[test]
+    fn append_events_lines_updates_audit_cache_incrementally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::new(tmp.path()).unwrap();
+        let mk = |sbx: &str, detail: &str| AuditEvent {
+            timestamp: Utc::now(),
+            kind: "sandbox.exec".into(),
+            actor: Some("admin".into()),
+            outcome: AuditOutcome::Success,
+            sandbox_id: Some(sbx.into()),
+            node_id: Some("wk-1".into()),
+            detail: detail.into(),
+        };
+        store.append_event(&mk("sbx_a", "ev-1"));
+        let r1 = store.list_audit_events(&AuditListQuery { sandbox_id: Some("sbx_a".into()), ..Default::default() }, "c1").unwrap();
+        assert_eq!(r1.events.len(), 1);
+        assert!(store.audit_cache.lock().unwrap().is_some());
+
+        store.append_event(&mk("sbx_a", "ev-2"));
+        store.append_event(&mk("sbx_b", "ev-3"));
+        assert!(store.audit_cache.lock().unwrap().is_some(), "incremental append must keep audit_cache warm");
+
+        let r2 = store.list_audit_events(&AuditListQuery { sandbox_id: Some("sbx_a".into()), ..Default::default() }, "c1").unwrap();
+        assert_eq!(r2.events.len(), 2);
+        assert_eq!(r2.events[0].detail, "ev-2");
+        assert_eq!(r2.events[1].detail, "ev-1");
+        let r3 = store.list_audit_events(&AuditListQuery { sandbox_id: Some("sbx_b".into()), ..Default::default() }, "c1").unwrap();
+        assert_eq!(r3.events.len(), 1);
+        assert_eq!(r3.events[0].detail, "ev-3");
+    }
+
+    #[test]
+    fn load_backfills_cordoned_for_legacy_draining_nodes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::new(tmp.path()).unwrap();
+        let now = Utc::now();
+        let mut st = ClusterState::default();
+        st.nodes.insert(
+            "wk-legacy".into(),
+            NodeRecord {
+                node_id: "wk-legacy".into(),
+                rpc_url: "http://127.0.0.1:19999".into(),
+                direct_url: None,
+                state: NodeState::Draining,
+                cordoned: false,
+                capabilities: crate::model::NodeCapabilities::detect_local(),
+                max_sandboxes: 4,
+                active_sandboxes: 0,
+                cache_used_bytes: 0,
+                cache_budget_bytes: 0,
+                labels: BTreeMap::new(),
+                images: Vec::new(),
+                image_digests: BTreeMap::new(),
+                cached_sandboxes: Vec::new(),
+                cached_datasets: Vec::new(),
+                registered_at: now,
+                last_heartbeat_at: now,
+            },
+        );
+        // Simulate legacy state.json lacking `"cordoned"` key (`skip_serializing_if = "is_false"` omits it).
+        store.save(&st).unwrap();
+        let raw = fs::read_to_string(store.state_path()).unwrap();
+        assert!(!raw.contains("\"cordoned\""));
+
+        let loaded = store.load().unwrap();
+        let node = loaded.nodes.get("wk-legacy").unwrap();
+        assert_eq!(node.state, NodeState::Draining);
+        assert!(node.cordoned, "StateStore::load must backfill cordoned=true for legacy Draining nodes");
     }
 }

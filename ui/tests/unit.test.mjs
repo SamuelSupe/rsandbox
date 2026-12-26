@@ -9,14 +9,20 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
   server: { middlewareMode: true, watch: null, ws: false },
 });
-const [prometheus, client, fileOps] = await Promise.all([
+const [prometheus, client, fileOps, streamMod] = await Promise.all([
   vite.ssrLoadModule('/src/api/prometheus.ts'),
   vite.ssrLoadModule('/src/api/client.ts'),
   vite.ssrLoadModule('/src/utils/fileOps.ts'),
+  vite.ssrLoadModule('/src/api/stream.ts'),
 ]).finally(() => vite.close());
 const { parsePrometheusText, sumMetric, sumMetricExcluding, getHistogramStats } = prometheus;
-const { api, CSRF_HEADER_NAME, encodeKeychainKey, keychainPath, mapOidcErrorKey, parseMcpResponse, sanitizeReturnToPath } = client;
-const { filenameFromPath, prepareFileDownload, resolveActiveFile } = fileOps;
+const {
+  api, ApiError, CSRF_HEADER_NAME, encodeKeychainKey, keychainPath, mapOidcErrorKey,
+  parseMcpResponse, sanitizeReturnToPath, setApiToken, setOnUnauthorized,
+  validateKeychainKey, validatePathSegment,
+} = client;
+const { copyToClipboard, filenameFromPath, prepareFileDownload, resolveActiveFile } = fileOps;
+const { readNdjsonStream } = streamMod;
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -160,12 +166,12 @@ test('UI-BUG-1: Histogram with parameterized routes computes stats accurately', 
   assert.ok(stats.p95Ms !== null);
 });
 
-test('UI-BUG-2: Keychain key encoding strips leading slashes and encodes path segments', async () => {
+test('UI-BUG-2: Keychain key encoding strips leading slashes and validates key segments', async () => {
   const cases = [
     ['openai/api_key', 'openai/api_key'],
     ['/openai/api_key', 'openai/api_key'],
     ['///nested/secret/key', 'nested/secret/key'],
-    ['/my org/key?a=1#b/v%2', 'my%20org/key%3Fa%3D1%23b/v%252'],
+    ['/ns:v1/key-2.0_prod', 'ns%3Av1/key-2.0_prod'],
     ['/single', 'single'],
     ['plain', 'plain'],
   ];
@@ -189,11 +195,11 @@ test('UI-BUG-2: Keychain key encoding strips leading slashes and encodes path se
   try {
     await api.keychainGet('sbx-1', '/leading/slash');
     await api.keychainSet('sbx-1', '///triple/slash', 'secret-val');
-    await api.keychainDelete('sbx-1', '/a b/c', '/workspace/k.db');
+    await api.keychainDelete('sbx-1', '/a_b/c:1', '/workspace/k.db');
     assert.deepEqual(calls, [
       { url: '/v1/sandboxes/sbx-1/keychain/leading/slash', method: 'GET' },
       { url: '/v1/sandboxes/sbx-1/keychain/triple/slash', method: 'PUT' },
-      { url: '/v1/sandboxes/sbx-1/keychain/a%20b/c?db_path=%2Fworkspace%2Fk.db', method: 'DELETE' },
+      { url: '/v1/sandboxes/sbx-1/keychain/a_b/c%3A1?db_path=%2Fworkspace%2Fk.db', method: 'DELETE' },
     ]);
   } finally {
     globalThis.fetch = origFetch;
@@ -451,5 +457,147 @@ test('P1-15: fsDownload fetches complete >2 MiB binary file and binds filename t
     assert.equal(switchedResult.blob.size, 3 * 1024 * 1024);
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test('OR-01: UI API client rejects traversal, dot segments, and invalid keychain keys before fetch', async () => {
+  const origFetch = globalThis.fetch;
+  let fetchCalled = 0;
+  globalThis.fetch = async () => {
+    fetchCalled++;
+    return new Response('{}', { status: 200 });
+  };
+  try {
+    for (const bad of ['', '.', '..', 'a/b', 'a\\b', 'a?x=1', 'a#frag', 'a%20b', 'x\x00y', 'x\ny', 'x\x7fy']) {
+      assert.throws(() => validatePathSegment(bad, 'id'), ApiError);
+      assert.throws(() => api.getSandbox(bad), ApiError);
+      assert.throws(() => api.drainNode(bad), ApiError);
+      assert.throws(() => api.deleteImage(bad), ApiError);
+      assert.throws(() => api.deleteProfile(bad), ApiError);
+      assert.throws(() => api.deleteType(bad), ApiError);
+      assert.throws(() => api.killExec('sbx-1', bad), ApiError);
+      assert.throws(() => api.closeSession('sbx-1', bad), ApiError);
+      assert.throws(() => api.stopService('sbx-1', bad), ApiError);
+      assert.throws(() => api.deleteSnapshot('sbx-1', bad), ApiError);
+    }
+    for (const badKey of ['', '/', '///', '.', '..', '../../sbx2/keychain/secret', 'a/./b', 'a/../b', 'a..b', 'a//b', 'a/b/', ' a', 'a b', 'a?x=1', 'a#f', 'a%2fb', 'a\\b', 'a\x00b', 'k'.repeat(129)]) {
+      assert.throws(() => validateKeychainKey(badKey), ApiError);
+      assert.throws(() => api.keychainGet('sbx-1', badKey), ApiError);
+      assert.throws(() => api.keychainSet('sbx-1', badKey, 'secret'), ApiError);
+      assert.throws(() => api.keychainDelete('sbx-1', badKey), ApiError);
+    }
+    assert.equal(fetchCalled, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('OR-14: mcpRpc/mcpNotify suppress 401 admin logout and empty overrideToken does not leak admin token', async () => {
+  const origFetch = globalThis.fetch;
+  let logoutCount = 0;
+  const authHeaders = [];
+  setApiToken('admin-secret-token');
+  setOnUnauthorized(() => { logoutCount++; });
+  globalThis.fetch = async (_url, init) => {
+    authHeaders.push(init?.headers?.Authorization ?? null);
+    return new Response(JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'invalid mcp token' } }), {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  try {
+    // Empty string overrideToken MUST NOT fall back to admin token, and 401 MUST NOT log out admin
+    await assert.rejects(() => api.mcpRpc('/mcp', 'tools/list', {}, ''), ApiError);
+    assert.equal(authHeaders.at(-1), null);
+    assert.equal(logoutCount, 0);
+
+    // undefined overrideToken attaches admin token, yet 401 on MCP MUST NOT log out admin
+    await assert.rejects(() => api.mcpRpc('/mcp', 'tools/list', {}, undefined), ApiError);
+    assert.equal(authHeaders.at(-1), 'Bearer admin-secret-token');
+    assert.equal(logoutCount, 0);
+
+    // mcpNotify with empty string overrideToken also does not attach admin token or log out
+    await assert.rejects(() => api.mcpNotify('/mcp', 'notifications/cancelled', {}, ''), ApiError);
+    assert.equal(authHeaders.at(-1), null);
+    assert.equal(logoutCount, 0);
+
+    // Normal admin API 401 MUST still trigger onUnauthorized
+    await assert.rejects(() => api.listSandboxes(), ApiError);
+    assert.equal(authHeaders.at(-1), 'Bearer admin-secret-token');
+    assert.equal(logoutCount, 1);
+  } finally {
+    setApiToken(null);
+    setOnUnauthorized(null);
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('OR-26: caller AbortSignal stays bound during response body consumption (fsDownload blob)', async () => {
+  const origFetch = globalThis.fetch;
+  let fetchSignalAbortedDuringBody = false;
+  let releaseHeaders;
+  const headersReady = new Promise((r) => { releaseHeaders = r; });
+
+  globalThis.fetch = async (_url, init) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener('abort', () => {
+          fetchSignalAbortedDuringBody = true;
+          controller.error(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      },
+    });
+    releaseHeaders();
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'application/octet-stream', 'x-rsandbox-file-path': '/workspace/big.bin' },
+    });
+  };
+  try {
+    const ac = new AbortController();
+    const dlPromise = api.fsDownload('sbx-1', '/workspace/big.bin', true, ac.signal);
+    await headersReady;
+    // Wait a tick so rawFetch has passed headers and entered resp.blob()
+    await new Promise((r) => setTimeout(r, 15));
+    ac.abort();
+    await assert.rejects(() => dlPromise);
+    assert.equal(fetchSignalAbortedDuringBody, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('OR-17: LoginGate defaults persistSession to false', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(fileURLToPath(new URL('../src/components/LoginGate.tsx', import.meta.url)), 'utf8');
+  assert.match(src, /useState\(false\)/);
+  assert.doesNotMatch(src, /\[persistSession,\s*setPersistSession\]\s*=\s*useState\(true\)/);
+});
+
+test('OR-27 & OR-32: readNdjsonStream throws on malformed/non-object JSON and copyToClipboard tolerates missing clipboard', async () => {
+  for (const badLine of ['{not json\n', 'null\n', '123\n', '[1,2]\n']) {
+    const body = new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode(badLine)); c.close(); },
+    });
+    await assert.rejects(() => readNdjsonStream(body, () => {}), /Malformed NDJSON stream frame/);
+  }
+
+  // onEvent exception must propagate instead of being swallowed
+  const okBody = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode('{"stage":"resolving"}\n')); c.close(); },
+  });
+  await assert.rejects(
+    () => readNdjsonStream(okBody, () => { throw new Error('callback boom'); }),
+    /callback boom/,
+  );
+
+  // copyToClipboard safely returns false when navigator.clipboard is unavailable
+  const origDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+  try {
+    assert.equal(await copyToClipboard('secret'), false);
+  } finally {
+    if (origDesc) Object.defineProperty(globalThis, 'navigator', origDesc);
+    else delete globalThis.navigator;
   }
 });

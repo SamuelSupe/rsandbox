@@ -1,7 +1,7 @@
 //! Embedded & optional disk-backed static SPA router for the `rsandboxd` Control Plane Web UI (`/ui/*`).
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -55,20 +55,20 @@ async fn serve_ui_path(st: &UiState, rel_path: &str, req_headers: &HeaderMap) ->
         return match tokio::task::spawn_blocking(move || read_disk_asset(&root, &rel)).await {
             Ok(Ok(Some((bytes, resolved)))) => {
                 let etag = format!("\"{}\"", &hex::encode(Sha256::digest(&bytes))[..16]);
-                build_asset_response(&bytes, guess_mime(&resolved), &etag, resolved.starts_with("assets/"), req_headers)
+                build_asset_response(Bytes::from(bytes), guess_mime(&resolved), &etag, resolved.starts_with("assets/"), req_headers)
             }
             Ok(Ok(None)) => with_security_headers((StatusCode::NOT_FOUND, "not found").into_response()),
             _ => with_security_headers((StatusCode::INTERNAL_SERVER_ERROR, "failed reading UI asset").into_response()),
         };
     }
     if let Some(a) = find_embedded(rel_path) {
-        return build_asset_response(a.bytes, a.mime, a.etag, a.path.starts_with("assets/"), req_headers);
+        return build_asset_response(Bytes::from_static(a.bytes), a.mime, a.etag, a.path.starts_with("assets/"), req_headers);
     }
     if has_asset_extension(rel_path) {
         return with_security_headers((StatusCode::NOT_FOUND, "not found").into_response());
     }
     if let Some(idx) = find_embedded("index.html") {
-        return build_asset_response(idx.bytes, idx.mime, idx.etag, false, req_headers);
+        return build_asset_response(Bytes::from_static(idx.bytes), idx.mime, idx.etag, false, req_headers);
     }
     with_security_headers((StatusCode::NOT_FOUND, "UI index missing").into_response())
 }
@@ -121,12 +121,12 @@ fn if_none_match_matches(req_headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-fn build_asset_response(bytes: &[u8], mime: &'static str, etag: &str, immutable: bool, req_headers: &HeaderMap) -> Response {
+fn build_asset_response(bytes: Bytes, mime: &'static str, etag: &str, immutable: bool, req_headers: &HeaderMap) -> Response {
     let cache_ctrl = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" };
     let mut resp = if if_none_match_matches(req_headers, etag) {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        let mut r = Response::new(Body::from(bytes.to_vec()));
+        let mut r = Response::new(Body::from(bytes));
         *r.status_mut() = StatusCode::OK;
         r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
         r

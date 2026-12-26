@@ -182,13 +182,37 @@ pub struct ForkSourcePaths {
     pub _snapshot_lock: Option<crate::storage::SandboxLock>,
 }
 
+fn tree_has_restricted_entries(root: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH { continue; }
+        let Ok(meta) = fs::symlink_metadata(&cur) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() { continue; }
+        if (meta.permissions().mode() & 0o500) != 0o500 { return true; }
+        let Ok(rd) = fs::read_dir(&cur) else { return true };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(m) = fs::symlink_metadata(&p) else { continue };
+            let ft = m.file_type();
+            if ft.is_dir() {
+                if (m.permissions().mode() & 0o500) != 0o500 { return true; }
+                stack.push((p, depth + 1));
+            } else if ft.is_file() && (m.permissions().mode() & 0o400) == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn resolve_fork_source(
     parent_layout: &SandboxLayout, from_snapshot: Option<&str>, store: Option<&dyn ObjectStore>, parent_dek: Option<&Dek>,
 ) -> Result<ForkSourcePaths> {
     if let Some(snap_name) = from_snapshot {
         validate_identifier(snap_name, "snapshot name")?;
         let snap_dir = parent_layout.snapshots_dir().join(snap_name);
-        let snap_lock = if let Some(st) = store {
+        let mut snap_lock = if let Some(st) = store {
             let (present, lock) = SyncEngine::sync_snapshot_from_remote_locked(parent_layout, snap_name, st, parent_dek)?;
             if !present {
                 return Err(SandboxError::snap_not_found(format!("snapshot '{snap_name}' not found for sandbox '{}'", parent_layout.id)));
@@ -197,6 +221,18 @@ pub fn resolve_fork_source(
         } else {
             crate::storage::SandboxLock::shared(&parent_layout.snapshot_lock_path(snap_name))?
         };
+        // ST-10: If a plaintext snapshot contains restricted (`0000`/`0100`/`0400`) dirs or files
+        // that require temporary `chmod` during copy, upgrade to an exclusive lock so concurrent
+        // `fork --from-snapshot` calls never race restoring permissions (EACCES).
+        if parent_dek.is_none() && tree_has_restricted_entries(&snap_dir.join("workspace")) {
+            drop(snap_lock);
+            snap_lock = crate::storage::SandboxLock::exclusive_blocking(&parent_layout.snapshot_lock_path(snap_name))?;
+            if let Some(st) = store
+                && !SyncEngine::sync_snapshot_from_remote(parent_layout, snap_name, st, parent_dek)?
+            {
+                return Err(SandboxError::snap_not_found(format!("snapshot '{snap_name}' not found for sandbox '{}'", parent_layout.id)));
+            }
+        }
         if !snap_dir.join("meta.json").is_file() {
             return Err(SandboxError::snap_not_found(format!("snapshot '{snap_name}' not found for sandbox '{}'", parent_layout.id)));
         }
@@ -219,7 +255,10 @@ pub fn resolve_fork_source(
         Ok(ForkSourcePaths {
             workspace_dir: parent_layout.workspace_dir(), encrypted_index_path: parent_layout.encrypted_index_path(),
             upper_dir: parent_layout.upper_dir(), upper_enc_path: parent_layout.upper_enc_path(),
-            vfs_rootfs_dir: Some(parent_layout.vfs_rootfs_dir()), snapshot_keychain_b64: None, _snapshot_lock: None,
+            // ST-13: Do not copy derived `vfs_rootfs/` without `.rsbx_vfs_base_stats.json`;
+            // all parent VFS changes were already synced into `upper_dir` above, so the child's
+            // first `prepare_vfs_rootfs` rebuilds `vfs_rootfs/` cleanly with full base stats.
+            vfs_rootfs_dir: None, snapshot_keychain_b64: None, _snapshot_lock: None,
         })
     }
 }

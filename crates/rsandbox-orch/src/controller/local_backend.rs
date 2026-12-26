@@ -58,7 +58,9 @@ impl ControllerEngine {
         if let Some(ref pg) = self.pg { return pg.set_node_draining_and_list_evictable(node_id, has_store).await; }
         let out = {
             let mut st = self.state.write().await;
-            st.nodes.get_mut(node_id).ok_or_else(|| OrchError::not_found(format!("node '{node_id}' not found")))?.state = NodeState::Draining;
+            let node = st.nodes.get_mut(node_id).ok_or_else(|| OrchError::not_found(format!("node '{node_id}' not found")))?;
+            node.state = NodeState::Draining;
+            node.cordoned = true;
             let (now, mut evict) = (Utc::now(), Vec::new());
             for s in st.sandboxes.values_mut().filter(|s| s.assigned_node.as_deref() == Some(node_id) && s.state != SandboxState::Terminated) {
                 if let (Some(target), _) = classify_drain_sandbox(s, has_store, now) { evict.push(target); }
@@ -233,6 +235,9 @@ impl ControllerEngine {
         let (plan, prev_sbx, prev_node_active) = {
             let mut st = self.state.write().await;
             let sbx = st.sandboxes.get(sbx_id).cloned().ok_or_else(|| OrchError::not_found(format!("sandbox '{sbx_id}' not found")))?;
+            if sbx.is_warm_provisioning && enforce_running_limit {
+                return Err(OrchError::conflict(format!("sandbox '{sbx_id}' is an internal warm-pool placeholder and cannot be started")));
+            }
             if !(allow_migrating && sbx.state == SandboxState::Migrating) && matches!(
                 sbx.state,
                 SandboxState::Provisioning | SandboxState::Hibernating | SandboxState::Stopping
@@ -345,12 +350,17 @@ impl ControllerEngine {
                     }
                 }
                 Err(err) => {
-                    if let Some(n) = st.nodes.get_mut(chosen_node_id) { n.active_sandboxes = n.active_sandboxes.saturating_sub(1); }
-                    if let Some(sbx) = st.sandboxes.get_mut(sbx_id)
+                    let owned = if let Some(sbx) = st.sandboxes.get_mut(sbx_id)
                         && sbx.state == SandboxState::Provisioning
                         && sbx.lease_epoch == expected_epoch
                     {
                         (sbx.state, sbx.is_warm_provisioning, sbx.last_error, sbx.updated_at) = (SandboxState::Failed, false, Some(err.message.clone()), now);
+                        true
+                    } else {
+                        false
+                    };
+                    if owned && let Some(n) = st.nodes.get_mut(chosen_node_id) {
+                        n.active_sandboxes = n.active_sandboxes.saturating_sub(1);
                     }
                     Err(err)
                 }
@@ -457,8 +467,12 @@ impl ControllerEngine {
 
     pub(super) async fn backend_reconcile_housekeeping(&self) -> Result<()> {
         let embedded_id = self.local_worker.as_ref().map(|w| w.cfg.node_id.as_str());
-        if let Some(ref pg) = self.pg { return pg.reconcile_housekeeping_tx(self.cfg.node_timeout_secs, self.store_backend.is_some(), embedded_id).await; }
-        let need_persist = {
+        if let Some(ref pg) = self.pg {
+            let fences = pg.reconcile_housekeeping_tx(self.cfg.node_timeout_secs, self.store_backend.is_some(), embedded_id).await?;
+            self.write_remote_fences_best_effort(fences, "controller:housekeeping-fence").await;
+            return Ok(());
+        }
+        let (need_persist, fences_to_write) = {
             let mut st = self.state.write().await;
             let now = Utc::now();
             let day_cutoff = now - ChronoDuration::seconds(24 * 3600);
@@ -469,18 +483,27 @@ impl ControllerEngine {
 
             let stale_cutoff = now - ChronoDuration::seconds(300);
             let mut terminated_indices: Vec<(String, Option<String>)> = Vec::new();
+            let mut stale_warm_ids: Vec<String> = Vec::new();
+            let mut fences_to_write: Vec<(String, u64)> = Vec::new();
             for sbx in st.sandboxes.values_mut() {
                 let is_stale_trans = (sbx.state == SandboxState::Created && sbx.is_warm_provisioning)
                     || matches!(sbx.state, SandboxState::Provisioning | SandboxState::Migrating | SandboxState::Hibernating | SandboxState::Stopping | SandboxState::Terminating);
                 if is_stale_trans && sbx.updated_at < stale_cutoff {
                     if sbx.is_warm_provisioning {
-                        (sbx.state, sbx.assigned_node) = (SandboxState::Terminated, None);
+                        stale_warm_ids.push(sbx.id.clone());
                         terminated_indices.push((sbx.id.clone(), sbx.name.clone()));
                     } else {
+                        if let Some(ref rid) = sbx.rsandbox_id {
+                            sbx.lease_epoch = sbx.lease_epoch.saturating_add(1);
+                            fences_to_write.push((rid.clone(), sbx.lease_epoch));
+                        }
                         (sbx.state, sbx.last_error) = (SandboxState::Failed, Some("transitional operation timed out during reconcile housekeeping".into()));
                     }
                     (sbx.is_warm_provisioning, sbx.updated_at, dirty) = (false, now, true);
                 }
+            }
+            for id in stale_warm_ids {
+                st.sandboxes.remove(&id);
             }
 
             let timeout = ChronoDuration::seconds(self.cfg.node_timeout_secs.clamp(1, MAX_IDLE_TTL_SECS) as i64);
@@ -488,6 +511,9 @@ impl ControllerEngine {
             for node in st.nodes.values_mut() {
                 if embedded_id == Some(node.node_id.as_str()) { continue; }
                 if node.state != NodeState::Offline && now - node.last_heartbeat_at > timeout {
+                    if node.state == NodeState::Draining {
+                        node.cordoned = true;
+                    }
                     (node.state, node.active_sandboxes, dirty) = (NodeState::Offline, 0, true);
                 }
                 if node.state == NodeState::Offline && node.capabilities.supports_current_protocol() { offline_nodes.insert(node.node_id.clone()); }
@@ -499,14 +525,18 @@ impl ControllerEngine {
                         && is_offline_node_evacuatable(sbx)
                     {
                         if apply_offline_node_sandbox(sbx, has_store, now) { terminated_indices.push((sbx.id.clone(), sbx.name.clone())); }
+                        if let Some(ref rid) = sbx.rsandbox_id {
+                            fences_to_write.push((rid.clone(), sbx.lease_epoch));
+                        }
                         dirty = true;
                     }
                 }
             }
             for (id, name) in terminated_indices { st.index_sandbox(&id, name.as_deref(), SandboxState::Terminated); }
-            dirty
+            (dirty, fences_to_write)
         };
         if need_persist { let _ = self.persist_snapshot().await; }
+        self.write_remote_fences_best_effort(fences_to_write, "controller:housekeeping-fence").await;
         Ok(())
     }
 

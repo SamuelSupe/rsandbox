@@ -8,7 +8,7 @@ use crate::storage::encrypted_ws::{
     enc_write_bytes_with_index,
 };
 #[cfg(target_os = "linux")]
-use crate::storage::fs_ops::open_confined_regular_file;
+use crate::storage::fs_ops::resolve_confined_leaf_beneath;
 use crate::storage::fs_ops::{resolve_confined_in_workspace, workspace_rel_path};
 use base64::Engine;
 use chrono::Utc;
@@ -296,22 +296,60 @@ pub fn db_schema(layout: &SandboxLayout, dek: Option<&Dek>, db_path: &str) -> Re
 fn open_in_memory_from_bytes(plain: &[u8], read_only: bool) -> Result<Connection> {
     let mut conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
     if !plain.is_empty() {
-        // Cleanly-closed WAL-mode DBs have no `-wal` sidecar but retain format version 2 in
-        // header bytes [18..20]. SQLite's in-memory `memdb` VFS used by `sqlite3_deserialize`
-        // does not support WAL (`xShmMap == NULL`) and rejects version 2 with `SQLITE_CANTOPEN`.
-        // Normalize version 2 -> 1 in an owned buffer before deserializing.
-        if plain.len() >= 100 && &plain[..16] == b"SQLite format 3\0" && (plain[18] == 2 || plain[19] == 2) {
-            let mut normalized = Zeroizing::new(plain.to_vec());
-            normalized[18] = 1;
-            normalized[19] = 1;
-            conn.deserialize(DatabaseName::Main, bytes_to_sqlite_owned_data(&normalized)?, read_only)
-                .map_err(map_sqlite_err)?;
-        } else {
-            conn.deserialize(DatabaseName::Main, bytes_to_sqlite_owned_data(plain)?, read_only)
-                .map_err(map_sqlite_err)?;
-        }
+        // PE-10: Copy directly into SQLite's `OwnedData` allocation and normalize WAL header
+        // version bytes [18..20] (2 -> 1) in-place, eliminating a redundant full-DB copy.
+        conn.deserialize(DatabaseName::Main, bytes_to_sqlite_owned_data_normalized(plain)?, read_only)
+            .map_err(map_sqlite_err)?;
     }
     Ok(conn)
+}
+
+#[cfg(target_os = "linux")]
+fn open_anchored_regular_opt(
+    parent_fd: libc::c_int,
+    name: &std::ffi::OsStr,
+    display_label: &str,
+) -> Result<Option<(fs::File, u64, u32)>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let cname = CString::new(name.as_bytes()).map_err(|_| SandboxError::invalid_arg("sqlite filename contains NUL"))?;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) => Err(SandboxError::path_escape(format!("refusing to follow sqlite symlink '{display_label}'"))),
+            _ => Err(SandboxError::io(display_label, err)),
+        };
+    }
+    let f = unsafe { fs::File::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+        return Err(SandboxError::io(display_label, std::io::Error::last_os_error()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(SandboxError::invalid_arg(format!("sqlite path '{display_label}' must be a regular file")));
+    }
+    Ok(Some((f, st.st_size.max(0) as u64, (st.st_mode as u32) & 0o0777)))
+}
+
+#[cfg(target_os = "linux")]
+fn copy_fd_to_path_cow(src_f: &mut fs::File, dst_path: &Path) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let mut dst_f = fs::File::create(dst_path)?;
+    if unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE as _, src_f.as_raw_fd()) } != 0 {
+        std::io::Seek::seek(src_f, std::io::SeekFrom::Start(0))?;
+        std::io::copy(src_f, &mut dst_f)?;
+    }
+    Ok(())
 }
 
 fn reject_unsafe_sqlite_sidecars(db_host_path: &Path, display_path: &str) -> Result<()> {
@@ -327,7 +365,18 @@ fn reject_unsafe_sqlite_sidecars(db_host_path: &Path, display_path: &str) -> Res
     Ok(())
 }
 
+static SQLITE_HEAP_LIMIT_INIT: OnceLock<()> = OnceLock::new();
+
+fn ensure_sqlite_heap_limits() {
+    SQLITE_HEAP_LIMIT_INIT.get_or_init(|| unsafe {
+        // Hard heap cap bounds in-memory temp B-trees and `ORDER BY` sorters across both RO & RW.
+        rusqlite::ffi::sqlite3_soft_heap_limit64(64 * 1024 * 1024);
+        rusqlite::ffi::sqlite3_hard_heap_limit64(128 * 1024 * 1024);
+    });
+}
+
 fn harden_sqlite_engine(conn: &Connection) -> Result<()> {
+    ensure_sqlite_heap_limits();
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(map_sqlite_err)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false).map_err(map_sqlite_err)?;
     unsafe {
@@ -387,13 +436,14 @@ pub(crate) fn checkpoint_sqlite_wals_in_dir(root: &Path) {
     }
 }
 
-fn recover_staged_sqlite_db(stage_db: &Path, display_path: &str) -> Result<()> {
+pub(crate) fn recover_staged_sqlite_db(stage_db: &Path, display_path: &str) -> Result<()> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(stage_db, flags).map_err(map_sqlite_err)?;
     harden_sqlite_engine(&conn)?;
     let _timeout = ProgressTimeoutGuard::start(&conn, Duration::from_secs(5));
     conn.execute_batch(
-        "PRAGMA busy_timeout = 2000; \
+        "PRAGMA temp_store = MEMORY; \
+         PRAGMA busy_timeout = 2000; \
          SELECT 1 FROM sqlite_master LIMIT 1; \
          PRAGMA wal_checkpoint(TRUNCATE); \
          PRAGMA journal_mode = DELETE;",
@@ -412,20 +462,81 @@ fn recover_staged_sqlite_db(stage_db: &Path, display_path: &str) -> Result<()> {
     Ok(())
 }
 
-fn create_ram_sql_stage_dir() -> Result<tempfile::TempDir> {
+/// Temporary directory guard that overwrites every regular file with zeros before unlinking (ST-03).
+pub(crate) struct ZeroizingTempDir(tempfile::TempDir);
+
+impl ZeroizingTempDir {
+    pub(crate) fn path(&self) -> &Path { self.0.path() }
+}
+
+impl Drop for ZeroizingTempDir {
+    fn drop(&mut self) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let zeros = [0u8; 64 * 1024];
+        if let Ok(rd) = fs::read_dir(self.0.path()) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p)
+                    && meta.file_type().is_file()
+                {
+                    let len = meta.len();
+                    if len > 0
+                        && let Ok(mut f) = fs::OpenOptions::new()
+                            .write(true)
+                            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                            .open(&p)
+                    {
+                        let mut rem = len;
+                        while rem > 0 {
+                            let chunk = rem.min(zeros.len() as u64) as usize;
+                            if f.write_all(&zeros[..chunk]).is_err() { break; }
+                            rem -= chunk as u64;
+                        }
+                        let _ = f.flush();
+                    }
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dir_is_ram_backed_linux(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut stfs) } != 0 {
+        return false;
+    }
+    const RAMFS_MAGIC: u64 = 0x8584_58f6;
+    let ftype = stfs.f_type as u64;
+    ftype == libc::TMPFS_MAGIC as u64 || ftype == RAMFS_MAGIC
+}
+
+pub(crate) fn create_ram_sql_stage_dir(require_ram: bool) -> Result<ZeroizingTempDir> {
     #[cfg(target_os = "linux")]
     {
         let shm = Path::new("/dev/shm");
-        if shm.is_dir()
+        if shm.is_dir() && dir_is_ram_backed_linux(shm)
             && let Ok(td) = tempfile::Builder::new().prefix(".rsbx_enc_sql_").tempdir_in(shm)
         {
             let _ = fs::set_permissions(td.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700));
-            return Ok(td);
+            return Ok(ZeroizingTempDir(td));
+        }
+        if require_ram {
+            return Err(SandboxError::isolation(
+                "encrypted SQLite staging requires RAM-backed tmpfs (/dev/shm); refusing disk fallback",
+            ));
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = require_ram;
     let td = tempfile::Builder::new().prefix(".rsbx_enc_sql_").tempdir()?;
     let _ = fs::set_permissions(td.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    Ok(td)
+    Ok(ZeroizingTempDir(td))
 }
 
 /// Recovers any hot SQLite rollback journals (`-journal`) or WAL sidecars (`-wal`) present
@@ -459,7 +570,7 @@ pub(crate) fn checkpoint_encrypted_sqlite_in_cache(
         let base_bytes = Zeroizing::new(base_raw);
         if base_bytes.len() < 16 || &base_bytes[..16] != b"SQLite format 3\0" { continue; }
 
-        let stage = create_ram_sql_stage_dir()?;
+        let stage = create_ram_sql_stage_dir(true)?;
         let stage_db = stage.path().join("db.sqlite");
         fs::write(&stage_db, &*base_bytes)?;
 
@@ -537,17 +648,16 @@ fn open_ro_conn(layout: &SandboxLayout, dek: Option<&Dek>, sbx_path: &str, rel: 
 
     let conn = if let Some(dek) = dek {
         let (index, existing) = enc_read_bytes_with_index(layout, dek, sbx_path)?;
-        let Some(plain_bytes) = existing else { return Ok(None) };
-        let rel_str = crate::storage::rel_to_str(rel)?;
+        let Some((resolved_rel, plain_bytes)) = existing else { return Ok(None) };
         let has_sidecar = ["-wal", "-journal"].iter().any(|suf| {
-            matches!(index.entries.get(&format!("{rel_str}{suf}")), Some(EncryptedEntryMeta::File { .. }))
+            matches!(index.entries.get(&format!("{resolved_rel}{suf}")), Some(EncryptedEntryMeta::File { .. }))
         });
         let effective = if has_sidecar && plain_bytes.len() >= 16 && &plain_bytes[..16] == b"SQLite format 3\0" {
-            let stage = create_ram_sql_stage_dir()?;
+            let stage = create_ram_sql_stage_dir(true)?;
             let stage_db = stage.path().join("db.sqlite");
             fs::write(&stage_db, &*plain_bytes)?;
             for suffix in ["-wal", "-shm", "-journal"] {
-                let side_rel = format!("{rel_str}{suffix}");
+                let side_rel = format!("{resolved_rel}{suffix}");
                 if matches!(index.entries.get(&side_rel), Some(EncryptedEntryMeta::File { .. }))
                     && let Some((_, side_raw)) = enc_read_file_bytes(layout, dek, &format!("/workspace/{side_rel}"))?
                 {
@@ -564,38 +674,52 @@ fn open_ro_conn(layout: &SandboxLayout, dek: Option<&Dek>, sbx_path: &str, rel: 
     } else {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::{FileExt, MetadataExt};
+            use std::ffi::OsString;
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            use std::os::unix::fs::FileExt;
             use std::os::unix::io::AsRawFd;
-            let file = match open_confined_regular_file(&layout.workspace_dir(), rel) {
-                Ok(f) => f,
+            // ST-06: Resolve in-workspace symlinks (e.g. `link.db -> real/app.db`) to the real
+            // confined `(parent_fd, leaf)` BEFORE looking up `-wal`/`-shm`/`-journal` sidecars,
+            // matching `with_rw_conn` so read-only queries never silently miss WAL updates.
+            let (parent_fd, leaf, _) = match resolve_confined_leaf_beneath(&layout.workspace_dir(), rel, false, true) {
+                Ok(v) => v,
                 Err(e) if e.code == ErrorCode::FileNotFound => return Ok(None),
                 Err(e) => return Err(e),
             };
+            let Some((mut file, _, _)) = open_anchored_regular_opt(parent_fd.as_raw_fd(), &leaf, sbx_path)? else {
+                return Ok(None);
+            };
             let mut hdr = [0u8; 20];
             let mut needs_sidecar = file.read_at(&mut hdr, 0).unwrap_or(0) >= 20 && (hdr[18] == 2 || hdr[19] == 2);
+            let mut sidecar_fds: Vec<(&str, fs::File)> = Vec::new();
             for suffix in ["-wal", "-shm", "-journal"] {
-                match open_confined_regular_file(&layout.workspace_dir(), &sidecar_path(rel, suffix)) {
-                    Ok(_) => needs_sidecar = true,
-                    Err(e) if e.code == ErrorCode::FileNotFound => {}
-                    Err(e) => return Err(e),
+                let mut sb = leaf.as_bytes().to_vec();
+                sb.extend_from_slice(suffix.as_bytes());
+                let side_os = OsString::from_vec(sb);
+                if let Some((sf, _, _)) = open_anchored_regular_opt(parent_fd.as_raw_fd(), &side_os, &format!("{sbx_path}{suffix}"))? {
+                    needs_sidecar = true;
+                    sidecar_fds.push((suffix, sf));
                 }
             }
             let c = if needs_sidecar {
-                let fd_meta = file.metadata()?;
-                let host_path = resolve_confined_in_workspace(&layout.workspace_dir(), rel, false, false)?;
-                let pm = fs::symlink_metadata(&host_path)?;
-                if !pm.file_type().is_file() || pm.dev() != fd_meta.dev() || pm.ino() != fd_meta.ino() {
-                    return Err(SandboxError::path_escape("sqlite database changed identity during confined open"));
+                // Stage already-opened confined openat FDs into a private host-only dir (0700)
+                // so neither intermediate-dir nor sidecar symlink TOCTOU can ever escape (ST-02).
+                let stage = create_ram_sql_stage_dir(false)?;
+                let stage_db = stage.path().join("db.sqlite");
+                copy_fd_to_path_cow(&mut file, &stage_db)?;
+                for (suffix, mut sf) in sidecar_fds {
+                    copy_fd_to_path_cow(&mut sf, &stage.path().join(format!("db.sqlite{suffix}")))?;
                 }
-                reject_unsafe_sqlite_sidecars(&host_path, sbx_path)?;
-                Connection::open_with_flags(&host_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW)
-                    .map_err(map_sqlite_err)?
+                recover_staged_sqlite_db(&stage_db, sbx_path)?;
+                let recovered = Zeroizing::new(fs::read(&stage_db)?);
+                open_in_memory_from_bytes(&recovered, true)?
             } else {
-                // Open directly via `/proc/self/fd/<fd>` while holding confined openat2 FD (no NOFOLLOW on magic link).
+                // Open directly via `/proc/self/fd/<fd>` while holding confined openat FD (no NOFOLLOW on magic link).
                 Connection::open_with_flags(format!("/proc/self/fd/{}", file.as_raw_fd()), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
                     .map_err(map_sqlite_err)?
             };
             drop(file);
+            drop(parent_fd);
             c
         }
         #[cfg(not(target_os = "linux"))]
@@ -617,6 +741,16 @@ fn open_ro_conn(layout: &SandboxLayout, dek: Option<&Dek>, sbx_path: &str, rel: 
                 .map_err(map_sqlite_err)?
         }
     };
+    if !privileged {
+        let temp_cap = layout
+            .load_config()
+            .ok()
+            .map(|c| c.limits.storage_quota_bytes)
+            .filter(|&q| q > 0)
+            .unwrap_or(64 * 1024 * 1024)
+            .min(64 * 1024 * 1024);
+        apply_ro_temp_page_limit(&conn, temp_cap)?;
+    }
     configure_connection(&conn, true, privileged)?;
     Ok(Some(conn))
 }
@@ -660,9 +794,12 @@ where
 
     if let Some(dek) = dek {
         let (mut index, mut existing) = enc_read_bytes_with_index(layout, dek, sbx_path)?;
-        let rel_str = crate::storage::rel_to_str(rel)?;
-        let has_sidecar = ["-wal", "-journal"].iter().any(|suf| {
-            matches!(index.entries.get(&format!("{rel_str}{suf}")), Some(EncryptedEntryMeta::File { .. }))
+        let resolved_rel = existing
+            .as_ref()
+            .map(|(r, _)| r.clone())
+            .unwrap_or_else(|| crate::storage::rel_to_str(rel).unwrap_or_default());
+        let has_sidecar = !resolved_rel.is_empty() && ["-wal", "-journal"].iter().any(|suf| {
+            matches!(index.entries.get(&format!("{resolved_rel}{suf}")), Some(EncryptedEntryMeta::File { .. }))
         });
         if has_sidecar {
             if checkpoint_encrypted_sqlite_in_cache(layout, dek, &mut index)? {
@@ -672,7 +809,7 @@ where
             }
             for suffix in ["-wal", "-journal"] {
                 if matches!(
-                    index.entries.get(&format!("{rel_str}{suffix}")),
+                    index.entries.get(&format!("{resolved_rel}{suffix}")),
                     Some(EncryptedEntryMeta::File { plain_size, .. }) if *plain_size > 0
                 ) {
                     return Err(SandboxError::io_err(format!(
@@ -682,9 +819,9 @@ where
             }
         }
         if existing.is_none() && !create_if_missing { return Ok(None); }
-        let existing_len = existing.as_ref().map_or(0, |b| b.len() as u64);
+        let existing_len = existing.as_ref().map_or(0, |(_, b)| b.len() as u64);
         let mut conn = match existing {
-            Some(plain) => open_in_memory_from_bytes(&plain, false)?,
+            Some((_, plain)) => open_in_memory_from_bytes(&plain, false)?,
             None => Connection::open_in_memory().map_err(map_sqlite_err)?,
         };
         apply_precommit_page_limit(&conn, enc_remaining_quota_bytes(layout, &index, existing_len, quota_bytes))?;
@@ -697,90 +834,230 @@ where
         return Ok(Some((out, db_size_bytes)));
     }
 
+    // PE-02: Reuse the hardened short-TTL `.usage_cache.json` fast path instead of walking the
+    // entire workspace tree on every `db_exec`.
     let current_usage = if create_if_missing {
-        let cur = layout.writable_usage_bytes();
+        let cur = layout.cached_or_fresh_usage_for_quota(quota_bytes);
         layout.check_quota_with_current(cur, 0, quota_bytes)?;
         Some(cur)
     } else {
         None
     };
-    let host_path = if create_if_missing {
-        let p = resolve_confined_in_workspace(&layout.workspace_dir(), rel, true, true)?;
-        if let Some(parent) = p.parent() { fs::create_dir_all(parent)?; }
-        p
-    } else {
-        let p = match resolve_confined_in_workspace(&layout.workspace_dir(), rel, true, false) {
-            Ok(p) => p,
-            Err(e) if e.code == ErrorCode::FileNotFound => return Ok(None),
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{CString, OsString};
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        // ST-02: Anchor parent dir via openat(O_DIRECTORY|O_NOFOLLOW)+mkdirat, open leaf & sidecars
+        // via openat(O_NOFOLLOW|O_NONBLOCK), execute SQLite in a private 0700 stage dir under
+        // `layout.root`, and atomically install via `renameat(stage_fd, "db.sqlite", parent_fd, leaf)`.
+        let (parent_fd, leaf, _) = match resolve_confined_leaf_beneath(&layout.workspace_dir(), rel, create_if_missing, true) {
+            Ok(v) => v,
+            Err(e) if !create_if_missing && e.code == ErrorCode::FileNotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        if !p.is_file() { return Ok(None); }
-        p
-    };
-
-    let (existed_before, existing_db_bytes) = match fs::symlink_metadata(&host_path) {
-        Ok(m) if m.file_type().is_file() => (true, m.len()),
-        Ok(_) => return Err(SandboxError::invalid_arg(format!("sqlite db_path '{sbx_path}' must refer to a regular file"))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, 0),
-        Err(e) => return Err(e.into()),
-    };
-    reject_unsafe_sqlite_sidecars(&host_path, sbx_path)?;
-
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    if create_if_missing { flags |= OpenFlags::SQLITE_OPEN_CREATE; }
-    let mut conn = Connection::open_with_flags(&host_path, flags).map_err(map_sqlite_err)?;
-    let exec_res = (|| -> Result<T> {
-        // Harden C engine limits & defensive mode BEFORE running any PRAGMAs on an untrusted DB.
-        harden_sqlite_engine(&conn)?;
-        let _init_watchdog = ProgressTimeoutGuard::start(&conn, Duration::from_secs(5));
-        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;").map_err(map_sqlite_err)?;
-        drop(_init_watchdog);
-        let cur = current_usage.unwrap_or_else(|| layout.writable_usage_bytes());
-        apply_precommit_page_limit(&conn, quota_bytes.saturating_sub(cur.saturating_sub(existing_db_bytes)))?;
-        configure_connection(&conn, false, privileged)?;
-        Ok(f(&mut conn)?.0)
-    })();
-    drop(conn);
-    let out = match exec_res {
-        Ok(v) => v,
-        Err(e) => {
-            if !existed_before {
-                let _ = fs::remove_file(&host_path);
-                for suffix in ["-journal", "-wal", "-shm"] { let _ = fs::remove_file(sidecar_path(&host_path, suffix)); }
-            }
-            layout.invalidate_usage_cache();
-            return Err(e);
+        let existing_db = open_anchored_regular_opt(parent_fd.as_raw_fd(), &leaf, sbx_path)?;
+        if existing_db.is_none() && !create_if_missing {
+            return Ok(None);
         }
-    };
-    let db_size_bytes = fs::metadata(&host_path).map(|m| m.len()).unwrap_or(0);
-    layout.record_usage_delta(existing_db_bytes, db_size_bytes);
-    Ok(Some((out, db_size_bytes)))
+        let mut sidecar_fds: Vec<(&str, fs::File)> = Vec::new();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sb = leaf.as_bytes().to_vec();
+            sb.extend_from_slice(suffix.as_bytes());
+            let side_os = OsString::from_vec(sb);
+            if let Some((sf, _, _)) = open_anchored_regular_opt(parent_fd.as_raw_fd(), &side_os, &format!("{sbx_path}{suffix}"))? {
+                sidecar_fds.push((suffix, sf));
+            }
+        }
+        let (existing_db_bytes, target_mode) = match existing_db {
+            Some((_, sz, mode)) => (sz, mode | 0o600),
+            None => (0, 0o644),
+        };
+        let stage = tempfile::Builder::new().prefix(".rsbx_sql_stage_").tempdir_in(&layout.root)?;
+        let _ = fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700));
+        let stage_db = stage.path().join("db.sqlite");
+        if let Some((mut src_f, _, _)) = existing_db {
+            copy_fd_to_path_cow(&mut src_f, &stage_db)?;
+        }
+        for (suffix, mut sf) in sidecar_fds {
+            copy_fd_to_path_cow(&mut sf, &stage.path().join(format!("db.sqlite{suffix}")))?;
+        }
+
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        if create_if_missing { flags |= OpenFlags::SQLITE_OPEN_CREATE; }
+        let mut conn = Connection::open_with_flags(&stage_db, flags).map_err(map_sqlite_err)?;
+        let exec_res = (|| -> Result<(T, bool)> {
+            harden_sqlite_engine(&conn)?;
+            let _init_watchdog = ProgressTimeoutGuard::start(&conn, Duration::from_secs(5));
+            conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;").map_err(map_sqlite_err)?;
+            drop(_init_watchdog);
+            let cur = current_usage.unwrap_or_else(|| layout.cached_or_fresh_usage_for_quota(quota_bytes));
+            apply_precommit_page_limit(&conn, quota_bytes.saturating_sub(cur.saturating_sub(existing_db_bytes)))?;
+            configure_connection(&conn, false, privileged)?;
+            f(&mut conn)
+        })();
+        drop(conn);
+        let (out, dirty) = match exec_res {
+            Ok(v) => v,
+            Err(e) => {
+                layout.invalidate_usage_cache();
+                return Err(e);
+            }
+        };
+        if !dirty {
+            return Ok(Some((out, existing_db_bytes)));
+        }
+        let _ = fs::set_permissions(&stage_db, fs::Permissions::from_mode(target_mode));
+        let db_size_bytes = fs::metadata(&stage_db).map(|m| m.len()).unwrap_or(0);
+        let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| SandboxError::invalid_arg("sqlite filename contains NUL"))?;
+        let mut check_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), &mut check_st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+            let ft = check_st.st_mode & libc::S_IFMT;
+            if ft == libc::S_IFLNK {
+                return Err(SandboxError::path_escape(format!("refusing to overwrite sqlite symlink '{sbx_path}'")));
+            }
+            if ft != libc::S_IFREG {
+                return Err(SandboxError::invalid_arg(format!("sqlite db_path '{sbx_path}' must refer to a regular file")));
+            }
+        }
+        let stage_dir_f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(stage.path())?;
+        if unsafe {
+            libc::renameat(stage_dir_f.as_raw_fd(), c"db.sqlite".as_ptr(), parent_fd.as_raw_fd(), c_leaf.as_ptr())
+        } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EXDEV) {
+                // Cross-device fallback (e.g. if workspace is on a distinct mount): write via anchored temp in parent_fd.
+                let confined_parent = PathBuf::from(format!("/proc/self/fd/{}", parent_fd.as_raw_fd()));
+                let mut tmp = tempfile::Builder::new().prefix(".rsbx_sql_mv_").tempfile_in(&confined_parent)?;
+                let mut src_db = fs::File::open(&stage_db)?;
+                std::io::copy(&mut src_db, tmp.as_file_mut())?;
+                let _ = tmp.as_file().set_permissions(fs::Permissions::from_mode(target_mode));
+                tmp.persist(confined_parent.join(&leaf)).map_err(|e| SandboxError::io(sbx_path, e.error))?;
+            } else {
+                return Err(SandboxError::io(sbx_path, err));
+            }
+        }
+        // Clean up any pre-existing `-wal`/`-shm`/`-journal` sidecars in `parent_fd` now that
+        // SQLite checkpointed and switched to `journal_mode = DELETE`.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sb = leaf.as_bytes().to_vec();
+            sb.extend_from_slice(suffix.as_bytes());
+            if let Ok(cs) = CString::new(sb) {
+                let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), cs.as_ptr(), 0) };
+            }
+        }
+        drop(parent_fd);
+        layout.record_usage_delta(existing_db_bytes, db_size_bytes);
+        Ok(Some((out, db_size_bytes)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let host_path = if create_if_missing {
+            let p = resolve_confined_in_workspace(&layout.workspace_dir(), rel, true, true)?;
+            if let Some(parent) = p.parent() { fs::create_dir_all(parent)?; }
+            p
+        } else {
+            let p = match resolve_confined_in_workspace(&layout.workspace_dir(), rel, true, false) {
+                Ok(p) => p,
+                Err(e) if e.code == ErrorCode::FileNotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if !p.is_file() { return Ok(None); }
+            p
+        };
+
+        let (existed_before, existing_db_bytes) = match fs::symlink_metadata(&host_path) {
+            Ok(m) if m.file_type().is_file() => (true, m.len()),
+            Ok(_) => return Err(SandboxError::invalid_arg(format!("sqlite db_path '{sbx_path}' must refer to a regular file"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, 0),
+            Err(e) => return Err(e.into()),
+        };
+        reject_unsafe_sqlite_sidecars(&host_path, sbx_path)?;
+
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        if create_if_missing { flags |= OpenFlags::SQLITE_OPEN_CREATE; }
+        let mut conn = Connection::open_with_flags(&host_path, flags).map_err(map_sqlite_err)?;
+        let exec_res = (|| -> Result<T> {
+            // Harden C engine limits & defensive mode BEFORE running any PRAGMAs on an untrusted DB.
+            harden_sqlite_engine(&conn)?;
+            let _init_watchdog = ProgressTimeoutGuard::start(&conn, Duration::from_secs(5));
+            conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;").map_err(map_sqlite_err)?;
+            drop(_init_watchdog);
+            let cur = current_usage.unwrap_or_else(|| layout.cached_or_fresh_usage_for_quota(quota_bytes));
+            apply_precommit_page_limit(&conn, quota_bytes.saturating_sub(cur.saturating_sub(existing_db_bytes)))?;
+            configure_connection(&conn, false, privileged)?;
+            Ok(f(&mut conn)?.0)
+        })();
+        drop(conn);
+        let out = match exec_res {
+            Ok(v) => v,
+            Err(e) => {
+                if !existed_before {
+                    let _ = fs::remove_file(&host_path);
+                    for suffix in ["-journal", "-wal", "-shm"] { let _ = fs::remove_file(sidecar_path(&host_path, suffix)); }
+                }
+                layout.invalidate_usage_cache();
+                return Err(e);
+            }
+        };
+        let db_size_bytes = fs::metadata(&host_path).map(|m| m.len()).unwrap_or(0);
+        layout.record_usage_delta(existing_db_bytes, db_size_bytes);
+        Ok(Some((out, db_size_bytes)))
+    }
 }
 
 fn clamp_timeout_ms(timeout_ms: Option<u64>) -> Duration {
     Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_SQLITE_TIMEOUT_MS).clamp(50, MAX_SQLITE_TIMEOUT_MS))
 }
 
-fn bytes_to_sqlite_owned_data(bytes: &[u8]) -> Result<OwnedData> {
+fn bytes_to_sqlite_owned_data_normalized(bytes: &[u8]) -> Result<OwnedData> {
     let sz = bytes.len();
     let ptr = unsafe { rusqlite::ffi::sqlite3_malloc64(sz.max(1) as u64) } as *mut u8;
     let non_null = NonNull::new(ptr).ok_or_else(|| SandboxError::io_err(format!("sqlite3_malloc64 failed allocating {sz} bytes")))?;
-    if sz > 0 { unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), non_null.as_ptr(), sz) }; }
+    if sz > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), non_null.as_ptr(), sz);
+            // Cleanly-closed WAL-mode DBs retain format version 2 in header bytes [18..20];
+            // normalize 2 -> 1 in-place for SQLite's `memdb` VFS without a second full-DB copy.
+            if sz >= 100 && &bytes[..16] == b"SQLite format 3\0" && (bytes[18] == 2 || bytes[19] == 2) {
+                *non_null.as_ptr().add(18) = 1;
+                *non_null.as_ptr().add(19) = 1;
+            }
+        }
+    }
     Ok(unsafe { OwnedData::from_raw_nonnull(non_null, sz) })
+}
+
+fn apply_ro_temp_page_limit(conn: &Connection, max_temp_bytes: u64) -> Result<()> {
+    let page_size: u64 = conn.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .ok().and_then(|v| u64::try_from(v).ok()).filter(|&v| v >= 512).unwrap_or(4096);
+    let max_pages = (max_temp_bytes / page_size).clamp(1, i32::MAX as u64);
+    conn.execute_batch(&format!("PRAGMA temp_store = MEMORY; PRAGMA temp.max_page_count = {max_pages};"))
+        .map_err(map_sqlite_err)
 }
 
 fn apply_precommit_page_limit(conn: &Connection, max_db_bytes: u64) -> Result<()> {
     let page_size: u64 = conn.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
         .ok().and_then(|v| u64::try_from(v).ok()).filter(|&v| v >= 512).unwrap_or(4096);
     let max_pages = (max_db_bytes / page_size).clamp(1, i32::MAX as u64);
-    conn.execute_batch(&format!("PRAGMA max_page_count = {max_pages}; PRAGMA temp.max_page_count = {max_pages};")).map_err(map_sqlite_err)
+    conn.execute_batch(&format!("PRAGMA temp_store = MEMORY; PRAGMA max_page_count = {max_pages}; PRAGMA temp.max_page_count = {max_pages};")).map_err(map_sqlite_err)
 }
 
 fn configure_connection(conn: &Connection, read_only: bool, privileged: bool) -> Result<()> {
     harden_sqlite_engine(conn)?;
-    let pragmas = if read_only { "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;" }
-        else if privileged { "PRAGMA busy_timeout = 5000;" }
-        else { "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;" };
+    let pragmas = if read_only {
+        "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8192; PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;"
+    } else if privileged {
+        "PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000;"
+    } else {
+        "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8192; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;"
+    };
     conn.execute_batch(pragmas).map_err(map_sqlite_err)?;
     if !privileged {
         conn.authorizer(Some(move |ctx: AuthContext<'_>| authorize_context(ctx, read_only)));
@@ -828,8 +1105,18 @@ fn authorize_context(ctx: AuthContext<'_>, read_only: bool) -> Authorization {
     authorize_action(ctx.action, read_only)
 }
 
+fn is_blocked_internal_vtab(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "dbstat" | "sqlite_dbpage" | "sqlite_dbdata" | "sqlite_stmt" | "pragma_table_list"
+    )
+}
+
 fn authorize_action(action: AuthAction<'_>, read_only: bool) -> Authorization {
     if references_internal_table(action) { return Authorization::Deny; }
+    if let AuthAction::Read { table_name, .. } = action && is_blocked_internal_vtab(table_name) {
+        return Authorization::Deny;
+    }
     match action {
         AuthAction::Attach { .. } | AuthAction::Detach { .. } | AuthAction::CreateVtable { .. }
         | AuthAction::DropVtable { .. } | AuthAction::Unknown { .. } => Authorization::Deny,
@@ -870,17 +1157,453 @@ impl Drop for ProgressTimeoutGuard<'_> {
     fn drop(&mut self) { self.0.progress_handler(0, None::<fn() -> bool>); }
 }
 
+fn db_has_internal_objects(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE lower(name) LIKE '\\_\\_rsandbox\\_%' ESCAPE '\\' OR lower(tbl_name) LIKE '\\_\\_rsandbox\\_%' ESCAPE '\\' LIMIT 1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .is_ok()
+}
+
+/// Tokenizes SQLite SQL and rewrites table references to `sqlite_master`, `sqlite_schema`,
+/// `sqlite_temp_master`, or `sqlite_temp_schema` (including single-quoted `'sqlite_master'`,
+/// double-quoted, backtick, bracketed, and optional `main.`/`temp.` schema prefixes) ONLY in
+/// table-reference positions (`FROM`/`JOIN`/comma-join/parenthesized join) into an inline
+/// filtered subquery excluding `__rsandbox_*` rows. Also preserves CTE shadowing, user aliases
+/// (`AS m` / `m`), column/DDL identifiers named `sqlite_master`, and strips `main.`/`temp.` from
+/// 3-part column qualifiers (`main.sqlite_master.col` -> `sqlite_master.col`) (ST-07).
+fn rewrite_catalog_references(sql: &str) -> String {
+    #[derive(Clone, Debug)]
+    enum TokKind {
+        Unquoted(String),
+        QuotedIdent(String),
+        SingleQuoted(String),
+        Punct(u8),
+        Other,
+    }
+    #[derive(Clone, Debug)]
+    struct Tok {
+        start: usize,
+        end: usize,
+        kind: TokKind,
+    }
+    impl Tok {
+        fn unquoted_kw(&self) -> Option<&str> {
+            match &self.kind {
+                TokKind::Unquoted(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+        fn ident_str(&self) -> Option<&str> {
+            match &self.kind {
+                TokKind::Unquoted(s) | TokKind::QuotedIdent(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+        fn table_name_str(&self) -> Option<&str> {
+            match &self.kind {
+                TokKind::Unquoted(s) | TokKind::QuotedIdent(s) | TokKind::SingleQuoted(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+        fn punct(&self) -> Option<u8> {
+            match self.kind {
+                TokKind::Punct(b) => Some(b),
+                _ => None,
+            }
+        }
+    }
+
+    let bytes = sql.as_bytes();
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if (b == b'x' || b == b'X') && bytes.get(i + 1) == Some(&b'\'') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\'' { i += 1; }
+            i = (i + 1).min(bytes.len());
+            toks.push(Tok { start, end: i, kind: TokKind::Other });
+            continue;
+        }
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            let mut val = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        val.push('\'');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let ch = sql[i..].chars().next().unwrap();
+                val.push(ch);
+                i += ch.len_utf8();
+            }
+            toks.push(Tok { start, end: i, kind: TokKind::SingleQuoted(val) });
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let start = i;
+            let quote = b;
+            i += 1;
+            let mut val = String::new();
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    i += 1;
+                    if bytes.get(i) == Some(&quote) {
+                        val.push(quote as char);
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let ch = sql[i..].chars().next().unwrap();
+                val.push(ch);
+                i += ch.len_utf8();
+            }
+            toks.push(Tok { start, end: i, kind: TokKind::QuotedIdent(val) });
+            continue;
+        }
+        if b == b'[' {
+            let start = i;
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b']' { i += 1; }
+            let val = sql[val_start..i].to_string();
+            i = (i + 1).min(bytes.len());
+            toks.push(Tok { start, end: i, kind: TokKind::QuotedIdent(val) });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+            toks.push(Tok { start, end: i, kind: TokKind::Other });
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') { i += 1; }
+            toks.push(Tok { start, end: i, kind: TokKind::Unquoted(sql[start..i].to_string()) });
+            continue;
+        }
+        toks.push(Tok { start: i, end: i + 1, kind: TokKind::Punct(b) });
+        i += 1;
+    }
+
+    const CLAUSE_KEYWORDS: &[&str] = &[
+        "where", "group", "order", "limit", "having", "window", "union", "intersect", "except",
+        "join", "inner", "left", "right", "full", "cross", "natural", "outer", "on", "using",
+        "set", "values", "indexed", "not", "when", "then", "else", "end", "returning",
+    ];
+    const END_FROM_KEYWORDS: &[&str] = &[
+        "where", "group", "order", "limit", "having", "window", "union", "intersect", "except",
+        "set", "values", "returning",
+    ];
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CteState {
+        None,
+        ExpectName,
+        ExpectAs,
+        ExpectBodyParen,
+        AfterBody,
+    }
+    #[derive(Clone)]
+    struct Scope {
+        in_from: bool,
+        expect_table: bool,
+        cte_state: CteState,
+        cte_recursive: bool,
+        pending_cte: Option<String>,
+        defines_cte_on_close: Option<String>,
+        cte_names: std::collections::HashSet<String>,
+    }
+    impl Scope {
+        fn new(cte_names: std::collections::HashSet<String>) -> Self {
+            Self {
+                in_from: false,
+                expect_table: false,
+                cte_state: CteState::None,
+                cte_recursive: false,
+                pending_cte: None,
+                defines_cte_on_close: None,
+                cte_names,
+            }
+        }
+    }
+
+    let mut scopes = vec![Scope::new(std::collections::HashSet::new())];
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < toks.len() {
+        let tok = &toks[idx];
+
+        // Statement boundary resets root state and clears CTE definitions from prior statements.
+        if tok.punct() == Some(b';') {
+            scopes.truncate(1);
+            scopes[0] = Scope::new(std::collections::HashSet::new());
+            idx += 1;
+            continue;
+        }
+
+        // Handle parentheses and scope transitions.
+        if tok.punct() == Some(b'(') {
+            let cur = scopes.last_mut().expect("root scope");
+            let child = if cur.cte_state == CteState::ExpectBodyParen {
+                let cte_name = cur.pending_cte.take();
+                let mut child_ctes = cur.cte_names.clone();
+                if cur.cte_recursive && let Some(ref name) = cte_name {
+                    child_ctes.insert(name.clone());
+                }
+                cur.cte_state = CteState::AfterBody;
+                let mut s = Scope::new(child_ctes);
+                s.defines_cte_on_close = cte_name;
+                s
+            } else if cur.expect_table {
+                // `FROM ( ... )` can be either a subquery `(SELECT ...)` or a parenthesized join `(t1 JOIN t2)`.
+                cur.expect_table = false;
+                let mut s = Scope::new(cur.cte_names.clone());
+                s.in_from = true;
+                s.expect_table = true;
+                s
+            } else {
+                Scope::new(cur.cte_names.clone())
+            };
+            scopes.push(child);
+            idx += 1;
+            continue;
+        }
+        if tok.punct() == Some(b')') {
+            if scopes.len() > 1 {
+                let closed = scopes.pop().expect("non-root scope");
+                if let Some(cte_name) = closed.defines_cte_on_close {
+                    scopes.last_mut().expect("parent scope").cte_names.insert(cte_name);
+                }
+            }
+            idx += 1;
+            continue;
+        }
+
+        let cur = scopes.last_mut().expect("root scope");
+
+        // Handle CTE header progression (`WITH [RECURSIVE] name [(cols)] AS [NOT] [MATERIALIZED] (...)`).
+        if cur.cte_state == CteState::AfterBody {
+            if tok.punct() == Some(b',') {
+                cur.cte_state = CteState::ExpectName;
+                idx += 1;
+                continue;
+            }
+            cur.cte_state = CteState::None;
+            cur.cte_recursive = false;
+        }
+        match cur.cte_state {
+            CteState::ExpectName => {
+                if tok.unquoted_kw().is_some_and(|w| w.eq_ignore_ascii_case("recursive")) {
+                    cur.cte_recursive = true;
+                } else if let Some(name) = tok.ident_str() {
+                    cur.pending_cte = Some(name.to_ascii_lowercase());
+                    cur.cte_state = CteState::ExpectAs;
+                } else {
+                    cur.cte_state = CteState::None;
+                }
+                idx += 1;
+                continue;
+            }
+            CteState::ExpectAs => {
+                if tok.unquoted_kw().is_some_and(|w| w.eq_ignore_ascii_case("as")) {
+                    cur.cte_state = CteState::ExpectBodyParen;
+                }
+                idx += 1;
+                continue;
+            }
+            CteState::ExpectBodyParen => {
+                if tok.unquoted_kw().is_some_and(|w| w.eq_ignore_ascii_case("not") || w.eq_ignore_ascii_case("materialized")) {
+                    idx += 1;
+                    continue;
+                }
+                cur.cte_state = CteState::None;
+                cur.pending_cte = None;
+            }
+            CteState::None | CteState::AfterBody => {}
+        }
+
+        // Check if we are right at a table-reference position inside `FROM` / `JOIN` / comma-join.
+        if cur.expect_table {
+            // Subquery starter inside `FROM (SELECT ...)` / `FROM (WITH ...)` / `FROM (VALUES ...)`.
+            if let Some(kw) = tok.unquoted_kw() {
+                let kl = kw.to_ascii_lowercase();
+                if matches!(kl.as_str(), "select" | "values") {
+                    cur.in_from = false;
+                    cur.expect_table = false;
+                    idx += 1;
+                    continue;
+                }
+                if kl == "with" {
+                    cur.in_from = false;
+                    cur.expect_table = false;
+                    cur.cte_state = CteState::ExpectName;
+                    cur.cte_recursive = false;
+                    idx += 1;
+                    continue;
+                }
+            }
+
+            // Try matching `[schema.]table` where both unquoted/quoted identifiers AND single-quoted strings
+            // are accepted by SQLite in `FROM` clauses (e.g. `FROM 'sqlite_master'`, `FROM main.'sqlite_master'`).
+            let (schema_opt, tbl_idx, replace_start) = if idx + 2 < toks.len()
+                && toks[idx + 1].punct() == Some(b'.')
+                && let Some(schema_raw) = tok.table_name_str()
+                && let Some(tbl_raw) = toks[idx + 2].table_name_str()
+            {
+                (Some((schema_raw.to_ascii_lowercase(), tbl_raw.to_ascii_lowercase())), idx + 2, tok.start)
+            } else if let Some(tbl_raw) = tok.table_name_str() {
+                (Some((String::new(), tbl_raw.to_ascii_lowercase())), idx, tok.start)
+            } else {
+                (None, idx, tok.start)
+            };
+
+            if let Some((schema_lc, tbl_lc)) = schema_opt {
+                cur.expect_table = false;
+                let schema_allows_catalog = schema_lc.is_empty() || schema_lc == "main" || schema_lc == "temp";
+                let shadowed_by_cte = schema_lc.is_empty() && cur.cte_names.contains(&tbl_lc);
+                if schema_allows_catalog && !shadowed_by_cte && is_catalog_table(&tbl_lc) {
+                    let effective_src = if !schema_lc.is_empty() {
+                        format!("{schema_lc}.{tbl_lc}")
+                    } else if tbl_lc.contains("temp") {
+                        format!("temp.{tbl_lc}")
+                    } else {
+                        format!("main.{tbl_lc}")
+                    };
+                    // Emit `AS <tbl_lc>` ONLY when the caller did not already provide an alias
+                    // (explicit `AS alias` or implicit `alias` / `'alias'` / `"alias"`).
+                    let needs_alias = match toks.get(tbl_idx + 1) {
+                        None => true,
+                        Some(next) if matches!(next.punct(), Some(b';' | b')' | b',')) => true,
+                        Some(next) => next
+                            .unquoted_kw()
+                            .is_some_and(|w| CLAUSE_KEYWORDS.contains(&w.to_ascii_lowercase().as_str())),
+                    };
+                    let subq = format!(
+                        "(SELECT type, name, tbl_name, rootpage, sql FROM {effective_src} \
+                         WHERE lower(name) NOT LIKE '\\_\\_rsandbox\\_%' ESCAPE '\\' \
+                           AND lower(tbl_name) NOT LIKE '\\_\\_rsandbox\\_%' ESCAPE '\\'){}",
+                        if needs_alias { format!(" AS {tbl_lc}") } else { String::new() }
+                    );
+                    replacements.push((replace_start, toks[tbl_idx].end, subq));
+                }
+                idx = tbl_idx + 1;
+                continue;
+            }
+            cur.expect_table = false;
+        }
+
+        // Outside table-reference position: strip `main.` / `temp.` from 3-part column references
+        // like `main.sqlite_master.name` or `main.sqlite_master.*` so they resolve against the
+        // rewritten subquery alias `AS sqlite_master`.
+        if idx + 3 < toks.len()
+            && toks[idx + 1].punct() == Some(b'.')
+            && toks[idx + 3].punct() == Some(b'.')
+            && let Some(schema) = tok.ident_str()
+            && (schema.eq_ignore_ascii_case("main") || schema.eq_ignore_ascii_case("temp"))
+            && let Some(tbl) = toks[idx + 2].ident_str()
+            && is_catalog_table(tbl)
+        {
+            replacements.push((tok.start, toks[idx + 2].start, String::new()));
+            idx += 2;
+            continue;
+        }
+
+        // Keyword and punctuation transitions for `WITH`, `FROM`, `JOIN`, comma-join, and clause end.
+        if tok.punct() == Some(b',') {
+            if cur.in_from {
+                cur.expect_table = true;
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(kw) = tok.unquoted_kw() {
+            let kl = kw.to_ascii_lowercase();
+            if kl == "with" {
+                cur.in_from = false;
+                cur.expect_table = false;
+                cur.cte_state = CteState::ExpectName;
+                cur.cte_recursive = false;
+            } else if kl == "from" {
+                let after_delete = idx > 0
+                    && toks[idx - 1].unquoted_kw().is_some_and(|w| w.eq_ignore_ascii_case("delete"));
+                if !after_delete {
+                    cur.in_from = true;
+                    cur.expect_table = true;
+                }
+            } else if kl == "join" {
+                cur.in_from = true;
+                cur.expect_table = true;
+            } else if kl == "on" || kl == "using" {
+                cur.expect_table = false;
+            } else if END_FROM_KEYWORDS.contains(&kl.as_str()) {
+                cur.in_from = false;
+                cur.expect_table = false;
+            }
+        }
+        idx += 1;
+    }
+
+    if replacements.is_empty() {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len() + replacements.len() * 192);
+    let mut cursor = 0usize;
+    for (start, end, rep) in replacements {
+        if start < cursor { continue; }
+        out.push_str(&sql[cursor..start]);
+        out.push_str(&rep);
+        cursor = end;
+    }
+    out.push_str(&sql[cursor..]);
+    out
+}
+
 fn execute_read_query(conn: &Connection, db_path: &str, sql: &str, params: &Value, max_rows: usize, timeout: Duration) -> Result<DbQueryOutput> {
     if looks_like_multi_stmt(sql) {
         return Err(SandboxError::invalid_arg("db query accepts a single SQL statement only"));
     }
     let _watchdog = ProgressTimeoutGuard::start(conn, timeout);
-    let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
+    let filter_catalog = sql_references_sqlite_catalog(sql);
+    let effective_sql: std::borrow::Cow<'_, str> = if filter_catalog && db_has_internal_objects(conn) {
+        std::borrow::Cow::Owned(rewrite_catalog_references(sql))
+    } else {
+        std::borrow::Cow::Borrowed(sql)
+    };
+    let mut stmt = conn.prepare(&effective_sql).map_err(map_sqlite_err)?;
     bind_json_params(&mut stmt, params)?;
 
     let col_count = stmt.column_count();
     let columns: Vec<String> = (0..col_count).map(|i| stmt.column_name(i).map(str::to_string).unwrap_or_else(|_| format!("col_{i}"))).collect();
-    let filter_catalog = sql_references_sqlite_catalog(sql);
     let (mut rows, mut approx_bytes, mut truncated) = (Vec::new(), 0usize, false);
     let mut raw_rows = stmt.raw_query();
     while let Some(row) = raw_rows.next().map_err(map_sqlite_err)? {
@@ -964,10 +1687,16 @@ fn execute_write_batch(conn: &mut Connection, batch: &[SqliteStatementInput], ti
         conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         let tx = conn.transaction().map_err(map_sqlite_err)?;
         let before_internal = snapshot_internal_schema(&tx)?;
+        let has_internal = !before_internal.is_empty();
         tx.authorizer(Some(|ctx: AuthContext<'_>| authorize_context(ctx, false)));
         let user_res: Result<_> = if batch.len() == 1 && is_empty_params(&batch[0].params) && looks_like_multi_stmt(&batch[0].sql) {
             let before = tx.total_changes();
-            tx.execute_batch(&batch[0].sql).map_err(map_sqlite_err)?;
+            let eff_sql: std::borrow::Cow<'_, str> = if has_internal && sql_references_sqlite_catalog(&batch[0].sql) {
+                std::borrow::Cow::Owned(rewrite_catalog_references(&batch[0].sql))
+            } else {
+                std::borrow::Cow::Borrowed(&batch[0].sql)
+            };
+            tx.execute_batch(&eff_sql).map_err(map_sqlite_err)?;
             Ok((tx.total_changes().saturating_sub(before), tx.last_insert_rowid(), 1))
         } else {
             let (mut total_changes, mut executed) = (0u64, 0usize);
@@ -975,7 +1704,13 @@ fn execute_write_batch(conn: &mut Connection, batch: &[SqliteStatementInput], ti
                 if looks_like_multi_stmt(&item.sql) {
                     return Err(SandboxError::invalid_arg("each parameterized or batched statement must contain a single SQL statement"));
                 }
-                let mut stmt = tx.prepare(item.sql.trim()).map_err(map_sqlite_err)?;
+                let trimmed = item.sql.trim();
+                let eff_sql: std::borrow::Cow<'_, str> = if has_internal && sql_references_sqlite_catalog(trimmed) {
+                    std::borrow::Cow::Owned(rewrite_catalog_references(trimmed))
+                } else {
+                    std::borrow::Cow::Borrowed(trimmed)
+                };
+                let mut stmt = tx.prepare(&eff_sql).map_err(map_sqlite_err)?;
                 bind_json_params(&mut stmt, &item.params)?;
                 total_changes = total_changes.saturating_add(stmt.raw_execute().map_err(map_sqlite_err)? as u64);
                 executed += 1;
@@ -1432,7 +2167,7 @@ fn map_sqlite_err(e: rusqlite::Error) -> SandboxError {
     if let rusqlite::Error::SqliteFailure(err, _) = &e {
         match err.code {
             rusqlite::ErrorCode::OperationInterrupted => return SandboxError::new(ErrorCode::ExecTimeout, format!("sqlite operation timed out: {e}")),
-            rusqlite::ErrorCode::DiskFull => return SandboxError::quota(format!("sqlite storage quota exceeded: {e}")),
+            rusqlite::ErrorCode::DiskFull | rusqlite::ErrorCode::OutOfMemory => return SandboxError::quota(format!("sqlite storage/memory quota exceeded: {e}")),
             rusqlite::ErrorCode::AuthorizationForStatementDenied | rusqlite::ErrorCode::ReadOnly => {
                 return SandboxError::cmd_denied(format!("sqlite security policy denied operation: {e}"));
             }

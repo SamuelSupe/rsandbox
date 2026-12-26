@@ -25,10 +25,20 @@ const S3_CREDS_ERROR_BACKOFF_SECS: u64 = 15;
 struct CachedS3Auth {
     creds: S3Credentials,
     next_refresh_at: Instant,
-    last_attempt_at: Option<Instant>,
+    last_forced_or_err_attempt_at: Option<Instant>,
     generation: u64,
     signing_date: String,
     signing_key: Zeroizing<[u8; 32]>,
+}
+
+struct S3GetReq<'a> {
+    op: &'a str,
+    err_key: &'a str,
+    url: &'a str,
+    canonical_uri: &'a str,
+    query: &'a BTreeMap<String, String>,
+    host: &'a str,
+    not_found_ok: bool,
 }
 
 pub struct S3ObjectStore {
@@ -70,6 +80,7 @@ impl S3ObjectStore {
         let raw_endpoint = cfg.endpoint.clone().unwrap_or_else(|| format!("https://s3.{}.amazonaws.com", cfg.region));
         let (scheme, authority, base_path) = parse_http_endpoint(&raw_endpoint)?;
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(60))
             .timeout_write(Duration::from_secs(60))
@@ -86,7 +97,7 @@ impl S3ObjectStore {
         let auth = Arc::new(CachedS3Auth {
             creds: initial_creds,
             next_refresh_at: Instant::now() + creds_refresh_interval,
-            last_attempt_at: None,
+            last_forced_or_err_attempt_at: None,
             generation: 0,
             signing_date: today,
             signing_key,
@@ -136,21 +147,22 @@ impl S3ObjectStore {
                 let signing_key = derive_sigv4_key_array(&cur.creds.secret_key, date_stamp, &self.cfg.region, "s3");
                 let updated = Arc::new(CachedS3Auth {
                     creds: cur.creds.clone(), next_refresh_at: cur.next_refresh_at,
-                    last_attempt_at: cur.last_attempt_at, generation: cur.generation,
+                    last_forced_or_err_attempt_at: cur.last_forced_or_err_attempt_at, generation: cur.generation,
                     signing_date: date_stamp.to_string(), signing_key,
                 });
                 *self.auth_cache.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&updated);
                 return (updated, true);
             }
-            if cur.last_attempt_at.is_some_and(|t| now.saturating_duration_since(t) < backoff) {
+            if cur.last_forced_or_err_attempt_at.is_some_and(|t| now.saturating_duration_since(t) < backoff) {
                 return (cur, false);
             }
         }
-        let needs_creds = self.creds_provider.is_some() && (force_refresh || force_from_gen.is_some() || now >= cur.next_refresh_at);
+        let is_forced = force_refresh || force_from_gen.is_some();
+        let needs_creds = self.creds_provider.is_some() && (is_forced || now >= cur.next_refresh_at);
         if !needs_creds && cur.signing_date == date_stamp {
             return (cur, false);
         }
-        let (next_creds, next_refresh_at, next_gen, next_attempt, advanced) = if needs_creds {
+        let (next_creds, next_refresh_at, next_gen, next_forced_or_err, advanced) = if needs_creds {
             let res = (self.creds_provider.as_ref().unwrap())();
             let done_at = Instant::now();
             match res {
@@ -158,7 +170,10 @@ impl S3ObjectStore {
                     let changed = fresh.access_key != cur.creds.access_key
                         || fresh.secret_key != cur.creds.secret_key
                         || fresh.session_token != cur.creds.session_token;
-                    (fresh, done_at + self.creds_refresh_interval, cur.generation.wrapping_add(1), Some(done_at), changed)
+                    let bumped_gen = if changed { cur.generation.wrapping_add(1) } else { cur.generation };
+                    // Routine TTL refreshes must NOT suppress an immediate 403 forced refresh.
+                    let forced_stamp = if is_forced { Some(done_at) } else { None };
+                    (fresh, done_at + self.creds_refresh_interval, bumped_gen, forced_stamp, changed)
                 }
                 Ok(_) => {
                     tracing::warn!("S3 credentials provider returned empty credentials; backing off");
@@ -170,7 +185,7 @@ impl S3ObjectStore {
                 }
             }
         } else {
-            (cur.creds.clone(), cur.next_refresh_at, cur.generation, cur.last_attempt_at, false)
+            (cur.creds.clone(), cur.next_refresh_at, cur.generation, cur.last_forced_or_err_attempt_at, false)
         };
         let signing_key = if cur.signing_date == date_stamp && cur.creds.secret_key == next_creds.secret_key {
             Zeroizing::new(*cur.signing_key)
@@ -180,7 +195,7 @@ impl S3ObjectStore {
         let updated = Arc::new(CachedS3Auth {
             creds: next_creds,
             next_refresh_at,
-            last_attempt_at: next_attempt,
+            last_forced_or_err_attempt_at: next_forced_or_err,
             generation: next_gen,
             signing_date: date_stamp.to_string(),
             signing_key,
@@ -258,6 +273,13 @@ impl S3ObjectStore {
     where F: FnMut() -> (std::result::Result<ureq::Response, Box<ureq::Error>>, u64) {
         for attempt in 0..S3_MAX_ATTEMPTS {
             let (res, seen_gen) = f();
+            let res = match res {
+                Ok(resp) if !(200..300).contains(&resp.status()) => {
+                    let status = resp.status();
+                    Err(Box::new(ureq::Error::Status(status, resp)))
+                }
+                other => other,
+            };
             match res {
                 Ok(resp) => return Ok(resp),
                 Err(e) if self.refresh_denied_credentials(&e, attempt, seen_gen) => continue,
@@ -268,36 +290,33 @@ impl S3ObjectStore {
         unreachable!()
     }
 
-    fn call_get_and_consume<T, F>(
-        &self,
-        op: &str,
-        err_key: &str,
-        url: &str,
-        canonical_uri: &str,
-        query: &BTreeMap<String, String>,
-        host: &str,
-        not_found_ok: bool,
-        mut consume: F,
-    ) -> Result<Option<T>>
+    fn call_get_and_consume<T, F>(&self, get: &S3GetReq<'_>, mut consume: F) -> Result<Option<T>>
     where
         F: FnMut(ureq::Response) -> std::result::Result<T, GetConsumeError>,
     {
         for attempt in 0..S3_MAX_ATTEMPTS {
-            let (req, seen_gen) = self.signed_request("GET", url, canonical_uri, query, host, EMPTY_SHA256);
-            match req.call() {
+            let (req, seen_gen) = self.signed_request("GET", get.url, get.canonical_uri, get.query, get.host, EMPTY_SHA256);
+            let call_res = match req.call() {
+                Ok(resp) if !(200..300).contains(&resp.status()) => {
+                    let status = resp.status();
+                    Err(ureq::Error::Status(status, resp))
+                }
+                other => other,
+            };
+            match call_res {
                 Ok(resp) => match consume(resp) {
                     Ok(val) => return Ok(Some(val)),
                     Err(GetConsumeError::Fatal(err)) => return Err(err),
                     Err(GetConsumeError::Retryable(_)) if attempt + 1 < S3_MAX_ATTEMPTS => s3_retry_backoff(attempt),
                     Err(GetConsumeError::Retryable(msg)) => return Err(SandboxError::obj_store(msg)),
                 },
-                Err(ureq::Error::Status(404, _)) if not_found_ok => return Ok(None),
+                Err(ureq::Error::Status(404, _)) if get.not_found_ok => return Ok(None),
                 Err(e) if self.refresh_denied_credentials(&e, attempt, seen_gen) => continue,
                 Err(e) if attempt + 1 < S3_MAX_ATTEMPTS && is_retryable_ureq_err(&e, true) => s3_retry_backoff(attempt),
-                Err(e) => return Err(map_ureq_err(op, err_key, e)),
+                Err(e) => return Err(map_ureq_err(get.op, get.err_key, e)),
             }
         }
-        Err(SandboxError::obj_store(format!("{op} '{err_key}' failed after retries")))
+        Err(SandboxError::obj_store(format!("{} '{}' failed after retries", get.op, get.err_key)))
     }
 
     fn send_get_with_reader<T, F>(&self, op: &str, key: &str, mut consume: F) -> Result<Option<T>>
@@ -306,7 +325,9 @@ impl S3ObjectStore {
     {
         let full_key = normalize_s3_object_key(&self.cfg.prefix, key)?;
         let (url, host, canonical_uri) = self.build_target(Some(&full_key));
-        self.call_get_and_consume(op, &full_key, &url, &canonical_uri, &BTreeMap::new(), &host, true, |r| consume(r, &full_key))
+        let empty_query = BTreeMap::new();
+        let req = S3GetReq { op, err_key: &full_key, url: &url, canonical_uri: &canonical_uri, query: &empty_query, host: &host, not_found_ok: true };
+        self.call_get_and_consume(&req, |r| consume(r, &full_key))
     }
 
     fn put_bytes(&self, key: &str, body: &[u8], content_type: Option<&str>, condition: Option<Option<&str>>) -> Result<ObjectMeta> {
@@ -331,7 +352,14 @@ impl S3ObjectStore {
             let file = fs::File::open(local_path)?;
             let (req, seen_gen) = self.signed_request("PUT", &url, &canonical_uri, &query, &host, &payload_hash);
             let req = req.set("Content-Length", &content_len).set("Content-Type", "application/octet-stream");
-            match set_condition(req, condition).send(file) {
+            let send_res = match set_condition(req, condition).send(file) {
+                Ok(resp) if !(200..300).contains(&resp.status()) => {
+                    let status = resp.status();
+                    Err(ureq::Error::Status(status, resp))
+                }
+                other => other,
+            };
+            match send_res {
                 Ok(resp) => return Ok(ObjectMeta { key: key.trim_start_matches('/').to_string(), size, etag: resp_etag(&resp) }),
                 Err(e) if self.refresh_denied_credentials(&e, attempt, seen_gen) => continue,
                 Err(e) if attempt + 1 < S3_MAX_ATTEMPTS && is_retryable_ureq_err(&e, condition.is_none()) => s3_retry_backoff(attempt),
@@ -399,7 +427,8 @@ impl S3ObjectStore {
             if let Some(tok) = &continuation_token { query.insert("continuation-token".to_string(), tok.clone()); }
             let url = format!("{base_url}?{}", encode_query(&query));
 
-            let page = self.call_get_and_consume(op_name, full_prefix, &url, &canonical_uri, &query, &host, false, |resp| {
+            let req = S3GetReq { op: op_name, err_key: full_prefix, url: &url, canonical_uri: &canonical_uri, query: &query, host: &host, not_found_ok: false };
+            let page = self.call_get_and_consume(&req, |resp| {
                 let expected_len = resp_content_len(&resp);
                 let mut raw = Vec::with_capacity(expected_len.map_or(8192, |n| (n as usize).min(2 * 1024 * 1024)));
                 resp.into_reader().take(MAX_LIST_XML_BYTES.saturating_add(1)).read_to_end(&mut raw)

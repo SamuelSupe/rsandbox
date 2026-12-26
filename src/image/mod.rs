@@ -408,8 +408,17 @@ impl ImageManager {
     pub fn remove(ctx: &AppContext, name: &str) -> Result<()> {
         let dir = Self::image_dir(ctx, name)?;
         let _lock = Self::pull_lock(ctx, name)?;
-        if !dir.exists() { return Err(SandboxError::img_not_found(format!("image '{name}' not found"))); }
-        force_remove_dir_all(&dir)
+        let hydrated_alias = ctx.images_dir().join(".hydrated").join(name);
+        if !dir.exists() {
+            if hydrated_alias.exists() {
+                let _ = fs::remove_file(&hydrated_alias);
+                return Ok(());
+            }
+            return Err(SandboxError::img_not_found(format!("image '{name}' not found")));
+        }
+        let res = force_remove_dir_all(&dir);
+        let _ = fs::remove_file(&hydrated_alias);
+        res
     }
 
     pub fn remove_from_store(name: &str, store: &dyn ObjectStore) -> Result<bool> {
@@ -672,7 +681,13 @@ fn append_dir_deterministic<W: Write>(
 }
 
 fn compute_deterministic_tree_digest(src_dir: &Path, oci_revision: Option<&str>) -> Result<String> {
-    fn walk(cur: &Path, prefix: &Path, hasher: &mut Sha256, buf: &mut [u8], seen: &mut HashMap<(u64, u64), [u8; 32]>) -> Result<()> {
+    fn walk(cur: &Path, prefix: &Path, depth: usize, hasher: &mut Sha256, buf: &mut [u8], seen: &mut HashMap<(u64, u64), [u8; 32]>) -> Result<()> {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "image directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
         let mut entries: Vec<_> = fs::read_dir(cur)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -685,7 +700,7 @@ fn compute_deterministic_tree_digest(src_dir: &Path, oci_revision: Option<&str>)
             hasher.update((meta.permissions().mode() & 0o7777).to_le_bytes());
             if ft.is_dir() {
                 hasher.update(b"D");
-                walk(&path, &rel, hasher, buf, seen)?;
+                walk(&path, &rel, depth + 1, hasher, buf, seen)?;
             } else if ft.is_symlink() {
                 hasher.update(b"L");
                 hasher.update(fs::read_link(&path)?.as_os_str().as_bytes());
@@ -711,7 +726,7 @@ fn compute_deterministic_tree_digest(src_dir: &Path, oci_revision: Option<&str>)
     let mut hasher = Sha256::new();
     hasher.update(b"RSBX_TREE_V1\0");
     if let Some(rev) = oci_revision { hasher.update(b"oci\0"); hasher.update(rev); hasher.update(b"\0"); }
-    walk(src_dir, Path::new(""), &mut hasher, &mut vec![0u8; 64 * 1024], &mut HashMap::new())?;
+    walk(src_dir, Path::new(""), 0, &mut hasher, &mut vec![0u8; 64 * 1024], &mut HashMap::new())?;
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -763,46 +778,198 @@ pub fn force_remove_dir_all(dir: &Path) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_chmod_opath_fd(opath_fd: libc::c_int, new_mode: u32) -> std::io::Result<()> {
+    let proc_fd = std::ffi::CString::new(format!("/proc/self/fd/{opath_fd}"))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in fd path"))?;
+    if unsafe { libc::chmod(proc_fd.as_ptr(), new_mode as libc::mode_t) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_open_dir_at_lifting_mode(
+    parent_fd: libc::c_int,
+    cname: &std::ffi::CStr,
+    required_bits: u32,
+    lift_bits: u32,
+) -> std::io::Result<(fs::File, Option<u32>)> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(parent_fd, cname.as_ptr(), flags) };
+    if fd >= 0 {
+        let dir_f = unsafe { fs::File::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_f.as_raw_fd(), &mut st) } == 0 {
+            let orig = (st.st_mode as u32) & 0o7777;
+            if (orig & required_bits) != required_bits
+                && unsafe { libc::fchmod(dir_f.as_raw_fd(), (orig | lift_bits) as libc::mode_t) } == 0
+            {
+                return Ok((dir_f, Some(orig)));
+            }
+        }
+        return Ok((dir_f, None));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::EACCES) {
+        return Err(err);
+    }
+    let pfd = unsafe { libc::openat(parent_fd, cname.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if pfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pfile = unsafe { fs::File::from_raw_fd(pfd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(pfile.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    let orig = (st.st_mode as u32) & 0o7777;
+    linux_chmod_opath_fd(pfile.as_raw_fd(), orig | lift_bits)?;
+    let proc_fd = std::ffi::CString::new(format!("/proc/self/fd/{}", pfile.as_raw_fd()))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in fd path"))?;
+    let reopened = unsafe { libc::open(proc_fd.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if reopened < 0 {
+        let e2 = std::io::Error::last_os_error();
+        let _ = linux_chmod_opath_fd(pfile.as_raw_fd(), orig);
+        return Err(e2);
+    }
+    Ok((unsafe { fs::File::from_raw_fd(reopened) }, Some(orig)))
+}
+
+#[cfg(target_os = "linux")]
+fn read_dir_entry_names_fd(dir_fd: libc::c_int) -> std::io::Result<Vec<std::ffi::CString>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(format!("/proc/self/fd/{dir_fd}"))? {
+        let entry = entry?;
+        if let Ok(c) = std::ffi::CString::new(entry.file_name().as_bytes()) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 fn make_dirs_user_writable(path: &Path) {
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&cur) else { continue };
-        if meta.file_type().is_symlink() || !meta.is_dir() { continue; }
-        let mode = meta.permissions().mode();
-        if (mode & 0o700) != 0o700 { let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(mode | 0o700)); }
-        if let Ok(entries) = fs::read_dir(&cur) {
-            let children: Vec<PathBuf> = entries
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()))
-                .map(|e| e.path())
-                .collect();
-            stack.extend(children);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return };
+        let Ok((root_f, _)) = linux_open_dir_at_lifting_mode(libc::AT_FDCWD, &cpath, 0o700, 0o700) else { return };
+        let Ok(root_names) = read_dir_entry_names_fd(root_f.as_raw_fd()) else { return };
+        let mut stack: Vec<(fs::File, Vec<std::ffi::CString>, usize)> = vec![(root_f, root_names, 0)];
+        while let Some((dir_f, mut names, depth)) = stack.pop() {
+            if depth > crate::storage::MAX_WORKSPACE_DEPTH { continue; }
+            while let Some(cname) = names.pop() {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstatat(dir_f.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                    continue;
+                }
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR { continue; }
+                let Ok((child_f, _)) = linux_open_dir_at_lifting_mode(dir_f.as_raw_fd(), &cname, 0o700, 0o700) else { continue };
+                let Ok(child_names) = read_dir_entry_names_fd(child_f.as_raw_fd()) else { continue };
+                stack.push((dir_f, names, depth));
+                stack.push((child_f, child_names, depth + 1));
+                break;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut stack = vec![(path.to_path_buf(), 0usize)];
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > crate::storage::MAX_WORKSPACE_DEPTH { continue; }
+            let Ok(meta) = fs::symlink_metadata(&cur) else { continue };
+            if meta.file_type().is_symlink() || !meta.is_dir() { continue; }
+            let mode = meta.permissions().mode();
+            if (mode & 0o700) != 0o700 { let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(mode | 0o700)); }
+            if let Ok(entries) = fs::read_dir(&cur) {
+                let children: Vec<(PathBuf, usize)> = entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()))
+                    .map(|e| (e.path(), depth + 1))
+                    .collect();
+                stack.extend(children);
+            }
         }
     }
 }
 
 pub fn count_tree_stats(dir: &Path) -> (usize, u64) {
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
-    let mut restore = ModeRestoreGuard::new();
-    let (mut files, mut bytes) = (0usize, 0u64);
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let entries = match read_dir_handling_eacces(&cur, &mut restore) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        for entry in entries {
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
-            if meta.file_type().is_dir() {
-                stack.push(p);
-            } else {
-                files += 1;
-                if meta.file_type().is_file() && seen.insert((meta.dev(), meta.ino())) {
-                    bytes = bytes.saturating_add(meta.len());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        struct DirRestoreHandle {
+            file: fs::File,
+            orig_mode: Option<u32>,
+        }
+        impl Drop for DirRestoreHandle {
+            fn drop(&mut self) {
+                if let Some(orig) = self.orig_mode {
+                    let _ = unsafe { libc::fchmod(self.file.as_raw_fd(), orig as libc::mode_t) };
                 }
             }
         }
+        let Ok(croot) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return (0, 0) };
+        let Ok((root_f, root_orig)) = linux_open_dir_at_lifting_mode(libc::AT_FDCWD, &croot, 0o500, 0o700) else { return (0, 0) };
+        let root_h = DirRestoreHandle { file: root_f, orig_mode: root_orig };
+        let Ok(root_names) = read_dir_entry_names_fd(root_h.file.as_raw_fd()) else { return (0, 0) };
+        let mut seen: HashSet<(u64, u64)> = HashSet::new();
+        let (mut files, mut bytes) = (0usize, 0u64);
+        let mut stack: Vec<(DirRestoreHandle, Vec<std::ffi::CString>, usize)> = vec![(root_h, root_names, 0)];
+        while let Some((dir_h, mut names, depth)) = stack.pop() {
+            if depth > crate::storage::MAX_WORKSPACE_DEPTH { continue; }
+            while let Some(cname) = names.pop() {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstatat(dir_h.file.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                    continue;
+                }
+                let ftype = st.st_mode & libc::S_IFMT;
+                if ftype == libc::S_IFDIR {
+                    let Ok((child_f, child_orig)) = linux_open_dir_at_lifting_mode(dir_h.file.as_raw_fd(), &cname, 0o500, 0o700) else { continue };
+                    let child_h = DirRestoreHandle { file: child_f, orig_mode: child_orig };
+                    let Ok(child_names) = read_dir_entry_names_fd(child_h.file.as_raw_fd()) else { continue };
+                    stack.push((dir_h, names, depth));
+                    stack.push((child_h, child_names, depth + 1));
+                    break;
+                } else {
+                    files += 1;
+                    if ftype == libc::S_IFREG && seen.insert((st.st_dev, st.st_ino)) {
+                        bytes = bytes.saturating_add(st.st_size.max(0) as u64);
+                    }
+                }
+            }
+        }
+        (files, bytes)
     }
-    (files, bytes)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut seen: HashSet<(u64, u64)> = HashSet::new();
+        let mut restore = ModeRestoreGuard::new();
+        let (mut files, mut bytes) = (0usize, 0u64);
+        let mut stack = vec![(dir.to_path_buf(), 0usize)];
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > crate::storage::MAX_WORKSPACE_DEPTH { continue; }
+            let entries = match read_dir_handling_eacces(&cur, &mut restore) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            for entry in entries {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+                if meta.file_type().is_dir() {
+                    stack.push((p, depth + 1));
+                } else {
+                    files += 1;
+                    if meta.file_type().is_file() && seen.insert((meta.dev(), meta.ino())) {
+                        bytes = bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        (files, bytes)
+    }
 }

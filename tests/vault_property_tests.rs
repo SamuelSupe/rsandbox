@@ -136,37 +136,73 @@ fn naive_normalize_segs<'a>(mut segs: Vec<&'a str>, explicit_mount: Option<&str>
     segs
 }
 
+fn is_kv2_ctrl_seg(seg: &str) -> bool {
+    matches!(seg, "metadata" | "config" | "subkeys" | "delete" | "undelete" | "destroy")
+}
+
+fn naive_mount_len(segs: &[&str], explicit_mount: Option<&str>) -> usize {
+    explicit_mount
+        .map(|m| m.trim().trim_matches('/').split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>())
+        .filter(|m| !m.is_empty() && segs.len() > m.len() && segs[..m.len()] == m[..])
+        .map_or(1, |m| m.len())
+}
+
 fn naive_allowlist_oracle(raw_path: &str, kv: VaultKvVersion, explicit_mount: Option<&str>, prefixes: &[String]) -> bool {
     if prefixes.is_empty() { return false; }
     let Some(t_raw) = naive_validate_segments(raw_path) else { return false; };
-    let strip = kv != VaultKvVersion::V1;
-    let t = naive_normalize_segs(t_raw, explicit_mount, strip);
-    prefixes.iter().any(|p| {
-        naive_validate_segments(p).is_some_and(|p_raw| {
-            let pn = naive_normalize_segs(p_raw, explicit_mount, strip);
-            t.len() >= pn.len() && t[..pn.len()] == pn[..]
+    let match_v1 = || {
+        prefixes.iter().any(|p| {
+            naive_validate_segments(p).is_some_and(|p_raw| {
+                t_raw.len() >= p_raw.len() && t_raw[..p_raw.len()] == p_raw[..]
+            })
         })
-    })
+    };
+    let match_v2 = || {
+        let tm_len = naive_mount_len(&t_raw, explicit_mount);
+        let t_is_ctrl = t_raw.len() > tm_len && is_kv2_ctrl_seg(t_raw[tm_len]);
+        let t = naive_normalize_segs(t_raw.clone(), explicit_mount, true);
+        prefixes.iter().any(|p| {
+            naive_validate_segments(p).is_some_and(|p_raw| {
+                let pm_len = naive_mount_len(&p_raw, explicit_mount);
+                let p_is_mount_data = p_raw.len() == pm_len + 1 && p_raw[pm_len] == "data";
+                if t_is_ctrl && p_is_mount_data {
+                    return false;
+                }
+                let pn = naive_normalize_segs(p_raw, explicit_mount, true);
+                t.len() >= pn.len() && t[..pn.len()] == pn[..]
+            })
+        })
+    };
+    match kv {
+        VaultKvVersion::V1 => match_v1(),
+        VaultKvVersion::V2 => match_v2(),
+        VaultKvVersion::Auto => match_v2() || match_v1(),
+    }
 }
 
 #[test]
 fn prop_vbug2_allowlist_kv1_vs_kv2_data_confinement_and_compiled_equivalence() {
     let mut rng = Rng::new(0x5641_0002);
     let mounts = ["secret", "kv", "ops/kv"];
-    let segs_pool = ["data", "admin", "app", "app2", "prod", "sandboxes", "sbx-1", "team-a"];
+    let segs_pool = ["data", "metadata", "config", "admin", "app", "app2", "prod", "sandboxes", "sbx-1", "team-a"];
 
-    // Deterministic V-BUG-2 regression assertions:
+    // Deterministic V-BUG-2 + RT-05/FM-01 regression assertions:
     // 1. KV v1 MUST NOT strip `/data/` from target: `secret/data/admin` != `secret/admin`!
     let admin_pfx = vec!["secret/admin".to_string()];
     assert!(!vault_ref_matches_allowed_prefixes("secret/data/admin", VaultKvVersion::V1, None, &admin_pfx));
     assert!(vault_ref_matches_allowed_prefixes("secret/data/admin", VaultKvVersion::V2, None, &admin_pfx));
     assert!(vault_ref_matches_allowed_prefixes("secret/data/admin", VaultKvVersion::Auto, None, &admin_pfx));
 
-    // 2. Trailing `/data/` prefix MUST normalize to mount `secret`, matching all children under `secret/...`
+    // 2. Trailing `/data/` prefix MUST normalize to mount `secret`, matching data children
+    //    while REJECTING KV v2 control endpoints (`metadata`, `config`, `subkeys`, `delete`, `undelete`, `destroy`)!
     let mount_data_pfx = vec!["secret/data/".to_string()];
     assert!(vault_ref_matches_allowed_prefixes("secret/app/db", VaultKvVersion::V2, None, &mount_data_pfx));
     assert!(vault_ref_matches_allowed_prefixes("secret/data/app/db", VaultKvVersion::V2, None, &mount_data_pfx));
     assert!(!vault_ref_matches_allowed_prefixes("secret2/app/db", VaultKvVersion::V2, None, &mount_data_pfx));
+    for ctrl in ["secret/metadata/app", "secret/config", "secret/subkeys/app", "secret/delete/app", "secret/undelete/app", "secret/destroy/app"] {
+        assert!(!vault_ref_matches_allowed_prefixes(ctrl, VaultKvVersion::V2, None, &mount_data_pfx), "{ctrl} must be denied by secret/data/");
+        assert!(!vault_ref_matches_allowed_prefixes(ctrl, VaultKvVersion::Auto, None, &mount_data_pfx), "{ctrl} must be denied under Auto");
+    }
 
     // 3. 400 randomized equivalence checks across KV v1/v2/Auto + explicit multi-segment mount + compiled matcher
     for _ in 0..400 {
@@ -211,6 +247,127 @@ fn prop_vbug2_allowlist_kv1_vs_kv2_data_confinement_and_compiled_equivalence() {
             assert!(!compiled.matches(bad, kv, explicit_mount));
         }
     }
+}
+
+// =========================================================================
+// Property 2b (RT-05 / FM-01): Live HTTP KV v1/v2 Auto allowlist & cache confinement
+// =========================================================================
+#[test]
+fn prop_rt05_fm01_auto_kv1_kv2_http_allowlist_confinement() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let requested_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let stop_bg = Arc::clone(&stop);
+    let paths_bg = Arc::clone(&requested_paths);
+    let srv = thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if stop_bg.load(Ordering::SeqCst) { break; }
+            let paths = Arc::clone(&paths_bg);
+            thread::spawn(move || {
+                let mut s = stream;
+                let mut r = BufReader::new(&mut s);
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" { break; }
+                }
+                drop(r);
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (code, body) = if path.contains("lookup-self") {
+                    (200, br#"{"data":{"ttl":3600,"renewable":false}}"#.to_vec())
+                } else {
+                    paths.lock().unwrap().push(path.clone());
+                    match path.as_str() {
+                        // KV v1 mount `kv1/` has BOTH `kv1/admin` AND `kv1/data/admin` as separate KV v1 secrets!
+                        "/v1/kv1/admin" => (200, br#"{"data":{"k":"KV1_REAL_ADMIN"}}"#.to_vec()),
+                        "/v1/kv1/data/admin" => (200, br#"{"data":{"k":"KV1_DATA_ADMIN"}}"#.to_vec()),
+                        // KV v2 mount `secret/` has data + metadata/config control endpoints
+                        "/v1/secret/data/app" => (200, br#"{"data":{"data":{"v":"KV2_APP"},"metadata":{"version":1}}}"#.to_vec()),
+                        "/v1/secret/metadata/other" => (200, br#"{"data":{"v":"LEAK_METADATA"}}"#.to_vec()),
+                        "/v1/secret/config" => (200, br#"{"data":{"v":"LEAK_CONFIG"}}"#.to_vec()),
+                        _ => (404, br#"{"errors":[]}"#.to_vec()),
+                    }
+                };
+                let hdr = format!("HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&body);
+            });
+        }
+    });
+
+    let mk_resolver = |prefixes: Vec<String>| {
+        SecretResolver::from_config(ResolverConfig {
+            vault_client_cfg: Some(VaultClientConfig {
+                addr: format!("http://127.0.0.1:{port}"),
+                namespace: None,
+                auth: VaultAuthConfig::Token { token: Zeroizing::new("prop-tok".into()) },
+                tls: VaultTlsConfig::default(),
+                default_kv_version: VaultKvVersion::Auto,
+                explicit_kv_mount: None,
+                timeout: Duration::from_secs(5),
+            }),
+            vault_config_error: None,
+            secret_path: None,
+            secret_file: None,
+            cache_ttl: Duration::from_secs(60),
+            keychain_allowed_prefixes: prefixes,
+        }).unwrap()
+    };
+
+    // 1. `allowed = ["kv1/admin"]` under Auto on a KV v1 mount:
+    //    - `vault://kv1/data/admin#k` MUST NOT leak KV v1 `kv1/data/admin`!
+    //    - `vault://kv1/admin#k` MUST NOT unpack `/v1/kv1/data/admin` as KV v1; MUST return `KV1_REAL_ADMIN`!
+    let r_admin = mk_resolver(vec!["kv1/admin".into()]);
+    assert!(
+        r_admin.resolve_keychain_vault_ref("vault://kv1/data/admin#k").is_err(),
+        "Auto must not read KV v1 kv1/data/admin when only kv1/admin is allowed"
+    );
+    assert_eq!(
+        r_admin.resolve_keychain_vault_ref("vault://kv1/admin#k").unwrap().as_str(),
+        "KV1_REAL_ADMIN"
+    );
+
+    // 2. `allowed = ["kv1/data/admin"]` under Auto on a KV v1 mount:
+    //    - `vault://kv1/admin#k` MUST NOT fall back to `/v1/kv1/admin`!
+    //    - `vault://kv1/data/admin#k` MUST return `KV1_DATA_ADMIN`!
+    let r_data_admin = mk_resolver(vec!["kv1/data/admin".into()]);
+    assert!(
+        r_data_admin.resolve_keychain_vault_ref("vault://kv1/admin#k").is_err(),
+        "Auto must not fall back to KV v1 kv1/admin when only kv1/data/admin is allowed"
+    );
+    assert_eq!(
+        r_data_admin.resolve_keychain_vault_ref("vault://kv1/data/admin#k").unwrap().as_str(),
+        "KV1_DATA_ADMIN"
+    );
+
+    // 3. Cache isolation under Auto: unchecked read of `kv1/data/admin` MUST NOT poison checked `kv1/admin`!
+    let r_shared = mk_resolver(vec![]);
+    assert_eq!(r_shared.resolve_str("vault://kv1/data/admin#k").unwrap().as_str(), "KV1_DATA_ADMIN");
+    assert_eq!(
+        r_shared.resolve_vault_ref_checked("vault://kv1/admin#k", &["kv1/admin".into()], "test").unwrap().as_str(),
+        "KV1_REAL_ADMIN"
+    );
+
+    // 4. `allowed = ["secret/data/"]` MUST allow `secret/app` & `secret/data/app`,
+    //    and reject KV v2 control paths before sending ANY HTTP request!
+    requested_paths.lock().unwrap().clear();
+    let r_v2_data = mk_resolver(vec!["secret/data/".into()]);
+    assert!(r_v2_data.resolve_keychain_vault_ref("vault://secret/metadata/other#v").is_err());
+    assert!(r_v2_data.resolve_keychain_vault_ref("vault://secret/config#v").is_err());
+    assert!(
+        requested_paths.lock().unwrap().is_empty(),
+        "denied KV v2 control paths must not trigger any HTTP requests: {:?}",
+        requested_paths.lock().unwrap()
+    );
+    assert_eq!(r_v2_data.resolve_keychain_vault_ref("vault://secret/app#v").unwrap().as_str(), "KV2_APP");
+    assert_eq!(r_v2_data.resolve_keychain_vault_ref("vault://secret/data/app#v").unwrap().as_str(), "KV2_APP");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(format!("127.0.0.1:{port}"));
+    let _ = srv.join();
 }
 
 // =========================================================================
@@ -381,12 +538,14 @@ fn prop_vbug4_token_lifecycle_renew_bounds_decay_and_fsm() {
         lookup_ttl: u64,
         lookup_renewable: bool,
         omit_client_token_on_renew: bool,
+        renew_lease_duration: u64,
     }
     let state = Arc::new(Mutex::new(MockState {
         lookup_status: 200,
         lookup_ttl: 60,
         lookup_renewable: false,
         omit_client_token_on_renew: true,
+        renew_lease_duration: 60,
         ..Default::default()
     }));
 
@@ -425,11 +584,12 @@ fn prop_vbug4_token_lifecycle_renew_bounds_decay_and_fsm() {
                         }
                     } else if path.contains("renew-self") {
                         g.renew_hits += 1;
+                        let next_lease = g.renew_lease_duration;
                         if g.omit_client_token_on_renew {
                             // OMITS `client_token` completely!
-                            (200, br#"{"auth":{"lease_duration":60,"renewable":true}}"#.to_vec())
+                            (200, serde_json::to_vec(&json!({"auth":{"lease_duration":next_lease,"renewable":true}})).unwrap())
                         } else {
-                            (200, serde_json::to_vec(&json!({"auth":{"client_token":seen_tok,"lease_duration":60,"renewable":true}})).unwrap())
+                            (200, serde_json::to_vec(&json!({"auth":{"client_token":seen_tok,"lease_duration":next_lease,"renewable":true}})).unwrap())
                         }
                     } else {
                         (200, serde_json::to_vec(&json!({"data":{"data":{"tok":seen_tok},"metadata":{"version":1}}})).unwrap())
@@ -495,6 +655,32 @@ fn prop_vbug4_token_lifecycle_renew_bounds_decay_and_fsm() {
     c_tf.warm_auth().unwrap();
     let d1 = c_tf.read_kv_secret("secret/check", VaultKvVersion::V2, None).unwrap();
     assert_eq!(d1["tok"], "file-tok-1");
+
+    // (e) FM-07: Static finite-TTL token whose `renew-self` returns `lease_duration: 0`
+    //     MUST renew on-demand via `ensure_valid_token`, MUST retain its original finite expiry
+    //     (never become immortal), and MUST fail with `"expired"` once that TTL elapses!
+    {
+        let mut g = state.lock().unwrap();
+        g.lookup_status = 200;
+        g.lookup_ttl = 2;
+        g.lookup_renewable = true;
+        g.renew_lease_duration = 0;
+        g.renew_hits = 0;
+    }
+    let c_decay = mk_client(VaultAuthConfig::Token { token: Zeroizing::new("decaying-static-tok".into()) });
+    c_decay.warm_auth().unwrap();
+    thread::sleep(Duration::from_millis(1150)); // past renew_after (1s), before original 2s expiry
+    let d_pre = c_decay.read_kv_secret("secret/check", VaultKvVersion::V2, None).unwrap();
+    assert_eq!(d_pre["tok"], "decaying-static-tok");
+    assert_eq!(state.lock().unwrap().renew_hits, 1, "ensure_valid_token must trigger on-demand renewal at renew_after");
+    thread::sleep(Duration::from_millis(1050)); // past original 2s expiry
+    let err_decay = c_decay.read_kv_secret("secret/check", VaultKvVersion::V2, None).unwrap_err();
+    assert!(
+        err_decay.message.contains("expired"),
+        "FM-07: static token with renew lease_duration=0 must expire on schedule, got: {}",
+        err_decay.message
+    );
+    assert_eq!(state.lock().unwrap().renew_hits, 1, "decayed static token must stop re-attempting renew-self");
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::net::TcpStream::connect(format!("127.0.0.1:{port}"));
@@ -672,7 +858,7 @@ fn prop_vbug8_s3_auth_cache_sigv4_equivalence_backoff_singleflight_and_403_refre
     // 4. Concurrent singleflight refresh: 32 threads hitting expired TTL coalesce into 1 provider call!
     fail_mode.store(false, Ordering::SeqCst);
     version.store(3, Ordering::SeqCst);
-    delay_ms.store(20, Ordering::SeqCst);
+    delay_ms.store(25, Ordering::SeqCst);
     calls.store(0, Ordering::SeqCst);
     let store_sf = Arc::new(S3ObjectStore::new_with_credentials_provider_and_ttl(
         S3ConnectionConfig {
@@ -681,13 +867,16 @@ fn prop_vbug8_s3_auth_cache_sigv4_equivalence_backoff_singleflight_and_403_refre
             session_token: Some("ST_V0".into()), path_style: true,
         },
         Some(Arc::clone(&provider)),
-        Duration::from_millis(50),
+        Duration::from_millis(250),
     ).unwrap());
-    thread::sleep(Duration::from_millis(60));
+    thread::sleep(Duration::from_millis(280));
+    let barrier = Arc::new(std::sync::Barrier::new(32));
     let mut handles = Vec::new();
     for _ in 0..32 {
         let st = Arc::clone(&store_sf);
+        let b = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
+            b.wait();
             st.snapshot_auth_for_date("20261208", false).0.access_key.clone()
         }));
     }

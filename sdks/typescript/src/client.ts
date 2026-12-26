@@ -15,6 +15,58 @@ export interface RSandboxClientOptions {
 
 const enc = encodeURIComponent;
 const PRE_CONNECT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
+const MINT_FAIL_BACKOFF_MS = 3_000;
+const FORBIDDEN_SEG_RE = /[/\\?#%\x00-\x1f\x7f]/;
+const KEYCHAIN_SEG_RE = /^[A-Za-z0-9._:-]+$/;
+
+export function validatePathSegment(value: string, label = "path segment"): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new RSandboxError(`Invalid ${label}: must be a non-empty string`, { statusCode: 400, code: "INVALID_ARGUMENT" });
+  }
+  if (value === "." || value === "..") {
+    throw new RSandboxError(`Invalid ${label} '${value}': dot path segments are not allowed`, { statusCode: 400, code: "INVALID_ARGUMENT" });
+  }
+  if (FORBIDDEN_SEG_RE.test(value)) {
+    throw new RSandboxError(`Invalid ${label} '${value}': contains forbidden path or control character`, { statusCode: 400, code: "INVALID_ARGUMENT" });
+  }
+  return value;
+}
+
+const encSeg = (value: string, label: string): string => enc(validatePathSegment(value, label));
+
+export function validateKeychainKey(key: string): string {
+  if (typeof key !== "string") {
+    throw new RSandboxError("Invalid keychain key: must be a string", { statusCode: 400, code: "INVALID_ARGUMENT" });
+  }
+  if (key !== key.trim()) {
+    throw new RSandboxError(`Invalid keychain key '${key}': leading or trailing whitespace is not allowed`, { statusCode: 400, code: "INVALID_ARGUMENT" });
+  }
+  if (key.length > 256) {
+    throw new RSandboxError("Invalid keychain key: exceeds maximum length", { statusCode: 400, code: "INVALID_ARGUMENT" });
+  }
+  const norm = key.replace(/^\/+/, "");
+  if (!norm || norm.length > 128) {
+    throw new RSandboxError("Invalid keychain key: must be 1..=128 characters", { statusCode: 400, code: "INVALID_ARGUMENT" });
+  }
+  if (norm.includes("..") || norm.endsWith("/")) {
+    throw new RSandboxError(`Invalid keychain key '${key}': cannot contain '..' or trailing '/'`, { statusCode: 400, code: "INVALID_ARGUMENT" });
+  }
+  const segs = norm.split("/");
+  for (const seg of segs) {
+    if (!seg || seg === "." || seg === "..") {
+      throw new RSandboxError(`Invalid keychain key '${key}': empty or dot segments are not allowed`, { statusCode: 400, code: "INVALID_ARGUMENT" });
+    }
+    if (!KEYCHAIN_SEG_RE.test(seg)) {
+      throw new RSandboxError(`Invalid keychain key '${key}': only ASCII alphanumeric and . _ - / : are allowed`, { statusCode: 400, code: "INVALID_ARGUMENT" });
+    }
+  }
+  return norm;
+}
+
+function validateKeychainKeys(keys?: string[]): string[] | undefined {
+  if (keys === undefined) return undefined;
+  return keys.map(validateKeychainKey);
+}
 
 type NodeBuffer = {
   from(data: Uint8Array): { toString(encoding: "base64"): string };
@@ -61,12 +113,26 @@ function isPreConnectError(err: unknown): boolean {
 }
 
 function shouldFallbackDirect(status: number, payload: unknown, idempotent: boolean): boolean {
-  if (status === 401 || status === 503) return true;
+  if (status === 401) return true;
+  if (status === 503) return idempotent;
   const { code, message = "" } = extractErrorInfo(payload);
   const msg = message.toLowerCase();
-  if (status === 403) return msg.includes("lease ticket is scoped") || msg.includes("ticket is scoped");
+  if (status === 403) {
+    if (msg.includes("lease ticket is scoped to node") || msg.includes("ticket is scoped to node")) return true;
+    if (code === "CONTROLLER_REQUIRED" || code === "VAULT_CONTROLLER_REQUIRED" || msg.includes("requires the controller api")) return true;
+    return false;
+  }
   if (status === 404) return msg.includes("not loaded") || msg.includes("not found on worker") || msg.includes("slot not found");
-  if (status === 409) return code === "LEASE_FENCED" || code === "WORKER_UNAVAILABLE" || msg.includes("shutting down") || msg.includes("closing");
+  if (status === 409) {
+    if (idempotent) {
+      return code === "LEASE_FENCED" || code === "WORKER_UNAVAILABLE" || msg.includes("shutting down") || msg.includes("closing");
+    }
+    if (code !== "LEASE_FENCED") return false;
+    if (msg.includes("self-fenced") || msg.includes("while spawning") || msg.includes("during checkpoint") || msg.includes("shutting down") || msg.includes("closing")) {
+      return false;
+    }
+    return msg.includes("lease epoch mismatch") || msg.includes("rsandbox_id mismatch") || msg.includes("slot was replaced while awaiting op_lock");
+  }
   if (status === 502) return idempotent && code !== "OUTCOME_UNKNOWN";
   return false;
 }
@@ -78,15 +144,34 @@ function unwrapList<T>(payload: unknown, key: string): T[] {
   throw new RSandboxError(`Unexpected response shape while decoding '${key}' list`);
 }
 
-function composeSignal(userSignal?: AbortSignal, timeoutMs?: number): AbortSignal | undefined {
-  if (!timeoutMs || timeoutMs <= 0 || typeof AbortSignal === "undefined" || typeof AbortSignal.timeout !== "function") return userSignal;
-  const tSignal = AbortSignal.timeout(timeoutMs);
-  if (!userSignal) return tSignal;
-  return typeof AbortSignal.any === "function" ? AbortSignal.any([userSignal, tSignal]) : userSignal;
+function createRequestSignal(userSignal?: AbortSignal, timeoutMs?: number): { signal?: AbortSignal; cleanup: () => void } {
+  const noop = () => {};
+  if (!timeoutMs || timeoutMs <= 0) return { signal: userSignal, cleanup: noop };
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    if (!userSignal) return { signal: AbortSignal.timeout(timeoutMs), cleanup: noop };
+    if (typeof AbortSignal.any === "function") {
+      return { signal: AbortSignal.any([userSignal, AbortSignal.timeout(timeoutMs)]), cleanup: noop };
+    }
+  }
+  const ac = new AbortController();
+  if (userSignal?.aborted) {
+    ac.abort(userSignal.reason);
+    return { signal: ac.signal, cleanup: noop };
+  }
+  const onAbort = () => ac.abort(userSignal?.reason);
+  userSignal?.addEventListener("abort", onAbort, { once: true });
+  const tid = setTimeout(() => ac.abort(new DOMException(`Request timed out after ${timeoutMs}ms`, "TimeoutError")), timeoutMs);
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(tid);
+      userSignal?.removeEventListener("abort", onAbort);
+    },
+  };
 }
 
-const encodeKeychainPath = (key: string): string => key.replace(/^\/+/, "").split("/").map(enc).join("/");
-const sbxPath = (id: string, sub = ""): string => (sub ? `/v1/sandboxes/${enc(id)}/${sub}` : `/v1/sandboxes/${enc(id)}`);
+export const encodeKeychainPath = (key: string): string => validateKeychainKey(key).split("/").map(enc).join("/");
+const sbxPath = (id: string, sub = ""): string => (sub ? `/v1/sandboxes/${encSeg(id, "sandbox_id")}/${sub}` : `/v1/sandboxes/${encSeg(id, "sandbox_id")}`);
 
 export class RSandboxClient {
   readonly baseUrl: string;
@@ -128,13 +213,34 @@ export class RSandboxClient {
   private async ctrlRequest<T>(method: string, path: string, opts?: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number }): Promise<T> {
     const headers = this.authHeaders(opts?.headers);
     const body = opts?.body !== undefined ? ((headers["Content-Type"] = "application/json"), JSON.stringify(opts.body)) : undefined;
-    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, body, signal: composeSignal(opts?.signal, opts?.timeoutMs ?? this.timeoutMs) });
-    return this.decodeJson<T>(resp);
+    const { signal, cleanup } = createRequestSignal(opts?.signal, opts?.timeoutMs ?? this.timeoutMs);
+    try {
+      const resp = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, body, signal });
+      return await this.decodeJson<T>(resp);
+    } finally {
+      cleanup();
+    }
   }
 
   private getOrMintTicket(sandboxId: string, signal?: AbortSignal): Promise<LeaseTicket | undefined> {
-    return this.leases.getOrMint(sandboxId, () =>
-      this.ctrlRequest<LeaseTicket>("POST", sbxPath(sandboxId, "lease-ticket"), { body: { ttl_secs: this.ticketTtlSecs }, signal })
+    validatePathSegment(sandboxId, "sandbox_id");
+    const mintTimeoutMs = Math.min(this.timeoutMs ?? 15_000, 15_000);
+    return this.leases.getOrMint(
+      sandboxId,
+      async () => {
+        try {
+          return await this.ctrlRequest<LeaseTicket>("POST", sbxPath(sandboxId, "lease-ticket"), {
+            body: { ttl_secs: this.ticketTtlSecs },
+            timeoutMs: mintTimeoutMs,
+          });
+        } catch (err) {
+          if (err instanceof RSandboxError && (err.statusCode === 400 || err.statusCode === 409)) {
+            this.leases.markUnreachable(sandboxId, undefined, MINT_FAIL_BACKOFF_MS);
+          }
+          return undefined;
+        }
+      },
+      signal,
     );
   }
 
@@ -142,22 +248,27 @@ export class RSandboxClient {
     sandboxId: string,
     method: string,
     suffix: string,
-    opts: { accept: string; body?: unknown; idempotent: boolean; signal?: AbortSignal; timeoutMs?: number }
-  ): Promise<Response | undefined> {
+    opts: { accept: string; body?: unknown; idempotent: boolean; signal?: AbortSignal; timeoutMs?: number; vaultSensitive?: boolean }
+  ): Promise<{ resp: Response; cleanup: () => void } | undefined> {
+    validatePathSegment(sandboxId, "sandbox_id");
     if (!this.directWorker) return undefined;
     const ticket = await this.getOrMintTicket(sandboxId, opts.signal);
     if (!ticket) return undefined;
-    const url = `${ticket.worker_direct_url}/worker/v1/sandboxes/${enc(ticket.sandbox_id)}/${suffix}`;
+    if (opts.vaultSensitive && ticket.has_vault_keychain) return undefined;
+    const url = `${ticket.worker_direct_url}/worker/v1/sandboxes/${encSeg(ticket.sandbox_id, "sandbox_id")}/${suffix}`;
     const headers: Record<string, string> = { Accept: opts.accept, "X-Lease-Ticket": ticket.ticket };
     const body = opts.body !== undefined ? ((headers["Content-Type"] = "application/json"), JSON.stringify(opts.body)) : undefined;
+    const { signal, cleanup } = createRequestSignal(opts.signal, opts.timeoutMs);
     try {
-      const resp = await this.fetchImpl(url, { method, headers, body, signal: composeSignal(opts.signal, opts.timeoutMs) });
-      if (resp.ok) return resp;
+      const resp = await this.fetchImpl(url, { method, headers, body, signal });
+      if (resp.ok) return { resp, cleanup };
       const text = await resp.text();
+      cleanup();
       const payload = tryParseJson(text);
       if (shouldFallbackDirect(resp.status, payload, opts.idempotent)) { this.leases.invalidate(sandboxId, ticket.ticket); return undefined; }
       throw errorFromResponse(resp.status, text, payload);
     } catch (err) {
+      cleanup();
       if (err instanceof RSandboxError || opts.signal?.aborted) throw err;
       if (isPreConnectError(err) || (opts.idempotent && err instanceof TypeError)) { this.leases.markUnreachable(sandboxId, ticket.ticket); return undefined; }
       this.leases.invalidate(sandboxId, ticket.ticket);
@@ -169,37 +280,57 @@ export class RSandboxClient {
     sandboxId: string,
     method: string,
     subpath: string,
-    opts?: { body?: unknown; query?: string; idempotent?: boolean; signal?: AbortSignal; timeoutMs?: number }
+    opts?: { body?: unknown; query?: string; idempotent?: boolean; signal?: AbortSignal; timeoutMs?: number; vaultSensitive?: boolean }
   ): Promise<T> {
+    validatePathSegment(sandboxId, "sandbox_id");
     const clean = subpath.replace(/^\/+/, "");
     const suffix = opts?.query ? `${clean}?${opts.query}` : clean;
     const timeoutMs = opts?.timeoutMs ?? this.timeoutMs;
     const direct = await this.tryDirectFetch(sandboxId, method, suffix, {
-      accept: "application/json", body: opts?.body, idempotent: opts?.idempotent ?? true, signal: opts?.signal, timeoutMs,
+      accept: "application/json", body: opts?.body, idempotent: opts?.idempotent ?? true, signal: opts?.signal, timeoutMs, vaultSensitive: opts?.vaultSensitive,
     });
-    if (direct) return this.decodeJson<T>(direct);
+    if (direct) {
+      try {
+        return await this.decodeJson<T>(direct.resp);
+      } finally {
+        direct.cleanup();
+      }
+    }
     return this.ctrlRequest<T>(method, sbxPath(sandboxId, suffix), { body: opts?.body, signal: opts?.signal, timeoutMs });
   }
 
-  private dataPost<T>(sandboxId: string, subpath: string, body: unknown, idempotent = true, extra?: { signal?: AbortSignal; timeoutMs?: number }): Promise<T> {
+  private dataPost<T>(sandboxId: string, subpath: string, body: unknown, idempotent = true, extra?: { signal?: AbortSignal; timeoutMs?: number; vaultSensitive?: boolean }): Promise<T> {
     return this.dataRequest<T>(sandboxId, "POST", subpath, { body, idempotent, ...extra });
   }
 
-  private async *dataStream<T>(sandboxId: string, subpath: string, body: unknown, signal?: AbortSignal, timeoutMs?: number): AsyncGenerator<T, void, unknown> {
+  private async *dataStream<T>(sandboxId: string, subpath: string, body: unknown, signal?: AbortSignal, timeoutMs?: number, vaultSensitive = false): AsyncGenerator<T, void, unknown> {
+    validatePathSegment(sandboxId, "sandbox_id");
     const clean = subpath.replace(/^\/+/, "");
     const effTimeout = timeoutMs ?? this.timeoutMs;
     const direct = await this.tryDirectFetch(sandboxId, "POST", clean, {
-      accept: "application/x-ndjson", body, idempotent: false, signal, timeoutMs: effTimeout,
+      accept: "application/x-ndjson", body, idempotent: false, signal, timeoutMs: effTimeout, vaultSensitive,
     });
-    if (direct) { yield* parseNdjsonStream<T>(direct.body, signal); return; }
-    const resp = await this.fetchImpl(`${this.baseUrl}${sbxPath(sandboxId, clean)}`, {
-      method: "POST",
-      headers: this.authHeaders({ Accept: "application/x-ndjson", "Content-Type": "application/json" }),
-      body: JSON.stringify(body),
-      signal: composeSignal(signal, effTimeout),
-    });
-    if (!resp.ok) await this.decodeJson(resp);
-    yield* parseNdjsonStream<T>(resp.body, signal);
+    if (direct) {
+      try {
+        yield* parseNdjsonStream<T>(direct.resp.body, signal);
+      } finally {
+        direct.cleanup();
+      }
+      return;
+    }
+    const { signal: reqSignal, cleanup } = createRequestSignal(signal, effTimeout);
+    try {
+      const resp = await this.fetchImpl(`${this.baseUrl}${sbxPath(sandboxId, clean)}`, {
+        method: "POST",
+        headers: this.authHeaders({ Accept: "application/x-ndjson", "Content-Type": "application/json" }),
+        body: JSON.stringify(body),
+        signal: reqSignal,
+      });
+      if (!resp.ok) await this.decodeJson(resp);
+      yield* parseNdjsonStream<T>(resp.body, signal);
+    } finally {
+      cleanup();
+    }
   }
 
   private async *abortableStream<T extends { event: string }, S>(
@@ -238,7 +369,7 @@ export class RSandboxClient {
   listTypePresets(profile?: string): Promise<SandboxTypePreset[]> { return this.ctrlRequest("GET", `/v1/types/presets${profile ? `?profile=${enc(profile)}` : ""}`); }
   upsertType(sandboxType: Record<string, unknown>): Promise<Record<string, unknown>> { return this.ctrlRequest("POST", "/v1/types", { body: sandboxType }); }
   listSandboxes(): Promise<SandboxInstance[]> { return this.ctrlRequest("GET", "/v1/sandboxes"); }
-  getSandbox(sandboxId: string): Promise<SandboxInstance> { return this.ctrlRequest("GET", sbxPath(sandboxId)); }
+  async getSandbox(sandboxId: string): Promise<SandboxInstance> { return this.ctrlRequest("GET", sbxPath(sandboxId)); }
 
   async createSandbox(opts: CreateSandboxOptions = {}): Promise<Sandbox> {
     const { idempotencyKey, autoHibernate, autoDestroy, ...rest } = opts;
@@ -251,16 +382,20 @@ export class RSandboxClient {
     return new Sandbox(this, await this.getSandbox(sandboxId), opts);
   }
 
-  startSandbox(sandboxId: string, opts?: { target_node?: string; require_linux_exec?: boolean }): Promise<SandboxInstance> {
+  async startSandbox(sandboxId: string, opts?: { target_node?: string; require_linux_exec?: boolean }): Promise<SandboxInstance> {
+    validatePathSegment(sandboxId, "sandbox_id");
+    this.leases.invalidate(sandboxId);
     return this.ctrlRequest("POST", sbxPath(sandboxId, "start"), { body: compact({ target_node: opts?.target_node, require_linux_exec: opts?.require_linux_exec ?? false }) });
   }
 
   async shutdownSandbox(sandboxId: string, mode: "hibernate" | "stop" | "destroy" = "hibernate", graceMs = 5000, keepRemote = false): Promise<Record<string, unknown>> {
+    validatePathSegment(sandboxId, "sandbox_id");
     this.leases.invalidate(sandboxId);
     return this.ctrlRequest("POST", sbxPath(sandboxId, "shutdown"), { body: { mode, grace_ms: graceMs, keep_remote: keepRemote } });
   }
 
   async deleteSandbox(sandboxId: string, keepRemote = false): Promise<Record<string, unknown>> {
+    validatePathSegment(sandboxId, "sandbox_id");
     this.leases.invalidate(sandboxId);
     return this.ctrlRequest("DELETE", `${sbxPath(sandboxId)}${keepRemote ? "?keep_remote=true" : ""}`);
   }
@@ -272,24 +407,37 @@ export class RSandboxClient {
     return new Sandbox(this, child);
   }
 
-  checkpointSandbox(sandboxId: string): Promise<Record<string, unknown>> { return this.ctrlRequest("POST", sbxPath(sandboxId, "checkpoint")); }
-  mintLeaseTicket(sandboxId: string, ttlSecs = 60): Promise<LeaseTicket> { return this.ctrlRequest("POST", sbxPath(sandboxId, "lease-ticket"), { body: { ttl_secs: ttlSecs } }); }
+  async checkpointSandbox(sandboxId: string): Promise<Record<string, unknown>> { return this.ctrlRequest("POST", sbxPath(sandboxId, "checkpoint")); }
+  async mintLeaseTicket(sandboxId: string, ttlSecs = 60): Promise<LeaseTicket> { return this.ctrlRequest("POST", sbxPath(sandboxId, "lease-ticket"), { body: { ttl_secs: ttlSecs } }); }
 
   // ---------------- Data Plane: Exec ----------------
 
-  exec(sandboxId: string, command: string[], opts: ExecOptions = {}): Promise<ExecResponse> {
-    const { signal, ...rest } = opts;
-    return this.dataPost(sandboxId, "exec", compact({ command, workdir: "/workspace", env: {}, auto_wake: true, ...rest }), false, { signal, timeoutMs: this.effectiveTimeoutMs(rest.timeout_ms) });
+  async exec(sandboxId: string, command: string[], opts: ExecOptions = {}): Promise<ExecResponse> {
+    const { signal, keychain_keys, ...rest } = opts;
+    return this.dataPost(
+      sandboxId,
+      "exec",
+      compact({ command, workdir: "/workspace", env: {}, auto_wake: true, ...rest, keychain_keys: validateKeychainKeys(keychain_keys) }),
+      false,
+      { signal, timeoutMs: this.effectiveTimeoutMs(rest.timeout_ms), vaultSensitive: true },
+    );
   }
 
   execStream(sandboxId: string, command: string[], opts: ExecOptions = {}): AsyncGenerator<ExecStreamEvent, void, unknown> {
-    const { signal, ...rest } = opts;
-    const stream = this.dataStream<ExecStreamEvent>(sandboxId, "exec/stream", compact({ command, workdir: "/workspace", env: {}, auto_wake: true, ...rest }), signal, this.effectiveTimeoutMs(rest.timeout_ms));
+    const { signal, keychain_keys, ...rest } = opts;
+    const stream = this.dataStream<ExecStreamEvent>(
+      sandboxId,
+      "exec/stream",
+      compact({ command, workdir: "/workspace", env: {}, auto_wake: true, ...rest, keychain_keys: validateKeychainKeys(keychain_keys) }),
+      signal,
+      this.effectiveTimeoutMs(rest.timeout_ms),
+      true,
+    );
     return this.abortableStream(stream, signal, (ev) => (ev.event === "started" ? ev.exec_id : undefined), (eid) => this.killExec(sandboxId, eid));
   }
 
-  listExecs(sandboxId: string): Promise<ActiveExecInfo[]> { return this.dataRequest(sandboxId, "GET", "execs"); }
-  killExec(sandboxId: string, execId: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "POST", `execs/${enc(execId)}/kill`); }
+  async listExecs(sandboxId: string): Promise<ActiveExecInfo[]> { return this.dataRequest(sandboxId, "GET", "execs"); }
+  async killExec(sandboxId: string, execId: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "POST", `execs/${encSeg(execId, "exec_id")}/kill`); }
 
   // ---------------- Data Plane: Workspace FS ----------------
 
@@ -298,12 +446,58 @@ export class RSandboxClient {
     return { ...raw, size_bytes: typeof raw.size_bytes === "number" ? raw.size_bytes : typeof raw.size === "number" ? raw.size : 0 };
   }
 
-  fsWrite(sandboxId: string, path: string, content: string, opts?: { encoding?: "utf-8" | "base64"; append?: boolean }): Promise<Record<string, unknown>> {
-    return this.dataPost(sandboxId, "fs/write", { path, content, encoding: opts?.encoding ?? "utf-8", append: opts?.append ?? false, auto_wake: true }, !opts?.append);
+  async fsDownload(sandboxId: string, path: string, opts?: { auto_wake?: boolean; signal?: AbortSignal }): Promise<{ bytes: Uint8Array; path: string; size: number }> {
+    validatePathSegment(sandboxId, "sandbox_id");
+    const body = { path, auto_wake: opts?.auto_wake ?? true };
+    const direct = await this.tryDirectFetch(sandboxId, "POST", "fs/download", {
+      accept: "application/octet-stream", body, idempotent: true, signal: opts?.signal, timeoutMs: this.timeoutMs,
+    });
+    const finish = async (resp: Response, cleanup: () => void) => {
+      try {
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const resolvedPath = resp.headers.get("x-rsandbox-file-path") || path;
+        const rawLen = resp.headers.get("content-length");
+        const size = rawLen !== null && /^\d+$/.test(rawLen) ? Number(rawLen) : bytes.byteLength;
+        return { bytes, path: resolvedPath, size };
+      } finally {
+        cleanup();
+      }
+    };
+    if (direct) return finish(direct.resp, direct.cleanup);
+    const { signal, cleanup } = createRequestSignal(opts?.signal, this.timeoutMs);
+    let resp: Response;
+    try {
+      resp = await this.fetchImpl(`${this.baseUrl}${sbxPath(sandboxId, "fs/download")}`, {
+        method: "POST",
+        headers: this.authHeaders({ Accept: "application/octet-stream", "Content-Type": "application/json" }),
+        body: JSON.stringify(body),
+        signal,
+      });
+      if (!resp.ok) {
+        await this.decodeJson(resp);
+      }
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+    return finish(resp, cleanup);
   }
 
-  fsWriteBytes(sandboxId: string, path: string, bytes: Uint8Array, opts?: { append?: boolean }): Promise<Record<string, unknown>> {
-    return this.fsWrite(sandboxId, path, encodeBase64(bytes), { encoding: "base64", append: opts?.append });
+  fsWrite(sandboxId: string, path: string, content: string, opts?: { encoding?: "utf-8" | "base64"; append?: boolean; create_new?: boolean }): Promise<Record<string, unknown>> {
+    const createNew = Boolean(opts?.create_new);
+    return this.dataPost(
+      sandboxId,
+      "fs/write",
+      {
+        path, content, encoding: opts?.encoding ?? "utf-8", append: opts?.append ?? false,
+        ...(createNew ? { create_new: true } : {}), auto_wake: true,
+      },
+      !opts?.append && !createNew,
+    );
+  }
+
+  fsWriteBytes(sandboxId: string, path: string, bytes: Uint8Array, opts?: { append?: boolean; create_new?: boolean }): Promise<Record<string, unknown>> {
+    return this.fsWrite(sandboxId, path, encodeBase64(bytes), { encoding: "base64", append: opts?.append, create_new: opts?.create_new });
   }
 
   fsPatch(sandboxId: string, path: string, opts: FsPatchOptions): Promise<FsPatchResponse> {
@@ -342,48 +536,71 @@ export class RSandboxClient {
 
   // ---------------- Data Plane: Persistent Sessions ----------------
 
-  sessionCreate(sandboxId: string, opts?: { kind?: SessionKind; workdir?: string; env?: Record<string, string>; idle_timeout_secs?: number }): Promise<SessionInfo> {
-    return this.dataPost(sandboxId, "sessions", compact({ kind: opts?.kind ?? "shell", workdir: opts?.workdir ?? "/workspace", env: opts?.env ?? {}, idle_timeout_secs: opts?.idle_timeout_secs, auto_wake: true }), false);
+  async sessionCreate(sandboxId: string, opts?: { kind?: SessionKind; workdir?: string; env?: Record<string, string>; keychain_keys?: string[]; idle_timeout_secs?: number }): Promise<SessionInfo> {
+    return this.dataPost(
+      sandboxId,
+      "sessions",
+      compact({
+        kind: opts?.kind ?? "shell", workdir: opts?.workdir ?? "/workspace", env: opts?.env ?? {},
+        keychain_keys: validateKeychainKeys(opts?.keychain_keys), idle_timeout_secs: opts?.idle_timeout_secs, auto_wake: true,
+      }),
+      false,
+      { vaultSensitive: true },
+    );
   }
 
   async sessionList(sandboxId: string): Promise<SessionInfo[]> { return unwrapList<SessionInfo>(await this.dataRequest<unknown>(sandboxId, "GET", "sessions"), "sessions"); }
 
-  sessionExec(sandboxId: string, sessionId: string, code: string, opts?: { timeout_ms?: number; max_output_bytes?: number; auto_attach_images?: boolean; signal?: AbortSignal }): Promise<SessionExecResponse> {
-    return this.dataPost(sandboxId, `sessions/${enc(sessionId)}/exec`, compact({ code, timeout_ms: opts?.timeout_ms, max_output_bytes: opts?.max_output_bytes, auto_attach_images: opts?.auto_attach_images ?? false, auto_wake: true }), false, { signal: opts?.signal, timeoutMs: this.effectiveTimeoutMs(opts?.timeout_ms) });
+  async sessionExec(sandboxId: string, sessionId: string, code: string, opts?: { timeout_ms?: number; max_output_bytes?: number; auto_attach_images?: boolean; signal?: AbortSignal }): Promise<SessionExecResponse> {
+    return this.dataPost(sandboxId, `sessions/${encSeg(sessionId, "session_id")}/exec`, compact({ code, timeout_ms: opts?.timeout_ms, max_output_bytes: opts?.max_output_bytes, auto_attach_images: opts?.auto_attach_images ?? false, auto_wake: true }), false, { signal: opts?.signal, timeoutMs: this.effectiveTimeoutMs(opts?.timeout_ms) });
   }
 
   sessionExecStream(sandboxId: string, sessionId: string, code: string, opts?: { timeout_ms?: number; max_output_bytes?: number; auto_attach_images?: boolean; signal?: AbortSignal }): AsyncGenerator<SessionStreamEvent, void, unknown> {
-    const stream = this.dataStream<SessionStreamEvent>(sandboxId, `sessions/${enc(sessionId)}/exec/stream`, compact({ code, timeout_ms: opts?.timeout_ms, max_output_bytes: opts?.max_output_bytes, auto_attach_images: opts?.auto_attach_images ?? false, auto_wake: true }), opts?.signal, this.effectiveTimeoutMs(opts?.timeout_ms));
+    const stream = this.dataStream<SessionStreamEvent>(sandboxId, `sessions/${encSeg(sessionId, "session_id")}/exec/stream`, compact({ code, timeout_ms: opts?.timeout_ms, max_output_bytes: opts?.max_output_bytes, auto_attach_images: opts?.auto_attach_images ?? false, auto_wake: true }), opts?.signal, this.effectiveTimeoutMs(opts?.timeout_ms));
     return this.abortableStream(stream, opts?.signal, () => true, () => this.sessionInterrupt(sandboxId, sessionId));
   }
 
-  sessionInterrupt(sandboxId: string, sessionId: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "POST", `sessions/${enc(sessionId)}/interrupt`); }
-  sessionClose(sandboxId: string, sessionId: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "DELETE", `sessions/${enc(sessionId)}`); }
+  async sessionInterrupt(sandboxId: string, sessionId: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "POST", `sessions/${encSeg(sessionId, "session_id")}/interrupt`); }
+  async sessionClose(sandboxId: string, sessionId: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "DELETE", `sessions/${encSeg(sessionId, "session_id")}`); }
 
   // ---------------- Data Plane: Managed Background Services ----------------
 
-  serviceStart(sandboxId: string, name: string, command: string[], opts?: { workdir?: string; env?: Record<string, string>; ready_regex?: string; wait_ready_ms?: number }): Promise<ServiceInfo> {
-    return this.dataPost(sandboxId, "services", compact({ name, command, workdir: opts?.workdir ?? "/workspace", env: opts?.env ?? {}, ready_regex: opts?.ready_regex, wait_ready_ms: opts?.wait_ready_ms, auto_wake: true }), false, { timeoutMs: this.effectiveTimeoutMs(opts?.wait_ready_ms) });
+  async serviceStart(sandboxId: string, name: string, command: string[], opts?: { workdir?: string; env?: Record<string, string>; keychain_keys?: string[]; ready_regex?: string; wait_ready_ms?: number }): Promise<ServiceInfo> {
+    validatePathSegment(name, "service_name");
+    return this.dataPost(
+      sandboxId,
+      "services",
+      compact({
+        name, command, workdir: opts?.workdir ?? "/workspace", env: opts?.env ?? {},
+        keychain_keys: validateKeychainKeys(opts?.keychain_keys), ready_regex: opts?.ready_regex,
+        wait_ready_ms: opts?.wait_ready_ms, auto_wake: true,
+      }),
+      false,
+      { timeoutMs: this.effectiveTimeoutMs(opts?.wait_ready_ms), vaultSensitive: true },
+    );
   }
 
   async serviceList(sandboxId: string): Promise<ServiceInfo[]> { return unwrapList<ServiceInfo>(await this.dataRequest<unknown>(sandboxId, "GET", "services"), "services"); }
 
-  serviceLogs(sandboxId: string, name: string, opts?: { tail?: number; since_seq?: number }): Promise<ServiceLogsResponse> {
+  async serviceLogs(sandboxId: string, name: string, opts?: { tail?: number; since_seq?: number }): Promise<ServiceLogsResponse> {
     const params = new URLSearchParams({ auto_wake: "true" });
     if (opts?.tail !== undefined) params.set("tail", String(opts.tail));
     if (opts?.since_seq !== undefined) params.set("since_seq", String(opts.since_seq));
-    return this.dataRequest(sandboxId, "GET", `services/${enc(name)}/logs`, { query: params.toString() });
+    return this.dataRequest(sandboxId, "GET", `services/${encSeg(name, "service_name")}/logs`, { query: params.toString() });
   }
 
-  serviceStop(sandboxId: string, name: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "DELETE", `services/${enc(name)}`); }
+  async serviceStop(sandboxId: string, name: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "DELETE", `services/${encSeg(name, "service_name")}`); }
 
   // ---------------- Snapshots & Keychain ----------------
 
-  snapshotList(sandboxId: string): Promise<Record<string, unknown>> { return this.ctrlRequest("GET", sbxPath(sandboxId, "snapshots")); }
-  snapshotCreate(sandboxId: string, name: string, autoWake = true): Promise<Record<string, unknown>> { return this.ctrlRequest("POST", sbxPath(sandboxId, "snapshots"), { body: { name, auto_wake: autoWake } }); }
-  snapshotRestore(sandboxId: string, name: string, autoWake = true): Promise<Record<string, unknown>> { return this.ctrlRequest("POST", sbxPath(sandboxId, `snapshots/${enc(name)}/restore?auto_wake=${autoWake}`)); }
-  snapshotDelete(sandboxId: string, name: string): Promise<Record<string, unknown>> { return this.ctrlRequest("DELETE", sbxPath(sandboxId, `snapshots/${enc(name)}`)); }
-  keychainList(sandboxId: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "GET", "keychain"); }
+  async snapshotList(sandboxId: string): Promise<Record<string, unknown>> { return this.ctrlRequest("GET", sbxPath(sandboxId, "snapshots")); }
+  async snapshotCreate(sandboxId: string, name: string, autoWake = true): Promise<Record<string, unknown>> {
+    validatePathSegment(name, "snapshot_name");
+    return this.ctrlRequest("POST", sbxPath(sandboxId, "snapshots"), { body: { name, auto_wake: autoWake } });
+  }
+  async snapshotRestore(sandboxId: string, name: string, autoWake = true): Promise<Record<string, unknown>> { return this.ctrlRequest("POST", sbxPath(sandboxId, `snapshots/${encSeg(name, "snapshot_name")}/restore?auto_wake=${autoWake}`)); }
+  async snapshotDelete(sandboxId: string, name: string): Promise<Record<string, unknown>> { return this.ctrlRequest("DELETE", sbxPath(sandboxId, `snapshots/${encSeg(name, "snapshot_name")}`)); }
+  async keychainList(sandboxId: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "GET", "keychain"); }
   async keychainGet(sandboxId: string, key: string, opts?: KeychainGetOptions): Promise<Record<string, unknown>> {
     const sub = `keychain/${encodeKeychainPath(key)}`;
     if (opts?.raw_ref) return this.ctrlRequest("GET", sbxPath(sandboxId, `${sub}?raw_ref=true`));
@@ -391,16 +608,28 @@ export class RSandboxClient {
     if (res && res.source === "vault" && !res.value) return this.ctrlRequest("GET", sbxPath(sandboxId, sub));
     return res;
   }
-  keychainSet(sandboxId: string, key: string, valueOrInput: KeychainSetInput): Promise<Record<string, unknown>> {
+  async keychainSet(sandboxId: string, key: string, valueOrInput: KeychainSetInput): Promise<Record<string, unknown>> {
     const sub = `keychain/${encodeKeychainPath(key)}`;
     if (typeof valueOrInput === "string") return this.dataRequest(sandboxId, "PUT", sub, { body: { value: valueOrInput } });
     const hasVal = valueOrInput.value !== undefined;
     const hasRef = valueOrInput.vault_ref !== undefined;
-    if (hasVal === hasRef) throw new Error("keychainSet requires exactly one of value or vault_ref");
-    if (hasRef) return this.ctrlRequest("PUT", sbxPath(sandboxId, sub), { body: { vault_ref: valueOrInput.vault_ref } });
+    if (hasVal === hasRef) throw new RSandboxError("keychainSet requires exactly one of value or vault_ref", { statusCode: 400, code: "INVALID_ARGUMENT" });
+    if (hasRef) {
+      const res = await this.ctrlRequest<Record<string, unknown>>("PUT", sbxPath(sandboxId, sub), { body: { vault_ref: valueOrInput.vault_ref } });
+      this.leases.invalidate(sandboxId);
+      return res;
+    }
     return this.dataRequest(sandboxId, "PUT", sub, { body: { value: valueOrInput.value } });
   }
-  keychainDelete(sandboxId: string, key: string): Promise<Record<string, unknown>> { return this.dataRequest(sandboxId, "DELETE", `keychain/${encodeKeychainPath(key)}`); }
+  async keychainDelete(sandboxId: string, key: string): Promise<Record<string, unknown>> {
+    const sub = `keychain/${encodeKeychainPath(key)}`;
+    const hadVaultBefore = Boolean(this.leases.get(sandboxId)?.has_vault_keychain);
+    const res = await this.dataRequest<Record<string, unknown>>(sandboxId, "DELETE", sub, { vaultSensitive: true });
+    if (hadVaultBefore || this.leases.get(sandboxId)?.has_vault_keychain) {
+      this.leases.invalidate(sandboxId);
+    }
+    return res;
+  }
 }
 
 export class Sandbox {
@@ -426,6 +655,7 @@ export class Sandbox {
 
   readonly fs = {
     read: this.bind("fsRead"),
+    download: this.bind("fsDownload"),
     readBytes: async (path: string, maxBytes?: number): Promise<Uint8Array> => {
       const r = await this.client.fsRead(this.id, path, maxBytes);
       return r.encoding === "base64" ? decodeBase64(r.content) : new TextEncoder().encode(r.content);

@@ -95,8 +95,58 @@ fn default_alpine_minirootfs_url() -> Result<String> {
 }
 
 fn download_file(url: &str, dest: &Path) -> Result<()> {
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(60)).build();
-    let resp = agent.get(url).call().map_err(|e| SandboxError::io_err(format!("failed to download rootfs from '{url}': {e}")))?;
+    const MAX_REDIRECTS: usize = 5;
+    let is_https = |u: &str| u.len() >= 8 && u[..8].eq_ignore_ascii_case("https://");
+    let is_http = |u: &str| u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://");
+    let started_https = is_https(url);
+    if !started_https && !is_http(url) {
+        return Err(SandboxError::invalid_arg(format!("unsupported URL scheme in '{url}'")));
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .build();
+    let mut current_url = url.to_string();
+    let resp = {
+        let mut final_resp = None;
+        for _ in 0..=MAX_REDIRECTS {
+            let r = match agent.get(&current_url).call() {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                Err(e) => return Err(SandboxError::io_err(format!("failed to download rootfs from '{current_url}': {e}"))),
+            };
+            let status = r.status();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let loc = r.header("location").ok_or_else(|| {
+                    SandboxError::io_err(format!("download server returned HTTP {status} without Location header"))
+                })?;
+                let next_url = crate::image::oci::resolve_redirect_url(&current_url, loc)?;
+                if started_https && !is_https(&next_url) {
+                    return Err(SandboxError::invalid_arg(format!(
+                        "refusing HTTPS-to-HTTP redirect downgrade from '{current_url}' to '{next_url}'"
+                    )));
+                }
+                if !is_https(&next_url) && !is_http(&next_url) {
+                    return Err(SandboxError::invalid_arg(format!("unsupported redirect URL scheme in '{next_url}'")));
+                }
+                if started_https {
+                    crate::image::oci::validate_public_remote_url(&next_url, false)?;
+                }
+                current_url = next_url;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(SandboxError::io_err(format!(
+                    "failed to download rootfs from '{current_url}': HTTP {status}"
+                )));
+            }
+            final_resp = Some(r);
+            break;
+        }
+        final_resp.ok_or_else(|| {
+            SandboxError::io_err(format!("download from '{url}' exceeded maximum redirects ({MAX_REDIRECTS})"))
+        })?
+    };
     let copied = std::io::copy(&mut resp.into_reader().take(MAX_DOWNLOAD_BYTES + 1), &mut fs::File::create(dest)?)?;
     if copied > MAX_DOWNLOAD_BYTES {
         let _ = fs::remove_file(dest);
@@ -125,7 +175,7 @@ pub fn build_filtered_command_rootfs_with_extra_dirs(base_rootfs: &Path, allow_c
             if !resolved.is_empty() { bin_dirs.insert(resolved); }
         }
     }
-    hardlink_tree_filtered(base_rootfs, stage_dir, Path::new(""), &bin_dirs, &allowed)?;
+    hardlink_tree_filtered(base_rootfs, stage_dir, Path::new(""), &bin_dirs, &allowed, 0)?;
 
     for bin_rel in &bin_dirs {
         let Some(dir) = resolve_existing_confined_dir(stage_dir, Path::new(bin_rel)) else { continue };
@@ -185,7 +235,13 @@ fn materialize_symlink_chain_confined(base_rootfs: &Path, stage_dir: &Path, star
     Ok(())
 }
 
-fn hardlink_tree_filtered(src_root: &Path, dst_root: &Path, rel: &Path, bin_dirs: &BTreeSet<String>, allowed: &BTreeSet<String>) -> Result<()> {
+fn hardlink_tree_filtered(src_root: &Path, dst_root: &Path, rel: &Path, bin_dirs: &BTreeSet<String>, allowed: &BTreeSet<String>, depth: usize) -> Result<()> {
+    if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+        return Err(SandboxError::invalid_arg(format!(
+            "rootfs directory nesting exceeds maximum supported depth ({})",
+            crate::storage::MAX_WORKSPACE_DEPTH
+        )));
+    }
     let (cur_src, cur_dst) = (src_root.join(rel), dst_root.join(rel));
     fs::create_dir_all(&cur_dst)?;
     let in_bin_dir = bin_dirs.contains(rel.to_string_lossy().as_ref());
@@ -197,7 +253,7 @@ fn hardlink_tree_filtered(src_root: &Path, dst_root: &Path, rel: &Path, bin_dirs
         let meta = fs::symlink_metadata(&src_path)?;
         let ft = meta.file_type();
         if ft.is_dir() {
-            hardlink_tree_filtered(src_root, dst_root, &child_rel, bin_dirs, allowed)?;
+            hardlink_tree_filtered(src_root, dst_root, &child_rel, bin_dirs, allowed, depth + 1)?;
             let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode((meta.permissions().mode() & 0o0777) | 0o700));
         } else if !in_bin_dir || allowed.contains(fname.to_string_lossy().as_ref()) {
             if ft.is_symlink() { symlink(fs::read_link(&src_path)?, &dst_path)?; }

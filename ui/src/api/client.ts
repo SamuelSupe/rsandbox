@@ -62,8 +62,56 @@ export const setApiToken = (t: string | null) => { activeToken = t?.trim() || nu
 export const getApiToken = (): string | null => activeToken;
 export const setOnUnauthorized = (fn: (() => void) | null) => { onUnauthorizedHandler = fn; };
 
+const FORBIDDEN_SEG_RE = /[/\\?#%\x00-\x1f\x7f]/;
+const KEYCHAIN_SEG_RE = /^[A-Za-z0-9._:-]+$/;
+
+export function validatePathSegment(value: string, label = 'path segment'): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ApiError(400, 'INVALID_ARGUMENT', `Invalid ${label}: must be a non-empty string`);
+  }
+  if (value === '.' || value === '..') {
+    throw new ApiError(400, 'INVALID_ARGUMENT', `Invalid ${label} '${value}': dot path segments are not allowed`);
+  }
+  if (FORBIDDEN_SEG_RE.test(value)) {
+    throw new ApiError(400, 'INVALID_ARGUMENT', `Invalid ${label} '${value}': contains forbidden path or control character`);
+  }
+  return value;
+}
+
+export const encodePathSegment = (value: string, label = 'path segment'): string =>
+  encodeURIComponent(validatePathSegment(value, label));
+
+export function validateKeychainKey(key: string): string {
+  if (typeof key !== 'string') {
+    throw new ApiError(400, 'INVALID_ARGUMENT', 'Invalid keychain key: must be a string');
+  }
+  if (key !== key.trim()) {
+    throw new ApiError(400, 'INVALID_ARGUMENT', `Invalid keychain key '${key}': leading or trailing whitespace is not allowed`);
+  }
+  if (key.length > 256) {
+    throw new ApiError(400, 'INVALID_ARGUMENT', 'Invalid keychain key: exceeds maximum length');
+  }
+  const norm = key.replace(/^\/+/, '');
+  if (!norm || norm.length > 128) {
+    throw new ApiError(400, 'INVALID_ARGUMENT', 'Invalid keychain key: must be 1..=128 characters');
+  }
+  if (norm.includes('..') || norm.endsWith('/')) {
+    throw new ApiError(400, 'INVALID_ARGUMENT', `Invalid keychain key '${key}': cannot contain '..' or trailing '/'`);
+  }
+  const segs = norm.split('/');
+  for (const seg of segs) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new ApiError(400, 'INVALID_ARGUMENT', `Invalid keychain key '${key}': empty or dot segments are not allowed`);
+    }
+    if (!KEYCHAIN_SEG_RE.test(seg)) {
+      throw new ApiError(400, 'INVALID_ARGUMENT', `Invalid keychain key '${key}': only ASCII alphanumeric and . _ - / : are allowed`);
+    }
+  }
+  return norm;
+}
+
 export const encodeKeychainKey = (key: string): string =>
-  key.replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
+  validateKeychainKey(key).split('/').map(encodeURIComponent).join('/');
 
 export const qs = (params: Record<string, string | number | boolean | undefined | null>): string => {
   const sp = new URLSearchParams();
@@ -74,7 +122,7 @@ export const qs = (params: Record<string, string | number | boolean | undefined 
   return s ? `?${s}` : '';
 };
 
-export const sbx = (id: string, p = ''): string => `/v1/sandboxes/${encodeURIComponent(id)}${p}`;
+export const sbx = (id: string, p = ''): string => `/v1/sandboxes/${encodePathSegment(id, 'sandbox_id')}${p}`;
 
 export const keychainPath = (id: string, key: string, db_path?: string, raw_ref?: boolean): string =>
   sbx(id, `/keychain/${encodeKeychainKey(key)}${qs({ db_path, raw_ref: raw_ref ? 'true' : undefined })}`);
@@ -97,7 +145,8 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
 
 interface RequestOpts {
   method?: string; body?: unknown; headers?: Record<string, string>;
-  skipAuth?: boolean; overrideToken?: string; signal?: AbortSignal; timeoutMs?: number;
+  skipAuth?: boolean; overrideToken?: string; suppressUnauthorizedLogout?: boolean;
+  signal?: AbortSignal; timeoutMs?: number;
 }
 
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -107,13 +156,17 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
   signal?.addEventListener('abort', onAbort, { once: true });
 });
 
-async function rawFetch(path: string, opts: RequestOpts = {}): Promise<Response> {
+async function rawFetchConsume<T>(
+  path: string,
+  opts: RequestOpts,
+  consume: (resp: Response, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   const method = (opts.method ?? 'GET').toUpperCase();
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
   if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
     headers[CSRF_HEADER_NAME] = '1';
   }
-  const tok = opts.overrideToken?.trim() || activeToken;
+  const tok = opts.overrideToken !== undefined ? (opts.overrideToken.trim() || null) : activeToken;
   if (!opts.skipAuth && tok) headers['Authorization'] = `Bearer ${tok}`;
   let body: string | undefined;
   if (opts.body !== undefined) {
@@ -134,19 +187,26 @@ async function rawFetch(path: string, opts: RequestOpts = {}): Promise<Response>
     const tid = timeoutMs && timeoutMs > 0
       ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs)
       : null;
+    let headersReceived = false;
     try {
       const resp = await fetch(path, { method, headers, body, credentials: 'same-origin', signal: controller.signal });
+      headersReceived = true;
       if (!resp.ok) {
         const err = await parseErrorResponse(resp);
-        if (resp.status === 401 && !opts.overrideToken && !opts.skipAuth) onUnauthorizedHandler?.();
+        if (resp.status === 401 && opts.overrideToken === undefined && !opts.skipAuth && !opts.suppressUnauthorizedLogout) {
+          onUnauthorizedHandler?.();
+        }
         throw err;
       }
-      return resp;
+      const result = await consume(resp, controller.signal);
+      if (timedOut) throw new ApiError(504, 'CLIENT_TIMEOUT', `Request timed out after ${timeoutMs}ms`);
+      if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      return result;
     } catch (err) {
       if (err instanceof ApiError) throw err;
       lastErr = timedOut ? new ApiError(504, 'CLIENT_TIMEOUT', `Request timed out after ${timeoutMs}ms`) : err;
       if ((opts.signal?.aborted || isAbortError(err)) && !timedOut) throw err;
-      if (attempt < maxAttempts && err instanceof TypeError) { await sleep(150, opts.signal); continue; }
+      if (!headersReceived && attempt < maxAttempts && err instanceof TypeError) { await sleep(150, opts.signal); continue; }
       throw lastErr;
     } finally {
       if (tid !== null) clearTimeout(tid);
@@ -157,18 +217,26 @@ async function rawFetch(path: string, opts: RequestOpts = {}): Promise<Response>
 }
 
 async function requestJson<T>(path: string, opts: RequestOpts = {}): Promise<T> {
-  const resp = await rawFetch(path, { ...opts, headers: { Accept: 'application/json', ...(opts.headers ?? {}) } });
-  return resp.status === 204 ? (undefined as T) : ((await resp.json()) as T);
+  return rawFetchConsume(
+    path,
+    { ...opts, headers: { Accept: 'application/json', ...(opts.headers ?? {}) } },
+    async (resp) => (resp.status === 204 ? (undefined as T) : ((await resp.json()) as T)),
+  );
 }
 
 async function requestText(path: string, opts: RequestOpts = {}): Promise<string> {
-  return (await rawFetch(path, opts)).text();
+  return rawFetchConsume(path, opts, (resp) => resp.text());
 }
 
 async function requestNdjson<T>(path: string, body: unknown, onEvent: (ev: T) => void, signal?: AbortSignal): Promise<void> {
-  const resp = await rawFetch(path, { method: 'POST', body, headers: { Accept: 'application/x-ndjson' }, signal, timeoutMs: 0 });
-  if (!resp.body) throw new ApiError(500, 'STREAM_UNSUPPORTED', 'Browser returned empty stream body');
-  await readNdjsonStream<T>(resp.body, onEvent, signal);
+  await rawFetchConsume(
+    path,
+    { method: 'POST', body, headers: { Accept: 'application/x-ndjson' }, signal, timeoutMs: 0 },
+    async (resp, reqSignal) => {
+      if (!resp.body) throw new ApiError(500, 'STREAM_UNSUPPORTED', 'Browser returned empty stream body');
+      await readNdjsonStream<T>(resp.body, onEvent, reqSignal);
+    },
+  );
 }
 
 /** Parses MCP response: JSON directly, or extracts JSON-RPC message if server replies text/event-stream. */
@@ -193,7 +261,7 @@ export async function parseMcpResponse(resp: Response): Promise<Record<string, u
 
 const post = <T>(path: string, body?: unknown, opts?: RequestOpts) => requestJson<T>(path, { ...opts, method: 'POST', body });
 const del = <T>(path: string) => requestJson<T>(path, { method: 'DELETE' });
-const enc = encodeURIComponent;
+const seg = encodePathSegment;
 
 export const api = {
   // Public probes & Auth
@@ -210,28 +278,28 @@ export const api = {
 
   // Nodes
   listNodes: (signal?: AbortSignal) => requestJson<NodeRecord[]>('/v1/nodes', { signal }),
-  drainNode: (id: string) => post<NodeRecord>(`/v1/nodes/${enc(id)}/drain`),
-  uncordonNode: (id: string) => post<NodeRecord>(`/v1/nodes/${enc(id)}/uncordon`),
+  drainNode: (id: string) => post<NodeRecord>(`/v1/nodes/${seg(id, 'node_id')}/drain`),
+  uncordonNode: (id: string) => post<NodeRecord>(`/v1/nodes/${seg(id, 'node_id')}/uncordon`),
 
   // Images
   listImages: (signal?: AbortSignal) => requestJson<ImageManifest[]>('/v1/images', { signal }),
   pullImage: (req: PullImageRequest) => post<ImageManifest>('/v1/images/pull', req),
-  deleteImage: (name: string, force = false) => del<{ ok: boolean; deleted: string }>(`/v1/images/${enc(name)}${qs({ force: force || undefined })}`),
+  deleteImage: (name: string, force = false) => del<{ ok: boolean; deleted: string }>(`/v1/images/${seg(name, 'image_name')}${qs({ force: force || undefined })}`),
   pullImageStream: (req: PullImageRequest, onEvent: (ev: ImagePullStreamEvent) => void, signal?: AbortSignal) =>
     requestNdjson<ImagePullStreamEvent>('/v1/images/pull/stream', req, onEvent, signal),
 
   // Profiles
   listProfiles: (signal?: AbortSignal) => requestJson<SandboxProfile[]>('/v1/profiles', { signal }),
-  getProfile: (name: string) => requestJson<SandboxProfile>(`/v1/profiles/${enc(name)}`),
+  getProfile: (name: string) => requestJson<SandboxProfile>(`/v1/profiles/${seg(name, 'profile_name')}`),
   upsertProfile: (profile: SandboxProfile) => post<SandboxProfile>('/v1/profiles', profile),
-  deleteProfile: (name: string) => del<{ ok: boolean }>(`/v1/profiles/${enc(name)}`),
+  deleteProfile: (name: string) => del<{ ok: boolean }>(`/v1/profiles/${seg(name, 'profile_name')}`),
 
   // Sandbox Types
   listTypes: (signal?: AbortSignal) => requestJson<SandboxType[]>('/v1/types', { signal }),
   listTypePresets: (profile?: string, signal?: AbortSignal) =>
     requestJson<SandboxTypePreset[]>(`/v1/types/presets${qs({ profile })}`, { signal }),
   upsertType: (st: SandboxType) => post<SandboxType>('/v1/types', st),
-  deleteType: (name: string, force = false) => del<{ ok: boolean }>(`/v1/types/${enc(name)}${qs({ force: force || undefined })}`),
+  deleteType: (name: string, force = false) => del<{ ok: boolean }>(`/v1/types/${seg(name, 'type_name')}${qs({ force: force || undefined })}`),
 
   // Sandboxes
   listSandboxes: (signal?: AbortSignal) => requestJson<SandboxInstance[]>('/v1/sandboxes', { signal }),
@@ -254,7 +322,7 @@ export const api = {
 
   // Execs
   listExecs: (id: string, signal?: AbortSignal) => requestJson<ActiveExecInfo[]>(sbx(id, '/execs'), { signal }),
-  killExec: (id: string, execId: string) => post<{ ok: boolean; exec_id: string; killed: boolean }>(sbx(id, `/execs/${enc(execId)}/kill`)),
+  killExec: (id: string, execId: string) => post<{ ok: boolean; exec_id: string; killed: boolean }>(sbx(id, `/execs/${seg(execId, 'exec_id')}/kill`)),
   execStream: (id: string, req: ExecRequest, onEvent: (ev: ExecStreamEvent) => void, signal?: AbortSignal) =>
     requestNdjson<ExecStreamEvent>(sbx(id, '/exec/stream'), req, onEvent, signal),
 
@@ -263,20 +331,24 @@ export const api = {
     post<FsEntryInfo[]>(sbx(id, '/fs/list'), { path, auto_wake }, { signal }),
   fsRead: (id: string, path: string, max_bytes = 2 * 1024 * 1024, auto_wake = true, signal?: AbortSignal) =>
     post<FsReadOutput>(sbx(id, '/fs/read'), { path, max_bytes, auto_wake }, { signal }),
-  fsDownload: async (id: string, path: string, auto_wake = true, signal?: AbortSignal): Promise<{ blob: Blob; path: string; size: number }> => {
-    const resp = await rawFetch(sbx(id, '/fs/download'), {
-      method: 'POST',
-      body: { path, auto_wake },
-      headers: { Accept: 'application/octet-stream' },
-      signal,
-      timeoutMs: 0,
-    });
-    const blob = await resp.blob();
-    const resolvedPath = resp.headers.get('x-rsandbox-file-path') || path;
-    const rawLen = resp.headers.get('content-length');
-    const size = rawLen !== null && /^\d+$/.test(rawLen) ? Number(rawLen) : blob.size;
-    return { blob, path: resolvedPath, size };
-  },
+  fsDownload: async (id: string, path: string, auto_wake = true, signal?: AbortSignal): Promise<{ blob: Blob; path: string; size: number }> =>
+    rawFetchConsume(
+      sbx(id, '/fs/download'),
+      {
+        method: 'POST',
+        body: { path, auto_wake },
+        headers: { Accept: 'application/octet-stream' },
+        signal,
+        timeoutMs: 0,
+      },
+      async (resp) => {
+        const blob = await resp.blob();
+        const resolvedPath = resp.headers.get('x-rsandbox-file-path') || path;
+        const rawLen = resp.headers.get('content-length');
+        const size = rawLen !== null && /^\d+$/.test(rawLen) ? Number(rawLen) : blob.size;
+        return { blob, path: resolvedPath, size };
+      },
+    ),
   fsWrite: (id: string, path: string, content: string, append = false, auto_wake = true, encoding: 'utf-8' | 'base64' = 'utf-8', create_new = false) =>
     post<FsWriteOutput>(sbx(id, '/fs/write'), {
       path,
@@ -304,31 +376,36 @@ export const api = {
   createSession: (id: string, req: { kind: SessionKind; workdir?: string; idle_timeout_secs?: number }) =>
     post<SessionInfo>(sbx(id, '/sessions'), { workdir: '/workspace', auto_wake: true, ...req }),
   execSession: (id: string, sessionId: string, req: { code: string; timeout_ms?: number; auto_attach_images?: boolean }) =>
-    post<SessionExecResponse>(sbx(id, `/sessions/${enc(sessionId)}/exec`), { auto_wake: true, ...req }),
+    post<SessionExecResponse>(sbx(id, `/sessions/${seg(sessionId, 'session_id')}/exec`), { auto_wake: true, ...req }),
   interruptSession: (id: string, sessionId: string) =>
-    post<{ ok: boolean; interrupted: boolean }>(sbx(id, `/sessions/${enc(sessionId)}/interrupt`)),
+    post<{ ok: boolean; interrupted: boolean }>(sbx(id, `/sessions/${seg(sessionId, 'session_id')}/interrupt`)),
   closeSession: (id: string, sessionId: string) =>
-    del<{ ok: boolean; closed: boolean }>(sbx(id, `/sessions/${enc(sessionId)}`)),
+    del<{ ok: boolean; closed: boolean }>(sbx(id, `/sessions/${seg(sessionId, 'session_id')}`)),
 
   // Managed Background Services
   listServices: async (id: string, signal?: AbortSignal): Promise<ServiceInfo[]> => {
     const res = await requestJson<{ services?: ServiceInfo[] } | ServiceInfo[]>(sbx(id, '/services'), { signal });
     return Array.isArray(res) ? res : (res.services ?? []);
   },
-  startService: (id: string, req: { name: string; command: string[]; workdir?: string; ready_regex?: string; wait_ready_ms?: number }) =>
-    post<ServiceInfo>(sbx(id, '/services'), { workdir: '/workspace', auto_wake: true, ...req }),
+  startService: (id: string, req: { name: string; command: string[]; workdir?: string; ready_regex?: string; wait_ready_ms?: number }) => {
+    validatePathSegment(req.name, 'service_name');
+    return post<ServiceInfo>(sbx(id, '/services'), { workdir: '/workspace', auto_wake: true, ...req });
+  },
   getServiceLogs: (id: string, name: string, opts?: { tail?: number; since_seq?: number; auto_wake?: boolean }, signal?: AbortSignal) =>
-    requestJson<ServiceLogsResponse>(sbx(id, `/services/${enc(name)}/logs${qs({ auto_wake: opts?.auto_wake ?? true, tail: opts?.tail, since_seq: opts?.since_seq })}`), { signal }),
-  stopService: (id: string, name: string) => del<{ ok: boolean; stopped: boolean }>(sbx(id, `/services/${enc(name)}`)),
+    requestJson<ServiceLogsResponse>(sbx(id, `/services/${seg(name, 'service_name')}/logs${qs({ auto_wake: opts?.auto_wake ?? true, tail: opts?.tail, since_seq: opts?.since_seq })}`), { signal }),
+  stopService: (id: string, name: string) => del<{ ok: boolean; stopped: boolean }>(sbx(id, `/services/${seg(name, 'service_name')}`)),
 
   // Snapshots, NetGateway & PTY
   listSnapshots: (id: string, auto_wake = true, signal?: AbortSignal) =>
     requestJson<{ snapshots: SnapshotMeta[] }>(sbx(id, `/snapshots${qs({ auto_wake })}`), { signal }),
-  createSnapshot: (id: string, name: string, auto_wake = true) => post<SnapshotMeta>(sbx(id, '/snapshots'), { name, auto_wake }),
+  createSnapshot: (id: string, name: string, auto_wake = true) => {
+    validatePathSegment(name, 'snapshot_name');
+    return post<SnapshotMeta>(sbx(id, '/snapshots'), { name, auto_wake });
+  },
   restoreSnapshot: (id: string, snapName: string, auto_wake = true) =>
-    post<SnapshotMeta>(sbx(id, `/snapshots/${enc(snapName)}/restore${qs({ auto_wake })}`)),
+    post<SnapshotMeta>(sbx(id, `/snapshots/${seg(snapName, 'snapshot_name')}/restore${qs({ auto_wake })}`)),
   deleteSnapshot: (id: string, snapName: string, auto_wake = true) =>
-    del<{ ok: boolean; deleted: string }>(sbx(id, `/snapshots/${enc(snapName)}${qs({ auto_wake })}`)),
+    del<{ ok: boolean; deleted: string }>(sbx(id, `/snapshots/${seg(snapName, 'snapshot_name')}${qs({ auto_wake })}`)),
   listNetEvents: (id: string, p: { limit?: number; action?: 'all' | 'allow' | 'block'; auto_wake?: boolean } = {}, signal?: AbortSignal) =>
     requestJson<{ events: SandboxNetEventRecord[] }>(
       sbx(id, `/net-events${qs({ limit: p.limit || undefined, action: p.action !== 'all' ? p.action : undefined, auto_wake: p.auto_wake })}`),
@@ -340,31 +417,44 @@ export const api = {
   // MCP Streamable HTTP JSON-RPC (Accept: application/json + graceful SSE fallback)
   async mcpRpc(endpoint: string, method: string, params: Record<string, unknown> = {}, mcpTokenOverride?: string, rpcIdOverride?: string | number, signal?: AbortSignal): Promise<McpRpcOutcome> {
     const started = performance.now();
-    const resp = await rawFetch(endpoint, {
-      method: 'POST',
-      headers: { Accept: 'application/json' },
-      body: { jsonrpc: '2.0', id: rpcIdOverride ?? Date.now(), method, params },
-      overrideToken: mcpTokenOverride,
-      signal,
-      timeoutMs: 0,
-    });
-    const latencyMs = Math.round(performance.now() - started);
-    const raw = await parseMcpResponse(resp);
-    return {
-      endpoint, method, latencyMs,
-      requestId: resp.headers.get('x-request-id') ?? undefined,
-      raw,
-      result: (raw.result as Record<string, unknown> | undefined) ?? undefined,
-      rpcError: raw.error as McpRpcOutcome['rpcError'],
-    };
+    return rawFetchConsume(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+        body: { jsonrpc: '2.0', id: rpcIdOverride ?? Date.now(), method, params },
+        overrideToken: mcpTokenOverride,
+        suppressUnauthorizedLogout: true,
+        signal,
+        timeoutMs: 0,
+      },
+      async (resp) => {
+        const raw = await parseMcpResponse(resp);
+        const latencyMs = Math.round(performance.now() - started);
+        return {
+          endpoint, method, latencyMs,
+          requestId: resp.headers.get('x-request-id') ?? undefined,
+          raw,
+          result: (raw.result as Record<string, unknown> | undefined) ?? undefined,
+          rpcError: raw.error as McpRpcOutcome['rpcError'],
+        };
+      },
+    );
   },
   async mcpNotify(endpoint: string, method: string, params: Record<string, unknown> = {}, mcpTokenOverride?: string): Promise<void> {
-    await rawFetch(endpoint, {
-      method: 'POST',
-      body: { jsonrpc: '2.0', method, params },
-      overrideToken: mcpTokenOverride,
-      timeoutMs: 0,
-    });
+    await rawFetchConsume(
+      endpoint,
+      {
+        method: 'POST',
+        body: { jsonrpc: '2.0', method, params },
+        overrideToken: mcpTokenOverride,
+        suppressUnauthorizedLogout: true,
+        timeoutMs: 0,
+      },
+      async (resp) => {
+        await resp.body?.cancel().catch(() => {});
+      },
+    );
   },
 
   // SQLite

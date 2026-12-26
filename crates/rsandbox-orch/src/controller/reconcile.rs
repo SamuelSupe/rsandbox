@@ -316,16 +316,33 @@ impl ControllerEngine {
 
     async fn provision_warm_sandbox(self: &Arc<Self>, prof: &SandboxProfile) -> Result<()> {
         let id = self.next_sandbox_id();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        lock_sync(&self.in_flight_wakes).insert(id.clone(), rx);
+        let wake_guard = super::singleflight::InFlightWakeGuard::new(
+            Arc::clone(self), id.clone(), tx, "warm-pool provision task aborted unexpectedly",
+        );
+
         let mut inst = Self::new_sandbox_instance(
             id.clone(), None, prof, None, prof.idle_ttl_secs,
             prof.default_mounts.clone(), prof.env.clone(), prof.node_selector.clone(),
         );
         inst.is_warm_provisioning = true;
-        if let Some(ref pg) = self.pg { pg.insert_warm_placeholder(&inst).await?; }
-        else { self.state.write().await.sandboxes.insert(id.clone(), inst); self.persist_snapshot().await?; }
+        let insert_res = if let Some(ref pg) = self.pg {
+            pg.insert_warm_placeholder(&inst).await
+        } else {
+            self.state.write().await.sandboxes.insert(id.clone(), inst);
+            self.persist_snapshot().await
+        };
+        if let Err(e) = insert_res {
+            wake_guard.finish(Err((e.code, e.message.clone())));
+            return Err(e);
+        }
 
         match self.drive_wake_leader(&id, StartSandboxRequest::default(), None, false, true, false).await {
-            Ok(_) => Ok(()),
+            Ok((_, node_opt)) => {
+                wake_guard.finish(Ok(node_opt));
+                Ok(())
+            }
             Err(e) => {
                 if let Some(ref pg) = self.pg { pg.delete_sandbox_row(&id).await; }
                 else {
@@ -345,6 +362,7 @@ impl ControllerEngine {
                     };
                     if removed { let _ = self.persist_snapshot().await; }
                 }
+                wake_guard.finish(Err((e.code, e.message.clone())));
                 Err(e)
             }
         }

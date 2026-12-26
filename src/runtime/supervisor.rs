@@ -6,7 +6,7 @@ mod imp {
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::{Pid, read, write};
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-    use std::sync::Arc;
+    use std::sync::{Arc, Condvar, Mutex};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, SyncSender, TrySendError};
     use std::time::{Duration, Instant};
@@ -50,6 +50,9 @@ mod imp {
     struct AsyncMirror {
         tx: Option<SyncSender<Vec<u8>>>,
         wake_r: OwnedFd,
+        cancel_w: Option<OwnedFd>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        done: Arc<(Mutex<bool>, Condvar)>,
         closed: Arc<AtomicBool>,
         cancelled: Arc<AtomicBool>,
         in_flight: Arc<AtomicUsize>,
@@ -58,20 +61,28 @@ mod imp {
 
     impl AsyncMirror {
         fn spawn(mfd: i32) -> Option<Self> {
-            let mut fds = [0i32; 2];
-            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            let mut wake_fds = [0i32; 2];
+            if unsafe { libc::pipe2(wake_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
                 return None;
             }
-            let wake_r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-            let wake_w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            let wake_r = unsafe { OwnedFd::from_raw_fd(wake_fds[0]) };
+            let wake_w = unsafe { OwnedFd::from_raw_fd(wake_fds[1]) };
+            let mut cancel_fds = [0i32; 2];
+            if unsafe { libc::pipe2(cancel_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+                return None;
+            }
+            let cancel_r = unsafe { OwnedFd::from_raw_fd(cancel_fds[0]) };
+            let cancel_w = unsafe { OwnedFd::from_raw_fd(cancel_fds[1]) };
             let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(MIRROR_QUEUE_CHUNKS);
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
             let closed = Arc::new(AtomicBool::new(false));
             let cancelled = Arc::new(AtomicBool::new(false));
             let in_flight = Arc::new(AtomicUsize::new(0));
+            let done_bg = Arc::clone(&done);
             let closed_bg = Arc::clone(&closed);
             let cancelled_bg = Arc::clone(&cancelled);
             let in_flight_bg = Arc::clone(&in_flight);
-            let _ = std::thread::Builder::new().name("rsbx-stdio-mirror".into()).spawn(move || {
+            let handle = std::thread::Builder::new().name("rsbx-stdio-mirror".into()).spawn(move || {
                 let notify = |fd: i32| {
                     let b = [1u8];
                     unsafe { let _ = libc::write(fd, b.as_ptr() as *const libc::c_void, 1); }
@@ -80,6 +91,29 @@ mod imp {
                     let mut off = 0usize;
                     let mut failed = false;
                     while off < chunk.len() && !cancelled_bg.load(Ordering::Acquire) {
+                        // Wait until `mfd` is writable OR cancellation is signaled so a blocked
+                        // pipe/TTY never traps the mirror thread inside `libc::write(mfd)` past `cancel()`.
+                        let mut pfds = [
+                            libc::pollfd { fd: mfd, events: libc::POLLOUT, revents: 0 },
+                            libc::pollfd { fd: cancel_r.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                        ];
+                        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                        if prc < 0 {
+                            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                            failed = true;
+                            break;
+                        }
+                        if cancelled_bg.load(Ordering::Acquire) || (pfds[1].revents & libc::POLLIN) != 0 {
+                            failed = true;
+                            break;
+                        }
+                        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                            failed = true;
+                            break;
+                        }
+                        if (pfds[0].revents & libc::POLLOUT) == 0 {
+                            continue;
+                        }
                         let end = (off + 4096).min(chunk.len());
                         let w = unsafe { libc::write(mfd, chunk[off..end].as_ptr() as *const libc::c_void, end - off) };
                         if w > 0 {
@@ -105,8 +139,15 @@ mod imp {
                 closed_bg.store(true, Ordering::Release);
                 notify(wake_w.as_raw_fd());
                 drop(wake_w);
-            });
-            Some(Self { tx: Some(tx), wake_r, closed, cancelled, in_flight, pending: None })
+                drop(cancel_r);
+                let (mtx, cv) = &*done_bg;
+                *mtx.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
+            }).ok()?;
+            Some(Self {
+                tx: Some(tx), wake_r, cancel_w: Some(cancel_w), handle: Some(handle), done,
+                closed, cancelled, in_flight, pending: None,
+            })
         }
 
         fn is_backpressured(&self) -> bool {
@@ -179,13 +220,32 @@ mod imp {
             self.closed.store(true, Ordering::Release);
             self.pending = None;
             self.tx = None;
+            if let Some(cw) = self.cancel_w.take() {
+                let b = [1u8];
+                unsafe { let _ = libc::write(cw.as_raw_fd(), b.as_ptr() as *const libc::c_void, 1); }
+            }
+            if let Some(h) = self.handle.take() {
+                let (mtx, cv) = &*self.done;
+                let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = Instant::now() + Duration::from_millis(50);
+                while !*g {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() { break; }
+                    let (next, res) = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+                    g = next;
+                    if res.timed_out() { break; }
+                }
+                if *g {
+                    drop(g);
+                    let _ = h.join();
+                }
+            }
         }
     }
 
     impl Drop for AsyncMirror {
         fn drop(&mut self) {
-            self.cancelled.store(true, Ordering::Release);
-            self.tx = None;
+            self.cancel();
         }
     }
 
@@ -248,7 +308,9 @@ mod imp {
         while streams[0].open || streams[1].open || streams[0].has_pending_mirror() || streams[1].has_pending_mirror() || status_open {
             let now = Instant::now();
             if !streams[0].open && !streams[1].open && !status_open && flush_deadline.is_none() {
-                flush_deadline = Some(now + Duration::from_millis(2_000).min(deadline.saturating_duration_since(now)));
+                // Child already exited cleanly; always grant a dedicated post-exit drain grace so
+                // commands completing right near `deadline` never drop trailing `--stream-stdio` bytes.
+                flush_deadline = Some(now + Duration::from_millis(STAGE1_FLUSH_GRACE_MS));
             }
             if let Some(fdead) = flush_deadline {
                 if now >= fdead {

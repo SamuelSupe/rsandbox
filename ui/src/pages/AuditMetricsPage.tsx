@@ -11,6 +11,7 @@ import { usePolledData } from '../hooks/usePolled';
 import { useToast } from '../state/toast';
 import { CopyButton } from '../components/CopyButton';
 import { Btn, Card, EmptyState, ErrorBanner, Input, ModeToggle, PageHeader, SearchInput, Select, Tabs } from '../components/ui';
+import { triggerBrowserDownload } from '../utils/fileOps';
 import { formatTimestamp } from '../utils/format';
 
 const KNOWN_AUDIT_KINDS = [
@@ -101,10 +102,7 @@ export function AuditMetricsPage() {
   };
 
   const downloadProm = () => {
-    const url = URL.createObjectURL(new Blob([rawProm], { type: 'text/plain;charset=utf-8' }));
-    const a = document.createElement('a');
-    a.href = url; a.download = `rsandboxd-metrics-${Date.now()}.prom`; a.click();
-    URL.revokeObjectURL(url);
+    triggerBrowserDownload(new Blob([rawProm], { type: 'text/plain;charset=utf-8' }), `rsandboxd-metrics-${Date.now()}.prom`);
   };
 
   return (

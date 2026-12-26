@@ -1,13 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Clock, Copy, Cpu, Download, Flame, History, Play, RotateCcw, Square, Terminal, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
 import type { ExecResourceUsage, ExecStreamEvent } from '../../api/types';
 import { useToast } from '../../state/toast';
 import { AnsiText, stripAnsi } from '../../components/AnsiOutput';
 import { Btn, Card, CheckBox, Field, Input, ModeToggle, Tabs, Textarea } from '../../components/ui';
-import { PtyTerminalPane } from './PtyTerminalPane';
+import { copyToClipboard, triggerBrowserDownload } from '../../utils/fileOps';
 import { formatBytes, formatDurationMs, formatMicros } from '../../utils/format';
 import { parseKvLines } from '../../utils/kv';
+
+const PtyTerminalPane = lazy(() => import('./PtyTerminalPane').then((m) => ({ default: m.PtyTerminalPane })));
 
 interface OutputLine { id: number; stream: 'meta' | 'stdout' | 'stderr' | 'error'; text: string; }
 interface ExitSummary {
@@ -101,12 +103,19 @@ export function ExecConsoleTab({ sandboxId, onExecFinished }: { sandboxId: strin
   };
 
   const plainOut = () => lines.map((l) => (l.stream === 'meta' || l.stream === 'error' ? `${l.text}\n` : stripAnsi(l.text))).join('');
-  const handleCopy = () => { const text = plainOut(); if (!text) return; void navigator.clipboard.writeText(text); setCopiedOut(true); window.setTimeout(() => setCopiedOut(false), 1500); };
+  const handleCopy = () => {
+    const text = plainOut();
+    if (!text) return;
+    void copyToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopiedOut(true);
+      window.setTimeout(() => setCopiedOut(false), 1500);
+    });
+  };
   const handleDownload = () => {
-    const text = plainOut(); if (!text) return;
-    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
-    const a = document.createElement('a'); a.href = url; a.download = `rsandbox-${sandboxId}-exec-${Date.now()}.log`; a.click();
-    URL.revokeObjectURL(url);
+    const text = plainOut();
+    if (!text) return;
+    triggerBrowserDownload(new Blob([text], { type: 'text/plain;charset=utf-8' }), `rsandbox-${sandboxId}-exec-${Date.now()}.log`);
   };
 
   return (
@@ -117,7 +126,9 @@ export function ExecConsoleTab({ sandboxId, onExecFinished }: { sandboxId: strin
       ]} />
 
       {consoleType === 'pty' ? (
-        <PtyTerminalPane sandboxId={sandboxId} onSessionClosed={onExecFinished} />
+        <Suspense fallback={<Card className="p-8 text-center text-xs font-mono text-slate-500">Loading interactive PTY terminal…</Card>}>
+          <PtyTerminalPane sandboxId={sandboxId} onSessionClosed={onExecFinished} />
+        </Suspense>
       ) : (
         <>
           <form onSubmit={(e) => void handleRun(e)} className="surface-card rounded-xl p-3.5 space-y-3 text-xs">

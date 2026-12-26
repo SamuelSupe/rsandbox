@@ -61,6 +61,29 @@ fn copy_linux_elf_with_libs(host_bin: &std::path::Path, rootfs: &std::path::Path
     }
 }
 
+#[cfg(target_os = "linux")]
+fn copy_node_externalized_builtins(rootfs: &std::path::Path) {
+    // Debian/Ubuntu libnode externalizes only these ~6 small JS files (~2 MB total) rather than the
+    // full 145 MB /usr/share/nodejs global npm tree.
+    for rel in [
+        "usr/share/nodejs/acorn/dist/acorn.js",
+        "usr/share/nodejs/acorn-walk/dist/walk.js",
+        "usr/share/nodejs/cjs-module-lexer/dist/lexer.js",
+        "usr/share/nodejs/cjs-module-lexer/lexer.js",
+        "usr/share/nodejs/minimatch/dist/cjs/index.bundle.js",
+        "usr/share/nodejs/undici/undici-fetch.js",
+    ] {
+        let src = std::path::Path::new("/").join(rel);
+        if src.is_file() {
+            let dst = rootfs.join(rel);
+            if let Some(p) = dst.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
 fn build_minimal_linux_rootfs(dir: &std::path::Path) {
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
@@ -1461,11 +1484,7 @@ async fn r2_p1_12_node_session_async_timeout_kills_late_writes_and_isolates_outp
     let rootfs = tmp.path().join("node_rootfs");
     build_minimal_linux_rootfs(&rootfs);
     copy_linux_elf_with_libs(node_bin, &rootfs);
-    if std::path::Path::new("/usr/share/nodejs").is_dir() {
-        let dst_share = rootfs.join("usr/share/nodejs");
-        std::fs::create_dir_all(dst_share.parent().unwrap()).unwrap();
-        rsandbox::image::import::copy_dir_rootless(std::path::Path::new("/usr/share/nodejs"), &dst_share).unwrap();
-    }
+    copy_node_externalized_builtins(&rootfs);
 
     let ctx = rsandbox::config::AppContext {
         home_dir: home.clone(),
@@ -2655,19 +2674,33 @@ async fn r4_p1_10_python_and_node_subprocess_output_does_not_leak_to_next_comman
     copy_linux_elf_with_libs(py_bin, &rootfs);
     if let Some(nb) = node_bin {
         copy_linux_elf_with_libs(nb, &rootfs);
-        if std::path::Path::new("/usr/share/nodejs").is_dir() {
-            let dst_share = rootfs.join("usr/share/nodejs");
-            std::fs::create_dir_all(dst_share.parent().unwrap()).unwrap();
-            rsandbox::image::import::copy_dir_rootless(std::path::Path::new("/usr/share/nodejs"), &dst_share).unwrap();
-        }
+        copy_node_externalized_builtins(&rootfs);
     }
     if let Ok(rd) = std::fs::read_dir("/usr/lib") {
         for entry in rd.flatten() {
             let name = entry.file_name();
             if name.to_string_lossy().starts_with("python3.") && entry.path().is_dir() {
                 let dst = rootfs.join("usr/lib").join(&name);
-                std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-                rsandbox::image::import::copy_dir_rootless(&entry.path(), &dst).unwrap();
+                std::fs::create_dir_all(&dst).unwrap();
+                if let Ok(sub_rd) = std::fs::read_dir(entry.path()) {
+                    for sub in sub_rd.flatten() {
+                        let sname = sub.file_name();
+                        let sstr = sname.to_string_lossy();
+                        if matches!(
+                            sstr.as_ref(),
+                            "__pycache__" | "test" | "tests" | "idlelib" | "tkinter" | "turtledemo"
+                                | "ensurepip" | "lib2to3" | "pydoc_data" | "unittest" | "distutils"
+                        ) {
+                            continue;
+                        }
+                        let dst_sub = dst.join(&sname);
+                        if sub.path().is_dir() {
+                            rsandbox::image::import::copy_dir_rootless(&sub.path(), &dst_sub).unwrap();
+                        } else if sub.path().is_file() {
+                            let _ = std::fs::copy(sub.path(), &dst_sub);
+                        }
+                    }
+                }
             }
         }
     }
@@ -4551,4 +4584,476 @@ async fn r7_orch_python_session_eval_over_64kib_succeeds() {
     let _ = ctrl.session_close(&sbx.id, &sess.session_id).await;
     worker.graceful_drain_all().await.unwrap();
     wk_task.abort();
+}
+
+/// Phase 2 regressions: OR-02/FM-04 (RW volume fencing & Failed+assigned_node conflict + FM-10.2),
+/// OR-12 (cordoned node stays Draining across Offline reconnect), OR-15 (profile immutability),
+/// FM-08 (warm placeholder wake hijack prevention), and OR-18 (Stopped WriteBack cross-node fork).
+#[tokio::test]
+async fn p2_orch_control_plane_invariants_regressions() {
+    use rsandbox::storage::object_store::volume_write;
+    use rsandbox_orch::controller::{check_rw_volume_conflicts, rw_volume_prefixes_overlap};
+    use rsandbox_orch::error::OrchErrorCode;
+    use rsandbox_orch::model::{
+        ForkSandboxRequest, NodeState, ShutdownMode, ShutdownSandboxRequest, StartSandboxRequest,
+        VolumeKind, VolumeMountRequest, WorkerHeartbeatRequest,
+    };
+
+    // 1. FM-10.2: empty prefix overlaps every prefix.
+    assert!(rw_volume_prefixes_overlap("", "vols/a"));
+    assert!(rw_volume_prefixes_overlap("vols/a", ""));
+    assert!(rw_volume_prefixes_overlap("/", "vols/a"));
+    assert!(!rw_volume_prefixes_overlap("vols/a", "vols/ab"));
+
+    let tmp = TempDir::new().unwrap();
+    let bucket = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let store_url = format!("file://{}", bucket.display());
+    let home = tmp.path().join("wk_home");
+    std::fs::create_dir_all(&home).unwrap();
+    let rootfs = tmp.path().join("rootfs");
+    build_minimal_linux_rootfs(&rootfs);
+    let ctx = rsandbox::config::AppContext {
+        home_dir: home.clone(),
+        sync_mode: rsandbox::config::SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    import_image(&ctx, "p2-img", &rootfs, true, None).unwrap();
+
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "node-p2-a".into(),
+            rsandbox_bin: bin_path("rsandbox"),
+            home_dir: home,
+            store: Some(WorkerStoreConfig {
+                store_url: store_url.clone(),
+                s3_endpoint: None,
+                s3_region: "us-east-1".into(),
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_path_style: true,
+            }),
+            max_sandboxes: 8,
+            cache_budget_bytes: 256 * 1024 * 1024,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            lease_ttl_secs: 60,
+            cgroup_root: None,
+            cgroup_mode: CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, Some("p2-master-kek")).unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl_state"),
+            store_url: Some(store_url.clone()),
+            s3_endpoint: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: "p2-cluster-tok".into(),
+            node_timeout_secs: 1,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-p2".into()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        Some(Arc::clone(&worker)),
+    )
+    .unwrap();
+
+    let mut prof = make_profile("p2-prof", false, 0);
+    prof.image = "p2-img".into();
+    ctrl.upsert_profile(prof.clone()).await.unwrap();
+
+    // 2. OR-02 / FM-04: RW volume fence written on wake; stale sandbox publish rejected; Failed+assigned_node blocks second claim.
+    let rw_mount = VolumeMountRequest {
+        name: "shared".into(),
+        kind: VolumeKind::ObjectStoreRw,
+        source: "vols/shared".into(),
+        target: None,
+        mode: None,
+        allow_exec: false,
+        plaintext: false,
+    };
+    let s1 = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "p2-prof".into(),
+                sandbox_type: None,
+                name: Some("p2-s1".into()),
+                mounts: vec![rw_mount.clone()],
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let s1_rsbx = s1.rsandbox_id.clone().unwrap();
+    let parsed_store = rsandbox::storage::object_store::parse_object_store_config_with_session(
+        &store_url, None, "us-east-1".into(), None, None, None, true,
+    ).unwrap();
+    let store = rsandbox::storage::object_store::build_object_store(&parsed_store).unwrap();
+    let fence1 = volume_write::read_volume_fence(store.as_ref(), "vols/shared").unwrap().expect("volume fence must be written on wake");
+    assert_eq!(fence1.owner_sandbox_id, s1_rsbx);
+    assert_eq!(fence1.owner_lease_epoch, s1.lease_epoch);
+
+    // Failed with assigned_node=Some must STILL conflict on RW volume!
+    let mut failed_assigned = s1.clone();
+    failed_assigned.state = SandboxState::Failed;
+    failed_assigned.pending_shutdown = None;
+    assert_eq!(
+        check_rw_volume_conflicts(std::slice::from_ref(&rw_mount), std::slice::from_ref(&failed_assigned), None)
+            .unwrap_err()
+            .code,
+        OrchErrorCode::Conflict
+    );
+
+    // 3. OR-15: Profile encrypted / key_ref / image cannot be mutated while non-terminated sandbox exists.
+    let mut mut_enc = prof.clone();
+    mut_enc.encrypted = true;
+    assert_eq!(ctrl.upsert_profile(mut_enc).await.unwrap_err().code, OrchErrorCode::Conflict);
+    let mut mut_img = prof.clone();
+    mut_img.image = "other-img".into();
+    assert_eq!(ctrl.upsert_profile(mut_img).await.unwrap_err().code, OrchErrorCode::Conflict);
+
+    // Hibernate s1 so s2 can claim vols/shared and verify s1's old epoch is fenced at object storage!
+    ctrl.shutdown_sandbox(&s1.id, ShutdownSandboxRequest { mode: ShutdownMode::Hibernate, grace_ms: 2_000, keep_remote: false })
+        .await
+        .unwrap();
+    let s2 = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "p2-prof".into(),
+                sandbox_type: None,
+                name: Some("p2-s2".into()),
+                mounts: vec![rw_mount.clone()],
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let fence2 = volume_write::read_volume_fence(store.as_ref(), "vols/shared").unwrap().unwrap();
+    assert_eq!(fence2.owner_sandbox_id, s2.rsandbox_id.clone().unwrap());
+    let dummy_file = tmp.path().join("stale.txt");
+    std::fs::write(&dummy_file, b"stale-write").unwrap();
+    let stale_pub = volume_write::publish(
+        &s1_rsbx,
+        s1.lease_epoch,
+        &[("vols/shared/stale.txt".to_string(), dummy_file)],
+        &[],
+        store.as_ref(),
+    );
+    assert_eq!(stale_pub.unwrap_err().code, rsandbox::error::ErrorCode::LeaseFenced);
+
+    // 4. FM-08: External start_sandbox cannot hijack an internal is_warm_provisioning placeholder.
+    {
+        let mut st = ctrl.local_state().write().await;
+        let mut warm = s2.clone();
+        warm.id = "orch_warm_ph_test".into();
+        warm.name = None;
+        warm.state = SandboxState::Created;
+        warm.is_warm_provisioning = true;
+        warm.rsandbox_id = None;
+        warm.assigned_node = None;
+        warm.mounts.clear();
+        st.sandboxes.insert(warm.id.clone(), warm);
+    }
+    let hijack_err = ctrl.start_sandbox("orch_warm_ph_test", StartSandboxRequest::default()).await.unwrap_err();
+    assert_eq!(hijack_err.code, OrchErrorCode::Conflict);
+
+    // 5. OR-12: Draining node retains cordoned state across Offline -> heartbeat & re-register until uncordon.
+    ctrl.register_node(WorkerRegisterRequest {
+        node_id: "node-p2-remote".into(),
+        rpc_url: "http://127.0.0.1:19999".into(),
+        direct_url: None,
+        capabilities: NodeCapabilities::detect_local(),
+        max_sandboxes: 4,
+        cache_budget_bytes: 64 * 1024 * 1024,
+        labels: BTreeMap::new(),
+        images: vec!["p2-img".into()],
+        image_digests: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    let drained = ctrl.drain_node("node-p2-remote").await.unwrap();
+    assert_eq!(drained.state, NodeState::Draining);
+    assert!(drained.cordoned);
+    {
+        let mut st = ctrl.local_state().write().await;
+        let n = st.nodes.get_mut("node-p2-remote").unwrap();
+        n.last_heartbeat_at = chrono::Utc::now() - chrono::Duration::seconds(30);
+    }
+    ctrl.run_reconcile_tick().await;
+    let offline_rec = ctrl.list_nodes().await.into_iter().find(|n| n.node_id == "node-p2-remote").unwrap();
+    assert_eq!(offline_rec.state, NodeState::Offline);
+    assert!(offline_rec.cordoned);
+
+    let hb = ctrl
+        .heartbeat_node(WorkerHeartbeatRequest {
+            node_id: "node-p2-remote".into(),
+            active_sandboxes: 0,
+            cache_used_bytes: 0,
+            images: vec!["p2-img".into()],
+            image_digests: BTreeMap::new(),
+            cached_sandboxes: Vec::new(),
+            cached_datasets: Vec::new(),
+            held_leases: BTreeMap::new(),
+            lease_activity: BTreeMap::new(),
+            busy_sandboxes: Vec::new(),
+            observed_at: Some(chrono::Utc::now()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(hb.node_state, NodeState::Draining, "cordoned node must return to Draining, not Ready, on heartbeat");
+
+    // Re-registering while Offline also preserves Draining.
+    {
+        let mut st = ctrl.local_state().write().await;
+        st.nodes.get_mut("node-p2-remote").unwrap().state = NodeState::Offline;
+    }
+    let rereg = ctrl
+        .register_node(WorkerRegisterRequest {
+            node_id: "node-p2-remote".into(),
+            rpc_url: "http://127.0.0.1:19999".into(),
+            direct_url: None,
+            capabilities: NodeCapabilities::detect_local(),
+            max_sandboxes: 4,
+            cache_budget_bytes: 64 * 1024 * 1024,
+            labels: BTreeMap::new(),
+            images: vec!["p2-img".into()],
+            image_digests: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rereg.state, NodeState::Draining);
+    assert!(rereg.cordoned);
+    let uncordoned = ctrl.uncordon_node("node-p2-remote").await.unwrap();
+    assert_eq!(uncordoned.state, NodeState::Ready);
+    assert!(!uncordoned.cordoned);
+
+    // 6. OR-18: Stopped WriteBack sandbox cannot be silently cross-node forked onto another node.
+    {
+        let mut st = ctrl.local_state().write().await;
+        st.nodes.get_mut("node-p2-a").unwrap().labels.insert("zone".into(), "a".into());
+        st.nodes.get_mut("node-p2-remote").unwrap().labels.insert("zone".into(), "b".into());
+    }
+    let mut sel_a = BTreeMap::new();
+    sel_a.insert("zone".into(), "a".into());
+    let s3 = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "p2-prof".into(),
+                sandbox_type: None,
+                name: Some("p2-stopped-wb".into()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: sel_a,
+                require_linux_exec: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    ctrl.shutdown_sandbox(&s3.id, ShutdownSandboxRequest { mode: ShutdownMode::Stop, grace_ms: 2_000, keep_remote: false })
+        .await
+        .unwrap();
+    // Force fork placement onto `node-p2-remote` (different node than `node-p2-a`).
+    let mut sel = BTreeMap::new();
+    sel.insert("zone".into(), "b".into());
+    let cross_fork_err = ctrl
+        .fork_sandbox(
+            &s3.id,
+            ForkSandboxRequest {
+                node_selector: sel,
+                ..ForkSandboxRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(cross_fork_err.code, OrchErrorCode::Conflict);
+    assert!(cross_fork_err.message.contains("Stopped WriteBack"), "unexpected err: {cross_fork_err}");
+
+    // Cleanup sandboxes and verify OR-15 allows mutation once all sandboxes are Terminated.
+    for id in [&s1.id, &s2.id, &s3.id] {
+        let _ = ctrl.delete_sandbox(id, false).await;
+    }
+    {
+        ctrl.local_state().write().await.sandboxes.remove("orch_warm_ph_test");
+    }
+    let mut mut_ok = prof.clone();
+    mut_ok.encrypted = true;
+    ctrl.upsert_profile(mut_ok).await.unwrap();
+    worker.graceful_drain_all().await.unwrap();
+}
+
+/// Phase 2 Linux regression: FM-05/OR-19 (`service_start` startup lock fence prevents 409 SandboxBusy
+/// on immediate `fs_write`) & OR-09 (service table caps total exited services at 32).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn p2_service_start_fence_and_exited_service_cap() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("wk_home");
+    std::fs::create_dir_all(&home).unwrap();
+    let rootfs = tmp.path().join("rootfs");
+    build_minimal_linux_rootfs(&rootfs);
+    let ctx = rsandbox::config::AppContext {
+        home_dir: home.clone(),
+        sync_mode: rsandbox::config::SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    import_image(&ctx, "svc-fence-img", &rootfs, true, None).unwrap();
+
+    let worker = Arc::new(
+        WorkerEngine::new(WorkerConfig {
+            node_id: "node-svc-fence".into(),
+            rsandbox_bin: bin_path("rsandbox"),
+            home_dir: home,
+            store: None,
+            max_sandboxes: 4,
+            cache_budget_bytes: 128 * 1024 * 1024,
+            allowed_host_mount_roots: Vec::new(),
+            labels: BTreeMap::new(),
+            lease_ttl_secs: 60,
+            cgroup_root: None,
+            cgroup_mode: CgroupMode::Off,
+        })
+        .unwrap(),
+    );
+    let kms = Arc::new(LocalKeyProvider::from_sources(None, None).unwrap());
+    let ctrl = ControllerEngine::new(
+        ControllerConfig {
+            state_dir: tmp.path().join("ctrl_state"),
+            store_url: None,
+            s3_endpoint: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_path_style: true,
+            api_token: None,
+            mcp_token: None,
+            cluster_token: "svc-fence-tok".into(),
+            node_timeout_secs: 60,
+            standalone_direct_url: None,
+            max_running_sandboxes: None,
+            default_idle_ttl_secs: None,
+            database_url: None,
+            db_max_connections: 4,
+            controller_id: Some("ctrl-svc-fence".into()),
+            controller_lease_ttl_secs: 6,
+        },
+        kms,
+        Some(Arc::clone(&worker)),
+    )
+    .unwrap();
+    let mut prof = make_profile("svc-fence-prof", false, 0);
+    prof.image = "svc-fence-img".into();
+    ctrl.upsert_profile(prof).await.unwrap();
+    let sbx = ctrl
+        .create_sandbox(
+            CreateSandboxRequest {
+                profile: "svc-fence-prof".into(),
+                sandbox_type: None,
+                name: Some("svc-fence-sbx".into()),
+                mounts: Vec::new(),
+                env: BTreeMap::new(),
+                idle_ttl_secs: None,
+                auto_start: true,
+                node_selector: BTreeMap::new(),
+                require_linux_exec: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. FM-05 / OR-19: Start a long-lived service on plaintext sandbox and immediately write files;
+    //    Stage 1 startup lock MUST already be released, so zero 409 SandboxBusy errors occur.
+    let svc = ctrl
+        .service_start(
+            &sbx.id,
+            StartServiceRequest {
+                name: "sleeper".into(),
+                command: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                workdir: "/workspace".into(),
+                env: BTreeMap::new(),
+                keychain_keys: None,
+                ready_regex: None,
+                wait_ready_ms: None,
+                auto_wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(svc.status, ServiceStatus::Running | ServiceStatus::Ready | ServiceStatus::Starting));
+    for i in 0..5 {
+        ctrl.fs_write(
+            &sbx.id,
+            FsWriteRequest {
+                path: format!("/workspace/after_svc_{i}.txt"),
+                content: format!("ok-{i}"),
+                encoding: FsContentEncoding::Utf8,
+                append: false,
+                create_new: false,
+                auto_wake: true,
+            },
+        )
+        .await
+        .expect("immediate fs_write after service_start must never hit 409 SandboxBusy");
+    }
+    let _ = ctrl.service_stop(&sbx.id, "sleeper").await;
+
+    // 2. OR-09: Starting 36 short-lived services with distinct names caps stored entries at <= 32.
+    for i in 0..36 {
+        let _ = ctrl
+            .service_start(
+                &sbx.id,
+                StartServiceRequest {
+                    name: format!("short-{i}"),
+                    command: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+                    workdir: "/workspace".into(),
+                    env: BTreeMap::new(),
+                    keychain_keys: None,
+                    ready_regex: None,
+                    wait_ready_ms: None,
+                    auto_wake: true,
+                },
+            )
+            .await
+            .unwrap();
+        // Wait briefly for short-lived process to exit so exited cap eviction exercises cleanly.
+        for _ in 0..40 {
+            let list = ctrl.service_list(&sbx.id).await.unwrap();
+            if list.iter().find(|s| s.name == format!("short-{i}")).is_none_or(|s| matches!(s.status, ServiceStatus::Exited | ServiceStatus::Failed)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    let list = ctrl.service_list(&sbx.id).await.unwrap();
+    assert!(list.len() <= 32, "service map must be bounded to <= 32 entries, got {}", list.len());
+
+    worker.graceful_drain_all().await.unwrap();
 }

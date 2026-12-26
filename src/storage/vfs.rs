@@ -175,11 +175,23 @@ pub fn prepare_vfs_rootfs(layout: &SandboxLayout, effective_base_rootfs: &Path, 
         m.base_rootfs != effective_base_rootfs || m.writable_rootfs != writable_rootfs
     });
     let has_vfs = vfs_dir.is_dir() && !fs::read_dir(&vfs_dir).map_or(true, |mut it| it.next().is_none());
+    let missing_base_stats = writable_rootfs && !stats_path.is_file();
 
     if !writable_rootfs && has_vfs && stamp_matches && !meta_mismatch {
         return Ok(());
     }
-    if !writable_rootfs || !has_vfs || meta_mismatch {
+    if !writable_rootfs || !has_vfs || meta_mismatch || missing_base_stats {
+        // ST-13: If a legacy/forked writable `vfs_rootfs` already exists without `.rsbx_vfs_base_stats.json`,
+        // extract any live edits into `upper/` before rebuilding cleanly with fresh base stats.
+        if writable_rootfs && has_vfs && !meta_mismatch && missing_base_stats {
+            let sealed_opt = sealed.is_dir().then_some(sealed.as_path());
+            let up_stage = tempfile::Builder::new().prefix(".rsbx_vfs_up_heal_").tempdir_in(&layout.root)?;
+            if diff_vfs_dir_to_upper(
+                effective_base_rootfs, &vfs_dir, sealed_opt, up_stage.path(), "", &HashMap::new(), true,
+            )? {
+                swap_tempdir_atomic(up_stage, &layout.upper_dir())?;
+            }
+        }
         let prefix = if writable_rootfs { ".rsbx_vfs_rw_stage_" } else { ".rsbx_vfs_stage_" };
         let stage = tempfile::Builder::new().prefix(prefix).tempdir_in(&layout.root)?;
         let backdate = writable_rootfs.then(|| SystemTime::now().checked_sub(Duration::from_secs(2))).flatten();

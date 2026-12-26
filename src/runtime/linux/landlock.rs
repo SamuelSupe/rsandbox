@@ -10,7 +10,16 @@ fn ll_err(ctx: &str, e: impl std::fmt::Display) -> SandboxError {
 }
 
 /// Applies Linux Landlock LSM filesystem confinement inside the sandbox (excluding `/proc` and `/sys`).
-pub fn apply_landlock(writable_rootfs: bool, data_mounts: &[DataMountSpec]) -> Result<bool> {
+/// When `lock_system_trees` is true (i.e. `writable_rootfs && (cli_bound || allow_cmds)`),
+/// `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc` system entries (`/etc/ssl`, dynamic linker
+/// files), and any `extra_locked_paths` (top-level custom `PATH` / sealed CLI parent trees)
+/// are excluded from `full_rw` so Landlock reinforces the read-only bind locks.
+pub fn apply_landlock(
+    writable_rootfs: bool,
+    lock_system_trees: bool,
+    extra_locked_paths: &[String],
+    data_mounts: &[DataMountSpec],
+) -> Result<bool> {
     let abi = ABI::V4;
     let read_exec = AccessFs::Execute | AccessFs::ReadFile | AccessFs::ReadDir;
     let full_rw = AccessFs::from_all(abi);
@@ -41,7 +50,44 @@ pub fn apply_landlock(writable_rootfs: bool, data_mounts: &[DataMountSpec]) -> R
     if writable_rootfs && let Ok(entries) = std::fs::read_dir("/") {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name.to_str().is_none_or(|s| matches!(s, "proc" | "sys" | "data" | "workspace" | "tmp" | "dev")) {
+            let Some(name_str) = name.to_str() else { continue };
+            if matches!(name_str, "proc" | "sys" | "data" | "workspace" | "tmp" | "dev") {
+                continue;
+            }
+            if lock_system_trees
+                && (matches!(name_str, "usr" | "bin" | "sbin" | "lib" | "lib64" | "etc")
+                    || extra_locked_paths.iter().any(|p| p == name_str))
+            {
+                if name_str == "etc" && let Ok(etc_entries) = std::fs::read_dir("/etc") {
+                    for etc_ent in etc_entries.flatten() {
+                        let ename = etc_ent.file_name();
+                        let Some(estr) = ename.to_str() else { continue };
+                        if estr == "ssl"
+                            || estr == "ld.so.preload"
+                            || estr == "ld.so.cache"
+                            || estr == "ld.so.conf"
+                            || estr == "ld.so.conf.d"
+                            || (estr.starts_with("ld-musl-") && estr.ends_with(".path"))
+                            || extra_locked_paths.iter().any(|p| p.strip_prefix("etc/") == Some(estr))
+                        {
+                            continue;
+                        }
+                        let epath = etc_ent.path();
+                        let Ok(emeta) = std::fs::symlink_metadata(&epath) else { continue };
+                        let eaccess = if emeta.file_type().is_dir() {
+                            full_rw
+                        } else if emeta.file_type().is_file() {
+                            file_rw
+                        } else {
+                            continue;
+                        };
+                        if let Ok(fd) = PathFd::new(&epath) {
+                            created = created
+                                .add_rule(PathBeneath::new(fd, eaccess))
+                                .map_err(|e| ll_err(&format!("add_rule('{}')", epath.display()), e))?;
+                        }
+                    }
+                }
                 continue;
             }
             let path = entry.path();

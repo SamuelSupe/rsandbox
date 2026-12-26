@@ -1,15 +1,17 @@
 use crate::error::{OrchError, Result};
 use base64::Engine;
 use rsandbox::secret::{SecretResolver, VaultSecretRef, is_file_ref_str, is_vault_ref_str};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+const VAULT_KMS_B64_CACHE_TTL: Duration = Duration::from_secs(5);
+const VAULT_KMS_B64_CACHE_MAX_ENTRIES: usize = 256;
 pub const DEFAULT_VAULT_KMS_FIELD: &str = "key";
 pub const DEFAULT_VAULT_KMS_STALE_GRACE_SECS: u64 = 300;
 
@@ -19,6 +21,12 @@ pub trait KeyProvider: Send + Sync {
 
     fn resolve_key_b64(&self, key_ref: Option<&str>) -> Result<Option<Zeroizing<String>>> {
         Ok(self.resolve_raw_key(key_ref)?.map(|b| encode_b64_zeroizing(b.as_slice())))
+    }
+
+    /// Zero-blocking fast path returning an already-cached base64-encoded KEK from memory.
+    /// Returns `None` when resolution may require blocking I/O (caller falls back to `spawn_blocking`).
+    fn try_resolve_cached_b64(&self, _key_ref: Option<&str>) -> Option<Result<Option<Arc<Zeroizing<String>>>>> {
+        None
     }
 
     /// Validates that `key_ref` is syntactically valid and permitted by controller KMS policy
@@ -35,7 +43,9 @@ fn encode_b64_zeroizing(raw: &[u8]) -> Zeroizing<String> {
 #[derive(Default)]
 pub struct LocalKeyProvider {
     default_key: Option<Zeroizing<Vec<u8>>>,
+    default_key_b64: Option<Arc<Zeroizing<String>>>,
     named_keys: BTreeMap<String, Zeroizing<Vec<u8>>>,
+    named_keys_b64: BTreeMap<String, Arc<Zeroizing<String>>>,
 }
 
 impl LocalKeyProvider {
@@ -74,11 +84,15 @@ impl LocalKeyProvider {
             let t = s.trim_end_matches(['\r', '\n']);
             if !t.is_empty() { default_key = Some(Zeroizing::new(t.as_bytes().to_vec())); }
         }
-        Ok(Self { default_key, named_keys: BTreeMap::new() })
+        let default_key_b64 = default_key.as_ref().map(|b| Arc::new(encode_b64_zeroizing(b.as_slice())));
+        Ok(Self { default_key, default_key_b64, named_keys: BTreeMap::new(), named_keys_b64: BTreeMap::new() })
     }
 
     pub fn with_named_key(mut self, name: impl Into<String>, key: Vec<u8>) -> Self {
-        self.named_keys.insert(name.into(), Zeroizing::new(key));
+        let name = name.into();
+        let b64 = Arc::new(encode_b64_zeroizing(&key));
+        self.named_keys.insert(name.clone(), Zeroizing::new(key));
+        self.named_keys_b64.insert(name, b64);
         self
     }
 }
@@ -92,6 +106,15 @@ impl KeyProvider for LocalKeyProvider {
             });
         }
         Ok(self.default_key.clone())
+    }
+
+    fn try_resolve_cached_b64(&self, key_ref: Option<&str>) -> Option<Result<Option<Arc<Zeroizing<String>>>>> {
+        if let Some(kref) = key_ref {
+            return Some(self.named_keys_b64.get(kref).cloned().map(Some).ok_or_else(|| {
+                OrchError::forbidden(format!("encryption key reference '{kref}' is not configured in controller KMS"))
+            }));
+        }
+        Some(Ok(self.default_key_b64.clone()))
     }
 }
 
@@ -110,10 +133,14 @@ impl Default for VaultKmsConfig {
     }
 }
 
+type CachedB64Key = Option<Arc<Zeroizing<String>>>;
+type VaultKmsB64Cache = HashMap<Option<String>, (Instant, CachedB64Key)>;
+
 pub struct VaultKeyProvider {
     resolver: Arc<SecretResolver>,
     cfg: VaultKmsConfig,
     allowed_prefixes: Vec<String>,
+    b64_cache: RwLock<VaultKmsB64Cache>,
 }
 
 impl VaultKeyProvider {
@@ -125,7 +152,7 @@ impl VaultKeyProvider {
         cfg.kms_allowed_prefixes = cfg.kms_allowed_prefixes.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let mut allowed_prefixes = cfg.kms_allowed_prefixes.clone();
         if let Some(ref p) = cfg.kms_prefix { allowed_prefixes.push(p.clone()); }
-        Ok(Self { resolver, cfg, allowed_prefixes })
+        Ok(Self { resolver, cfg, allowed_prefixes, b64_cache: RwLock::new(HashMap::new()) })
     }
 
     fn resolve_target_vref(&self, raw_kref: &str) -> Result<VaultSecretRef> {
@@ -162,6 +189,34 @@ impl KeyProvider for VaultKeyProvider {
         }
         self.resolver.resolve_bundle_key_bytes_with_grace("master_key", self.cfg.stale_grace).map_err(OrchError::from)
     }
+
+    fn resolve_key_b64(&self, key_ref: Option<&str>) -> Result<Option<Zeroizing<String>>> {
+        let resolved = self.resolve_raw_key(key_ref)?.map(|b| Arc::new(encode_b64_zeroizing(b.as_slice())));
+        if let Ok(mut cache) = self.b64_cache.write() {
+            let now = Instant::now();
+            if cache.len() >= VAULT_KMS_B64_CACHE_MAX_ENTRIES {
+                cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < VAULT_KMS_B64_CACHE_TTL);
+                if cache.len() >= VAULT_KMS_B64_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(key_ref.map(str::to_string), (now, resolved.clone()));
+        }
+        Ok(resolved.map(|arc| (*arc).clone()))
+    }
+
+    fn try_resolve_cached_b64(&self, key_ref: Option<&str>) -> Option<Result<Option<Arc<Zeroizing<String>>>>> {
+        if key_ref.is_none() && self.cfg.default_key_ref.is_none() && !self.resolver.has_bundle_source() {
+            return Some(Ok(None));
+        }
+        let cache = self.b64_cache.read().ok()?;
+        let lookup_key = key_ref.map(str::to_string);
+        let (ts, val) = cache.get(&lookup_key)?;
+        if ts.elapsed() < VAULT_KMS_B64_CACHE_TTL {
+            return Some(Ok(val.clone()));
+        }
+        None
+    }
 }
 
 pub struct CompositeKeyProvider { local: LocalKeyProvider, vault: Option<VaultKeyProvider> }
@@ -180,6 +235,30 @@ impl KeyProvider for CompositeKeyProvider {
         }
         if let Some(d) = self.local.resolve_raw_key(None)? { return Ok(Some(d)); }
         self.vault.as_ref().map_or(Ok(None), |v| v.resolve_raw_key(None))
+    }
+
+    fn resolve_key_b64(&self, key_ref: Option<&str>) -> Result<Option<Zeroizing<String>>> {
+        if let Some(kref) = key_ref {
+            if let Some(k) = self.local.named_keys_b64.get(kref) { return Ok(Some((**k).clone())); }
+            return self.vault.as_ref().map_or_else(|| Err(OrchError::forbidden(format!("encryption key reference '{kref}' is not configured in controller KMS"))), |v| v.resolve_key_b64(Some(kref)));
+        }
+        if let Some(d) = self.local.default_key_b64.as_ref() { return Ok(Some((**d).clone())); }
+        self.vault.as_ref().map_or(Ok(None), |v| v.resolve_key_b64(None))
+    }
+
+    fn try_resolve_cached_b64(&self, key_ref: Option<&str>) -> Option<Result<Option<Arc<Zeroizing<String>>>>> {
+        if let Some(kref) = key_ref {
+            if let Some(k) = self.local.named_keys_b64.get(kref) { return Some(Ok(Some(Arc::clone(k)))); }
+            return match self.vault.as_ref() {
+                Some(v) => v.try_resolve_cached_b64(Some(kref)),
+                None => Some(Err(OrchError::forbidden(format!("encryption key reference '{kref}' is not configured in controller KMS")))),
+            };
+        }
+        if let Some(d) = self.local.default_key_b64.as_ref() { return Some(Ok(Some(Arc::clone(d)))); }
+        match self.vault.as_ref() {
+            Some(v) => v.try_resolve_cached_b64(None),
+            None => Some(Ok(None)),
+        }
     }
 }
 

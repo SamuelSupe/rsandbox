@@ -594,6 +594,32 @@ async fn test_controller_worker_vault_live_auth_keychain_oci_and_redaction() {
     assert_eq!(st_ok, 200, "body={body_ok}");
     assert!(ctrl.get_sandbox(&sbx.id).await.unwrap().has_vault_keychain);
 
+    // OR-10: LeaseTicket advertises has_vault_keychain=true, and direct worker exec/keychain_delete
+    // reject Vault-referenced sandboxes with 403 ("requires the Controller API").
+    let vault_ticket = ctrl
+        .issue_lease_ticket(&sbx.id, LeaseTicketRequest { ttl_secs: 60 })
+        .await
+        .unwrap();
+    assert!(vault_ticket.has_vault_keychain, "LeaseTicketResponse must expose has_vault_keychain=true");
+    let (st_dir_exec, body_dir_exec) = http_call(
+        "POST",
+        format!("{wk_url}/worker/v1/sandboxes/{}/exec", sbx.id),
+        Some(json!({ "command": ["/bin/echo", "hi"] })),
+        vec![("X-Lease-Ticket".into(), vault_ticket.ticket.clone())],
+    )
+    .await;
+    assert_eq!(st_dir_exec, 403, "direct worker exec on Vault sandbox must fail 403: {body_dir_exec}");
+    assert!(body_dir_exec.contains("requires the Controller API"), "unexpected direct exec err: {body_dir_exec}");
+    let (st_dir_del, body_dir_del) = http_call(
+        "DELETE",
+        format!("{wk_url}/worker/v1/sandboxes/{}/keychain/gh/tok", sbx.id),
+        None,
+        vec![("X-Lease-Ticket".into(), vault_ticket.ticket)],
+    )
+    .await;
+    assert_eq!(st_dir_del, 403, "direct worker keychain delete on Vault sandbox must fail 403: {body_dir_del}");
+    assert!(body_dir_del.contains("requires the Controller API"), "unexpected direct delete err: {body_dir_del}");
+
     // Also add a normal literal secret to test mixed get_many
     let (st_lit, _) = http_call(
         "PUT",

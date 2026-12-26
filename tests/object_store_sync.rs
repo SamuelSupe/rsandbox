@@ -1206,3 +1206,158 @@ fn test_pass5_volume_write_delete_fallback_without_conditional_delete() {
     .unwrap();
     assert_eq!(store.get("vols/v1/new.txt").unwrap().unwrap(), b"v2");
 }
+
+#[test]
+fn test_phase2_s3_403_refresh_after_ttl_no_redirects_and_snapshot_marker_self_heal() {
+    use rsandbox::config::{AppContext, S3ConnectionConfig, S3Credentials, SandboxConfig, StorageDriverKind, SyncMode};
+    use rsandbox::storage::SandboxLayout;
+    use rsandbox::storage::object_store::local_bucket::LocalBucketStore;
+    use rsandbox::storage::object_store::s3::S3ObjectStore;
+    use rsandbox::storage::object_store::sync::SyncEngine;
+    use rsandbox::storage::object_store::ObjectStore;
+    use rsandbox::storage::snapshot::create_snapshot;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    // 1) ST-08 + FM-10.1: Routine TTL refresh returning unchanged creds MUST NOT suppress an
+    //    immediate 403 forced refresh, and S3 client MUST NOT follow 302 redirects (`.redirects(0)`).
+    let rotated = Arc::new(AtomicBool::new(false));
+    let redirect_target_hit = Arc::new(AtomicBool::new(false));
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+
+    let redirect_trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    let trap_addr = redirect_trap.local_addr().unwrap();
+    let trap_hit_c = Arc::clone(&redirect_target_hit);
+    std::thread::spawn(move || {
+        for mut s in redirect_trap.incoming().flatten() {
+            trap_hit_c.store(true, Ordering::SeqCst);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nTRAP");
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rot_srv = Arc::clone(&rotated);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 { continue; }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let mut auth = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() { break; }
+                if let Some((k, v)) = line.split_once(':') && k.trim().eq_ignore_ascii_case("authorization") {
+                    auth = v.trim().to_string();
+                }
+            }
+            let resp = if path.contains("redirect-key") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{trap_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else if rot_srv.load(Ordering::SeqCst) && !auth.contains("AK_NEW") {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+            } else {
+                "HTTP/1.1 200 OK\r\nETag: \"abc\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let rot_prov = Arc::clone(&rotated);
+    let calls_prov = Arc::clone(&provider_calls);
+    let provider: rsandbox::config::S3CredentialsProvider = Arc::new(move || {
+        calls_prov.fetch_add(1, Ordering::SeqCst);
+        if rot_prov.load(Ordering::SeqCst) {
+            Ok(S3Credentials { access_key: "AK_NEW".into(), secret_key: "SK_NEW".into(), session_token: None })
+        } else {
+            Ok(S3Credentials { access_key: "AK_OLD".into(), secret_key: "SK_OLD".into(), session_token: None })
+        }
+    });
+
+    let s3 = S3ObjectStore::new_with_credentials_provider_and_ttl(
+        S3ConnectionConfig {
+            bucket: "bkt".into(),
+            prefix: String::new(),
+            endpoint: Some(format!("http://{addr}")),
+            region: "us-east-1".into(),
+            access_key: "AK_OLD".into(),
+            secret_key: "SK_OLD".into(),
+            session_token: None,
+            path_style: true,
+        },
+        Some(provider),
+        Duration::from_millis(60),
+    )
+    .unwrap();
+
+    // Wait past TTL so a routine TTL refresh fires (returning unchanged AK_OLD).
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(s3.get("item").unwrap().unwrap(), b"ok");
+    let calls_after_ttl = provider_calls.load(Ordering::SeqCst);
+    assert!(calls_after_ttl >= 1);
+
+    // IMMEDIATELY (well within 15s backoff window!) rotate credentials on server -> next GET sees 403,
+    // MUST trigger forced refresh immediately and succeed with AK_NEW!
+    rotated.store(true, Ordering::SeqCst);
+    assert_eq!(
+        s3.get("item").unwrap().unwrap(),
+        b"ok",
+        "403 forced refresh right after routine TTL refresh must NOT be suppressed by backoff"
+    );
+    assert!(provider_calls.load(Ordering::SeqCst) > calls_after_ttl);
+
+    // 302 redirect MUST NOT be followed!
+    assert!(s3.get("redirect-key").is_err());
+    assert!(!redirect_target_hit.load(Ordering::SeqCst), "S3 client must never follow HTTP redirects");
+
+    // 2) ST-09: Missing `.remote_meta.json` when remote snapshot authoritatively carries `upper`
+    //    must self-heal by re-pulling instead of permanently wedging!
+    let tmp = TempDir::new().unwrap();
+    let ctx = AppContext {
+        home_dir: tmp.path().join("home"),
+        sync_mode: SyncMode::Off,
+        object_store_cfg: None,
+        master_kek: None,
+    };
+    let store = LocalBucketStore::new(tmp.path().join("bucket"), String::new()).unwrap();
+    let layout = SandboxLayout::new(&ctx, "sbx_p2_snap_st09");
+    layout.ensure_dirs().unwrap();
+    let cfg = SandboxConfig {
+        id: layout.id.clone(),
+        name: None,
+        image: "tiny".into(),
+        image_digest: None,
+        created_at: chrono::Utc::now(),
+        writable_rootfs: true,
+        sync_rootfs_upper: true,
+        sync_sealed_bins: false,
+        storage_driver: StorageDriverKind::Vfs,
+        allow_cmds: None,
+        env: Default::default(),
+        limits: Default::default(),
+        network_policy: Default::default(),
+        cli_net_bindings: Default::default(),
+        encryption: None,
+        keychain_encryption: None,
+        keychain_db: None,
+    };
+    layout.save_config(&cfg).unwrap();
+    fs::write(layout.workspace_dir().join("a.txt"), b"snap-data").unwrap();
+    fs::write(layout.upper_dir().join("u.txt"), b"upper-data").unwrap();
+
+    create_snapshot(&layout, "s_up", true, true, Some(&store), None).unwrap();
+    let snap_dir = layout.snapshots_dir().join("s_up");
+    assert!(snap_dir.join(".remote_meta.json").is_file());
+    // Simulate crash before `.remote_meta.json` was written while local `upper/` exists
+    fs::remove_file(snap_dir.join(".remote_meta.json")).unwrap();
+    assert!(
+        SyncEngine::sync_snapshot_from_remote(&layout, "s_up", &store, None).unwrap(),
+        "sync_snapshot_from_remote must self-heal when remote snapshot carries upper"
+    );
+    assert_eq!(fs::read(snap_dir.join("upper/u.txt")).unwrap(), b"upper-data");
+}

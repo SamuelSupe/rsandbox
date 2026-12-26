@@ -912,7 +912,8 @@ async fn boot_and_serve_controller(
                 }
                 if ctx.refresh_oidc_secret && let Some(ref oidc) = ctx.oidc {
                     match ctx.resolver.resolve_optional(ctx.raw_oidc_client_secret.as_deref(), "oidc_client_secret") {
-                        Ok(secret_opt) => oidc.update_client_secret(secret_opt),
+                        Ok(Some(secret)) if !secret.trim().is_empty() => oidc.update_client_secret(Some(secret)),
+                        Ok(_) => tracing::warn!("refreshed oidc_client_secret resolved to empty; preserving previous secret"),
                         Err(e) => tracing::warn!(error = %e, "failed refreshing oidc_client_secret from Vault/file; preserving previous secret"),
                     }
                 }
@@ -1165,6 +1166,7 @@ fn shared_heartbeat_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(2))
             .timeout(Duration::from_secs(4))
             .max_idle_connections(16)

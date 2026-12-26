@@ -110,15 +110,19 @@ fn build_context(cli: &Cli, resolver: &SecretResolver) -> Result<AppContext> {
     let object_store_cfg = cli.store_url.as_deref().filter(|u| !u.trim().is_empty()).map(|url| {
         let is_s3 = url.trim().starts_with("s3://");
         let (ak, sk, st) = if is_s3 {
-            let ak = resolver.resolve_optional(cli.s3_access_key.as_deref(), "s3_access_key")?
-                .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok().filter(|s| !s.trim().is_empty()).and_then(|v| resolver.resolve_str(&v).ok()))
-                .map(|z| z.to_string());
-            let sk = resolver.resolve_optional(cli.s3_secret_key.as_deref(), "s3_secret_key")?
-                .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok().filter(|s| !s.trim().is_empty()).and_then(|v| resolver.resolve_str(&v).ok()))
-                .map(|z| z.to_string());
-            let st = resolver.resolve_optional(cli.s3_session_token.as_deref(), "s3_session_token")?
-                .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.trim().is_empty()).and_then(|v| resolver.resolve_str(&v).ok()))
-                .map(|z| z.to_string());
+            let resolve_s3_field = |cli_val: Option<&str>, bundle_key: &str, aws_env: &str| -> Result<Option<String>> {
+                if let Some(z) = resolver.resolve_optional(cli_val, bundle_key)? {
+                    return Ok(Some(z.to_string()));
+                }
+                std::env::var(aws_env)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|v| resolver.resolve_str(&v).map(|z| z.to_string()))
+                    .transpose()
+            };
+            let ak = resolve_s3_field(cli.s3_access_key.as_deref(), "s3_access_key", "AWS_ACCESS_KEY_ID")?;
+            let sk = resolve_s3_field(cli.s3_secret_key.as_deref(), "s3_secret_key", "AWS_SECRET_ACCESS_KEY")?;
+            let st = resolve_s3_field(cli.s3_session_token.as_deref(), "s3_session_token", "AWS_SESSION_TOKEN")?;
             (ak, sk, st)
         } else {
             (cli.s3_access_key.clone(), cli.s3_secret_key.clone(), cli.s3_session_token.clone())

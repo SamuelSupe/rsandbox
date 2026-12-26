@@ -533,7 +533,7 @@ struct AuthPolicy<'a> {
 }
 
 #[allow(clippy::result_large_err)]
-fn authenticate_request(
+async fn authenticate_request(
     ctrl: &ControllerEngine,
     method: &Method,
     headers: &HeaderMap,
@@ -578,6 +578,9 @@ fn authenticate_request(
             };
             match oidc.verify_session_cookie(headers) {
                 Ok(Some(session)) => {
+                    if ctrl.is_oidc_session_revoked(&session.sid).await {
+                        return Err(OrchError::unauthorized("console session has been revoked").into_response());
+                    }
                     let actor: Arc<str> = Arc::from(session.actor_id());
                     if let Err(e) = oidc.validate_cookie_csrf(method, headers) {
                         return Err(error_response_with_actor(e, Some(actor)));
@@ -628,7 +631,7 @@ async fn require_api_auth(State(ctrl): State<Arc<ControllerEngine>>, req: Reques
             no_bearer_msg: "API Bearer token authentication is not configured; sign in via OIDC",
             missing_auth_msg: "missing Bearer API token or valid OIDC session",
         },
-    ) {
+    ).await {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
@@ -666,7 +669,7 @@ async fn require_mcp_auth(State(ctrl): State<Arc<ControllerEngine>>, req: Reques
             no_bearer_msg: "MCP Bearer token authentication is not configured",
             missing_auth_msg: "missing Bearer MCP token or admin OIDC session",
         },
-    ) {
+    ).await {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
@@ -1052,6 +1055,7 @@ async fn ctrl_auth_me(State(ctrl): State<Arc<ControllerEngine>>, headers: Header
             AuthorizationHeader::Missing => {
                 if let Some(ref oidc) = ctrl.oidc
                     && let Ok(Some(session)) = oidc.verify_session_cookie(&headers)
+                    && !ctrl.is_oidc_session_revoked(&session.sid).await
                 {
                     oidc.validate_cookie_csrf(&Method::GET, &headers)?;
                     AuthMeResponse { authenticated: true, user: Some(session.to_user_info()) }
@@ -1075,6 +1079,7 @@ async fn ctrl_auth_logout(State(ctrl): State<Arc<ControllerEngine>>, headers: He
     };
     oidc.validate_cookie_csrf(&Method::POST, &headers)?;
     if let Ok(Some(session)) = oidc.verify_session_cookie(&headers) {
+        ctrl.revoke_oidc_session(&session.sid, session.exp).await;
         ctrl.audit_result_with_actor(
             "auth.oidc.logout",
             AuditOutcome::Success,
@@ -1320,6 +1325,7 @@ fn upgrade_pty_ws(
     let (cols, rows) = pty::clamp_pty_size(q.cols, q.rows);
     let shell = pty::validate_pty_shell(q.shell.as_deref())?;
     let workdir = pty::validate_pty_workdir(q.workdir.as_deref())?;
+    ticket_signer.consume_pty_ticket(&q.ticket, &claims)?;
     Ok(ws.max_message_size(256 * 1024).max_frame_size(256 * 1024).on_upgrade(move |socket| {
         pty::handle_pty_socket(socket, worker, claims.sandbox_id, claims.rsandbox_id, claims.lease_epoch, cols, rows, shell, workdir, shutdown_rx)
     }))
@@ -1589,5 +1595,10 @@ async fn wk_direct_keychain_get(State(st): State<WorkerAppState>, DirectTicket(c
     direct_keychain(&st, c, "get", q.resolved_db_path(), Some(validate_keychain_path_key(&key)?), None).await
 }
 async fn wk_direct_keychain_delete(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, key)): AxumPath<(String, String)>, Query(q): Query<DirectKeychainQuery>) -> Result<impl IntoResponse> {
+    if st.worker.slot_has_vault_keychain(&c.sandbox_id).await {
+        return Err(OrchError::forbidden(
+            "deleting keychain entries on a sandbox with Vault references requires the Controller API",
+        ));
+    }
     direct_keychain(&st, c, "delete", q.resolved_db_path(), Some(validate_keychain_path_key(&key)?), None).await
 }

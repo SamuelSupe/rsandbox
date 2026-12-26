@@ -97,12 +97,19 @@ pub enum PgBusEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")] err_msg: Option<String>,
         #[serde(default)] origin_controller_id: String,
     },
+    OidcSessionRevoked {
+        sid: String,
+        exp_unix: i64,
+        #[serde(default)] origin_controller_id: String,
+    },
 }
 
 impl PgBusEvent {
     fn origin_controller_id(&self) -> &str {
         match self {
-            Self::McpTypeChanged { origin_controller_id, .. } | Self::WakeFinished { origin_controller_id, .. } => origin_controller_id.as_str(),
+            Self::McpTypeChanged { origin_controller_id, .. }
+            | Self::WakeFinished { origin_controller_id, .. }
+            | Self::OidcSessionRevoked { origin_controller_id, .. } => origin_controller_id.as_str(),
         }
     }
 }
@@ -625,6 +632,30 @@ impl PgStore {
                 .await
                 .map_err(map_pg_err)?;
             }
+            if tx.exec("INSERT INTO orch_schema_migrations (version) VALUES (5) ON CONFLICT DO NOTHING", &[]).await? == 1 {
+                tx.batch_execute(
+                    "ALTER TABLE orch_nodes ADD COLUMN IF NOT EXISTS cordoned BOOLEAN NOT NULL DEFAULT FALSE;\
+                     UPDATE orch_nodes SET cordoned = TRUE, spec = spec || '{\"cordoned\":true}'::jsonb WHERE state = 'draining';\
+                     CREATE TABLE IF NOT EXISTS orch_oidc_revoked_sessions (sid TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);\
+                     CREATE INDEX IF NOT EXISTS idx_orch_oidc_revoked_expires ON orch_oidc_revoked_sessions (expires_at);\
+                     CREATE INDEX IF NOT EXISTS idx_orch_audit_events_sandbox_ts ON orch_audit_events (sandbox_id, ts DESC, id DESC) WHERE sandbox_id IS NOT NULL;\
+                     CREATE INDEX IF NOT EXISTS idx_orch_audit_events_node_ts ON orch_audit_events (node_id, ts DESC, id DESC) WHERE node_id IS NOT NULL;\
+                     CREATE INDEX IF NOT EXISTS idx_orch_audit_events_kind_ts ON orch_audit_events (kind, ts DESC, id DESC);\
+                     CREATE INDEX IF NOT EXISTS idx_orch_audit_events_ts_id ON orch_audit_events (ts DESC, id DESC);",
+                )
+                .await
+                .map_err(map_pg_err)?;
+            }
+            if tx.exec("INSERT INTO orch_schema_migrations (version) VALUES (6) ON CONFLICT DO NOTHING", &[]).await? == 1 {
+                tx.batch_execute(
+                    "UPDATE orch_nodes \
+                     SET cordoned = TRUE, spec = spec || '{\"cordoned\":true}'::jsonb \
+                     WHERE (state = 'draining' OR cordoned = TRUE) \
+                       AND COALESCE((spec->>'cordoned')::boolean, FALSE) = FALSE;",
+                )
+                .await
+                .map_err(map_pg_err)?;
+            }
         })
     }
 
@@ -886,7 +917,27 @@ impl PgStore {
 
     pub async fn upsert_profile(&self, profile: &SandboxProfile) -> Result<()> {
         profile.limits.validate()?;
-        run_tx_commit!(self.pool, tx, { upsert_profile_in_tx(&tx, profile).await?; })
+        run_tx_commit!(self.pool, tx, {
+            if let Some(row) = tx.qopt("SELECT spec FROM orch_profiles WHERE name = $1 FOR UPDATE", &[&profile.name]).await? {
+                let existing: SandboxProfile = row.get::<_, Json<SandboxProfile>>(0).0;
+                if existing.encrypted != profile.encrypted
+                    || existing.key_ref != profile.key_ref
+                    || existing.image != profile.image
+                {
+                    let active: i64 = tx.q1(
+                        "SELECT COUNT(*) FROM orch_sandboxes WHERE profile = $1 AND state <> 'terminated'",
+                        &[&profile.name],
+                    ).await?.get(0);
+                    if active > 0 {
+                        return Err(OrchError::conflict(format!(
+                            "cannot modify encrypted, key_ref, or image on profile '{}' while {active} non-terminated sandbox(es) reference it",
+                            profile.name
+                        )));
+                    }
+                }
+            }
+            upsert_profile_in_tx(&tx, profile).await?;
+        })
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<SandboxProfile>> {
@@ -968,10 +1019,12 @@ impl PgStore {
                 let active: i64 = tx.q1("SELECT COUNT(*) FROM orch_sandboxes WHERE assigned_node = $1 AND state NOT IN ('terminated', 'hibernated')", &[&req.node_id]).await?.get(0);
                 if active > 0 { return Err(OrchError::conflict("drain the existing worker before changing its protocol")); }
             }
+            let cordoned = prev.as_ref().is_some_and(|n| n.cordoned || n.state == NodeState::Draining);
             let rec = NodeRecord {
                 image_digests: req.image_digests, node_id: req.node_id.clone(), rpc_url: req.rpc_url,
                 direct_url: req.direct_url,
-                state: if prev.as_ref().map(|n| n.state) == Some(NodeState::Draining) { NodeState::Draining } else { NodeState::Ready },
+                state: if cordoned { NodeState::Draining } else { NodeState::Ready },
+                cordoned,
                 capabilities: req.capabilities, max_sandboxes: req.max_sandboxes.max(1),
                 active_sandboxes: prev.as_ref().map_or(0, |n| n.active_sandboxes),
                 cache_used_bytes: 0, cache_budget_bytes: req.cache_budget_bytes, labels: req.labels,
@@ -980,10 +1033,10 @@ impl PgStore {
             };
             let (st_str, act_sbx, max_sbx) = (node_state_to_db_str(rec.state), to_pg_i32(rec.active_sandboxes), to_pg_i32(rec.max_sandboxes));
             tx.exec(
-                "INSERT INTO orch_nodes (node_id, state, active_sandboxes, max_sandboxes, last_heartbeat_at, spec) VALUES ($1, $2, $3, $4, $5, $6) \
-                 ON CONFLICT (node_id) DO UPDATE SET state = EXCLUDED.state, active_sandboxes = EXCLUDED.active_sandboxes, \
+                "INSERT INTO orch_nodes (node_id, state, cordoned, active_sandboxes, max_sandboxes, last_heartbeat_at, spec) VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 ON CONFLICT (node_id) DO UPDATE SET state = EXCLUDED.state, cordoned = EXCLUDED.cordoned, active_sandboxes = EXCLUDED.active_sandboxes, \
                    max_sandboxes = EXCLUDED.max_sandboxes, last_heartbeat_at = EXCLUDED.last_heartbeat_at, spec = EXCLUDED.spec",
-                &[&rec.node_id, &st_str, &act_sbx, &max_sbx, &now, &Json(&rec)],
+                &[&rec.node_id, &st_str, &rec.cordoned, &act_sbx, &max_sbx, &now, &Json(&rec)],
             ).await?;
             rec
         })
@@ -1022,7 +1075,11 @@ impl PgStore {
                         }
                     }
                 }
-                if node.state == NodeState::Offline { node.state = NodeState::Ready; }
+                if node.state == NodeState::Draining {
+                    node.cordoned = true;
+                } else if node.state == NodeState::Offline {
+                    node.state = if node.cordoned { NodeState::Draining } else { NodeState::Ready };
+                }
                 node.active_sandboxes = req.active_sandboxes.saturating_add(in_flight_prov);
                 node.cache_used_bytes = req.cache_used_bytes;
                 node.images = req.images;
@@ -1032,8 +1089,8 @@ impl PgStore {
                 node.last_heartbeat_at = now;
                 let node_state = node.state;
                 let (st_str, act_i32, max_i32) = (node_state_to_db_str(node.state), to_pg_i32(node.active_sandboxes), to_pg_i32(node.max_sandboxes));
-                let upd_node = tx.prepare_cached("UPDATE orch_nodes SET state = $2, active_sandboxes = $3, max_sandboxes = $4, last_heartbeat_at = $5, spec = $6 WHERE node_id = $1").await?;
-                tx.exec(&upd_node, &[&node.node_id, &st_str, &act_i32, &max_i32, &now, &Json(&node)]).await?;
+                let upd_node = tx.prepare_cached("UPDATE orch_nodes SET state = $2, cordoned = $3, active_sandboxes = $4, max_sandboxes = $5, last_heartbeat_at = $6, spec = $7 WHERE node_id = $1").await?;
+                tx.exec(&upd_node, &[&node.node_id, &st_str, &node.cordoned, &act_i32, &max_i32, &now, &Json(&node)]).await?;
                 for sbx in &state_mutated { upsert_sandbox_in_tx(&tx, sbx, false, None, None).await?; }
                 if !activity_only.is_empty() {
                     let ids: Vec<&str> = activity_only.iter().map(|(id, _, _)| id.as_str()).collect();
@@ -1067,7 +1124,8 @@ impl PgStore {
                 .ok_or_else(|| OrchError::not_found(format!("node '{node_id}' not found")))?;
             let mut node: NodeRecord = row.get::<_, Json<NodeRecord>>(0).0;
             node.state = NodeState::Draining;
-            tx.exec("UPDATE orch_nodes SET state = 'draining', spec = $2 WHERE node_id = $1", &[&node_id, &Json(&node)]).await?;
+            node.cordoned = true;
+            tx.exec("UPDATE orch_nodes SET state = 'draining', cordoned = TRUE, spec = $2 WHERE node_id = $1", &[&node_id, &Json(&node)]).await?;
             let rows = tx.q("SELECT spec FROM orch_sandboxes WHERE assigned_node = $1 AND state <> 'terminated' ORDER BY id ASC FOR UPDATE", &[&node_id]).await?;
             let (mut out, now) = (Vec::new(), tx.now().await?);
             for r in rows {
@@ -1123,7 +1181,8 @@ impl PgStore {
                 return Err(OrchError::conflict(format!("cannot uncordon offline node '{node_id}'; wait for worker heartbeat recovery")));
             }
             node.state = NodeState::Ready;
-            tx.exec("UPDATE orch_nodes SET state = 'ready', spec = $2 WHERE node_id = $1", &[&node_id, &Json(&node)]).await?;
+            node.cordoned = false;
+            tx.exec("UPDATE orch_nodes SET state = 'ready', cordoned = FALSE, spec = $2 WHERE node_id = $1", &[&node_id, &Json(&node)]).await?;
             node
         })
     }
@@ -1277,6 +1336,9 @@ impl PgStore {
                     .ok_or_else(|| OrchError::not_found(format!("sandbox '{sbx_id}' not found")))?;
                 let mut sbx: SandboxInstance = row.get::<_, Json<SandboxInstance>>(0).0;
                 let owner: Option<String> = row.get(1);
+                if sbx.is_warm_provisioning && enforce_running_limit {
+                    return Err(OrchError::conflict(format!("sandbox '{sbx_id}' is an internal warm-pool placeholder and cannot be started")));
+                }
 
                 let migrating_owned = allow_migrating && sbx.state == SandboxState::Migrating && owner.as_deref() == Some(self.controller_id.as_str());
                 if !migrating_owned && matches!(
@@ -1747,17 +1809,57 @@ impl PgStore {
 
     // ---------------- Reconciler, Metrics, Audit, Import ----------------
 
-    pub async fn reconcile_housekeeping_tx(&self, node_timeout_secs: u64, has_store: bool, embedded_node_id: Option<&str>) -> Result<()> {
+    pub async fn revoke_oidc_session(&self, sid: &str, exp_unix: i64) -> Result<()> {
+        if sid.is_empty() { return Ok(()); }
+        let ev = PgBusEvent::OidcSessionRevoked {
+            sid: sid.to_string(),
+            exp_unix,
+            origin_controller_id: self.controller_id.clone(),
+        };
+        let exp_f64 = exp_unix as f64;
+        run_tx_commit!(self.pool, tx, {
+            tx.exec(
+                "INSERT INTO orch_oidc_revoked_sessions (sid, expires_at) VALUES ($1, to_timestamp($2::double precision)) \
+                 ON CONFLICT (sid) DO UPDATE SET expires_at = GREATEST(orch_oidc_revoked_sessions.expires_at, EXCLUDED.expires_at)",
+                &[&sid, &exp_f64],
+            ).await?;
+            emit_pg_notify_in_tx(&tx, &ev).await?;
+        })?;
+        let _ = self.bus_tx.send(ev);
+        Ok(())
+    }
+
+    pub async fn is_oidc_session_revoked(&self, sid: &str) -> Result<bool> {
+        if sid.is_empty() { return Ok(false); }
+        let mut client = self.pool.get().await?;
+        let stmt = client.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM orch_oidc_revoked_sessions WHERE sid = $1 AND expires_at >= now())",
+        ).await?;
+        Ok(client.query_one(&stmt, &[&sid]).await.map_err(map_pg_err)?.get(0))
+    }
+
+    pub async fn list_revoked_oidc_sessions(&self) -> Result<Vec<(String, i64)>> {
+        let mut client = self.pool.get().await?;
+        let stmt = client.prepare_cached(
+            "SELECT sid, EXTRACT(EPOCH FROM expires_at)::bigint FROM orch_oidc_revoked_sessions \
+             WHERE expires_at >= now() ORDER BY expires_at DESC LIMIT 16384",
+        ).await?;
+        let rows = client.query(&stmt, &[]).await.map_err(map_pg_err)?;
+        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    pub async fn reconcile_housekeeping_tx(&self, node_timeout_secs: u64, has_store: bool, embedded_node_id: Option<&str>) -> Result<Vec<(String, u64)>> {
         let span = tracing::debug_span!("pg.tx", op = "reconcile_housekeeping");
         observe_pg_op("reconcile_housekeeping", span, async {
             // Tx 1: Prune expired rows + recover orphaned/stale transitions (separate from node tx to prevent AB-BA deadlocks).
-            let orphan_events = run_tx_commit!(self.pool, tx, {
+            let (orphan_events, mut fences_to_write) = run_tx_commit!(self.pool, tx, {
                 let now = tx.now().await?;
                 for sql in [
                     "DELETE FROM orch_idempotency WHERE created_at < now() - interval '24 hours'",
                     "DELETE FROM orch_controllers WHERE expires_at < now() - interval '5 minutes'",
                     "DELETE FROM orch_sandboxes WHERE state = 'terminated' AND updated_at < now() - interval '24 hours'",
                     "DELETE FROM orch_audit_events WHERE ts < now() - interval '30 days'",
+                    "DELETE FROM orch_oidc_revoked_sessions WHERE expires_at < now()",
                 ] { tx.exec(sql, &[]).await?; }
                 let rows = tx.q(
                     "SELECT s.spec, s.is_warm_provisioning FROM orch_sandboxes s \
@@ -1767,6 +1869,7 @@ impl PgStore {
                      ORDER BY s.id ASC FOR UPDATE OF s", &[],
                 ).await?;
                 let mut events = Vec::new();
+                let mut fences = Vec::new();
                 for r in rows {
                     let mut sbx: SandboxInstance = r.get::<_, Json<SandboxInstance>>(0).0;
                     if r.get::<_, bool>(1) || sbx.is_warm_provisioning {
@@ -1774,6 +1877,10 @@ impl PgStore {
                         continue;
                     }
                     let prev_st = sbx.state;
+                    if let Some(ref rid) = sbx.rsandbox_id {
+                        sbx.lease_epoch = sbx.lease_epoch.saturating_add(1);
+                        fences.push((rid.clone(), sbx.lease_epoch));
+                    }
                     sbx.state = SandboxState::Failed;
                     sbx.is_warm_provisioning = false;
                     sbx.last_error = Some(format!("transition timed out or owning controller crashed before {prev_st:?} completed"));
@@ -1789,12 +1896,12 @@ impl PgStore {
                         events.push(ev);
                     }
                 }
-                events
+                (events, fences)
             })?;
             for ev in orphan_events { let _ = self.bus_tx.send(ev); }
 
             // Tx 2: Lock `orch_nodes` BEFORE `orch_sandboxes` (matching `heartbeat_node`).
-            run_tx_commit!(self.pool, tx, {
+            let offline_fences = run_tx_commit!(self.pool, tx, {
                 let now = tx.now().await?;
                 let timeout_f64 = to_pg_i64(node_timeout_secs) as f64;
                 let rows = tx.q(
@@ -1813,12 +1920,16 @@ impl PgStore {
                     let mut node: NodeRecord = nr.get::<_, Json<NodeRecord>>(0).0;
                     if embedded_node_id == Some(node.node_id.as_str()) { continue; }
                     if node.state != NodeState::Offline {
+                        if node.state == NodeState::Draining {
+                            node.cordoned = true;
+                        }
                         node.state = NodeState::Offline;
                         node.active_sandboxes = 0;
-                        tx.exec("UPDATE orch_nodes SET state = 'offline', active_sandboxes = 0, spec = $2 WHERE node_id = $1", &[&node.node_id, &Json(&node)]).await?;
+                        tx.exec("UPDATE orch_nodes SET state = 'offline', cordoned = $3, active_sandboxes = 0, spec = $2 WHERE node_id = $1", &[&node.node_id, &Json(&node), &node.cordoned]).await?;
                     }
                     if node.capabilities.supports_current_protocol() { offline_nodes.push(node.node_id.clone()); }
                 }
+                let mut fences = Vec::new();
                 if !offline_nodes.is_empty() {
                     let affected = tx.q(
                         "SELECT spec FROM orch_sandboxes \
@@ -1832,11 +1943,17 @@ impl PgStore {
                         let mut sbx: SandboxInstance = r.get::<_, Json<SandboxInstance>>(0).0;
                         if is_offline_node_evacuatable(&sbx) {
                             apply_offline_node_sandbox(&mut sbx, has_store, now);
+                            if let Some(ref rid) = sbx.rsandbox_id {
+                                fences.push((rid.clone(), sbx.lease_epoch));
+                            }
                             upsert_sandbox_in_tx(&tx, &sbx, false, None, None).await?;
                         }
                     }
                 }
-            })
+                fences
+            })?;
+            fences_to_write.extend(offline_fences);
+            Ok(fences_to_write)
         }).await
     }
 
@@ -1901,16 +2018,6 @@ impl PgStore {
         let span = tracing::info_span!("orch.pg.list_audit_events", controller_id = %self.controller_id, limit);
         observe_pg_op("list_audit_events", span, async move {
             let mut client = self.pool.get().await?;
-            let stmt = client.prepare_cached(
-                "SELECT id, ts, controller, kind, sandbox_id, node_id, detail, succeeded, actor FROM orch_audit_events \
-                 WHERE ($1::TEXT IS NULL OR sandbox_id = $1) AND ($2::TEXT IS NULL OR node_id = $2) \
-                   AND ($3::TEXT IS NULL OR kind = $3) AND ($4::TIMESTAMPTZ IS NULL OR ts < $4) \
-                   AND ($6::TIMESTAMPTZ IS NULL OR ts >= $6) \
-                   AND (NOT $7::BOOLEAN OR succeeded IS NOT DISTINCT FROM $8::BOOLEAN) \
-                   AND ($9::TEXT IS NULL OR actor = $9) \
-                 ORDER BY ts DESC, id DESC LIMIT $5",
-            ).await?;
-            let fetch_limit = (limit + 1) as i64;
             let (sbx, node, kind, actor) = (
                 query.sandbox_id.as_deref().filter(|s| !s.is_empty()),
                 query.node_id.as_deref().filter(|s| !s.is_empty()),
@@ -1918,7 +2025,49 @@ impl PgStore {
                 query.actor.as_deref().filter(|s| !s.is_empty()),
             );
             let result = query.outcome.and_then(AuditOutcome::succeeded);
-            let rows = client.query(&stmt, &[&sbx, &node, &kind, &query.before_ts, &fetch_limit, &query.since_ts, &query.outcome.is_some(), &result, &actor]).await.map_err(map_pg_err)?;
+            let fetch_limit = (limit + 1) as i64;
+            let mut clauses: Vec<String> = Vec::new();
+            let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
+            if let Some(ref v) = sbx {
+                params.push(v);
+                clauses.push(format!("sandbox_id = ${}", params.len()));
+            }
+            if let Some(ref v) = node {
+                params.push(v);
+                clauses.push(format!("node_id = ${}", params.len()));
+            }
+            if let Some(ref v) = kind {
+                params.push(v);
+                clauses.push(format!("kind = ${}", params.len()));
+            }
+            if let Some(ref v) = actor {
+                params.push(v);
+                clauses.push(format!("actor = ${}", params.len()));
+            }
+            if let Some(ref v) = query.before_ts {
+                params.push(v);
+                clauses.push(format!("ts < ${}", params.len()));
+            }
+            if let Some(ref v) = query.since_ts {
+                params.push(v);
+                clauses.push(format!("ts >= ${}", params.len()));
+            }
+            if query.outcome.is_some() {
+                params.push(&result);
+                clauses.push(format!("succeeded IS NOT DISTINCT FROM ${}::BOOLEAN", params.len()));
+            }
+            params.push(&fetch_limit);
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {} ", clauses.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT id, ts, controller, kind, sandbox_id, node_id, detail, succeeded, actor FROM orch_audit_events \
+                 {where_sql}ORDER BY ts DESC, id DESC LIMIT ${}",
+                params.len()
+            );
+            let rows = client.query(&sql, &params).await.map_err(map_pg_err)?;
             let has_more = rows.len() > limit;
             let events = rows.into_iter().take(limit).map(|r| AuditEventView {
                 id: Some(r.get(0)), timestamp: r.get(1), controller: Some(r.get(2)), kind: r.get(3),
@@ -1955,14 +2104,16 @@ async fn check_rw_volume_conflicts_in_tx(tx: &PgTx<'_>, mounts: &[VolumeMountReq
     let rows = match exclude_id {
         Some(ex) => tx.q(
             "SELECT spec FROM orch_sandboxes WHERE id <> $1 \
+             AND spec->'mounts' @> '[{\"kind\":\"object_store_rw\"}]'::jsonb \
              AND (state IN ('running', 'provisioning', 'migrating', 'hibernating', 'stopping', 'terminating', 'warm_pooled') \
-                  OR (state = 'failed' AND spec->'pending_shutdown' IS NOT NULL AND spec->>'pending_shutdown' <> 'null'))",
+                  OR (state = 'failed' AND ((spec->'pending_shutdown' IS NOT NULL AND spec->>'pending_shutdown' <> 'null') OR assigned_node IS NOT NULL)))",
             &[&ex],
         ).await?,
         None => tx.q(
             "SELECT spec FROM orch_sandboxes \
-             WHERE state IN ('running', 'provisioning', 'migrating', 'hibernating', 'stopping', 'terminating', 'warm_pooled') \
-                OR (state = 'failed' AND spec->'pending_shutdown' IS NOT NULL AND spec->>'pending_shutdown' <> 'null')",
+             WHERE spec->'mounts' @> '[{\"kind\":\"object_store_rw\"}]'::jsonb \
+               AND (state IN ('running', 'provisioning', 'migrating', 'hibernating', 'stopping', 'terminating', 'warm_pooled') \
+                    OR (state = 'failed' AND ((spec->'pending_shutdown' IS NOT NULL AND spec->>'pending_shutdown' <> 'null') OR assigned_node IS NOT NULL)))",
             &[],
         ).await?,
     };

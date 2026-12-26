@@ -96,6 +96,7 @@ export interface SandboxInstance {
   last_error?: string | null; image_digest?: string | null; profile_updated_at?: string | null;
   pending_shutdown?: ShutdownSandboxRequest | null; is_warm_provisioning?: boolean;
   forked_from?: string | null; forked_from_snapshot?: string | null;
+  has_vault_keychain?: boolean;
 }
 export interface ForkSandboxRequest {
   name?: string; from_snapshot?: string; profile?: string; sandbox_type?: string;
@@ -112,7 +113,7 @@ export interface NodeCapabilities {
   rootless_overlay: boolean; cgroup_v2: boolean; cgroup_controllers: string[];
 }
 export interface NodeRecord {
-  node_id: string; rpc_url: string; direct_url?: string | null; state: NodeState;
+  node_id: string; rpc_url: string; direct_url?: string | null; state: NodeState; cordoned?: boolean;
   capabilities: NodeCapabilities; max_sandboxes: number; active_sandboxes: number;
   cache_used_bytes: number; cache_budget_bytes: number; labels: Record<string, string>;
   images: string[]; image_digests: Record<string, string>; cached_sandboxes: string[];
@@ -154,6 +155,7 @@ export interface McpRpcOutcome {
 export interface ExecRequest {
   command: string[]; workdir?: string; env?: Record<string, string>; stdin?: string;
   timeout_ms?: number; max_output_bytes?: number; auto_wake?: boolean; extra_mounts?: VolumeMountRequest[];
+  keychain_keys?: string[];
 }
 export interface ExecResourceUsage {
   cgroup_enforced: boolean; controllers?: string[]; cpu_usage_us?: number; cpu_throttled_us?: number;
@@ -192,7 +194,7 @@ export interface FsGrepOutput {
 export interface SessionInfo {
   session_id: string; sandbox_id: string; kind: SessionKind; status: SessionStatus; cwd: string;
   exec_count: number; idle_timeout_secs: number; created_at: string; last_active_at: string;
-  exit_code?: number | null; error?: string | null;
+  exit_code?: number | null; error?: string | null; keychain_isolated?: boolean;
 }
 export interface AttachedImage { path: string; mime_type: string; data_base64: string; size_bytes: number; }
 export interface SessionExecResponse {
@@ -203,7 +205,7 @@ export interface SessionExecResponse {
 export interface ServiceInfo {
   name: string; sandbox_id: string; command: string[]; workdir: string; status: ServiceStatus;
   started_at: string; updated_at: string; exit_code?: number | null; log_lines: number;
-  log_bytes: number; ready_matched: boolean; error?: string | null;
+  log_bytes: number; ready_matched: boolean; error?: string | null; keychain_isolated?: boolean;
 }
 export interface ServiceLogEntry { seq: number; timestamp: string; stream: string; line: string; }
 export interface ServiceLogsResponse {
@@ -223,5 +225,6 @@ export interface KeychainEntry { key: string; value: string; updated_at: string;
 export type KeychainSetPayload = string | { value?: string; vault_ref?: string };
 export interface LeaseTicketResponse {
   sandbox_id: string; node_id: string; lease_epoch: number; worker_direct_url: string; ticket: string; expires_at: string;
+  has_vault_keychain?: boolean;
 }
 export interface ApiErrorEnvelope { ok: false; error: { code: string; message: string }; }

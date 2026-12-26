@@ -248,15 +248,15 @@ fn dispatch_vault_request(
         );
     }
 
-    if let Some(ref exp_ns) = st.expected_namespace {
-        if headers.get("x-vault-namespace").map(String::as_str) != Some(exp_ns.as_str()) {
-            return (
-                403,
-                vec![],
-                format!(r#"{{"errors":["missing or wrong namespace, expected {exp_ns}"]}}"#)
-                    .into_bytes(),
-            );
-        }
+    if let Some(ref exp_ns) = st.expected_namespace
+        && headers.get("x-vault-namespace").map(String::as_str) != Some(exp_ns.as_str())
+    {
+        return (
+            403,
+            vec![],
+            format!(r#"{{"errors":["missing or wrong namespace, expected {exp_ns}"]}}"#)
+                .into_bytes(),
+        );
     }
 
     // Kubernetes Auth login
@@ -1061,4 +1061,75 @@ fn test_rsandbox_cli_vault_kek_rotate_keychain_fork_and_rsbkv1_aead() {
     assert!(ok_child_get, "child vault keychain get failed: {child_get}");
     assert_eq!(child_get["data"]["source"], "vault");
     assert_eq!(child_get["data"]["value"], "ghp_live_v3_child");
+}
+
+#[test]
+fn test_vault_rt05_fm01_auto_allowlist_and_fm07_static_token_decay() {
+    let state = MockVaultState::new();
+    {
+        let mut st = state.lock().unwrap();
+        st.kv1.insert("legacy/admin".into(), json!({ "k": "allowed-kv1" }));
+        st.kv1.insert("legacy/data/admin".into(), json!({ "k": "forbidden-kv1-data" }));
+        st.kv2.insert("secret/data/ok".into(), vec![Some(json!({ "k": "kv2-ok" }))]);
+        st.kv1.insert("secret/metadata/ok".into(), json!({ "k": "leak-metadata" }));
+        st.kv1.insert("secret/config".into(), json!({ "k": "leak-config" }));
+        st.valid_tokens.insert("short-static".into(), (2, true));
+        st.renew_lease_override = Some(0);
+    }
+    let srv = spawn_mock_vault_http(Arc::clone(&state), "");
+
+    let resolver_kv1 = SecretResolver::from_config(ResolverConfig {
+        vault_client_cfg: Some(VaultClientConfig {
+            addr: srv.addr.clone(),
+            namespace: None,
+            auth: VaultAuthConfig::Token { token: zeroize::Zeroizing::new("root-tok".into()) },
+            tls: VaultTlsConfig::default(),
+            default_kv_version: VaultKvVersion::Auto,
+            explicit_kv_mount: None,
+            timeout: Duration::from_secs(5),
+        }),
+        vault_config_error: None,
+        secret_path: None,
+        secret_file: None,
+        cache_ttl: Duration::from_secs(30),
+        keychain_allowed_prefixes: vec!["legacy/admin".into(), "secret/data/".into()],
+    })
+    .unwrap();
+
+    // RT-05 / FM-01: Auto on KV v1 must NEVER leak `legacy/data/admin` when only `legacy/admin` is allowed,
+    // and reading `legacy/admin` must return `allowed-kv1` instead of unpacking `/v1/legacy/data/admin`.
+    assert!(resolver_kv1.resolve_keychain_vault_ref("vault://legacy/data/admin#k").is_err());
+    assert_eq!(
+        resolver_kv1.resolve_keychain_vault_ref("vault://legacy/admin#k").unwrap().as_str(),
+        "allowed-kv1"
+    );
+    // `secret/data/` must allow `secret/ok` while blocking KV v2 control paths `metadata` and `config`.
+    assert_eq!(
+        resolver_kv1.resolve_keychain_vault_ref("vault://secret/ok#k").unwrap().as_str(),
+        "kv2-ok"
+    );
+    assert!(resolver_kv1.resolve_keychain_vault_ref("vault://secret/metadata/ok#k").is_err());
+    assert!(resolver_kv1.resolve_keychain_vault_ref("vault://secret/config#k").is_err());
+
+    // FM-07: Static token whose renew-self decays to lease_duration=0 retains original finite expiry.
+    let decaying = VaultClient::new(VaultClientConfig {
+        addr: srv.addr.clone(),
+        namespace: None,
+        auth: VaultAuthConfig::Token { token: zeroize::Zeroizing::new("short-static".into()) },
+        tls: VaultTlsConfig::default(),
+        default_kv_version: VaultKvVersion::V2,
+        explicit_kv_mount: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    decaying.warm_auth().unwrap();
+    thread::sleep(Duration::from_millis(1150));
+    assert_eq!(
+        decaying.read_kv_secret("secret/ok", VaultKvVersion::V2, None).unwrap()["k"],
+        "kv2-ok"
+    );
+    assert_eq!(state.lock().unwrap().renew_count.load(Ordering::SeqCst), 1);
+    thread::sleep(Duration::from_millis(1050));
+    let err = decaying.read_kv_secret("secret/ok", VaultKvVersion::V2, None).unwrap_err();
+    assert!(err.message.contains("expired"), "expected expired error, got: {err}");
 }

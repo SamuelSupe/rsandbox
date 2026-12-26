@@ -78,6 +78,7 @@ mod imp {
         stage1_pid: Pid,
         stage2_pid: Option<Pid>,
         stage2_pidfd: Option<OwnedFd>,
+        stage1_ack_w: Option<OwnedFd>,
         cgroup_lease: Option<cgroup::ExecCgroupLease>,
         reaped: bool,
         shutdown: Option<Arc<ShutdownSignal>>,
@@ -87,13 +88,19 @@ mod imp {
     }
 
     impl SupervisorCleanupGuard {
-        fn new(stage1_pid: Pid, cgroup_lease: Option<cgroup::ExecCgroupLease>) -> Self {
+        fn new(stage1_pid: Pid, stage1_ack_w: OwnedFd, cgroup_lease: Option<cgroup::ExecCgroupLease>) -> Self {
             Self {
-                stage1_pid, stage2_pid: None, stage2_pidfd: None, cgroup_lease, reaped: false,
-                shutdown: None, firewall: None, kc_handle: None, net_handles: Vec::new(),
+                stage1_pid, stage2_pid: None, stage2_pidfd: None, stage1_ack_w: Some(stage1_ack_w),
+                cgroup_lease, reaped: false, shutdown: None, firewall: None, kc_handle: None, net_handles: Vec::new(),
+            }
+        }
+        fn ack_stage1(&mut self) {
+            if let Some(fd) = self.stage1_ack_w.take() {
+                let _ = write_all_fd(&fd, b"A");
             }
         }
         fn finish_and_join(&mut self) {
+            let _ = self.stage1_ack_w.take();
             if let Some(ref sd) = self.shutdown { sd.trigger(); }
             if let Some(ref fw) = self.firewall { fw.close_helper_sock(); }
             if let Some(h) = self.kc_handle.take() { let _ = h.join(); }
@@ -248,6 +255,7 @@ mod imp {
         let (err_r, err_w) = create_cloexec_pipe()?;
         let (status_r, status_w) = create_cloexec_pipe()?;
         let (ready_r, ready_w) = create_cloexec_pipe()?;
+        let (stage1_ack_r, stage1_ack_w) = create_cloexec_pipe()?;
         let net_pair = enable_cli_net_fw.then(|| seqpacket_pair("")).transpose()?;
         let kc_pair = params.keychain_enabled.then(|| seqpacket_pair(" for keychain")).transpose()?;
 
@@ -264,7 +272,7 @@ mod imp {
                 drop(kc_entries_host);
                 let kc_s1_fd = kc_pair.map(|(sup, s1)| { drop(sup); s1 });
                 let net_s1_fd = net_pair.map(|(sup, s1)| { drop(sup); s1 });
-                drop((stdout_r, stderr_r, err_r, status_r, ready_w, stdin_w));
+                drop((stdout_r, stderr_r, err_r, status_r, ready_w, stdin_w, stage1_ack_w));
 
                 unsafe { let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL); }
                 if getppid() != parent_pid { unsafe { libc::_exit(125) }; }
@@ -273,7 +281,7 @@ mod imp {
                     params.layout, params.cfg, params.effective_base_rootfs, &norm_workdir,
                     params.extra_env, params.command, params.data_mounts, is_rootless, isolate_net,
                     params.tty, params.interactive, params.sync_ctrl_fd, stdin_r, stdout_w, stderr_w,
-                    &err_w, status_w, ready_r, net_s1_fd, kc_s1_fd, kc_token, dek_handoff,
+                    &err_w, status_w, ready_r, stage1_ack_r, net_s1_fd, kc_s1_fd, kc_token, dek_handoff,
                 ) {
                     let payload = match e.code {
                         ErrorCode::CryptoAuthFailed => format!("CRYPTO_AUTH_FAILED:{}", e.message),
@@ -293,9 +301,9 @@ mod imp {
                 drop(dek_handoff);
                 let kc_sup_fd = kc_pair.map(|(sup, s1)| { drop(s1); sup });
                 let net_sup_fd = net_pair.map(|(sup, s1)| { drop(s1); sup });
-                drop((stdin_r, stdout_w, stderr_w, err_w, status_w, ready_r));
+                drop((stdin_r, stdout_w, stderr_w, err_w, status_w, ready_r, stage1_ack_r));
 
-                let mut guard = SupervisorCleanupGuard::new(stage1_pid, cgroup_lease);
+                let mut guard = SupervisorCleanupGuard::new(stage1_pid, stage1_ack_w, cgroup_lease);
                 let mut pid_buf = [0u8; 4];
                 if !read_exact_fd(&status_r, &mut pid_buf) {
                     let err_msg = drain_fd_string(&err_r);
@@ -332,6 +340,7 @@ mod imp {
                     match lease.attach_pid(s2_pid) {
                         Ok(()) => cgroup_mem_active = lease.memory_enforced(),
                         Err(e) if effective_cgroup_mode == CgroupMode::Required => {
+                            guard.ack_stage1();
                             drop(ready_w);
                             if pidfd_has_exited(guard.stage2_pidfd.as_ref()) || e.message.contains("No such process") {
                                 guard.finish_and_join();
@@ -343,6 +352,9 @@ mod imp {
                         Err(_) => {}
                     }
                 }
+                // Release Stage 1 to reap Stage 2 only AFTER Supervisor has pinned `stage2_pidfd`
+                // and completed cgroup attachment, eliminating host PID reuse races.
+                guard.ack_stage1();
                 let _ = write_all_fd(&ready_w, if cgroup_mem_active { b"C" } else { b"F" });
                 drop(ready_w);
 
@@ -418,6 +430,7 @@ mod imp {
         err_w: &OwnedFd,
         status_w: OwnedFd,
         ready_r: OwnedFd,
+        stage1_ack_r: OwnedFd,
         net_s1_fd: Option<OwnedFd>,
         kc_s1_fd: Option<OwnedFd>,
         mut keychain_token: Zeroizing<String>,
@@ -484,13 +497,15 @@ mod imp {
 
         match unsafe { fork() }.map_err(|e| SandboxError::isolation(format!("fork Stage 2 (PID 1) failed: {e}")))? {
             ForkResult::Child => {
-                let (is_encrypted, has_stage1_tmpfs) = (encryption_dek.is_some(), encryption_dek.is_some() || !stage1_enc_vols.is_empty());
+                let is_encrypted = encryption_dek.is_some();
                 if let Some(ref mut d) = encryption_dek { d.zeroize_now(); }
                 drop(encryption_dek);
                 for mut ev in stage1_enc_vols { ev.vol_dek.zeroize_now(); }
-                drop((prev_enc_index, net_s1_fd, status_w, sync_ctrl_owned));
+                drop((prev_enc_index, net_s1_fd, status_w, sync_ctrl_owned, stage1_ack_r));
                 unsafe { let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL); }
-                if has_stage1_tmpfs && let Err(e) = unshare(CloneFlags::CLONE_NEWNS) {
+                // Unconditionally isolate Stage 2 into its own mount namespace so Stage 2's
+                // `pivot_root` + inner `/proc` mount NEVER hijacks Stage 1's `/` or host `/proc`.
+                if let Err(e) = unshare(CloneFlags::CLONE_NEWNS) {
                     let _ = write_all_fd(err_w, format!("Stage 2 unshare(CLONE_NEWNS) failed: {e}").as_bytes());
                     unsafe { libc::_exit(126) };
                 }
@@ -513,6 +528,11 @@ mod imp {
                 keychain_token.zeroize();
                 drop((stdin_r, stdout_w, stderr_w, ready_r));
                 let _ = write_all_fd(&status_w, &stage2_pid.as_raw().to_le_bytes());
+                // Wait for Supervisor to pin `stage2_pid` via `pidfd_open` + cgroup attach before
+                // reaping Stage 2, preventing PID reuse if Stage 2 fails early during mount setup.
+                let mut ack_buf = [0u8; 1];
+                let _ = read_exact_fd(&stage1_ack_r, &mut ack_buf);
+                drop(stage1_ack_r);
 
                 let final_status = if net_s1_fd.is_some() || sync_ctrl_owned.is_some() {
                     wait_stage2_with_controls(
@@ -926,9 +946,14 @@ mod imp {
         let _ = kill(stage2_pid, sig);
     }
 
-    fn spawn_stage1_net_helper_thread(helper_fd: OwnedFd) -> Option<(OwnedFd, std::thread::JoinHandle<()>)> {
-        let (stop_r, stop_w) = pipe2(OFlag::O_CLOEXEC).ok()?;
-        let handle = std::thread::Builder::new().name("stage1-net-bind".into()).spawn(move || {
+    fn spawn_stage1_net_helper_thread(
+        helper_fd: OwnedFd,
+    ) -> std::result::Result<(OwnedFd, std::thread::JoinHandle<()>), OwnedFd> {
+        let Ok((stop_r, stop_w)) = pipe2(OFlag::O_CLOEXEC) else { return Err(helper_fd); };
+        let shared_fd = Arc::new(std::sync::Mutex::new(Some(helper_fd)));
+        let worker_fd = Arc::clone(&shared_fd);
+        match std::thread::Builder::new().name("stage1-net-bind".into()).spawn(move || {
+            let Some(helper_fd) = worker_fd.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
             loop {
                 let mut pfds = [
                     PollFd::new(helper_fd.as_fd(), PollFlags::POLLIN),
@@ -949,8 +974,13 @@ mod imp {
                     _ => break,
                 }
             }
-        }).ok()?;
-        Some((stop_w, handle))
+        }) {
+            Ok(handle) => Ok((stop_w, handle)),
+            Err(_) => {
+                let returned = shared_fd.lock().unwrap_or_else(|e| e.into_inner()).take().expect("helper_fd not taken on spawn error");
+                Err(returned)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -970,7 +1000,16 @@ mod imp {
         // are active, service `helper_fd` on a dedicated thread so blocking disk/lock flushes never
         // stall DNS/TCP dynamic bind RPCs past their 2s timeout.
         let helper_thread = if sync_ctrl_fd.is_some() {
-            helper_fd.take().and_then(spawn_stage1_net_helper_thread)
+            match helper_fd.take() {
+                Some(fd) => match spawn_stage1_net_helper_thread(fd) {
+                    Ok(pair) => Some(pair),
+                    Err(returned_fd) => {
+                        helper_fd = Some(returned_fd);
+                        None
+                    }
+                },
+                None => None,
+            }
         } else {
             None
         };
@@ -1126,7 +1165,8 @@ mod imp {
             drop((stdin_r, stdout_w, stderr_w));
         }
 
-        mount::setup_mounts_and_pivot_root(layout, cfg, effective_base_rootfs, is_rootless, workspace_src_override, upper_work_override, data_mounts)?;
+        let extra_path_env = extra_env.get("PATH").map(String::as_str);
+        mount::setup_mounts_and_pivot_root(layout, cfg, effective_base_rootfs, is_rootless, workspace_src_override, upper_work_override, data_mounts, extra_path_env)?;
         let _ = std::fs::create_dir_all(workdir);
         chdir(workdir).map_err(|e| SandboxError::isolation(format!("chdir('{workdir}') inside sandbox failed: {e}")))?;
 
@@ -1138,12 +1178,24 @@ mod imp {
         drop(ready_r);
 
         let _ = unshare(CloneFlags::CLONE_NEWCGROUP);
-        let effective_path = extra_env.get("PATH").or_else(|| cfg.env.get("PATH")).map(String::as_str);
+        let effective_path = extra_path_env.or_else(|| cfg.env.get("PATH").map(String::as_str));
         let resolved_prog = resolve_command_in_sandbox(&command[0], cfg.allow_cmds.as_deref(), effective_path)?;
 
         rlimit::apply_rlimits_caps_and_no_new_privs(&cfg.limits)?;
         let raw_specs: Vec<DataMountSpec> = data_mounts.iter().map(|m| m.spec.clone()).collect();
-        let _ = landlock::apply_landlock(cfg.writable_rootfs, &raw_specs)?;
+        let lock_system_trees = cfg.writable_rootfs
+            && (matches!(cfg.network_policy, NetworkPolicy::CliBound) || cfg.allow_cmds.is_some());
+        let extra_locked_paths = if lock_system_trees {
+            mount::extra_locked_system_paths(cfg, extra_path_env)
+        } else {
+            Vec::new()
+        };
+        let landlock_enforced = landlock::apply_landlock(cfg.writable_rootfs, lock_system_trees, &extra_locked_paths, &raw_specs)?;
+        if lock_system_trees && !landlock_enforced {
+            return Err(SandboxError::isolation(
+                "Landlock LSM enforcement is required when combining --writable-rootfs with cli_bound or --allow-cmds",
+            ));
+        }
         seccomp::install_seccomp_filter()?;
 
         let env_cstrings = build_sandbox_env(cfg, workdir, extra_env, keychain_url, keychain_token, tty)?;
@@ -1237,6 +1289,15 @@ mod imp {
             ("LANG".to_string(), "C.UTF-8".to_string()),
         ]);
         for (k, v) in cfg.env.iter().chain(extra_env.iter()) { env_map.insert(k.clone(), v.clone()); }
+        if cfg.allow_cmds.is_some() && let Some(raw_path) = env_map.get("PATH").cloned() {
+            let safe_dirs = crate::image::oci::safe_readonly_path_dirs(&raw_path);
+            let safe_path = if safe_dirs.is_empty() {
+                crate::util::STANDARD_SYSTEM_BIN_DIRS.join(":")
+            } else {
+                safe_dirs.join(":")
+            };
+            env_map.insert("PATH".to_string(), safe_path);
+        }
         env_map.insert("SANDBOX_ID".to_string(), cfg.id.clone());
 
         if matches!(cfg.network_policy, NetworkPolicy::CliBound) {

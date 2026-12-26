@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import { ApiError } from '../api/client';
+import { copyToClipboard } from '../utils/fileOps';
 import { useObservability } from './observability';
 import { CheckCircle2, AlertTriangle, Info, X, Copy, Check, ExternalLink } from 'lucide-react';
 
@@ -60,9 +61,11 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                     <button
                       type="button"
                       onClick={() => {
-                        void navigator.clipboard.writeText(item.requestId!);
-                        setCopiedId(item.id);
-                        window.setTimeout(() => setCopiedId(null), 1500);
+                        void copyToClipboard(item.requestId!).then((ok) => {
+                          if (!ok) return;
+                          setCopiedId(item.id);
+                          window.setTimeout(() => setCopiedId(null), 1500);
+                        });
                       }}
                       className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
                     >

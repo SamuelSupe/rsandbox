@@ -22,12 +22,35 @@ const MAX_OVERLAY_UPPER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_OCI_SYMLINK_HOPS: usize = 16;
 
 #[derive(Debug, Clone)]
-pub struct OciUnpackBudget { pub entries_used: usize, pub max_entries: usize, pub bytes_used: u64, pub max_bytes: u64 }
+pub struct OciUnpackBudget {
+    pub entries_used: usize,
+    pub max_entries: usize,
+    pub bytes_used: u64,
+    pub max_bytes: u64,
+    pub stream_bytes_used: u64,
+    pub max_stream_bytes: u64,
+}
 impl OciUnpackBudget {
     pub fn new(max_bytes: u64) -> Self {
-        Self { entries_used: 0, max_entries: DEFAULT_OCI_MAX_ENTRIES, bytes_used: 0, max_bytes: max_bytes.min(HARD_CAP_OCI_MAX_UNPACKED_BYTES) }
+        Self::with_limits(DEFAULT_OCI_MAX_ENTRIES, max_bytes)
+    }
+    pub fn with_limits(max_entries: usize, max_bytes: u64) -> Self {
+        let cap = max_bytes.min(HARD_CAP_OCI_MAX_UNPACKED_BYTES);
+        let max_stream_bytes = cap
+            .saturating_mul(4)
+            .saturating_add(16 * 1024 * 1024)
+            .min(HARD_CAP_OCI_MAX_UNPACKED_BYTES.saturating_mul(2));
+        Self {
+            entries_used: 0,
+            max_entries,
+            bytes_used: 0,
+            max_bytes: cap,
+            stream_bytes_used: 0,
+            max_stream_bytes,
+        }
     }
     pub fn remaining_bytes(&self) -> u64 { self.max_bytes.saturating_sub(self.bytes_used) }
+    pub fn remaining_stream_bytes(&self) -> u64 { self.max_stream_bytes.saturating_sub(self.stream_bytes_used) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,7 +81,7 @@ pub(crate) struct OverlayUnpackSkipped {
 }
 
 pub(crate) fn unpack_overlay_upper_targz(archive_path: &Path, dest_upper: &Path) -> Result<OverlayUnpackSkipped> {
-    let mut budget = OciUnpackBudget { entries_used: 0, max_entries: MAX_OVERLAY_UPPER_ENTRIES, bytes_used: 0, max_bytes: MAX_OVERLAY_UPPER_BYTES };
+    let mut budget = OciUnpackBudget::with_limits(MAX_OVERLAY_UPPER_ENTRIES, MAX_OVERLAY_UPPER_BYTES);
     unpack_archive_with_opts(archive_path, dest_upper, TarUnpackMode::OverlayUpper, &mut budget)
 }
 
@@ -105,7 +128,7 @@ pub(crate) fn unpack_tar_reader<R: Read>(reader: R, dest_rootfs: &Path) -> Resul
 }
 
 pub(crate) fn unpack_overlay_upper_tar_reader<R: Read>(reader: R, dest_upper: &Path) -> Result<OverlayUnpackSkipped> {
-    let mut budget = OciUnpackBudget { entries_used: 0, max_entries: MAX_OVERLAY_UPPER_ENTRIES, bytes_used: 0, max_bytes: MAX_OVERLAY_UPPER_BYTES };
+    let mut budget = OciUnpackBudget::with_limits(MAX_OVERLAY_UPPER_ENTRIES, MAX_OVERLAY_UPPER_BYTES);
     unpack_tar_stream(reader, dest_upper, TarUnpackMode::OverlayUpper, &mut budget)
 }
 
@@ -171,39 +194,67 @@ pub(crate) fn try_create_overlay_whiteout(target_path: &Path) -> std::io::Result
     { let _ = target_path; Ok(false) }
 }
 
-/// Bounds cumulative decompressed stream bytes across ALL tar headers, PAX extensions, and skipped payloads.
-struct BudgetedTarReader<R> { inner: R, remaining: u64, max_bytes: u64 }
+/// Bounds cumulative decompressed stream bytes across ALL tar headers, PAX extensions, skipped
+/// payloads, and across multiple OCI layers sharing the same `OciUnpackBudget`.
+struct BudgetedTarReader<R> {
+    inner: R,
+    used: std::rc::Rc<std::cell::Cell<u64>>,
+    max_stream_bytes: u64,
+}
 impl<R: Read> Read for BudgetedTarReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        if n as u64 > self.remaining {
-            self.remaining = 0;
+        let next = self.used.get().saturating_add(n as u64);
+        self.used.set(next);
+        if next > self.max_stream_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("archive decompressed stream exceeds maximum limit ({} bytes)", self.max_bytes),
+                format!("archive decompressed stream exceeds maximum limit ({} bytes)", self.max_stream_bytes),
             ));
         }
-        self.remaining -= n as u64;
         Ok(n)
     }
 }
 
 fn unpack_tar_stream<R: Read>(reader: R, dest_rootfs: &Path, mode: TarUnpackMode, budget: &mut OciUnpackBudget) -> Result<OverlayUnpackSkipped> {
     fs::create_dir_all(dest_rootfs)?;
-    let stream_cap = budget.remaining_bytes().saturating_add((budget.max_entries as u64).saturating_mul(2048)).saturating_add(64 * 1024 * 1024);
-    let mut archive = Archive::new(BudgetedTarReader { inner: reader, remaining: stream_cap, max_bytes: budget.max_bytes });
-    #[cfg_attr(target_os = "linux", allow(unused_mut))]
-    let (mut deferred_hardlinks, mut skipped, mut current_layer_paths) = (Vec::new(), OverlayUnpackSkipped::default(), HashSet::new());
-    let is_oci = mode == TarUnpackMode::OciLayer;
+    if budget.stream_bytes_used > budget.max_stream_bytes {
+        return Err(SandboxError::invalid_arg(format!(
+            "archive decompressed stream exceeds maximum limit ({} bytes)",
+            budget.max_stream_bytes
+        )));
+    }
+    let stream_used = std::rc::Rc::new(std::cell::Cell::new(budget.stream_bytes_used));
+    let mut archive = Archive::new(BudgetedTarReader {
+        inner: reader,
+        used: std::rc::Rc::clone(&stream_used),
+        max_stream_bytes: budget.max_stream_bytes,
+    });
+    let res: Result<OverlayUnpackSkipped> = (|| {
+        #[cfg_attr(target_os = "linux", allow(unused_mut))]
+        let (mut deferred_hardlinks, mut skipped, mut current_layer_paths) = (Vec::new(), OverlayUnpackSkipped::default(), HashSet::new());
+        let is_oci = mode == TarUnpackMode::OciLayer;
 
-    for entry_res in archive.entries()? {
-        budget.entries_used = budget.entries_used.saturating_add(1);
-        if budget.entries_used > budget.max_entries {
-            return Err(SandboxError::invalid_arg(format!("archive exceeds maximum entry count ({})", budget.max_entries)));
-        }
-        let mut entry = entry_res?;
-        let Some(clean_rel) = sanitize_rel_tar_path(&entry.path()?.into_owned())? else { continue };
-        let entry_type = entry.header().entry_type();
+        for entry_res in archive.entries()? {
+            budget.entries_used = budget.entries_used.saturating_add(1);
+            if budget.entries_used > budget.max_entries {
+                return Err(SandboxError::invalid_arg(format!("archive exceeds maximum entry count ({})", budget.max_entries)));
+            }
+            let mut entry = entry_res?;
+            let Some(clean_rel) = sanitize_rel_tar_path(entry.path()?.as_ref())? else { continue };
+            let entry_type = entry.header().entry_type();
+
+            if matches!(
+                entry_type,
+                EntryType::Directory | EntryType::Fifo | EntryType::Block | EntryType::Char | EntryType::Symlink
+            ) && entry.size() > 0
+            {
+                return Err(SandboxError::invalid_arg(format!(
+                    "archive non-regular entry '{}' has non-zero payload size ({} bytes)",
+                    clean_rel.display(),
+                    entry.size()
+                )));
+            }
 
         if entry_type == EntryType::Char {
             if mode == TarUnpackMode::OverlayUpper
@@ -320,8 +371,11 @@ fn unpack_tar_stream<R: Read>(reader: R, dest_rootfs: &Path, mode: TarUnpackMode
             _ => {}
         }
     }
-    for (src_rel, dst_rel) in deferred_hardlinks { let _ = try_apply_hardlink(dest_rootfs, &src_rel, &dst_rel, is_oci, budget)?; }
-    Ok(skipped)
+        for (src_rel, dst_rel) in deferred_hardlinks { let _ = try_apply_hardlink(dest_rootfs, &src_rel, &dst_rel, is_oci, budget)?; }
+        Ok(skipped)
+    })();
+    budget.stream_bytes_used = stream_used.get();
+    res
 }
 
 fn handle_oci_whiteout(
@@ -403,13 +457,23 @@ fn record_current_layer_ancestors(set: &mut HashSet<PathBuf>, rel: &Path) {
 }
 
 fn prune_dir_except_current(dir_rel: &Path, dir_abs: &Path, current_layer_paths: &HashSet<PathBuf>) -> Result<()> {
-    let Ok(entries) = fs::read_dir(dir_abs) else { return Ok(()) };
-    for entry in entries {
-        let entry = entry?;
-        let (child_rel, child_abs) = (dir_rel.join(entry.file_name()), entry.path());
-        if !current_layer_paths.contains(&child_rel) { remove_existing_path(&child_abs)?; }
-        else if fs::symlink_metadata(&child_abs).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink()) {
-            prune_dir_except_current(&child_rel, &child_abs, current_layer_paths)?;
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(dir_rel.to_path_buf(), dir_abs.to_path_buf(), 0)];
+    while let Some((cur_rel, cur_abs, depth)) = stack.pop() {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "archive directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
+        let Ok(entries) = fs::read_dir(&cur_abs) else { continue };
+        for entry in entries {
+            let entry = entry?;
+            let (child_rel, child_abs) = (cur_rel.join(entry.file_name()), entry.path());
+            if !current_layer_paths.contains(&child_rel) {
+                remove_existing_path(&child_abs)?;
+            } else if fs::symlink_metadata(&child_abs).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink()) {
+                stack.push((child_rel, child_abs, depth + 1));
+            }
         }
     }
     Ok(())

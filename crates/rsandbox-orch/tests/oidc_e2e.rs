@@ -1218,6 +1218,38 @@ async fn oidc_hardened_origin_auth_headers_cooldown_concurrency_and_cli_validati
         assert_eq!(j.await.unwrap(), 200);
     }
 
+    // 5b. OR-16: Server-side session revocation on logout blocks replay of logged-out cookie!
+    let logout_resp = http_req(
+        "POST",
+        format!("{base}/v1/auth/logout"),
+        Some(json!({})),
+        vec![
+            ("Cookie".into(), admin_cookie.clone()),
+            (OIDC_CSRF_HEADER.into(), "1".into()),
+            ("Origin".into(), "https://console.example.com".into()),
+        ],
+    )
+    .await;
+    assert_eq!(logout_resp.status, 200);
+    let replay_metrics = http_req(
+        "GET",
+        format!("{base}/v1/metrics"),
+        None,
+        vec![("Cookie".into(), admin_cookie.clone())],
+    )
+    .await;
+    assert_eq!(replay_metrics.status, 401, "replaying logged-out OIDC cookie must fail 401");
+    let replay_me = http_req(
+        "GET",
+        format!("{base}/v1/auth/me"),
+        None,
+        vec![("Cookie".into(), admin_cookie.clone())],
+    )
+    .await;
+    assert_eq!(replay_me.status, 200);
+    let me_json: Value = serde_json::from_str(&replay_me.body).unwrap();
+    assert_eq!(me_json["authenticated"], false, "revoked OIDC cookie must report authenticated=false on /v1/auth/me");
+
     // 6. Real `rsandboxd standalone` CLI rejects orphan OIDC RBAC flags and whitespace-only session secret.
     let out_orphan = std::process::Command::new(common::bin_path("rsandboxd"))
         .args(["standalone", "--oidc-admin-groups", "ops"])

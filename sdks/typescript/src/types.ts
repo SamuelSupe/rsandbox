@@ -1,10 +1,12 @@
 export interface LeaseTicket {
   sandbox_id: string; node_id: string; lease_epoch: number; worker_direct_url: string; ticket: string; expires_at: string;
+  has_vault_keychain?: boolean;
 }
 
 export interface SandboxInstance {
   id: string; name?: string; profile: string; sandbox_type?: string; state: string; assigned_node?: string;
   lease_epoch: number; sync_revision?: number; encrypted: boolean; forked_from?: string; forked_from_snapshot?: string;
+  has_vault_keychain?: boolean;
   [key: string]: unknown;
 }
 
@@ -23,7 +25,7 @@ export interface ForkSandboxOptions extends SandboxSpecOptions {
 
 export interface ExecOptions {
   workdir?: string; env?: Record<string, string>; stdin?: string; timeout_ms?: number;
-  max_output_bytes?: number; auto_wake?: boolean; signal?: AbortSignal;
+  max_output_bytes?: number; auto_wake?: boolean; keychain_keys?: string[]; signal?: AbortSignal;
 }
 
 export interface ExecResponse {
@@ -41,7 +43,7 @@ type StreamChunkEvent =
 export type ExecStreamEvent =
   | StreamChunkEvent
   | { event: "started"; exec_id: string; sandbox_id: string; node_id: string; lease_epoch: number }
-  | { event: "exit"; exec_id: string; exit_code: number | null; signal: number | null; timed_out: boolean; oom_killed?: boolean; duration_ms: number; sync_revision?: number };
+  | { event: "exit"; exec_id: string; exit_code: number | null; signal: number | null; timed_out: boolean; oom_killed?: boolean; duration_ms: number; sync_revision?: number; resource_usage?: Record<string, unknown> };
 
 export interface FsReadResponse {
   path: string; size_bytes: number; size?: number; truncated: boolean;
@@ -49,7 +51,7 @@ export interface FsReadResponse {
 }
 
 export interface FsListEntry {
-  path: string; name?: string; kind: string; size?: number; mode_octal?: string; modified_at?: string;
+  path: string; name: string; kind: string; size: number; mode: string;
   [key: string]: unknown;
 }
 
@@ -76,7 +78,7 @@ export type SessionKind = "shell" | "python" | "node";
 export interface SessionInfo {
   session_id: string; sandbox_id: string; kind: SessionKind; status: "running" | "busy" | "exited" | "failed";
   cwd: string; exec_count: number; idle_timeout_secs: number; created_at: string; last_active_at: string;
-  exit_code?: number; error?: string;
+  exit_code?: number; error?: string; keychain_isolated?: boolean;
 }
 
 export interface AttachedImage { path: string; mime_type: string; data_base64: string; size_bytes: number }
@@ -96,6 +98,7 @@ export interface ServiceInfo {
   name: string; sandbox_id: string; command: string[]; workdir: string;
   status: "starting" | "ready" | "running" | "exited" | "failed"; started_at: string; updated_at: string;
   exit_code?: number; log_lines: number; log_bytes: number; ready_matched: boolean; error?: string;
+  keychain_isolated?: boolean;
 }
 
 export interface ServiceLogEntry { seq: number; timestamp: string; stream: string; line: string }

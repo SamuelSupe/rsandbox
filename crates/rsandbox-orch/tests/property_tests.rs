@@ -18,8 +18,9 @@ use rsandbox_orch::mcp_schema::is_forbidden_env_key;
 use rsandbox_orch::model::{
     AuditListQuery, AuditOutcome, CreateSandboxRequest, ForkSandboxRequest, NodeCapabilities, NodeState,
     SandboxInstance, SandboxProfile, SandboxState, SandboxToolSpec, SandboxType, SessionKind,
-    SessionStatus, StartSandboxRequest, SyncStrategy, ToolBinding, TypeSessionMode, VolumeKind,
-    VolumeMountRequest, WorkerHeartbeatRequest, WorkerRegisterRequest,
+    SessionStatus, ShutdownMode, ShutdownSandboxRequest, StartSandboxRequest, SyncStrategy,
+    ToolBinding, TypeSessionMode, VolumeKind, VolumeMountRequest, WorkerHeartbeatRequest,
+    WorkerRegisterRequest,
 };
 use rsandbox_orch::session_mgr::{PersistentSessionHandle, RingLogBuffer, SessionMeta};
 use rsandbox_orch::state::{AuditEvent, StateStore};
@@ -191,6 +192,146 @@ fn prop_secret_redactor_completeness_variants_and_no_self_corruption() {
         );
         // Invariant 3: Benign tail untouched.
         assert!(text.ends_with("benign_tail_12345"));
+    }
+
+    // FM-09 / OR-03 (1): Wrapped Base64 (`scan_wrapped_b64`) across 64-col (openssl) & 76-col
+    // (GNU base64) LF/CRLF breaks with zero residual leakage for 60B secrets, medium-length
+    // 32B API keys / 36B UUIDs spanning a line break, and arbitrary long secrets up to 220B!
+    for case in 0..90 {
+        let secret = match case % 3 {
+            0 => rng.ascii_token(60, 60, b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"),
+            1 => rng.ascii_token(32, 36, b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"),
+            _ => rng.ascii_token(48, 220, b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"),
+        };
+        let redactor = SecretRedactor::compile(&[("wrapped_tok".into(), secret.clone())]);
+        // Choose a prefix length that forces medium-length (32..36B) secrets to straddle a 64/76-col break
+        // while covering alignment shifts 0, 1, 2.
+        let prefix_len = if secret.len() <= 36 {
+            39 + rng.range(9) // 39..47 raw bytes => 52..63 B64 chars before secret -> splits across 64 & 76 cols!
+        } else {
+            rng.range(3)
+        };
+        let payload = format!("{}{secret}", "A".repeat(prefix_len));
+        let b64_std = base64::engine::general_purpose::STANDARD.encode(payload.as_bytes());
+        let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes());
+        // Exact interior alignment-invariant core of `secret` at shift `prefix_len % 3`:
+        let lead_trim = (3 - (prefix_len % 3)) % 3;
+        let core_len = ((secret.len().saturating_sub(lead_trim)) / 3) * 3;
+        let secret_core_raw = &secret.as_bytes()[lead_trim..lead_trim + core_len];
+        let core_std = base64::engine::general_purpose::STANDARD_NO_PAD.encode(secret_core_raw);
+        let core_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret_core_raw);
+
+        for (encoded, core_b64) in [(&b64_std, &core_std), (&b64_url, &core_url)] {
+            for width in [64usize, 76usize] {
+                let sep = if rng.bool() { "\n" } else { "\r\n" };
+                let wrapped = encoded
+                    .as_bytes()
+                    .chunks(width)
+                    .map(|c| std::str::from_utf8(c).unwrap())
+                    .collect::<Vec<_>>()
+                    .join(sep);
+                let mut text = format!("begin\n{wrapped}\nend");
+                redactor.redact_text(&mut text);
+                assert!(
+                    text.contains("[REDACTED:keychain:wrapped_tok]"),
+                    "case={case} len={} width={width} failed to redact wrapped base64",
+                    secret.len()
+                );
+                // Strip line breaks from the redacted output and verify ZERO contiguous >=12-char
+                // slice of the secret's Base64 core survived across the wrap boundary!
+                let folded_out: String = text.chars().filter(|&c| c != '\n' && c != '\r').collect();
+                for win in core_b64.as_bytes().chunks(12) {
+                    if win.len() == 12 {
+                        let frag = std::str::from_utf8(win).unwrap();
+                        assert!(
+                            !folded_out.contains(frag),
+                            "case={case} len={} width={width} leaked wrapped base64 fragment '{frag}'",
+                            secret.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // FM-09 / OR-03 (1b): Zero false positives on shared PEM/JWT headers (plain AND wrapped Base64)!
+    {
+        let pem_secret = "-----BEGIN PRIVATE KEY-----\nSECRET_KEY_BODY_ALPHA_99999999999999999999999999999999";
+        let jwt_secret = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJTRUNSRVRfOTk5OTk5OTk5OSJ9.SIG_SECRET";
+        let redactor = SecretRedactor::compile(&[
+            ("pem".into(), pem_secret.into()),
+            ("jwt".into(), jwt_secret.into()),
+        ]);
+        let benign_pem = "-----BEGIN PRIVATE KEY-----\nPUBLIC_OR_OTHER_BODY_00000000000000000000000000000000";
+        let benign_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJQVUJMSUNfMTIzNDUifQ.OTHER_SIG";
+        let benign_pem_b64 = base64::engine::general_purpose::STANDARD
+            .encode(benign_pem.as_bytes())
+            .as_bytes()
+            .chunks(64)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let benign_jwt_b64 = base64::engine::general_purpose::STANDARD
+            .encode(benign_jwt.as_bytes())
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for sample in [benign_pem, benign_jwt, &benign_pem_b64, &benign_jwt_b64] {
+            let mut out = sample.to_string();
+            redactor.redact_text(&mut out);
+            assert_eq!(
+                out, sample,
+                "shared PEM/JWT prefix caused false-positive redaction!"
+            );
+        }
+    }
+
+    // FM-09 / OR-03 (2): Pure-numeric secrets in `serde_json::Value::Number` MUST be redacted!
+    for _ in 0..40 {
+        let num_str = rng.ascii_token(6, 15, b"123456789");
+        let num_val: u64 = num_str.parse().unwrap();
+        let redactor = SecretRedactor::compile(&[("pin_code".into(), num_str.clone())]);
+        let mut v = json!({
+            "pin": num_val,
+            "nested": [num_val, 42],
+            "other": num_val.saturating_add(1),
+        });
+        redactor.redact_json(&mut v);
+        assert_eq!(v["pin"], json!("[REDACTED:keychain:pin_code]"));
+        assert_eq!(v["nested"][0], json!("[REDACTED:keychain:pin_code]"));
+        assert_eq!(v["nested"][1], json!(42));
+    }
+
+    // PE-06 (3): Direct linear scan fast path (<= 4 needles) ≡ Wu-Manber (> 4 needles)!
+    for _ in 0..80 {
+        let s1 = rng.ascii_token(5, 10, b"abcdef012345");
+        let s2 = format!("{}{}", &s1[..3], rng.ascii_token(3, 6, b"abcdef012345"));
+        let small_pairs = vec![("k1".into(), s1.clone()), ("k2".into(), s2.clone())];
+        let mut big_pairs = small_pairs.clone();
+        for pad in 0..6 {
+            big_pairs.push((format!("pad{pad}"), format!("ZZZZ_UNUSED_PAD_{pad}_XXXX")));
+        }
+        let small = SecretRedactor::compile(&small_pairs);
+        let big = SecretRedactor::compile(&big_pairs);
+        let mut haystack = String::new();
+        for _ in 0..16 {
+            match rng.range(4) {
+                0 => haystack.push_str(&s1),
+                1 => haystack.push_str(&s2),
+                2 => haystack.push_str(&s1[..3]),
+                _ => haystack.push_str(&rng.ascii_token(2, 8, b"ghijkl6789 ")),
+            }
+        }
+        let mut out_small = haystack.clone();
+        let mut out_big = haystack;
+        small.redact_text(&mut out_small);
+        big.redact_text(&mut out_big);
+        assert_eq!(
+            out_small, out_big,
+            "direct-scan fast path diverged from Wu-Manber shift-table matcher"
+        );
     }
 }
 
@@ -465,6 +606,7 @@ fn prop_rw_volume_cross_sandbox_prefix_exclusion() {
         SandboxState::Migrating,
         SandboxState::Hibernating,
         SandboxState::Stopping,
+        SandboxState::Terminating,
         SandboxState::WarmPooled,
     ];
     let inactive_states = [
@@ -475,8 +617,8 @@ fn prop_rw_volume_cross_sandbox_prefix_exclusion() {
         SandboxState::Terminated,
     ];
 
-    // Reflexive & symmetric prefix overlap invariants
-    let prefixes = ["vol/a", "vol/a/", "/vol/a/sub", "vol/ab", "other/x"];
+    // Reflexive & symmetric prefix overlap invariants (including FM-10.2 empty root prefix `""`)
+    let prefixes = ["", "vol/a", "vol/a/", "/vol/a/sub", "vol/ab", "other/x"];
     for a in prefixes {
         assert!(rw_volume_prefixes_overlap(a, a));
         for b in prefixes {
@@ -486,8 +628,41 @@ fn prop_rw_volume_cross_sandbox_prefix_exclusion() {
             );
         }
     }
+    assert!(rw_volume_prefixes_overlap("", "vol/a"));
+    assert!(rw_volume_prefixes_overlap("vol/a", ""));
     assert!(rw_volume_prefixes_overlap("vol/a", "vol/a/sub"));
     assert!(!rw_volume_prefixes_overlap("vol/a", "vol/ab"));
+
+    // OR-02 / FM-04: `Failed` sandbox with an assigned node OR pending shutdown MUST STILL block
+    // overlapping RW volume mounts; only a cleanly detached `Failed` sandbox does not conflict!
+    let mut failed_detached = dummy_sandbox("sbx_f_detached", SandboxState::Failed, vec![rw_mount("v", "team/repo")]);
+    failed_detached.assigned_node = None;
+    failed_detached.pending_shutdown = None;
+    assert!(check_rw_volume_conflicts(&[rw_mount("v", "team/repo/sub")], &[failed_detached], None).is_ok());
+
+    let mut failed_assigned = dummy_sandbox("sbx_f_assigned", SandboxState::Failed, vec![rw_mount("v", "team/repo")]);
+    failed_assigned.assigned_node = Some("node-1".into());
+    failed_assigned.pending_shutdown = None;
+    assert_eq!(
+        check_rw_volume_conflicts(&[rw_mount("v", "team/repo/sub")], &[failed_assigned], None)
+            .unwrap_err()
+            .code,
+        OrchErrorCode::Conflict
+    );
+
+    let mut failed_pending_sd = dummy_sandbox("sbx_f_sd", SandboxState::Failed, vec![rw_mount("v", "team/repo")]);
+    failed_pending_sd.assigned_node = None;
+    failed_pending_sd.pending_shutdown = Some(ShutdownSandboxRequest {
+        mode: ShutdownMode::Stop,
+        grace_ms: 5000,
+        keep_remote: false,
+    });
+    assert_eq!(
+        check_rw_volume_conflicts(&[rw_mount("v", "team/repo/sub")], &[failed_pending_sd], None)
+            .unwrap_err()
+            .code,
+        OrchErrorCode::Conflict
+    );
 
     for _ in 0..200 {
         let base = format!("team_{}/repo", rng.range(10));
@@ -505,7 +680,12 @@ fn prop_rw_volume_cross_sandbox_prefix_exclusion() {
         } else {
             *rng.pick(&inactive_states)
         };
-        let existing = vec![dummy_sandbox("sbx_existing", st, vec![rw_mount("v", &base)])];
+        let mut sbx_existing = dummy_sandbox("sbx_existing", st, vec![rw_mount("v", &base)]);
+        if !is_active {
+            sbx_existing.assigned_node = None;
+            sbx_existing.pending_shutdown = None;
+        }
+        let existing = vec![sbx_existing];
         let req_mounts = vec![rw_mount("v", &candidate_src)];
 
         let res = check_rw_volume_conflicts(&req_mounts, &existing, None);
@@ -744,6 +924,107 @@ async fn prop_controller_uncordon_heartbeat_pin_warm_claim_and_fork_profile() {
         OrchErrorCode::BadRequest,
         "fork with mismatched profile + inherited sandbox_type must be rejected"
     );
+
+    // 6) FM-08: Internal warm-pool placeholder (`is_warm_provisioning == true`) MUST NOT be
+    //    hijackable by an external `start_sandbox` call!
+    {
+        let mut st = ctrl.local_state().write().await;
+        let mut warm_ph = dummy_sandbox("sbx_warm_ph", SandboxState::Created, Vec::new());
+        warm_ph.profile = "prof-a".into();
+        warm_ph.is_warm_provisioning = true;
+        warm_ph.assigned_node = None;
+        warm_ph.rsandbox_id = None;
+        st.sandboxes.insert("sbx_warm_ph".into(), warm_ph);
+    }
+    let warm_start_err = ctrl
+        .start_sandbox(
+            "sbx_warm_ph",
+            StartSandboxRequest {
+                mounts: None,
+                target_node: None,
+                require_linux_exec: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        warm_start_err.code,
+        OrchErrorCode::Conflict,
+        "FM-08: external start_sandbox must not hijack an internal warm-pool placeholder"
+    );
+
+    // 7) OR-12: Cordoned (`Draining`) node that goes `Offline` and later recovers via
+    //    `heartbeat_node` or `register_node` MUST remain `Draining` until explicit `uncordon_node`!
+    {
+        let mut st = ctrl.local_state().write().await;
+        let nb = st.nodes.get_mut("node-b").unwrap();
+        nb.state = NodeState::Offline;
+        nb.cordoned = true;
+    }
+    let _ = ctrl
+        .heartbeat_node(WorkerHeartbeatRequest {
+            node_id: "node-b".into(),
+            active_sandboxes: 0,
+            cache_used_bytes: 0,
+            images: vec!["tiny".into()],
+            image_digests: BTreeMap::new(),
+            cached_sandboxes: Vec::new(),
+            cached_datasets: Vec::new(),
+            held_leases: BTreeMap::new(),
+            lease_activity: BTreeMap::new(),
+            busy_sandboxes: Vec::new(),
+            observed_at: Some(Utc::now()),
+        })
+        .await
+        .unwrap();
+    {
+        let st = ctrl.local_state().read().await;
+        let nb = st.nodes.get("node-b").unwrap();
+        assert_eq!(
+            nb.state,
+            NodeState::Draining,
+            "OR-12: cordoned Offline node must recover to Draining (not Ready) on heartbeat"
+        );
+        assert!(nb.cordoned);
+    }
+    // Also verify `register_node` after `Offline` preserves `Draining` + `cordoned == true`!
+    {
+        let mut st = ctrl.local_state().write().await;
+        st.nodes.get_mut("node-b").unwrap().state = NodeState::Offline;
+    }
+    let rereg = ctrl
+        .register_node(WorkerRegisterRequest {
+            node_id: "node-b".into(),
+            rpc_url: "http://127.0.0.1:19002".into(),
+            direct_url: None,
+            capabilities: NodeCapabilities {
+                worker_protocol: 2,
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                linux_namespaces: false,
+                rootless_overlay: false,
+                cgroup_v2: false,
+                cgroup_controllers: Vec::new(),
+                fs_create_new: true,
+                versioned_object_blobs: true,
+            },
+            max_sandboxes: 8,
+            cache_budget_bytes: 1024 * 1024 * 1024,
+            labels: BTreeMap::new(),
+            images: vec!["tiny".into()],
+            image_digests: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rereg.state,
+        NodeState::Draining,
+        "OR-12: cordoned Offline node must remain Draining on register_node"
+    );
+    assert!(rereg.cordoned);
+    let uncordoned = ctrl.uncordon_node("node-b").await.unwrap();
+    assert_eq!(uncordoned.state, NodeState::Ready);
+    assert!(!uncordoned.cordoned);
 }
 
 // =========================================================================
@@ -993,6 +1274,66 @@ async fn prop_session_busy_recovers_to_failed_on_cancellation() {
     );
     assert!(info.keychain_isolated);
     let _ = sync_ctrl;
+
+    // FM-06 / OR-07: On an encrypted session, cancelling `eval()` MUST synchronously set
+    // `tearing_down = true` BEFORE `status = Failed` is observable, so a concurrent
+    // `flush_encrypted()` waits for teardown to release `io` rather than returning early!
+    let enc_meta = Arc::new(Mutex::new(SessionMeta {
+        session_id: "sess_cancel_enc".into(),
+        sandbox_id: "sbx_cancel_enc".into(),
+        kind: SessionKind::Shell,
+        status: SessionStatus::Running,
+        cwd: "/workspace".into(),
+        exec_count: 0,
+        idle_timeout_secs: 60,
+        created_at: now,
+        last_active_at: now,
+        exit_code: None,
+        error: None,
+        keychain_isolated: true,
+    }));
+    let (enc_sync_ctrl, _enc_child_fd) =
+        rsandbox_orch::session_mgr::create_sync_ctrl_socketpair().unwrap();
+    let enc_io_mtx = Arc::new(Mutex::new(None));
+    let enc_io_hold = enc_io_mtx.lock().await;
+    let enc_handle = Arc::new(PersistentSessionHandle {
+        meta: Arc::clone(&enc_meta),
+        io: Arc::clone(&enc_io_mtx),
+        sync_ctrl: enc_sync_ctrl.clone(),
+        pid: None,
+        cgroup_mgr: None,
+        cgroup_leaf: None,
+        encrypted: true,
+        tearing_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+
+    let enc_eval = enc_handle.eval("echo enc", 5_000, 4096, None);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(30), enc_eval).await.is_err());
+    // Synchronously armed on Drop before `enc_io_hold` is released!
+    assert!(
+        enc_handle.tearing_down.load(std::sync::atomic::Ordering::Acquire),
+        "FM-06: BusyCancelGuard::drop must set tearing_down synchronously"
+    );
+
+    let flush_task = {
+        let h = Arc::clone(&enc_handle);
+        tokio::spawn(async move { h.flush_encrypted().await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !flush_task.is_finished(),
+        "FM-06: flush_encrypted() MUST block on teardown barrier while io is still held"
+    );
+
+    drop(enc_io_hold);
+    let flush_res = tokio::time::timeout(std::time::Duration::from_secs(2), flush_task)
+        .await
+        .expect("flush_encrypted must unblock after teardown finishes")
+        .unwrap();
+    assert!(flush_res.is_ok(), "flush_encrypted after completed teardown must return Ok: {flush_res:?}");
+    assert!(!enc_handle.tearing_down.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(enc_handle.info().await.status, SessionStatus::Failed);
+    let _ = enc_sync_ctrl;
 }
 
 // =========================================================================

@@ -390,12 +390,42 @@ fn emit_stdout(value: std::fmt::Arguments<'_>) -> Result<()> {
     }
 }
 
-fn sbx_path(sandbox: &str, suffix: &str) -> String {
-    format!("/v1/sandboxes/{}{suffix}", encode_path_segment(sandbox))
+fn validate_path_segment(value: &str, label: &str) -> Result<String> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%' | '\0') || c.is_control())
+    {
+        return Err(OrchError::bad_request(format!(
+            "invalid {label} '{value}': must be a single non-empty path segment without '.', '..', '/', '\\', '?', '#', '%', or control characters"
+        )));
+    }
+    Ok(encode_path_segment(value))
 }
 
-fn encode_keychain_key_path(key: &str) -> String {
-    key.trim_start_matches('/').split('/').map(encode_path_segment).collect::<Vec<_>>().join("/")
+fn sbx_path(sandbox: &str, suffix: &str) -> Result<String> {
+    Ok(format!("/v1/sandboxes/{}{suffix}", validate_path_segment(sandbox, "sandbox")?))
+}
+
+fn encode_keychain_key_path(key: &str) -> Result<String> {
+    let trimmed = key.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Err(OrchError::bad_request("keychain key cannot be empty"));
+    }
+    let mut encoded = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.chars().any(|c| matches!(c, '\\' | '?' | '#' | '%' | '\0') || c.is_control())
+        {
+            return Err(OrchError::bad_request(format!(
+                "invalid keychain key '{key}': contains empty, dot, or forbidden path segment '{seg}'"
+            )));
+        }
+        encoded.push(encode_path_segment(seg));
+    }
+    Ok(encoded.join("/"))
 }
 
 fn read_bounded_stdin_utf8(limit: u64, label: &str) -> Result<Zeroizing<String>> {
@@ -494,7 +524,7 @@ pub fn run_ctl_with_resolver(args: CtlArgs, resolver: &SecretResolver) -> Result
                 client.post_idemp("/v1/profiles", &body_val)?
             }
             CtlProfileCmd::List => client.get("/v1/profiles")?,
-            CtlProfileCmd::Rm { name } => client.delete(&format!("/v1/profiles/{}", encode_path_segment(&name)))?,
+            CtlProfileCmd::Rm { name } => client.delete(&format!("/v1/profiles/{}", validate_path_segment(&name, "profile name")?))?,
         },
         CtlCommand::Type { sub } => match sub {
             CtlTypeCmd::Apply { file } => {
@@ -510,10 +540,10 @@ pub fn run_ctl_with_resolver(args: CtlArgs, resolver: &SecretResolver) -> Result
                 client.post_idemp("/v1/types", &stype)?
             }
             CtlTypeCmd::List => client.get("/v1/types")?,
-            CtlTypeCmd::Inspect { name } => client.get(&format!("/v1/types/{}", encode_path_segment(&name)))?,
+            CtlTypeCmd::Inspect { name } => client.get(&format!("/v1/types/{}", validate_path_segment(&name, "type name")?))?,
             CtlTypeCmd::Rm { name, force } => {
                 let suffix = if force { "?force=true" } else { "" };
-                client.delete(&format!("/v1/types/{}{suffix}", encode_path_segment(&name)))?
+                client.delete(&format!("/v1/types/{}{suffix}", validate_path_segment(&name, "type name")?))?
             }
         },
         CtlCommand::Sandbox { sub } => match sub {
@@ -538,14 +568,14 @@ pub fn run_ctl_with_resolver(args: CtlArgs, resolver: &SecretResolver) -> Result
                     name, from_snapshot, profile, sandbox_type, start: !no_start, copy_keychain,
                     mounts: None, env: BTreeMap::new(), idle_ttl_secs: None, node_selector: BTreeMap::new(), require_linux_exec: false,
                 };
-                client.post_mut(&sbx_path(&sandbox, "/fork"), &body, idempotency_key.as_deref())?
+                client.post_mut(&sbx_path(&sandbox, "/fork")?, &body, idempotency_key.as_deref())?
             }
             CtlSandboxCmd::Start { sandbox, mounts, node } => {
                 let body = StartSandboxRequest {
                     mounts: (!mounts.is_empty()).then(|| parse_cli_mounts(&mounts)).transpose()?,
                     target_node: node, require_linux_exec: false,
                 };
-                client.post_idemp(&sbx_path(&sandbox, "/start"), &body)?
+                client.post_idemp(&sbx_path(&sandbox, "/start")?, &body)?
             }
             CtlSandboxCmd::Exec { sandbox, workdir, timeout_ms, stdin, stream, no_auto_wake, mounts, command } => {
                 let body = ExecRequest {
@@ -553,35 +583,35 @@ pub fn run_ctl_with_resolver(args: CtlArgs, resolver: &SecretResolver) -> Result
                     max_output_bytes: None, auto_wake: !no_auto_wake, extra_mounts: parse_cli_mounts(&mounts)?,
                 };
                 if stream {
-                    return client.stream_exec_ndjson(&sbx_path(&sandbox, "/exec/stream"), &body);
+                    return client.stream_exec_ndjson(&sbx_path(&sandbox, "/exec/stream")?, &body);
                 }
                 let http_timeout = timeout_ms.map_or(180, |ms| (ms / 1000).saturating_add(60));
-                client.post_mut_timeout(&sbx_path(&sandbox, "/exec"), &body, http_timeout)?
+                client.post_mut_timeout(&sbx_path(&sandbox, "/exec")?, &body, http_timeout)?
             }
             CtlSandboxCmd::ExecKill { sandbox, exec_id } => {
-                client.post_idemp(&sbx_path(&sandbox, &format!("/execs/{}/kill", encode_path_segment(&exec_id))), &json!({}))?
+                client.post_idemp(&sbx_path(&sandbox, &format!("/execs/{}/kill", validate_path_segment(&exec_id, "exec_id")?))?, &json!({}))?
             }
             CtlSandboxCmd::FsRead { sandbox, path } => {
-                client.post_idemp(&sbx_path(&sandbox, "/fs/read"), &FsReadRequest { path, max_bytes: 4 * 1024 * 1024, auto_wake: true })?
+                client.post_idemp(&sbx_path(&sandbox, "/fs/read")?, &FsReadRequest { path, max_bytes: 4 * 1024 * 1024, auto_wake: true })?
             }
             CtlSandboxCmd::FsWrite { sandbox, path, content } => {
-                client.post_mut(&sbx_path(&sandbox, "/fs/write"), &FsWriteRequest {
+                client.post_mut(&sbx_path(&sandbox, "/fs/write")?, &FsWriteRequest {
                     path, content, encoding: rsandbox::storage::patch::FsContentEncoding::Utf8, append: false, create_new: false, auto_wake: true,
                 }, None)?
             }
             CtlSandboxCmd::DbQuery { sandbox, sql, db, params, max_rows } => {
-                client.post_idemp(&sbx_path(&sandbox, "/db/query"), &DbQueryRequest {
+                client.post_idemp(&sbx_path(&sandbox, "/db/query")?, &DbQueryRequest {
                     db_path: db, sql, params: parse_optional_json_params(params.as_deref())?, max_rows, timeout_ms: None, auto_wake: true,
                 })?
             }
             CtlSandboxCmd::DbExec { sandbox, sql, db, params } => {
-                client.post_mut(&sbx_path(&sandbox, "/db/exec"), &DbExecRequest {
+                client.post_mut(&sbx_path(&sandbox, "/db/exec")?, &DbExecRequest {
                     db_path: db, sql: Some(sql), params: parse_optional_json_params(params.as_deref())?,
                     statements: Vec::new(), timeout_ms: None, auto_wake: true,
                 }, None)?
             }
             CtlSandboxCmd::DbSchema { sandbox, db } => {
-                client.post_idemp(&sbx_path(&sandbox, "/db/schema"), &DbSchemaRequest { db_path: db, auto_wake: true })?
+                client.post_idemp(&sbx_path(&sandbox, "/db/schema")?, &DbSchemaRequest { db_path: db, auto_wake: true })?
             }
             CtlSandboxCmd::KeychainSet { sandbox, key, value, value_stdin, vault_ref, db } => {
                 let modes = usize::from(value.is_some()) + usize::from(value_stdin) + usize::from(vault_ref.is_some());
@@ -598,10 +628,10 @@ pub fn run_ctl_with_resolver(args: CtlArgs, resolver: &SecretResolver) -> Result
                     };
                     KeychainSetRequest { value: Some(secret.to_string()), vault_ref: None, db_path: db, auto_wake: true }
                 };
-                client.put(&sbx_path(&sandbox, &format!("/keychain/{}", encode_keychain_key_path(&key))), &req)?
+                client.put(&sbx_path(&sandbox, &format!("/keychain/{}", encode_keychain_key_path(&key)?))?, &req)?
             }
             CtlSandboxCmd::KeychainGet { sandbox, key, raw, raw_ref, db } => {
-                let v = client.get(&sbx_path(&sandbox, &format!("/keychain/{}{}", encode_keychain_key_path(&key), keychain_get_query_suffix(&db, raw_ref))))?;
+                let v = client.get(&sbx_path(&sandbox, &format!("/keychain/{}{}", encode_keychain_key_path(&key)?, keychain_get_query_suffix(&db, raw_ref)))?)?;
                 if raw {
                     let out_str = if raw_ref {
                         v.get("vault_ref").and_then(Value::as_str).or_else(|| v.get("value").and_then(Value::as_str))
@@ -614,27 +644,27 @@ pub fn run_ctl_with_resolver(args: CtlArgs, resolver: &SecretResolver) -> Result
                 }
                 v
             }
-            CtlSandboxCmd::KeychainLs { sandbox, db } => client.get(&sbx_path(&sandbox, &format!("/keychain{}", db_query_suffix(&db))))?,
+            CtlSandboxCmd::KeychainLs { sandbox, db } => client.get(&sbx_path(&sandbox, &format!("/keychain{}", db_query_suffix(&db)))?)?,
             CtlSandboxCmd::KeychainRm { sandbox, key, db } => {
-                client.delete(&sbx_path(&sandbox, &format!("/keychain/{}{}", encode_keychain_key_path(&key), db_query_suffix(&db))))?
+                client.delete(&sbx_path(&sandbox, &format!("/keychain/{}{}", encode_keychain_key_path(&key)?, db_query_suffix(&db)))?)?
             }
-            CtlSandboxCmd::Checkpoint { sandbox } => client.post_idemp(&sbx_path(&sandbox, "/checkpoint"), &json!({}))?,
-            CtlSandboxCmd::LeaseTicket { sandbox, ttl_secs } => client.post_idemp(&sbx_path(&sandbox, "/lease-ticket"), &LeaseTicketRequest { ttl_secs })?,
+            CtlSandboxCmd::Checkpoint { sandbox } => client.post_idemp(&sbx_path(&sandbox, "/checkpoint")?, &json!({}))?,
+            CtlSandboxCmd::LeaseTicket { sandbox, ttl_secs } => client.post_idemp(&sbx_path(&sandbox, "/lease-ticket")?, &LeaseTicketRequest { ttl_secs })?,
             CtlSandboxCmd::Shutdown { sandbox, mode, grace_ms } => {
-                client.post_mut(&sbx_path(&sandbox, "/shutdown"), &ShutdownSandboxRequest { mode: mode.into(), grace_ms, keep_remote: false }, None)?
+                client.post_mut(&sbx_path(&sandbox, "/shutdown")?, &ShutdownSandboxRequest { mode: mode.into(), grace_ms, keep_remote: false }, None)?
             }
             CtlSandboxCmd::Migrate { sandbox, to_node } => {
-                client.post_mut(&sbx_path(&sandbox, "/migrate"), &MigrateSandboxRequest { target_node: to_node, grace_ms: 5_000 }, None)?
+                client.post_mut(&sbx_path(&sandbox, "/migrate")?, &MigrateSandboxRequest { target_node: to_node, grace_ms: 5_000 }, None)?
             }
-            CtlSandboxCmd::Update { sandbox, idle_ttl_secs } => client.patch(&sbx_path(&sandbox, ""), &UpdateSandboxRequest { idle_ttl_secs })?,
+            CtlSandboxCmd::Update { sandbox, idle_ttl_secs } => client.patch(&sbx_path(&sandbox, "")?, &UpdateSandboxRequest { idle_ttl_secs })?,
             CtlSandboxCmd::Ls => client.get("/v1/sandboxes")?,
-            CtlSandboxCmd::Inspect { sandbox } => client.get(&sbx_path(&sandbox, ""))?,
-            CtlSandboxCmd::Rm { sandbox, keep_remote } => client.delete(&sbx_path(&sandbox, &format!("?keep_remote={keep_remote}")))?,
+            CtlSandboxCmd::Inspect { sandbox } => client.get(&sbx_path(&sandbox, "")?)?,
+            CtlSandboxCmd::Rm { sandbox, keep_remote } => client.delete(&sbx_path(&sandbox, &format!("?keep_remote={keep_remote}"))?)?,
         },
         CtlCommand::Node { sub } => match sub {
             CtlNodeCmd::Ls => client.get("/v1/nodes")?,
-            CtlNodeCmd::Drain { node_id } => client.post_idemp(&format!("/v1/nodes/{}/drain", encode_path_segment(&node_id)), &json!({}))?,
-            CtlNodeCmd::Uncordon { node_id } => client.post_idemp(&format!("/v1/nodes/{}/uncordon", encode_path_segment(&node_id)), &json!({}))?,
+            CtlNodeCmd::Drain { node_id } => client.post_idemp(&format!("/v1/nodes/{}/drain", validate_path_segment(&node_id, "node_id")?), &json!({}))?,
+            CtlNodeCmd::Uncordon { node_id } => client.post_idemp(&format!("/v1/nodes/{}/uncordon", validate_path_segment(&node_id, "node_id")?), &json!({}))?,
         },
     };
     emit_pretty(&out)
@@ -721,7 +751,21 @@ mod tests {
 
     #[test]
     fn encode_keychain_key_path_preserves_slashes_and_encodes_segments() {
-        assert_eq!(encode_keychain_key_path("/aws/prod/key"), "aws/prod/key");
-        assert_eq!(encode_keychain_key_path("org/my key+1"), "org/my%20key%2B1");
+        assert_eq!(encode_keychain_key_path("/aws/prod/key").unwrap(), "aws/prod/key");
+        assert_eq!(encode_keychain_key_path("org/my key+1").unwrap(), "org/my%20key%2B1");
+        assert!(encode_keychain_key_path("").is_err());
+        assert!(encode_keychain_key_path("..").is_err());
+        assert!(encode_keychain_key_path("../../sbx2/keychain/secret").is_err());
+        assert!(encode_keychain_key_path("a/./b").is_err());
+        assert!(encode_keychain_key_path("a//b").is_err());
+        assert!(encode_keychain_key_path("a/b?c=1").is_err());
+    }
+
+    #[test]
+    fn validate_path_segment_rejects_traversal_and_control_chars() {
+        assert_eq!(validate_path_segment("sbx-1", "sandbox").unwrap(), "sbx-1");
+        for bad in ["", ".", "..", "a/b", "a\\b", "a?x=1", "a#frag", "a%2fb", "a\nb", "a\0b"] {
+            assert!(validate_path_segment(bad, "sandbox").is_err(), "must reject {bad:?}");
+        }
     }
 }

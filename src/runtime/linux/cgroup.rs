@@ -152,7 +152,7 @@ pub fn apply_limits_to_dir_checked(
         }
     }
     if available_controllers.contains("pids")
-        && write_ctrl("pids.max", &max_or(limits.pids_max.map(u64::from)), limits.pids_max.is_some())?
+        && write_ctrl("pids.max", &max_or(limits.pids_max), limits.pids_max.is_some())?
     {
         applied.insert("pids".to_string());
     }

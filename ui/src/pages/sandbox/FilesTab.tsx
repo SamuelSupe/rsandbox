@@ -114,6 +114,7 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     try {
       const out = await api.fsRead(sandboxId, path, 2 * 1024 * 1024, isAdmin, ac.signal);
       if (ac.signal.aborted || gen !== gens.current.file) return;
+      if (out.path) setSelectedPath(out.path);
       setFileData(out); setEditorText(out.encoding === 'utf-8' ? out.content : ''); setDirty(false);
     } catch (err) {
       if (ac.signal.aborted || isAbortError(err) || gen !== gens.current.file) return;
@@ -132,9 +133,10 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     setSaving(true);
     try {
       const out = await api.fsWrite(sandboxId, targetPath, editorText, false);
-      pushSuccess('File saved', `${out.path} (${formatBytes(out.bytes_written)})`);
+      const savedPath = out.path || targetPath;
+      pushSuccess('File saved', `${savedPath} (${formatBytes(out.bytes_written)})`);
       setDirty(false);
-      await openFile(targetPath); await loadDir(currentDir);
+      await openFile(savedPath); await loadDir(currentDir);
     } catch (err) { pushError('Save file failed', err); }
     finally { setSaving(false); }
   }, [activeFile, editable, saving, dirty, sandboxId, editorText, pushSuccess, openFile, loadDir, currentDir, pushError]);
@@ -153,12 +155,18 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     const full = raw.startsWith('/') ? raw : `${currentDir.replace(/\/$/, '')}/${raw.replace(/^\/+/, '')}`;
     setSaving(true);
     try {
-      if (createKind === 'folder') { await api.fsMkdir(sandboxId, full); pushSuccess('Folder created', full); }
-      else { await api.fsWrite(sandboxId, full, '', false, true, 'utf-8', true); pushSuccess('File created', full); }
-      const wasFile = createKind === 'file';
+      let createdFilePath: string | null = null;
+      if (createKind === 'folder') {
+        const out = await api.fsMkdir(sandboxId, full);
+        pushSuccess('Folder created', out.created_dir || full);
+      } else {
+        const out = await api.fsWrite(sandboxId, full, '', false, true, 'utf-8', true);
+        createdFilePath = out.path || full;
+        pushSuccess('File created', createdFilePath);
+      }
       setCreateKind(null); setCreatePath('');
       await loadDir(currentDir);
-      if (wasFile) await openFile(full);
+      if (createdFilePath) await openFile(createdFilePath);
     } catch (err) { pushError(`Create ${createKind} failed`, err); }
     finally { setSaving(false); }
   };
@@ -244,7 +252,10 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
     } catch (err) {
       if (!ac.signal.aborted && !isAbortError(err)) pushError('Download file failed', err);
     } finally {
-      if (aborts.current.download === ac) setDownloading(false);
+      if (aborts.current.download === ac) {
+        aborts.current.download = undefined;
+        setDownloading(false);
+      }
     }
   };
 

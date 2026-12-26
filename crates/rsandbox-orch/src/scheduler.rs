@@ -140,6 +140,7 @@ mod tests {
             rpc_url: format!("http://127.0.0.1:9000/{id}"),
             direct_url: None,
             state: NodeState::Ready,
+            cordoned: false,
             capabilities: NodeCapabilities {
                 worker_protocol: crate::model::WORKER_PROTOCOL,
                 os: if linux { "linux" } else { "macos" }.to_string(),

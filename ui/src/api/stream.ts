@@ -44,6 +44,15 @@ export async function readNdjsonStream<T>(
   signal?: AbortSignal,
 ): Promise<void> {
   await readLineStream(body, (line) => {
-    try { onEvent(JSON.parse(line) as T); } catch { /* ignore malformed chunk */ }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      throw new Error(`Malformed NDJSON stream frame: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Malformed NDJSON stream frame: expected JSON object');
+    }
+    onEvent(parsed as T);
   }, signal);
 }

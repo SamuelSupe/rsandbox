@@ -5,7 +5,12 @@ import json
 from typing import Any
 
 from ..sandbox import Sandbox
-from ._common import SandboxToolDefinition, build_sandbox_tool_definitions
+from ._common import (
+    SandboxToolDefinition,
+    SandboxToolList,
+    build_sandbox_tool_definitions,
+    format_tool_output_text,
+)
 
 
 class OpenAISandboxToolkit:
@@ -14,6 +19,16 @@ class OpenAISandboxToolkit:
     def __init__(self, tools: list[SandboxToolDefinition]) -> None:
         self._defs = tools
         self._by_name = {t.name: t for t in tools}
+
+    def close(self) -> None:
+        if isinstance(self._defs, SandboxToolList):
+            self._defs.close()
+
+    def __enter__(self) -> OpenAISandboxToolkit:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @property
     def tools(self) -> list[dict[str, Any]]:
@@ -32,7 +47,7 @@ class OpenAISandboxToolkit:
             args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments)
             if not isinstance(args, dict):
                 return json.dumps({"error": "Tool arguments must decode to a JSON object"})
-            return tool.handler(args).text
+            return format_tool_output_text(tool.handler(args))
         except Exception as exc:
             return json.dumps({"error": str(exc)})
 
@@ -46,7 +61,8 @@ class OpenAISandboxToolkit:
                     parsed = json.loads(args_json) if args_json else {}
                     if not isinstance(parsed, dict):
                         return json.dumps({"error": "Tool arguments must decode to a JSON object"})
-                    return (await asyncio.to_thread(tool_def.handler, parsed)).text
+                    out = await asyncio.to_thread(tool_def.handler, parsed)
+                    return format_tool_output_text(out)
                 except Exception as exc:
                     return json.dumps({"error": str(exc)})
             return _invoke

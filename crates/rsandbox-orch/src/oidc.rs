@@ -22,7 +22,7 @@ use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,7 @@ const OIDC_MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const OIDC_MAX_JWT_BYTES: usize = 64 * 1024;
 const OIDC_MAX_COOKIE_BYTES: usize = 4096;
 const OIDC_MAX_JWKS_KEYS: usize = 128;
+const OIDC_MAX_REVOKED_SIDS: usize = 16_384;
 const OIDC_CLOCK_SKEW_SECS: i64 = 60;
 const OIDC_DISCOVERY_TTL: Duration = Duration::from_secs(900);
 const OIDC_JWKS_TTL: Duration = Duration::from_secs(900);
@@ -467,6 +468,7 @@ pub struct OidcManager {
     agent: ureq::Agent,
     discovery: TtlCache<Arc<DiscoveryDocument>>,
     jwks: TtlCache<Arc<[ParsedJwk]>>,
+    revoked_sids: Mutex<HashMap<String, i64>>,
 }
 
 impl std::fmt::Debug for OidcManager {
@@ -536,11 +538,56 @@ impl OidcManager {
             cfg, scopes_joined, rbac, expected_redirect_origin, client_secret, cipher, agent,
             discovery: TtlCache::new(OIDC_DISCOVERY_TTL, None),
             jwks: TtlCache::new(OIDC_JWKS_TTL, Some(OIDC_JWKS_REFRESH_COOLDOWN)),
+            revoked_sids: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn update_client_secret(&self, secret: Option<Zeroizing<String>>) {
-        *self.client_secret.write().unwrap_or_else(|e| e.into_inner()) = normalize_optional_secret(secret);
+        let Some(norm) = normalize_optional_secret(secret) else {
+            return;
+        };
+        *self.client_secret.write().unwrap_or_else(|e| e.into_inner()) = Some(norm);
+    }
+
+    /// Records a revoked session ID (`sid`) until its cookie expiry so logged-out cookies cannot be replayed.
+    pub fn revoke_session(&self, sid: &str, exp_unix: i64) {
+        if sid.is_empty() { return; }
+        let now = Utc::now().timestamp();
+        if exp_unix < now { return; }
+        let mut map = self.revoked_sids.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp >= now);
+        if map.len() >= OIDC_MAX_REVOKED_SIDS
+            && let Some(oldest) = map.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(sid.to_string(), exp_unix);
+    }
+
+    pub fn load_revoked_sids(&self, entries: impl IntoIterator<Item = (String, i64)>) {
+        let now = Utc::now().timestamp();
+        let mut map = self.revoked_sids.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp >= now);
+        for (sid, exp) in entries {
+            if !sid.is_empty() && exp >= now {
+                if map.len() >= OIDC_MAX_REVOKED_SIDS
+                    && let Some(oldest) = map.iter().min_by_key(|(_, e)| **e).map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+                map.insert(sid, exp);
+            }
+        }
+    }
+
+    pub fn is_session_revoked(&self, sid: &str) -> bool {
+        let now = Utc::now().timestamp();
+        let mut map = self.revoked_sids.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(sid).copied() {
+            Some(exp) if exp >= now => true,
+            Some(_) => { map.remove(sid); false }
+            None => false,
+        }
     }
     pub fn disable_token_login(&self) -> bool { self.cfg.disable_token_login }
     pub fn expected_redirect_origin(&self) -> Option<&str> { self.expected_redirect_origin.as_deref() }
@@ -625,19 +672,36 @@ impl OidcManager {
             OidcUserInfoMode::Never => false,
             OidcUserInfoMode::Auto => user.email.is_none() || user.name.is_none() || (self.rbac.needs_groups() && user.groups.is_empty()),
         };
-        if should_fetch_userinfo && let Some(ref ui_url) = doc.userinfo_endpoint && let Some(ref at) = access_token {
-            match self.http_get_json::<Value>(ui_url, Some(at), "OIDC UserInfo") {
-                Ok(ui_json) => {
-                    if json_trimmed_str(&ui_json, "sub").unwrap_or("") != user.sub {
+        if should_fetch_userinfo {
+            match (doc.userinfo_endpoint.as_deref(), access_token.as_deref()) {
+                (Some(ui_url), Some(at)) => match self.http_get_json::<Value>(ui_url, Some(at), "OIDC UserInfo") {
+                    Ok(ui_json) => {
+                        if json_trimmed_str(&ui_json, "sub").unwrap_or("") != user.sub {
+                            return Err(fail(
+                                OidcCallbackErrorCode::IdTokenInvalid,
+                                Some(format_oidc_actor(None, &user.sub)),
+                                "OIDC UserInfo sub mismatch with ID Token sub",
+                            ));
+                        }
+                        merge_userinfo_claims(&mut user, &ui_json, &self.rbac.groups_claim);
+                    }
+                    Err(e) if self.cfg.fetch_userinfo == OidcUserInfoMode::Always => {
                         return Err(fail(
-                            OidcCallbackErrorCode::IdTokenInvalid,
-                            Some(format_oidc_actor(None, &user.sub)),
-                            "OIDC UserInfo sub mismatch with ID Token sub",
+                            OidcCallbackErrorCode::TokenExchangeFailed,
+                            Some(format_oidc_actor(user.email.as_deref(), &user.sub)),
+                            &format!("OIDC UserInfo fetch failed (fetch_userinfo=always): {}", e.message),
                         ));
                     }
-                    merge_userinfo_claims(&mut user, &ui_json, &self.rbac.groups_claim);
+                    Err(e) => tracing::warn!(error = %e, "OIDC UserInfo fetch failed; proceeding with ID Token claims"),
+                },
+                _ if self.cfg.fetch_userinfo == OidcUserInfoMode::Always => {
+                    return Err(fail(
+                        OidcCallbackErrorCode::TokenExchangeFailed,
+                        Some(format_oidc_actor(user.email.as_deref(), &user.sub)),
+                        "OIDC UserInfo required (fetch_userinfo=always) but userinfo_endpoint or access_token is missing",
+                    ));
                 }
-                Err(e) => tracing::warn!(error = %e, "OIDC UserInfo fetch failed; proceeding with ID Token claims"),
+                _ => {}
             }
         }
 
@@ -664,6 +728,7 @@ impl OidcManager {
         if session.iss != self.cfg.issuer_url { return Err(OrchError::unauthorized("console session issuer mismatch")); }
         if Utc::now().timestamp() > session.exp { return Err(OrchError::unauthorized("console session expired")); }
         if session.sub.trim().is_empty() { return Err(OrchError::unauthorized("console session missing subject")); }
+        if self.is_session_revoked(&session.sid) { return Err(OrchError::unauthorized("console session has been revoked")); }
         Ok(Some(session))
     }
 
@@ -1264,5 +1329,39 @@ mod tests {
         assert_eq!(mgr.resolve_role(&NormalizedUserClaims { sub: "u-2".into(), email: Some("bob@example.com".into()), email_verified: Some(true), name: None, groups: vec!["platform-viewer".into()] }).unwrap(), ConsoleRole::Viewer);
         assert!(mgr.resolve_role(&NormalizedUserClaims { sub: "u-3".into(), email: Some("eve@evil.com".into()), email_verified: Some(true), name: None, groups: vec!["platform-admin".into()] }).is_err());
         assert!(mgr.resolve_role(&NormalizedUserClaims { sub: "u-4".into(), email: Some("mallory@example.com".into()), email_verified: Some(false), name: None, groups: vec!["platform-admin".into()] }).is_err());
+    }
+
+    #[test]
+    fn oidc_session_revocation_and_empty_client_secret_preservation() {
+        let mgr = OidcManager::new(OidcConfig {
+            issuer_url: "https://idp.example.com".into(), client_id: "rsandbox-ui".into(),
+            client_secret: Some(Zeroizing::new("initial-secret".into())),
+            redirect_url: Some("https://console.example.com/v1/auth/oidc/callback".into()),
+            scopes: vec!["openid".into()], display_name: "OIDC".into(),
+            disable_token_login: false, session_ttl_secs: 3600, cookie_secure: OidcCookieSecure::Auto,
+            ca_cert: None, allow_insecure_http: false, fetch_userinfo: OidcUserInfoMode::Always, end_session_logout: false,
+            rbac: OidcRbacConfig { default_role: OidcDefaultRole::Viewer, ..Default::default() },
+        }, b"0123456789abcdef0123456789abcdef", false).unwrap();
+
+        // Empty Vault refresh MUST preserve previous client_secret.
+        mgr.update_client_secret(Some(Zeroizing::new("   ".into())));
+        mgr.update_client_secret(None);
+        assert_eq!(mgr.client_secret.read().unwrap().as_deref().map(String::as_str), Some("initial-secret"));
+        mgr.update_client_secret(Some(Zeroizing::new("rotated-secret".into())));
+        assert_eq!(mgr.client_secret.read().unwrap().as_deref().map(String::as_str), Some("rotated-secret"));
+
+        // Revoked sid blocks verify_session_cookie.
+        let now = Utc::now().timestamp();
+        let session = SessionCookiePayload {
+            v: SESSION_COOKIE_VERSION, sid: "sid-rev-1".into(), sub: "u-1".into(),
+            iss: "https://idp.example.com".into(), email: None, name: None,
+            role: ConsoleRole::Viewer, iat: now, exp: now + 3600,
+        };
+        let sealed = mgr.cipher.seal(&mgr.cipher.session_key, AAD_SESSION, &session).unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::COOKIE, format!("{OIDC_SESSION_COOKIE_NAME}={sealed}").parse().unwrap());
+        assert!(mgr.verify_session_cookie(&hdrs).unwrap().is_some());
+        mgr.revoke_session("sid-rev-1", now + 3600);
+        assert!(mgr.verify_session_cookie(&hdrs).is_err());
     }
 }

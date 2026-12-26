@@ -564,6 +564,7 @@ pub struct NodeRecord {
     pub rpc_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub direct_url: Option<String>,
     pub state: NodeState,
+    #[serde(default, skip_serializing_if = "is_false")] pub cordoned: bool,
     pub capabilities: NodeCapabilities,
     pub max_sandboxes: usize,
     pub active_sandboxes: usize,
@@ -803,8 +804,9 @@ impl Default for LeaseTicketRequest { fn default() -> Self { Self { ttl_secs: 60
 pub struct LeaseTicketResponse {
     pub sandbox_id: String, pub node_id: String, pub lease_epoch: u64,
     pub worker_direct_url: String, pub ticket: String, pub expires_at: DateTime<Utc>,
+    #[serde(default)] pub has_vault_keychain: bool,
 }
-redacted_debug!(LeaseTicketResponse; fields: [sandbox_id, node_id, lease_epoch, worker_direct_url, expires_at]; redact_str: [ticket]; redact_opt: []);
+redacted_debug!(LeaseTicketResponse; fields: [sandbox_id, node_id, lease_epoch, worker_direct_url, expires_at, has_vault_keychain]; redact_str: [ticket]; redact_opt: []);
 
 // ---------------- Internal Worker RPC Payloads ----------------
 

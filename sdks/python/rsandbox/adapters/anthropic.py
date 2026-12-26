@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..sandbox import Sandbox
-from ._common import SandboxToolDefinition, build_sandbox_tool_definitions
+from ._common import SandboxToolDefinition, SandboxToolList, build_sandbox_tool_definitions
 
 
 class AnthropicSandboxToolkit:
@@ -12,6 +12,16 @@ class AnthropicSandboxToolkit:
     def __init__(self, tools: list[SandboxToolDefinition]) -> None:
         self._defs = tools
         self._by_name = {t.name: t for t in tools}
+
+    def close(self) -> None:
+        if isinstance(self._defs, SandboxToolList):
+            self._defs.close()
+
+    def __enter__(self) -> AnthropicSandboxToolkit:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @property
     def tools(self) -> list[dict[str, Any]]:

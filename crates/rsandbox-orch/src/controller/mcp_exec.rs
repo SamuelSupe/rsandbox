@@ -385,7 +385,7 @@ impl ControllerEngine {
             injected_secrets.0.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
         }
 
-        let redactor = SecretRedactor::compile(&injected_secrets.0);
+        let redactor = self.redactor_cache.get_or_compile(sandbox_id, &injected_secrets.0);
         drop(injected_secrets);
 
         let (stdout, stderr, exit_code, timed_out, node_id) = if let Some(mut ctx) = mcp_ctx {
@@ -444,12 +444,13 @@ impl ControllerEngine {
             format_exec_text(&format!("tool '{tool_name}'"), &format!("{exit_code:?}"), timed_out, is_error, &stdout, &stderr)
         };
 
-        let mut text_already_redacted = false;
         if let Some(ref mut sc) = structured_content {
             redactor.redact_json(sc);
-            if !redactor.is_empty() && let Ok(reserialized) = serde_json::to_string(sc) { (text, text_already_redacted) = (reserialized, true); }
+            if !redactor.is_empty() && let Ok(reserialized) = serde_json::to_string(sc) {
+                text = reserialized;
+            }
         }
-        if !text_already_redacted { redactor.redact_text(&mut text); }
+        redactor.redact_text(&mut text);
 
         Ok(ToolExecutionOutcome {
             text, content_blocks: Vec::new(), structured_content, is_error,
@@ -526,7 +527,7 @@ impl ControllerEngine {
             }
             ctx.set_target(McpCancelTarget::Session { sandbox_id: sandbox_id.to_string(), session_id: target_sid.clone() });
             let mut rx = self.session_exec_stream_with_isolation(sandbox_id, &target_sid, exec_req, true).await?;
-            let empty_redactor = SecretRedactor::compile(&[]);
+            let empty_redactor = self.redactor_cache.get_or_compile(sandbox_id, &[]);
             let (mut stdout, mut stderr, mut exit_code, mut timed_out) = (String::new(), String::new(), 0i32, false);
             let (mut cwd, mut duration_ms, mut attached_images) = ("/workspace".to_string(), 0u64, Vec::<AttachedImage>::new());
             let (mut progress, mut watch_open) = (ProgressTracker::new(self, &ctx, sandbox_id), true);

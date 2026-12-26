@@ -16,7 +16,8 @@ use rsandbox::image::oci::parse_url_origin;
 use rsandbox::runtime::SandboxManager;
 use rsandbox::runtime::linux::seccomp::{
     BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_ALLOW,
-    SECCOMP_RET_ERRNO, seccomp_prctl_dumpable_guard,
+    SECCOMP_RET_ERRNO, TIOCLINUX_CMD, TIOCSTI_CMD, seccomp_ioctl_tty_guard,
+    seccomp_prctl_dumpable_guard, seccomp_socket_domain_guard,
 };
 use rsandbox::runtime::net_gateway::caller_id::is_allowed_cli_exec_mapping;
 use rsandbox::runtime::net_gateway::l7::{parse_host_header_value, parse_sni_from_client_hello};
@@ -30,6 +31,9 @@ use rsandbox::storage::fs_ops::{fs_cp_in, fs_patch, fs_write};
 use rsandbox::storage::object_store::ObjectStore;
 use rsandbox::storage::object_store::local_bucket::LocalBucketStore;
 use rsandbox::storage::object_store::sync::SyncEngine;
+use rsandbox::storage::object_store::volume_write::{
+    publish as publish_volume_write, read_volume_fence, volume_fence_key, write_volume_fence,
+};
 use rsandbox::storage::patch::{
     FsGrepOptions, FsPatchSpec, apply_workspace_patch, compile_grep_regex, grep_text_bytes,
 };
@@ -331,6 +335,156 @@ fn prop_seccomp_prctl_dumpable_blocks_high_bits_and_non_one_arg1() {
             );
         } else {
             assert_eq!(out, Some(SECCOMP_RET_ALLOW));
+        }
+    }
+}
+
+// =========================================================================
+// Property 3b: RT-08 — Seccomp-BPF `ioctl` TTY & `socket`/`socketpair` domain
+//              guards (64-bit register truncation, structural safety & A preservation)
+// =========================================================================
+#[test]
+fn prop_seccomp_ioctl_tty_and_socket_domain_guards_64bit_non_bypass() {
+    fn eval_bpf_checked(
+        prog: &[(u16, u8, u8, u32)],
+        nr: u32,
+        arg0: u64,
+        arg1: u64,
+    ) -> (Option<u32>, u32) {
+        for (idx, &(code, jt, jf, _)) in prog.iter().enumerate() {
+            if code == (BPF_JMP | BPF_JEQ | BPF_K) {
+                assert!(
+                    idx + 1 + (jt as usize) <= prog.len() && idx + 1 + (jf as usize) <= prog.len(),
+                    "BPF jump out of bounds at pc={idx} (jt={jt}, jf={jf}, len={})",
+                    prog.len()
+                );
+            }
+        }
+        let mut pc: usize = 0;
+        let mut acc: u32 = nr;
+        let mut steps = 0usize;
+        while pc < prog.len() {
+            steps += 1;
+            assert!(steps < 64, "BPF loop detected");
+            let (code, jt, jf, k) = prog[pc];
+            if code == (BPF_LD | BPF_W | BPF_ABS) {
+                acc = match k {
+                    0 => nr,
+                    16 => arg0 as u32,
+                    20 => (arg0 >> 32) as u32,
+                    24 => arg1 as u32,
+                    28 => (arg1 >> 32) as u32,
+                    other => panic!("unexpected seccomp_data offset {other}"),
+                };
+                pc += 1;
+            } else if code == (BPF_JMP | BPF_JEQ | BPF_K) {
+                pc += 1 + if acc == k { jt as usize } else { jf as usize };
+            } else if code == (BPF_RET | BPF_K) {
+                return (Some(k), acc);
+            } else {
+                panic!("unsupported BPF opcode 0x{code:x}");
+            }
+        }
+        (None, acc)
+    }
+
+    const SYS_IOCTL: u32 = 16;
+    const SYS_SOCKET: u32 = 41;
+    const SYS_SOCKETPAIR: u32 = 53;
+    const DENY: u32 = SECCOMP_RET_ERRNO | 1;
+    const ALLOWED_FAMILIES: [u32; 4] = [1, 2, 10, 16]; // AF_UNIX, AF_INET, AF_INET6, AF_NETLINK
+
+    let ioctl_prog = seccomp_ioctl_tty_guard(SYS_IOCTL, DENY);
+    let sock_prog = seccomp_socket_domain_guard(SYS_SOCKET, DENY);
+    let sockpair_prog = seccomp_socket_domain_guard(SYS_SOCKETPAIR, DENY);
+
+    let mut rng = Rng::new(0xC001_0308);
+    let hi_samples = [0u64, 1, 2, 0x0001_0000, 0xdead_beef, u32::MAX as u64];
+
+    // 1) Exhaustive high-bit bypass check for `ioctl(fd, TIOCSTI | TIOCLINUX)`
+    for &hi in &hi_samples {
+        for cmd in [TIOCSTI_CMD, TIOCLINUX_CMD] {
+            let arg1 = (hi << 32) | (cmd as u64);
+            let (out, _) = eval_bpf_checked(&ioctl_prog, SYS_IOCTL, rng.next_u64(), arg1);
+            assert_eq!(out, Some(DENY), "ioctl cmd={cmd:#x} hi={hi:#x} must be denied");
+        }
+        for benign in [0x5401u32, 0x5413, 0x541B, 0] {
+            let arg1 = (hi << 32) | (benign as u64);
+            let (out, _) = eval_bpf_checked(&ioctl_prog, SYS_IOCTL, 0, arg1);
+            assert_eq!(
+                out,
+                Some(SECCOMP_RET_ALLOW),
+                "benign ioctl cmd={benign:#x} hi={hi:#x} must be allowed"
+            );
+        }
+    }
+    for _ in 0..2_000 {
+        let is_ioctl = rng.range(4) != 0;
+        let nr = if is_ioctl {
+            SYS_IOCTL
+        } else {
+            let x = rng.next_u64() as u32;
+            if x == SYS_IOCTL { x.wrapping_add(1) } else { x }
+        };
+        let cmd_lo = match rng.range(5) {
+            0 => TIOCSTI_CMD,
+            1 => TIOCLINUX_CMD,
+            2 => 0x5401,
+            3 => 0x5413,
+            _ => rng.next_u64() as u32,
+        };
+        let arg1 = ((rng.next_u64() & 0xffff_ffff) << 32) | (cmd_lo as u64);
+        let (out, acc) = eval_bpf_checked(&ioctl_prog, nr, rng.next_u64(), arg1);
+        if nr != SYS_IOCTL {
+            assert_eq!(out, None);
+            assert_eq!(acc, nr, "ioctl guard fallthrough must preserve A == nr");
+        } else if matches!(cmd_lo, TIOCSTI_CMD | TIOCLINUX_CMD) {
+            assert_eq!(out, Some(DENY), "bypass on ioctl arg1={arg1:#x}");
+        } else {
+            assert_eq!(out, Some(SECCOMP_RET_ALLOW));
+        }
+    }
+
+    // 2) Exhaustive + randomized 64-bit checks for `socket` and `socketpair` domain allowlist
+    for (sys_nr, prog) in [(SYS_SOCKET, &sock_prog[..]), (SYS_SOCKETPAIR, &sockpair_prog[..])] {
+        for &hi in &hi_samples {
+            for dom in [0u32, 1, 2, 10, 16, 17, 29, 31, 38, 40, 44, u32::MAX] {
+                let arg0 = (hi << 32) | (dom as u64);
+                let (out, _) = eval_bpf_checked(prog, sys_nr, arg0, rng.next_u64());
+                let expected = if ALLOWED_FAMILIES.contains(&dom) {
+                    Some(SECCOMP_RET_ALLOW)
+                } else {
+                    Some(DENY)
+                };
+                assert_eq!(out, expected, "sys={sys_nr} dom={dom} hi={hi:#x}");
+            }
+        }
+        for _ in 0..2_000 {
+            let is_match = rng.range(4) != 0;
+            let nr = if is_match {
+                sys_nr
+            } else {
+                let x = rng.next_u64() as u32;
+                if x == sys_nr { x.wrapping_add(1) } else { x }
+            };
+            let dom_lo = match rng.range(6) {
+                0 => *rng.pick(&ALLOWED_FAMILIES),
+                1 => 40, // AF_VSOCK
+                2 => 17, // AF_PACKET
+                3 => 38, // AF_ALG
+                4 => 0,  // AF_UNSPEC
+                _ => rng.next_u64() as u32,
+            };
+            let arg0 = ((rng.next_u64() & 0xffff_ffff) << 32) | (dom_lo as u64);
+            let (out, acc) = eval_bpf_checked(prog, nr, arg0, rng.next_u64());
+            if nr != sys_nr {
+                assert_eq!(out, None);
+                assert_eq!(acc, nr, "socket guard fallthrough must preserve A == nr");
+            } else if ALLOWED_FAMILIES.contains(&dom_lo) {
+                assert_eq!(out, Some(SECCOMP_RET_ALLOW));
+            } else {
+                assert_eq!(out, Some(DENY), "disallowed domain {dom_lo} bypassed guard");
+            }
         }
     }
 }
@@ -850,6 +1004,59 @@ fn prop_sync_check_fence_blocks_post_delete_resurrection() {
                 .is_none(),
             "remote manifest must remain absent after fenced push"
         );
+
+        // FM-03 / ST-05: First-push-before-sync-state (`local_state == None`) MUST ALSO fail
+        // closed with LeaseFenced when the remote sandbox + fence were deleted!
+        let (cfg_unpushed, _) = mgr
+            .create(&rsandbox::cli::CreateArgs {
+                name: None,
+                image: "tiny".into(),
+                writable_rootfs: false,
+                sync_rootfs_upper: false,
+                sync_sealed_bins: false,
+                storage_driver: StorageDriverKind::Vfs,
+                allow_cmds: None,
+                net: None,
+                bind_cli_net: Vec::new(),
+                max_net_mb: 64,
+                allow_private_net: false,
+                limits_json: None,
+                quota_mb: 64,
+                timeout_ms: 5000,
+                memory_mb: None,
+                memory_high_mb: None,
+                memory_swap_mb: None,
+                address_space_mb: None,
+                cpu_cores: None,
+                cpu_weight: None,
+                pids_max: None,
+                cgroup_mode: rsandbox::config::CgroupMode::Auto,
+                encrypted: false,
+                env: Vec::new(),
+            })
+            .unwrap();
+        assert!(
+            !SandboxLayout::new(&ctx, &cfg_unpushed.id).sync_state_path().exists(),
+            "fresh sandbox must have local_state == None before initial push"
+        );
+        SyncEngine::write_fence(&cfg_unpushed.id, "worker-a", epoch, store.as_ref()).unwrap();
+        SyncEngine::delete_remote_sandbox(&cfg_unpushed.id, None, store.as_ref()).unwrap();
+        mgr.fs_write(&cfg_unpushed.id, "/workspace/zombie_first.txt", b"zombie", false, true, None)
+            .unwrap();
+        let err_first = mgr
+            .sync_push_with_fence(&cfg_unpushed.id, true, Some(epoch))
+            .unwrap_err();
+        assert_eq!(
+            err_first.code,
+            ErrorCode::LeaseFenced,
+            "FM-03: deleted unpushed sandbox (local_state == None) resurrected at epoch {epoch}!"
+        );
+        assert!(
+            SyncEngine::fetch_remote_manifest(&cfg_unpushed.id, store.as_ref())
+                .unwrap()
+                .is_none(),
+            "remote manifest must remain absent after fenced first push"
+        );
     }
 }
 
@@ -1292,28 +1499,85 @@ fn prop_enc_delta_flush_equivalence_and_crash_recovery() {
         }
     }
 
-    // Simulate interrupted delta flush crash BEFORE index commit (both `.pending` marker and
-    // `ct.delta_bak` exist) and assert `recover_flush_paths` cleanly rolls back to committed state!
+    // Simulate interrupted delta flush crash BEFORE index commit (`.pending`, `ct.delta_bak`, AND
+    // `ct.delta_added.json`), including a double-crash partway through `recover_flush_paths`,
+    // and assert recovery is idempotent and cleanly restores the committed state!
+    for ensure_rel in ["ensure_a.txt", "sub/ensure_b.txt"] {
+        if !model.contains_key(ensure_rel) {
+            let p = tmpfs.join(ensure_rel);
+            if let Some(par) = p.parent() {
+                fs::create_dir_all(par).unwrap();
+            }
+            let data = format!("committed-{ensure_rel}").into_bytes();
+            fs::write(&p, &data).unwrap();
+            model.insert(ensure_rel.to_string(), data);
+        }
+    }
+    let _ = flush_tmpfs_to_encrypted_dir_returning_index(
+        "sbx_delta",
+        &ct_root,
+        &idx_path,
+        &dek,
+        &tmpfs,
+        &prev_idx,
+    )
+    .unwrap();
+
     let snap_model = model.clone();
     let delta_bak = ct_root.with_file_name("ct.delta_bak");
+    let delta_added = ct_root.with_file_name("ct.delta_added.json");
     let pending_marker = idx_path.with_file_name(".encrypted_index.json.pending");
     fs::create_dir_all(&delta_bak).unwrap();
     fs::write(&pending_marker, b"1").unwrap();
-    if let Some((first_rel, orig_bytes)) = snap_model.iter().next() {
-        let orig_ct = ct_root.join(first_rel);
-        let bak_file = delta_bak.join(first_rel);
+
+    let mut snap_iter = snap_model.iter();
+    let (rel_a, _) = snap_iter.next().unwrap();
+    let (rel_b, _) = snap_iter.next().unwrap();
+    for rel in [rel_a, rel_b] {
+        let orig_ct = ct_root.join(rel);
+        let bak_file = delta_bak.join(rel);
         if let Some(par) = bak_file.parent() {
             fs::create_dir_all(par).unwrap();
         }
         fs::copy(&orig_ct, &bak_file).unwrap();
         fs::write(&orig_ct, b"CORRUPTED_PARTIAL_WRITE").unwrap();
-        recover_flush_paths(&ct_root, &idx_path).unwrap();
-        assert!(!delta_bak.exists());
-        assert!(!pending_marker.exists());
-        let check_dir = tmp.path().join("after_crash");
-        populate_tmpfs_from_encrypted_dir("sbx_delta", &ct_root, &idx_path, &dek, &check_dir)
-            .unwrap();
-        assert_eq!(fs::read(check_dir.join(first_rel)).unwrap(), *orig_bytes);
+    }
+    // Two newly-added uncommitted ciphertext files recorded in `.delta_added.json`
+    let uncommitted = ["uncommitted_1.txt", "sub/uncommitted_2.txt"];
+    for rel in uncommitted {
+        let p = ct_root.join(rel);
+        if let Some(par) = p.parent() {
+            fs::create_dir_all(par).unwrap();
+        }
+        fs::write(&p, b"UNCOMMITTED_NEW_CIPHERTEXT").unwrap();
+    }
+    fs::write(&delta_added, serde_json::to_vec(&uncommitted).unwrap()).unwrap();
+
+    // Simulate a crash partway through recovery: first uncommitted file removed & first backup
+    // already moved back, while second uncommitted file, second backup, journal & `.pending` remain.
+    fs::remove_file(ct_root.join(uncommitted[0])).unwrap();
+    fs::rename(delta_bak.join(rel_a), ct_root.join(rel_a)).unwrap();
+
+    // Second recovery pass MUST complete idempotently and restore exact committed state!
+    recover_flush_paths(&ct_root, &idx_path).unwrap();
+    assert!(!delta_bak.exists());
+    assert!(!delta_added.exists());
+    assert!(!pending_marker.exists());
+    for rel in uncommitted {
+        assert!(!ct_root.join(rel).exists(), "uncommitted file '{rel}' survived crash rollback");
+    }
+    // Repeated recovery on clean state is a safe no-op.
+    recover_flush_paths(&ct_root, &idx_path).unwrap();
+
+    let check_dir = tmp.path().join("after_crash");
+    populate_tmpfs_from_encrypted_dir("sbx_delta", &ct_root, &idx_path, &dek, &check_dir)
+        .unwrap();
+    for (rel, expected_bytes) in &snap_model {
+        assert_eq!(
+            fs::read(check_dir.join(rel)).unwrap(),
+            *expected_bytes,
+            "committed file '{rel}' corrupted after double-crash recovery"
+        );
     }
 
     // Also verify `enc_fs_write` + `enc_fs_read` work cleanly with cached DEK.
@@ -1388,5 +1652,148 @@ fn prop_local_bucket_prefix_pruning_matches_full_scan() {
             .cloned()
             .collect();
         assert_eq!(got, expected, "random prefix mismatch for prefix={pref:?}");
+    }
+}
+
+// =========================================================================
+// Property 19: FM-04 / I-22 — Storage-level RW volume fencing (`_volumes/`)
+//              cross-sandbox exclusion, nested prefix coverage & epoch monotonicity
+// =========================================================================
+#[test]
+fn prop_volume_write_fence_cross_sandbox_exclusion_and_epoch_monotonicity() {
+    let mut rng = Rng::new(0xC001_0019);
+    let tmp = TempDir::new().unwrap();
+    let store = LocalBucketStore::new(tmp.path().join("bucket"), String::new()).unwrap();
+
+    let put_manifest = |id: &str, epoch: u64| {
+        SyncEngine::write_fence(id, "worker-a", epoch, &store).unwrap();
+    };
+
+    for i in 0..40 {
+        let team = format!("team_{}", rng.ascii_ident(2, 5));
+        let vol = format!("vol_{i}_{}", rng.ascii_ident(2, 5));
+        let prefix = format!("{team}/{vol}");
+        // Key canonicalization equivalence for volume fence keys
+        assert_eq!(volume_fence_key(&prefix), volume_fence_key(&format!("/{prefix}/")));
+        assert_eq!(volume_fence_key(&prefix), volume_fence_key(&format!("{team}//{vol}")));
+
+        let sbx_a = format!("sbx_a_{i}");
+        let sbx_b = format!("sbx_b_{i}");
+        let epoch_a = 2 + (rng.next_u64() % 50);
+        let epoch_b = 1 + (rng.next_u64() % 50);
+
+        put_manifest(&sbx_a, epoch_a);
+        put_manifest(&sbx_b, epoch_b);
+
+        // 1) Write initial volume fence for sbx_a and verify round-trip + epoch monotonicity
+        write_volume_fence(&store, &prefix, &sbx_a, epoch_a).unwrap();
+        let rec = read_volume_fence(&store, &prefix).unwrap().expect("fence must exist");
+        assert_eq!(rec.prefix, prefix);
+        assert_eq!(rec.owner_sandbox_id, sbx_a);
+        assert_eq!(rec.owner_lease_epoch, epoch_a);
+
+        // Same-sandbox epoch regression MUST fail closed with LeaseFenced
+        let reg_err = write_volume_fence(&store, &prefix, &sbx_a, epoch_a - 1).unwrap_err();
+        assert_eq!(reg_err.code, ErrorCode::LeaseFenced);
+        // Same-sandbox idempotent write at identical epoch succeeds
+        write_volume_fence(&store, &prefix, &sbx_a, epoch_a).unwrap();
+
+        // 2) Active owner sbx_a can publish under `{prefix}/{file}`
+        let file_a = tmp.path().join(format!("a_{i}.bin"));
+        let data_a = format!("from-a-{i}").into_bytes();
+        fs::write(&file_a, &data_a).unwrap();
+        let obj_key = format!("{prefix}/item.txt");
+        publish_volume_write(&sbx_a, epoch_a, &[(obj_key.clone(), file_a.clone())], &[], &store)
+            .unwrap();
+        assert_eq!(store.get(&obj_key).unwrap().unwrap(), data_a);
+
+        // 3) Cross-sandbox handoff to sbx_b (either exact prefix OR child -> parent handoff)
+        let fence_target = if rng.bool() { prefix.clone() } else { team.clone() };
+        write_volume_fence(&store, &fence_target, &sbx_b, epoch_b).unwrap();
+        if fence_target != prefix {
+            // Child -> parent handoff automatically cleans up superseded descendant fence!
+            assert!(
+                read_volume_fence(&store, &prefix).unwrap().is_none(),
+                "superseded child fence '{prefix}' must be removed on parent handoff"
+            );
+        }
+
+        // Partitioned prior owner sbx_a attempts to publish directly AND into a nested child key:
+        // BOTH MUST fail closed with LeaseFenced without mutating remote object!
+        let stale_file = tmp.path().join(format!("stale_{i}.bin"));
+        fs::write(&stale_file, b"STALE_ZOMBIE_WRITE").unwrap();
+        let err_direct = publish_volume_write(
+            &sbx_a,
+            epoch_a,
+            &[(obj_key.clone(), stale_file.clone())],
+            &[],
+            &store,
+        )
+        .unwrap_err();
+        assert_eq!(err_direct.code, ErrorCode::LeaseFenced);
+
+        let nested_key = format!("{prefix}/deep/nested/file.txt");
+        let err_nested = publish_volume_write(
+            &sbx_a,
+            epoch_a,
+            &[(nested_key.clone(), stale_file.clone())],
+            &[],
+            &store,
+        )
+        .unwrap_err();
+        assert_eq!(err_nested.code, ErrorCode::LeaseFenced);
+        assert_eq!(store.get(&obj_key).unwrap().unwrap(), data_a);
+        assert!(store.get(&nested_key).unwrap().is_none());
+
+        // 4) New owner sbx_b publishes directly under the handed-off prefix (no manual double-fence!)
+        let file_b = tmp.path().join(format!("b_{i}.bin"));
+        let data_b = format!("from-b-{i}").into_bytes();
+        fs::write(&file_b, &data_b).unwrap();
+        publish_volume_write(&sbx_b, epoch_b, &[(obj_key.clone(), file_b)], &[], &store).unwrap();
+        assert_eq!(store.get(&obj_key).unwrap().unwrap(), data_b);
+
+        // 5) Parent -> child & concurrent siblings natural handoff:
+        //    sbx_c1 claims `{prefix}/sub1`, sbx_c2 claims sibling `{prefix}/sub2`.
+        //    Superseded parent fence (`fence_target`) is removed, sbx_b is fenced on both subtrees,
+        //    and siblings publish independently while mutually fencing each other!
+        let sbx_c1 = format!("sbx_c1_{i}");
+        let sbx_c2 = format!("sbx_c2_{i}");
+        let (ep_c1, ep_c2) = (1 + (rng.next_u64() % 20), 1 + (rng.next_u64() % 20));
+        put_manifest(&sbx_c1, ep_c1);
+        put_manifest(&sbx_c2, ep_c2);
+        let sub1 = format!("{prefix}/sub1");
+        let sub2 = format!("{prefix}/sub2");
+        write_volume_fence(&store, &sub1, &sbx_c1, ep_c1).unwrap();
+        write_volume_fence(&store, &sub2, &sbx_c2, ep_c2).unwrap();
+        assert!(
+            read_volume_fence(&store, &fence_target).unwrap().is_none(),
+            "superseded parent fence '{fence_target}' must be removed on child handoff"
+        );
+        // Prior parent owner sbx_b is now fenced across both child subtrees
+        assert_eq!(
+            publish_volume_write(
+                &sbx_b,
+                epoch_b,
+                &[(format!("{sub1}/stale.txt"), stale_file.clone())],
+                &[],
+                &store,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::LeaseFenced
+        );
+        // Siblings publish cleanly into their own prefixes and cannot cross-write each other
+        let file_c1 = tmp.path().join(format!("c1_{i}.bin"));
+        let file_c2 = tmp.path().join(format!("c2_{i}.bin"));
+        fs::write(&file_c1, b"sib1").unwrap();
+        fs::write(&file_c2, b"sib2").unwrap();
+        publish_volume_write(&sbx_c1, ep_c1, &[(format!("{sub1}/ok.txt"), file_c1.clone())], &[], &store).unwrap();
+        publish_volume_write(&sbx_c2, ep_c2, &[(format!("{sub2}/ok.txt"), file_c2)], &[], &store).unwrap();
+        assert_eq!(
+            publish_volume_write(&sbx_c1, ep_c1, &[(format!("{sub2}/cross.txt"), file_c1)], &[], &store)
+                .unwrap_err()
+                .code,
+            ErrorCode::LeaseFenced
+        );
     }
 }

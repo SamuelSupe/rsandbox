@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
+import re
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 from urllib.parse import quote
@@ -15,13 +17,64 @@ from .models import (
     LeaseTicket, SandboxInfo, ServiceInfo, ServiceLogsResult, SessionExecResult, SessionInfo,
 )
 
-_q = lambda s: quote(s, safe="")
+_MINT_FAIL_BACKOFF_SECS = 3.0
+_FORBIDDEN_SEG_CHARS = frozenset("/\\?#%")
+_KEYCHAIN_SEG_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
 _compact = lambda d: {k: v for k, v in d.items() if v is not None}
-_sbx_path = lambda sid, sub="": f"/v1/sandboxes/{_q(sid)}/{sub}" if sub else f"/v1/sandboxes/{_q(sid)}"
+
+
+def _validate_path_segment(value: str, label: str = "path segment") -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Invalid {label}: must be a non-empty string")
+    if value in (".", ".."):
+        raise ValueError(f"Invalid {label} {value!r}: dot path segments are not allowed")
+    for ch in value:
+        code = ord(ch)
+        if ch in _FORBIDDEN_SEG_CHARS or code < 0x20 or code == 0x7F:
+            raise ValueError(f"Invalid {label} {value!r}: contains forbidden path or control character")
+    return value
+
+
+def _seg(value: str, label: str) -> str:
+    return quote(_validate_path_segment(value, label), safe="")
+
+
+def _sbx_path(sid: str, sub: str = "") -> str:
+    qsid = _seg(sid, "sandbox_id")
+    return f"/v1/sandboxes/{qsid}/{sub}" if sub else f"/v1/sandboxes/{qsid}"
+
+
+def _validate_keychain_key(key: str) -> str:
+    if not isinstance(key, str):
+        raise ValueError("Invalid keychain key: must be a string")
+    if key != key.strip():
+        raise ValueError(f"Invalid keychain key {key!r}: leading or trailing whitespace is not allowed")
+    if len(key) > 256:
+        raise ValueError("Invalid keychain key: exceeds maximum length")
+    norm = key.lstrip("/")
+    if not norm or len(norm) > 128:
+        raise ValueError("Invalid keychain key: must be 1..=128 characters")
+    if ".." in norm or norm.endswith("/"):
+        raise ValueError(f"Invalid keychain key {key!r}: cannot contain '..' or trailing '/'")
+    segs = norm.split("/")
+    for seg in segs:
+        if not seg or seg in (".", ".."):
+            raise ValueError(f"Invalid keychain key {key!r}: empty or dot segments are not allowed")
+        if not _KEYCHAIN_SEG_RE.fullmatch(seg):
+            raise ValueError(f"Invalid keychain key {key!r}: only ASCII alphanumeric and . _ - / : are allowed")
+    return norm
+
+
+def _validate_keychain_keys(keys: list[str] | None) -> list[str] | None:
+    if keys is None:
+        return None
+    return [_validate_keychain_key(k) for k in keys]
 
 
 def _keychain_path(key: str) -> str:
-    segs = [_q(s) for s in key.lstrip("/").split("/") if s]
+    norm = _validate_keychain_key(key)
+    segs = [quote(s, safe="") for s in norm.split("/")]
     return f"keychain/{'/'.join(segs)}"
 
 
@@ -53,16 +106,28 @@ def _extract_error_code_and_message(resp: httpx.Response) -> tuple[str | None, s
 
 def _should_fallback_direct(resp: httpx.Response, *, idempotent: bool) -> bool:
     status = resp.status_code
-    if status in (401, 503):
+    if status == 401:
         return True
+    if status == 503:
+        return idempotent
     code, msg = _extract_error_code_and_message(resp)
     msg_l = msg.lower()
     if status == 403:
-        return "lease ticket is scoped" in msg_l or "ticket is scoped" in msg_l
+        if "lease ticket is scoped to node" in msg_l or "ticket is scoped to node" in msg_l:
+            return True
+        if code in ("CONTROLLER_REQUIRED", "VAULT_CONTROLLER_REQUIRED") or "requires the controller api" in msg_l:
+            return True
+        return False
     if status == 404:
         return any(s in msg_l for s in ("not loaded", "not found on worker", "slot not found"))
     if status == 409:
-        return code in ("LEASE_FENCED", "WORKER_UNAVAILABLE") or "shutting down" in msg_l or "closing" in msg_l
+        if idempotent:
+            return code in ("LEASE_FENCED", "WORKER_UNAVAILABLE") or "shutting down" in msg_l or "closing" in msg_l
+        if code != "LEASE_FENCED":
+            return False
+        if any(s in msg_l for s in ("self-fenced", "while spawning", "during checkpoint", "shutting down", "closing")):
+            return False
+        return any(s in msg_l for s in ("lease epoch mismatch", "rsandbox_id mismatch", "slot was replaced while awaiting op_lock"))
     if status == 502:
         return idempotent and code != "OUTCOME_UNKNOWN"
     return False
@@ -121,10 +186,12 @@ def _patch_payload(path: str, edits: list[dict[str, Any]] | None, diff: str | No
 def _exec_payload(
     command: list[str], workdir: str, env: dict[str, str] | None, stdin: str | None,
     timeout_ms: int | None, max_output_bytes: int | None, auto_wake: bool,
+    keychain_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     return _compact({
         "command": command, "workdir": workdir, "env": env or {}, "auto_wake": auto_wake,
         "stdin": stdin, "timeout_ms": timeout_ms, "max_output_bytes": max_output_bytes,
+        "keychain_keys": _validate_keychain_keys(keychain_keys),
     })
 
 
@@ -162,7 +229,7 @@ class _BaseClient:
         return kw
 
     def _direct_url(self, ticket: LeaseTicket, clean_sub: str) -> str:
-        return f"{ticket.worker_direct_url}/worker/v1/sandboxes/{_q(ticket.sandbox_id)}/{clean_sub}"
+        return f"{ticket.worker_direct_url}/worker/v1/sandboxes/{_seg(ticket.sandbox_id, 'sandbox_id')}/{clean_sub}"
 
     def _direct_headers(self, ticket: LeaseTicket, accept: str = "application/json") -> dict[str, str]:
         return {"Accept": accept, "X-Lease-Ticket": ticket.ticket}
@@ -204,31 +271,39 @@ class RSandboxClient(_BaseClient):
         return _decode_response(resp)
 
     def _get_or_mint_ticket(self, sandbox_id: str) -> LeaseTicket | None:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         def _mint() -> LeaseTicket | None:
             try:
                 return self.mint_lease_ticket(sandbox_id, ttl_secs=self.ticket_ttl_secs)
-            except (RSandboxError, httpx.HTTPError):
+            except RSandboxError as exc:
+                if exc.status_code in (400, 409):
+                    self._leases.mark_unreachable(sandbox_id, backoff_secs=_MINT_FAIL_BACKOFF_SECS)
+                return None
+            except httpx.HTTPError:
                 return None
         return self._leases.get_or_mint_sync(sandbox_id, _mint)
 
     def _data_request(
         self, sandbox_id: str, method: str, subpath: str, *, json_body: Any = None,
         params: dict[str, Any] | None = None, idempotent: bool = True, timeout: float | None = None,
+        vault_sensitive: bool = False,
     ) -> Any:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         clean_sub = subpath.lstrip("/")
         if self.direct_worker and (ticket := self._get_or_mint_ticket(sandbox_id)) is not None:
-            kw = self._req_kwargs(self._direct_headers(ticket), json_body, params, timeout)
-            try:
-                resp = self._http.request(method, self._direct_url(ticket, clean_sub), **kw)
-                if resp.status_code < 400 or not _should_fallback_direct(resp, idempotent=idempotent):
-                    return _decode_response(resp)
-                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
-            except httpx.HTTPError as exc:
-                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
-                if not idempotent or isinstance(exc, httpx.TimeoutException):
-                    raise _wrap_httpx_error(exc, f"Direct worker {method} {clean_sub}") from exc
+            if not (vault_sensitive and ticket.has_vault_keychain):
+                kw = self._req_kwargs(self._direct_headers(ticket), json_body, params, timeout)
+                try:
+                    resp = self._http.request(method, self._direct_url(ticket, clean_sub), **kw)
+                    if resp.status_code < 400 or not _should_fallback_direct(resp, idempotent=idempotent):
+                        return _decode_response(resp)
+                    self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
+                except httpx.HTTPError as exc:
+                    self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                    if not idempotent or isinstance(exc, httpx.TimeoutException):
+                        raise _wrap_httpx_error(exc, f"Direct worker {method} {clean_sub}") from exc
         return self._ctrl_request(method, _sbx_path(sandbox_id, clean_sub), json_body=json_body, params=params, timeout=timeout)
 
     def _iter_ndjson_sync(self, resp: httpx.Response, label: str) -> Iterator[dict[str, Any]]:
@@ -239,36 +314,41 @@ class RSandboxClient(_BaseClient):
         except httpx.HTTPError as exc:
             raise _wrap_httpx_error(exc, label) from exc
 
-    def _data_stream(self, sandbox_id: str, subpath: str, *, json_body: Any, timeout: float | None = None) -> Iterator[dict[str, Any]]:
+    def _data_stream(
+        self, sandbox_id: str, subpath: str, *, json_body: Any, timeout: float | None = None,
+        vault_sensitive: bool = False,
+    ) -> Iterator[dict[str, Any]]:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         clean_sub = subpath.lstrip("/")
         if self.direct_worker and (ticket := self._get_or_mint_ticket(sandbox_id)) is not None:
-            kw = self._req_kwargs(self._direct_headers(ticket, "application/x-ndjson"), json_body, timeout=timeout)
-            ctx = self._http.stream("POST", self._direct_url(ticket, clean_sub), **kw)
-            resp: httpx.Response | None = None
-            try:
-                resp = ctx.__enter__()
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
-            except httpx.HTTPError as exc:
-                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
-                raise _wrap_httpx_error(exc, f"Direct worker stream {clean_sub}") from exc
-            if resp is not None:
-                fallback = False
+            if not (vault_sensitive and ticket.has_vault_keychain):
+                kw = self._req_kwargs(self._direct_headers(ticket, "application/x-ndjson"), json_body, timeout=timeout)
+                ctx = self._http.stream("POST", self._direct_url(ticket, clean_sub), **kw)
+                resp: httpx.Response | None = None
                 try:
-                    if resp.status_code >= 400:
-                        resp.read()
-                        if _should_fallback_direct(resp, idempotent=False):
-                            self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
-                            fallback = True
+                    resp = ctx.__enter__()
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
+                except httpx.HTTPError as exc:
+                    self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                    raise _wrap_httpx_error(exc, f"Direct worker stream {clean_sub}") from exc
+                if resp is not None:
+                    fallback = False
+                    try:
+                        if resp.status_code >= 400:
+                            resp.read()
+                            if _should_fallback_direct(resp, idempotent=False):
+                                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                                fallback = True
+                            else:
+                                _decode_response(resp)
                         else:
-                            _decode_response(resp)
-                    else:
-                        yield from self._iter_ndjson_sync(resp, f"Direct stream {clean_sub}")
+                            yield from self._iter_ndjson_sync(resp, f"Direct stream {clean_sub}")
+                            return
+                    finally:
+                        ctx.__exit__(None, None, None)
+                    if not fallback:
                         return
-                finally:
-                    ctx.__exit__(None, None, None)
-                if not fallback:
-                    return
         kw = self._req_kwargs(_auth_headers(self.api_token, {"Accept": "application/x-ndjson"}), json_body, timeout=timeout)
         try:
             with self._http.stream("POST", f"{self.base_url}{_sbx_path(sandbox_id, clean_sub)}", **kw) as resp:
@@ -308,13 +388,17 @@ class RSandboxClient(_BaseClient):
         return Sandbox(self, self.get_sandbox(sandbox_id), auto_hibernate=auto_hibernate, auto_destroy=auto_destroy)
 
     def start_sandbox(self, sandbox_id: str, *, target_node: str | None = None, require_linux_exec: bool = False) -> SandboxInfo:
+        _validate_path_segment(sandbox_id, "sandbox_id")
+        self._leases.invalidate(sandbox_id)
         return SandboxInfo.from_dict(self._ctrl_request("POST", _sbx_path(sandbox_id, "start"), json_body=_compact({"require_linux_exec": require_linux_exec, "target_node": target_node})))
 
     def shutdown_sandbox(self, sandbox_id: str, *, mode: str = "hibernate", grace_ms: int = 5000, keep_remote: bool = False) -> dict[str, Any]:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         self._leases.invalidate(sandbox_id)
         return self._ctrl_request("POST", _sbx_path(sandbox_id, "shutdown"), json_body={"mode": mode, "grace_ms": grace_ms, "keep_remote": keep_remote})
 
     def delete_sandbox(self, sandbox_id: str, *, keep_remote: bool = False) -> dict[str, Any]:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         self._leases.invalidate(sandbox_id)
         return self._ctrl_request("DELETE", _sbx_path(sandbox_id), params={"keep_remote": "true"} if keep_remote else None)
 
@@ -335,31 +419,67 @@ class RSandboxClient(_BaseClient):
 
     def exec(
         self, sandbox_id: str, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None,
-        stdin: str | None = None, timeout_ms: int | None = None, max_output_bytes: int | None = None, auto_wake: bool = True,
+        stdin: str | None = None, timeout_ms: int | None = None, max_output_bytes: int | None = None,
+        auto_wake: bool = True, keychain_keys: list[str] | None = None,
     ) -> ExecResult:
-        payload = _exec_payload(command, workdir, env, stdin, timeout_ms, max_output_bytes, auto_wake)
-        return ExecResult.from_dict(self._data_request(sandbox_id, "POST", "exec", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, timeout_ms)))
+        payload = _exec_payload(command, workdir, env, stdin, timeout_ms, max_output_bytes, auto_wake, keychain_keys)
+        return ExecResult.from_dict(self._data_request(sandbox_id, "POST", "exec", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, timeout_ms), vault_sensitive=True))
 
     def exec_stream(
         self, sandbox_id: str, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None,
-        stdin: str | None = None, timeout_ms: int | None = None, max_output_bytes: int | None = None, auto_wake: bool = True,
+        stdin: str | None = None, timeout_ms: int | None = None, max_output_bytes: int | None = None,
+        auto_wake: bool = True, keychain_keys: list[str] | None = None,
     ) -> Iterator[dict[str, Any]]:
-        payload = _exec_payload(command, workdir, env, stdin, timeout_ms, max_output_bytes, auto_wake)
-        return self._data_stream(sandbox_id, "exec/stream", json_body=payload, timeout=_effective_timeout(self.timeout, timeout_ms))
+        payload = _exec_payload(command, workdir, env, stdin, timeout_ms, max_output_bytes, auto_wake, keychain_keys)
+        return self._data_stream(sandbox_id, "exec/stream", json_body=payload, timeout=_effective_timeout(self.timeout, timeout_ms), vault_sensitive=True)
 
     def list_execs(self, sandbox_id: str) -> list[dict[str, Any]]: return self._data_request(sandbox_id, "GET", "execs", idempotent=True)
-    def kill_exec(self, sandbox_id: str, exec_id: str) -> dict[str, Any]: return self._data_request(sandbox_id, "POST", f"execs/{_q(exec_id)}/kill", idempotent=True)
+    def kill_exec(self, sandbox_id: str, exec_id: str) -> dict[str, Any]: return self._data_request(sandbox_id, "POST", f"execs/{_seg(exec_id, 'exec_id')}/kill", idempotent=True)
 
     # ---------------- Data Plane: Workspace FS ----------------
 
     def fs_read(self, sandbox_id: str, path: str, *, max_bytes: int = 4 * 1024 * 1024, auto_wake: bool = True) -> FsReadResult:
         return FsReadResult.from_dict(self._data_request(sandbox_id, "POST", "fs/read", json_body={"path": path, "max_bytes": max_bytes, "auto_wake": auto_wake}, idempotent=True))
 
-    def fs_write(self, sandbox_id: str, path: str, content: str, *, encoding: str = "utf-8", append: bool = False, auto_wake: bool = True) -> dict[str, Any]:
-        return self._data_request(sandbox_id, "POST", "fs/write", json_body={"path": path, "content": content, "encoding": encoding, "append": append, "auto_wake": auto_wake}, idempotent=not append)
+    def fs_download(self, sandbox_id: str, path: str, *, auto_wake: bool = True) -> bytes:
+        _validate_path_segment(sandbox_id, "sandbox_id")
+        payload = {"path": path, "auto_wake": auto_wake}
+        if self.direct_worker and (ticket := self._get_or_mint_ticket(sandbox_id)) is not None:
+            kw = self._req_kwargs(self._direct_headers(ticket, "application/octet-stream"), payload)
+            try:
+                resp = self._http.request("POST", self._direct_url(ticket, "fs/download"), **kw)
+                if resp.status_code < 400:
+                    return resp.content
+                if not _should_fallback_direct(resp, idempotent=True):
+                    _decode_response(resp)
+                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
+            except httpx.HTTPError:
+                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+        kw = self._req_kwargs(_auth_headers(self.api_token, {"Accept": "application/octet-stream"}), payload)
+        try:
+            resp = self._http.request("POST", f"{self.base_url}{_sbx_path(sandbox_id, 'fs/download')}", **kw)
+        except httpx.HTTPError as exc:
+            raise _wrap_httpx_error(exc, "Controller POST fs/download") from exc
+        if resp.status_code >= 400:
+            _decode_response(resp)
+        return resp.content
 
-    def fs_write_bytes(self, sandbox_id: str, path: str, data: bytes, *, append: bool = False, auto_wake: bool = True) -> dict[str, Any]:
-        return self.fs_write(sandbox_id, path, base64.b64encode(data).decode("ascii"), encoding="base64", append=append, auto_wake=auto_wake)
+    def fs_write(
+        self, sandbox_id: str, path: str, content: str, *, encoding: str = "utf-8",
+        append: bool = False, create_new: bool = False, auto_wake: bool = True,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"path": path, "content": content, "encoding": encoding, "append": append, "auto_wake": auto_wake}
+        if create_new:
+            body["create_new"] = True
+        return self._data_request(sandbox_id, "POST", "fs/write", json_body=body, idempotent=(not append and not create_new))
+
+    def fs_write_bytes(
+        self, sandbox_id: str, path: str, data: bytes, *, append: bool = False,
+        create_new: bool = False, auto_wake: bool = True,
+    ) -> dict[str, Any]:
+        return self.fs_write(sandbox_id, path, base64.b64encode(data).decode("ascii"), encoding="base64", append=append, create_new=create_new, auto_wake=auto_wake)
 
     def fs_patch(self, sandbox_id: str, path: str, *, edits: list[dict[str, Any]] | None = None, diff: str | None = None, dry_run: bool = False, auto_wake: bool = True) -> FsPatchResult:
         return FsPatchResult.from_dict(self._data_request(sandbox_id, "POST", "fs/patch", json_body=_patch_payload(path, edits, diff, dry_run, auto_wake), idempotent=dry_run))
@@ -393,58 +513,85 @@ class RSandboxClient(_BaseClient):
 
     # ---------------- Data Plane: Persistent Sessions ----------------
 
-    def session_create(self, sandbox_id: str, *, kind: str = "shell", workdir: str = "/workspace", env: dict[str, str] | None = None, idle_timeout_secs: int | None = None, auto_wake: bool = True) -> SessionInfo:
-        payload = _compact({"kind": kind, "workdir": workdir, "env": env or {}, "auto_wake": auto_wake, "idle_timeout_secs": idle_timeout_secs})
-        return SessionInfo.from_dict(self._data_request(sandbox_id, "POST", "sessions", json_body=payload, idempotent=False))
+    def session_create(
+        self, sandbox_id: str, *, kind: str = "shell", workdir: str = "/workspace",
+        env: dict[str, str] | None = None, keychain_keys: list[str] | None = None,
+        idle_timeout_secs: int | None = None, auto_wake: bool = True,
+    ) -> SessionInfo:
+        payload = _compact({
+            "kind": kind, "workdir": workdir, "env": env or {}, "auto_wake": auto_wake,
+            "idle_timeout_secs": idle_timeout_secs, "keychain_keys": _validate_keychain_keys(keychain_keys),
+        })
+        return SessionInfo.from_dict(self._data_request(sandbox_id, "POST", "sessions", json_body=payload, idempotent=False, vault_sensitive=True))
 
     def session_list(self, sandbox_id: str) -> list[SessionInfo]: return [SessionInfo.from_dict(r) for r in _unwrap_list_field(self._data_request(sandbox_id, "GET", "sessions", idempotent=True), "sessions")]
 
     def session_exec(self, sandbox_id: str, session_id: str, code: str, *, timeout_ms: int | None = None, max_output_bytes: int | None = None, auto_attach_images: bool = False, auto_wake: bool = True) -> SessionExecResult:
         payload = _session_exec_payload(code, timeout_ms, max_output_bytes, auto_attach_images, auto_wake)
-        return SessionExecResult.from_dict(self._data_request(sandbox_id, "POST", f"sessions/{_q(session_id)}/exec", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, timeout_ms)))
+        return SessionExecResult.from_dict(self._data_request(sandbox_id, "POST", f"sessions/{_seg(session_id, 'session_id')}/exec", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, timeout_ms)))
 
     def session_exec_stream(self, sandbox_id: str, session_id: str, code: str, *, timeout_ms: int | None = None, max_output_bytes: int | None = None, auto_attach_images: bool = False, auto_wake: bool = True) -> Iterator[dict[str, Any]]:
         payload = _session_exec_payload(code, timeout_ms, max_output_bytes, auto_attach_images, auto_wake)
-        return self._data_stream(sandbox_id, f"sessions/{_q(session_id)}/exec/stream", json_body=payload, timeout=_effective_timeout(self.timeout, timeout_ms))
+        return self._data_stream(sandbox_id, f"sessions/{_seg(session_id, 'session_id')}/exec/stream", json_body=payload, timeout=_effective_timeout(self.timeout, timeout_ms))
 
-    def session_interrupt(self, sandbox_id: str, session_id: str) -> dict[str, Any]: return self._data_request(sandbox_id, "POST", f"sessions/{_q(session_id)}/interrupt", idempotent=True)
-    def session_close(self, sandbox_id: str, session_id: str) -> dict[str, Any]: return self._data_request(sandbox_id, "DELETE", f"sessions/{_q(session_id)}", idempotent=True)
+    def session_interrupt(self, sandbox_id: str, session_id: str) -> dict[str, Any]: return self._data_request(sandbox_id, "POST", f"sessions/{_seg(session_id, 'session_id')}/interrupt", idempotent=True)
+    def session_close(self, sandbox_id: str, session_id: str) -> dict[str, Any]: return self._data_request(sandbox_id, "DELETE", f"sessions/{_seg(session_id, 'session_id')}", idempotent=True)
 
     # ---------------- Data Plane: Managed Background Services ----------------
 
-    def service_start(self, sandbox_id: str, name: str, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None, ready_regex: str | None = None, wait_ready_ms: int | None = None, auto_wake: bool = True) -> ServiceInfo:
-        payload = _compact({"name": name, "command": command, "workdir": workdir, "env": env or {}, "auto_wake": auto_wake, "ready_regex": ready_regex, "wait_ready_ms": wait_ready_ms})
-        return ServiceInfo.from_dict(self._data_request(sandbox_id, "POST", "services", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, wait_ready_ms)))
+    def service_start(
+        self, sandbox_id: str, name: str, command: list[str], *, workdir: str = "/workspace",
+        env: dict[str, str] | None = None, keychain_keys: list[str] | None = None,
+        ready_regex: str | None = None, wait_ready_ms: int | None = None, auto_wake: bool = True,
+    ) -> ServiceInfo:
+        _validate_path_segment(name, "service_name")
+        payload = _compact({
+            "name": name, "command": command, "workdir": workdir, "env": env or {}, "auto_wake": auto_wake,
+            "ready_regex": ready_regex, "wait_ready_ms": wait_ready_ms, "keychain_keys": _validate_keychain_keys(keychain_keys),
+        })
+        return ServiceInfo.from_dict(self._data_request(sandbox_id, "POST", "services", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, wait_ready_ms), vault_sensitive=True))
 
     def service_list(self, sandbox_id: str) -> list[ServiceInfo]: return [ServiceInfo.from_dict(r) for r in _unwrap_list_field(self._data_request(sandbox_id, "GET", "services", idempotent=True), "services")]
 
     def service_logs(self, sandbox_id: str, name: str, *, tail: int | None = None, since_seq: int | None = None, auto_wake: bool = True) -> ServiceLogsResult:
         params = _compact({"auto_wake": str(auto_wake).lower(), "tail": tail, "since_seq": since_seq})
-        return ServiceLogsResult.from_dict(self._data_request(sandbox_id, "GET", f"services/{_q(name)}/logs", params=params, idempotent=True))
+        return ServiceLogsResult.from_dict(self._data_request(sandbox_id, "GET", f"services/{_seg(name, 'service_name')}/logs", params=params, idempotent=True))
 
-    def service_stop(self, sandbox_id: str, name: str) -> dict[str, Any]: return self._data_request(sandbox_id, "DELETE", f"services/{_q(name)}", idempotent=True)
+    def service_stop(self, sandbox_id: str, name: str) -> dict[str, Any]: return self._data_request(sandbox_id, "DELETE", f"services/{_seg(name, 'service_name')}", idempotent=True)
 
     # ---------------- Snapshots & Keychain ----------------
 
     def snapshot_list(self, sandbox_id: str) -> dict[str, Any]: return self._ctrl_request("GET", _sbx_path(sandbox_id, "snapshots"))
-    def snapshot_create(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]: return self._ctrl_request("POST", _sbx_path(sandbox_id, "snapshots"), json_body={"name": name, "auto_wake": auto_wake})
-    def snapshot_restore(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]: return self._ctrl_request("POST", _sbx_path(sandbox_id, f"snapshots/{_q(name)}/restore"), params={"auto_wake": str(auto_wake).lower()})
-    def snapshot_delete(self, sandbox_id: str, name: str) -> dict[str, Any]: return self._ctrl_request("DELETE", _sbx_path(sandbox_id, f"snapshots/{_q(name)}"))
+    def snapshot_create(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]:
+        _validate_path_segment(name, "snapshot_name")
+        return self._ctrl_request("POST", _sbx_path(sandbox_id, "snapshots"), json_body={"name": name, "auto_wake": auto_wake})
+    def snapshot_restore(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]: return self._ctrl_request("POST", _sbx_path(sandbox_id, f"snapshots/{_seg(name, 'snapshot_name')}/restore"), params={"auto_wake": str(auto_wake).lower()})
+    def snapshot_delete(self, sandbox_id: str, name: str) -> dict[str, Any]: return self._ctrl_request("DELETE", _sbx_path(sandbox_id, f"snapshots/{_seg(name, 'snapshot_name')}"))
     def keychain_list(self, sandbox_id: str) -> dict[str, Any]: return self._data_request(sandbox_id, "GET", "keychain", idempotent=True)
     def keychain_get(self, sandbox_id: str, key: str, *, raw_ref: bool = False) -> dict[str, Any]:
+        sub = _keychain_path(key)
         if raw_ref:
-            return self._ctrl_request("GET", _sbx_path(sandbox_id, _keychain_path(key)), params={"raw_ref": "true"})
-        res = self._data_request(sandbox_id, "GET", _keychain_path(key), idempotent=True)
+            return self._ctrl_request("GET", _sbx_path(sandbox_id, sub), params={"raw_ref": "true"})
+        res = self._data_request(sandbox_id, "GET", sub, idempotent=True)
         if isinstance(res, dict) and res.get("source") == "vault" and not res.get("value"):
-            return self._ctrl_request("GET", _sbx_path(sandbox_id, _keychain_path(key)))
+            return self._ctrl_request("GET", _sbx_path(sandbox_id, sub))
         return res
     def keychain_set(self, sandbox_id: str, key: str, value: str | None = None, *, vault_ref: str | None = None) -> dict[str, Any]:
         if (value is None) == (vault_ref is None):
             raise ValueError("keychain_set requires exactly one of value or vault_ref")
+        sub = _keychain_path(key)
         if vault_ref is not None:
-            return self._ctrl_request("PUT", _sbx_path(sandbox_id, _keychain_path(key)), json_body={"vault_ref": vault_ref})
-        return self._data_request(sandbox_id, "PUT", _keychain_path(key), json_body={"value": value}, idempotent=True)
-    def keychain_delete(self, sandbox_id: str, key: str) -> dict[str, Any]: return self._data_request(sandbox_id, "DELETE", _keychain_path(key), idempotent=True)
+            res = self._ctrl_request("PUT", _sbx_path(sandbox_id, sub), json_body={"vault_ref": vault_ref})
+            self._leases.invalidate(sandbox_id)
+            return res
+        return self._data_request(sandbox_id, "PUT", sub, json_body={"value": value}, idempotent=True)
+    def keychain_delete(self, sandbox_id: str, key: str) -> dict[str, Any]:
+        sub = _keychain_path(key)
+        had_vault = bool((cached := self._leases.get(sandbox_id)) is not None and cached.has_vault_keychain)
+        res = self._data_request(sandbox_id, "DELETE", sub, idempotent=True, vault_sensitive=True)
+        if had_vault or ((after := self._leases.get(sandbox_id)) is not None and after.has_vault_keychain):
+            self._leases.invalidate(sandbox_id)
+        return res
 
 
 class AsyncRSandboxClient(_BaseClient):
@@ -481,80 +628,96 @@ class AsyncRSandboxClient(_BaseClient):
         return _decode_response(resp)
 
     async def _get_or_mint_ticket(self, sandbox_id: str) -> LeaseTicket | None:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         async def _mint() -> LeaseTicket | None:
             try:
                 return await self.mint_lease_ticket(sandbox_id, ttl_secs=self.ticket_ttl_secs)
-            except (RSandboxError, httpx.HTTPError):
+            except RSandboxError as exc:
+                if exc.status_code in (400, 409):
+                    self._leases.mark_unreachable(sandbox_id, backoff_secs=_MINT_FAIL_BACKOFF_SECS)
+                return None
+            except httpx.HTTPError:
                 return None
         return await self._leases.get_or_mint_async(sandbox_id, _mint)
 
     async def _data_request(
         self, sandbox_id: str, method: str, subpath: str, *, json_body: Any = None,
         params: dict[str, Any] | None = None, idempotent: bool = True, timeout: float | None = None,
+        vault_sensitive: bool = False,
     ) -> Any:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         clean_sub = subpath.lstrip("/")
         if self.direct_worker and (ticket := await self._get_or_mint_ticket(sandbox_id)) is not None:
-            kw = self._req_kwargs(self._direct_headers(ticket), json_body, params, timeout)
-            try:
-                resp = await self._http.request(method, self._direct_url(ticket, clean_sub), **kw)
-                if resp.status_code < 400 or not _should_fallback_direct(resp, idempotent=idempotent):
-                    return _decode_response(resp)
-                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
-            except httpx.HTTPError as exc:
-                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
-                if not idempotent or isinstance(exc, httpx.TimeoutException):
-                    raise _wrap_httpx_error(exc, f"Direct worker {method} {clean_sub}") from exc
+            if not (vault_sensitive and ticket.has_vault_keychain):
+                kw = self._req_kwargs(self._direct_headers(ticket), json_body, params, timeout)
+                try:
+                    resp = await self._http.request(method, self._direct_url(ticket, clean_sub), **kw)
+                    if resp.status_code < 400 or not _should_fallback_direct(resp, idempotent=idempotent):
+                        return _decode_response(resp)
+                    self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
+                except httpx.HTTPError as exc:
+                    self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                    if not idempotent or isinstance(exc, httpx.TimeoutException):
+                        raise _wrap_httpx_error(exc, f"Direct worker {method} {clean_sub}") from exc
         return await self._ctrl_request(method, _sbx_path(sandbox_id, clean_sub), json_body=json_body, params=params, timeout=timeout)
 
     async def _iter_ndjson_async(self, resp: httpx.Response, label: str) -> AsyncIterator[dict[str, Any]]:
         try:
-            async for line in resp.aiter_lines():
-                if stripped := line.strip():
-                    yield _parse_ndjson_line(stripped)
+            async with contextlib.aclosing(resp.aiter_lines()) as lines:
+                async for line in lines:
+                    if stripped := line.strip():
+                        yield _parse_ndjson_line(stripped)
         except httpx.HTTPError as exc:
             raise _wrap_httpx_error(exc, label) from exc
 
-    async def _data_stream(self, sandbox_id: str, subpath: str, *, json_body: Any, timeout: float | None = None) -> AsyncIterator[dict[str, Any]]:
+    async def _data_stream(
+        self, sandbox_id: str, subpath: str, *, json_body: Any, timeout: float | None = None,
+        vault_sensitive: bool = False,
+    ) -> AsyncIterator[dict[str, Any]]:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         clean_sub = subpath.lstrip("/")
         if self.direct_worker and (ticket := await self._get_or_mint_ticket(sandbox_id)) is not None:
-            kw = self._req_kwargs(self._direct_headers(ticket, "application/x-ndjson"), json_body, timeout=timeout)
-            ctx = self._http.stream("POST", self._direct_url(ticket, clean_sub), **kw)
-            resp: httpx.Response | None = None
-            try:
-                resp = await ctx.__aenter__()
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
-            except httpx.HTTPError as exc:
-                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
-                raise _wrap_httpx_error(exc, f"Direct worker stream {clean_sub}") from exc
-            if resp is not None:
-                fallback = False
+            if not (vault_sensitive and ticket.has_vault_keychain):
+                kw = self._req_kwargs(self._direct_headers(ticket, "application/x-ndjson"), json_body, timeout=timeout)
+                ctx = self._http.stream("POST", self._direct_url(ticket, clean_sub), **kw)
+                resp: httpx.Response | None = None
                 try:
-                    if resp.status_code >= 400:
-                        await resp.aread()
-                        if _should_fallback_direct(resp, idempotent=False):
-                            self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
-                            fallback = True
+                    resp = await ctx.__aenter__()
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
+                except httpx.HTTPError as exc:
+                    self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                    raise _wrap_httpx_error(exc, f"Direct worker stream {clean_sub}") from exc
+                if resp is not None:
+                    fallback = False
+                    try:
+                        if resp.status_code >= 400:
+                            await resp.aread()
+                            if _should_fallback_direct(resp, idempotent=False):
+                                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                                fallback = True
+                            else:
+                                _decode_response(resp)
                         else:
-                            _decode_response(resp)
-                    else:
-                        async for ev in self._iter_ndjson_async(resp, f"Direct stream {clean_sub}"):
-                            yield ev
+                            async with contextlib.aclosing(self._iter_ndjson_async(resp, f"Direct stream {clean_sub}")) as events:
+                                async for ev in events:
+                                    yield ev
+                            return
+                    finally:
+                        await ctx.__aexit__(None, None, None)
+                    if not fallback:
                         return
-                finally:
-                    await ctx.__aexit__(None, None, None)
-                if not fallback:
-                    return
         kw = self._req_kwargs(_auth_headers(self.api_token, {"Accept": "application/x-ndjson"}), json_body, timeout=timeout)
         try:
             async with self._http.stream("POST", f"{self.base_url}{_sbx_path(sandbox_id, clean_sub)}", **kw) as resp:
                 if resp.status_code >= 400:
                     await resp.aread()
                     _decode_response(resp)
-                async for ev in self._iter_ndjson_async(resp, f"Controller stream {clean_sub}"):
-                    yield ev
+                async with contextlib.aclosing(self._iter_ndjson_async(resp, f"Controller stream {clean_sub}")) as events:
+                    async for ev in events:
+                        yield ev
         except httpx.HTTPError as exc:
             raise _wrap_httpx_error(exc, f"Controller stream {clean_sub}") from exc
 
@@ -587,13 +750,17 @@ class AsyncRSandboxClient(_BaseClient):
         return AsyncSandbox(self, await self.get_sandbox(sandbox_id), auto_hibernate=auto_hibernate, auto_destroy=auto_destroy)
 
     async def start_sandbox(self, sandbox_id: str, *, target_node: str | None = None, require_linux_exec: bool = False) -> SandboxInfo:
+        _validate_path_segment(sandbox_id, "sandbox_id")
+        self._leases.invalidate(sandbox_id)
         return SandboxInfo.from_dict(await self._ctrl_request("POST", _sbx_path(sandbox_id, "start"), json_body=_compact({"require_linux_exec": require_linux_exec, "target_node": target_node})))
 
     async def shutdown_sandbox(self, sandbox_id: str, *, mode: str = "hibernate", grace_ms: int = 5000, keep_remote: bool = False) -> dict[str, Any]:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         self._leases.invalidate(sandbox_id)
         return await self._ctrl_request("POST", _sbx_path(sandbox_id, "shutdown"), json_body={"mode": mode, "grace_ms": grace_ms, "keep_remote": keep_remote})
 
     async def delete_sandbox(self, sandbox_id: str, *, keep_remote: bool = False) -> dict[str, Any]:
+        _validate_path_segment(sandbox_id, "sandbox_id")
         self._leases.invalidate(sandbox_id)
         return await self._ctrl_request("DELETE", _sbx_path(sandbox_id), params={"keep_remote": "true"} if keep_remote else None)
 
@@ -614,32 +781,67 @@ class AsyncRSandboxClient(_BaseClient):
 
     async def exec(
         self, sandbox_id: str, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None,
-        stdin: str | None = None, timeout_ms: int | None = None, max_output_bytes: int | None = None, auto_wake: bool = True,
+        stdin: str | None = None, timeout_ms: int | None = None, max_output_bytes: int | None = None,
+        auto_wake: bool = True, keychain_keys: list[str] | None = None,
     ) -> ExecResult:
-        payload = _exec_payload(command, workdir, env, stdin, timeout_ms, max_output_bytes, auto_wake)
-        return ExecResult.from_dict(await self._data_request(sandbox_id, "POST", "exec", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, timeout_ms)))
+        payload = _exec_payload(command, workdir, env, stdin, timeout_ms, max_output_bytes, auto_wake, keychain_keys)
+        return ExecResult.from_dict(await self._data_request(sandbox_id, "POST", "exec", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, timeout_ms), vault_sensitive=True))
 
-    async def exec_stream(
+    def exec_stream(
         self, sandbox_id: str, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None,
-        stdin: str | None = None, timeout_ms: int | None = None, max_output_bytes: int | None = None, auto_wake: bool = True,
+        stdin: str | None = None, timeout_ms: int | None = None, max_output_bytes: int | None = None,
+        auto_wake: bool = True, keychain_keys: list[str] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        payload = _exec_payload(command, workdir, env, stdin, timeout_ms, max_output_bytes, auto_wake)
-        async for ev in self._data_stream(sandbox_id, "exec/stream", json_body=payload, timeout=_effective_timeout(self.timeout, timeout_ms)):
-            yield ev
+        payload = _exec_payload(command, workdir, env, stdin, timeout_ms, max_output_bytes, auto_wake, keychain_keys)
+        return self._data_stream(sandbox_id, "exec/stream", json_body=payload, timeout=_effective_timeout(self.timeout, timeout_ms), vault_sensitive=True)
 
     async def list_execs(self, sandbox_id: str) -> list[dict[str, Any]]: return await self._data_request(sandbox_id, "GET", "execs", idempotent=True)
-    async def kill_exec(self, sandbox_id: str, exec_id: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "POST", f"execs/{_q(exec_id)}/kill", idempotent=True)
+    async def kill_exec(self, sandbox_id: str, exec_id: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "POST", f"execs/{_seg(exec_id, 'exec_id')}/kill", idempotent=True)
 
     # ---------------- Data Plane: Workspace FS ----------------
 
     async def fs_read(self, sandbox_id: str, path: str, *, max_bytes: int = 4 * 1024 * 1024, auto_wake: bool = True) -> FsReadResult:
         return FsReadResult.from_dict(await self._data_request(sandbox_id, "POST", "fs/read", json_body={"path": path, "max_bytes": max_bytes, "auto_wake": auto_wake}, idempotent=True))
 
-    async def fs_write(self, sandbox_id: str, path: str, content: str, *, encoding: str = "utf-8", append: bool = False, auto_wake: bool = True) -> dict[str, Any]:
-        return await self._data_request(sandbox_id, "POST", "fs/write", json_body={"path": path, "content": content, "encoding": encoding, "append": append, "auto_wake": auto_wake}, idempotent=not append)
+    async def fs_download(self, sandbox_id: str, path: str, *, auto_wake: bool = True) -> bytes:
+        _validate_path_segment(sandbox_id, "sandbox_id")
+        payload = {"path": path, "auto_wake": auto_wake}
+        if self.direct_worker and (ticket := await self._get_or_mint_ticket(sandbox_id)) is not None:
+            kw = self._req_kwargs(self._direct_headers(ticket, "application/octet-stream"), payload)
+            try:
+                resp = await self._http.request("POST", self._direct_url(ticket, "fs/download"), **kw)
+                if resp.status_code < 400:
+                    return resp.content
+                if not _should_fallback_direct(resp, idempotent=True):
+                    _decode_response(resp)
+                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
+            except httpx.HTTPError:
+                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+        kw = self._req_kwargs(_auth_headers(self.api_token, {"Accept": "application/octet-stream"}), payload)
+        try:
+            resp = await self._http.request("POST", f"{self.base_url}{_sbx_path(sandbox_id, 'fs/download')}", **kw)
+        except httpx.HTTPError as exc:
+            raise _wrap_httpx_error(exc, "Controller POST fs/download") from exc
+        if resp.status_code >= 400:
+            _decode_response(resp)
+        return resp.content
 
-    async def fs_write_bytes(self, sandbox_id: str, path: str, data: bytes, *, append: bool = False, auto_wake: bool = True) -> dict[str, Any]:
-        return await self.fs_write(sandbox_id, path, base64.b64encode(data).decode("ascii"), encoding="base64", append=append, auto_wake=auto_wake)
+    async def fs_write(
+        self, sandbox_id: str, path: str, content: str, *, encoding: str = "utf-8",
+        append: bool = False, create_new: bool = False, auto_wake: bool = True,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"path": path, "content": content, "encoding": encoding, "append": append, "auto_wake": auto_wake}
+        if create_new:
+            body["create_new"] = True
+        return await self._data_request(sandbox_id, "POST", "fs/write", json_body=body, idempotent=(not append and not create_new))
+
+    async def fs_write_bytes(
+        self, sandbox_id: str, path: str, data: bytes, *, append: bool = False,
+        create_new: bool = False, auto_wake: bool = True,
+    ) -> dict[str, Any]:
+        return await self.fs_write(sandbox_id, path, base64.b64encode(data).decode("ascii"), encoding="base64", append=append, create_new=create_new, auto_wake=auto_wake)
 
     async def fs_patch(self, sandbox_id: str, path: str, *, edits: list[dict[str, Any]] | None = None, diff: str | None = None, dry_run: bool = False, auto_wake: bool = True) -> FsPatchResult:
         return FsPatchResult.from_dict(await self._data_request(sandbox_id, "POST", "fs/patch", json_body=_patch_payload(path, edits, diff, dry_run, auto_wake), idempotent=dry_run))
@@ -673,56 +875,82 @@ class AsyncRSandboxClient(_BaseClient):
 
     # ---------------- Data Plane: Persistent Sessions ----------------
 
-    async def session_create(self, sandbox_id: str, *, kind: str = "shell", workdir: str = "/workspace", env: dict[str, str] | None = None, idle_timeout_secs: int | None = None, auto_wake: bool = True) -> SessionInfo:
-        payload = _compact({"kind": kind, "workdir": workdir, "env": env or {}, "auto_wake": auto_wake, "idle_timeout_secs": idle_timeout_secs})
-        return SessionInfo.from_dict(await self._data_request(sandbox_id, "POST", "sessions", json_body=payload, idempotent=False))
+    async def session_create(
+        self, sandbox_id: str, *, kind: str = "shell", workdir: str = "/workspace",
+        env: dict[str, str] | None = None, keychain_keys: list[str] | None = None,
+        idle_timeout_secs: int | None = None, auto_wake: bool = True,
+    ) -> SessionInfo:
+        payload = _compact({
+            "kind": kind, "workdir": workdir, "env": env or {}, "auto_wake": auto_wake,
+            "idle_timeout_secs": idle_timeout_secs, "keychain_keys": _validate_keychain_keys(keychain_keys),
+        })
+        return SessionInfo.from_dict(await self._data_request(sandbox_id, "POST", "sessions", json_body=payload, idempotent=False, vault_sensitive=True))
 
     async def session_list(self, sandbox_id: str) -> list[SessionInfo]: return [SessionInfo.from_dict(r) for r in _unwrap_list_field(await self._data_request(sandbox_id, "GET", "sessions", idempotent=True), "sessions")]
 
     async def session_exec(self, sandbox_id: str, session_id: str, code: str, *, timeout_ms: int | None = None, max_output_bytes: int | None = None, auto_attach_images: bool = False, auto_wake: bool = True) -> SessionExecResult:
         payload = _session_exec_payload(code, timeout_ms, max_output_bytes, auto_attach_images, auto_wake)
-        return SessionExecResult.from_dict(await self._data_request(sandbox_id, "POST", f"sessions/{_q(session_id)}/exec", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, timeout_ms)))
+        return SessionExecResult.from_dict(await self._data_request(sandbox_id, "POST", f"sessions/{_seg(session_id, 'session_id')}/exec", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, timeout_ms)))
 
-    async def session_exec_stream(self, sandbox_id: str, session_id: str, code: str, *, timeout_ms: int | None = None, max_output_bytes: int | None = None, auto_attach_images: bool = False, auto_wake: bool = True) -> AsyncIterator[dict[str, Any]]:
+    def session_exec_stream(self, sandbox_id: str, session_id: str, code: str, *, timeout_ms: int | None = None, max_output_bytes: int | None = None, auto_attach_images: bool = False, auto_wake: bool = True) -> AsyncIterator[dict[str, Any]]:
         payload = _session_exec_payload(code, timeout_ms, max_output_bytes, auto_attach_images, auto_wake)
-        async for ev in self._data_stream(sandbox_id, f"sessions/{_q(session_id)}/exec/stream", json_body=payload, timeout=_effective_timeout(self.timeout, timeout_ms)):
-            yield ev
+        return self._data_stream(sandbox_id, f"sessions/{_seg(session_id, 'session_id')}/exec/stream", json_body=payload, timeout=_effective_timeout(self.timeout, timeout_ms))
 
-    async def session_interrupt(self, sandbox_id: str, session_id: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "POST", f"sessions/{_q(session_id)}/interrupt", idempotent=True)
-    async def session_close(self, sandbox_id: str, session_id: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "DELETE", f"sessions/{_q(session_id)}", idempotent=True)
+    async def session_interrupt(self, sandbox_id: str, session_id: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "POST", f"sessions/{_seg(session_id, 'session_id')}/interrupt", idempotent=True)
+    async def session_close(self, sandbox_id: str, session_id: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "DELETE", f"sessions/{_seg(session_id, 'session_id')}", idempotent=True)
 
     # ---------------- Data Plane: Managed Background Services ----------------
 
-    async def service_start(self, sandbox_id: str, name: str, command: list[str], *, workdir: str = "/workspace", env: dict[str, str] | None = None, ready_regex: str | None = None, wait_ready_ms: int | None = None, auto_wake: bool = True) -> ServiceInfo:
-        payload = _compact({"name": name, "command": command, "workdir": workdir, "env": env or {}, "auto_wake": auto_wake, "ready_regex": ready_regex, "wait_ready_ms": wait_ready_ms})
-        return ServiceInfo.from_dict(await self._data_request(sandbox_id, "POST", "services", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, wait_ready_ms)))
+    async def service_start(
+        self, sandbox_id: str, name: str, command: list[str], *, workdir: str = "/workspace",
+        env: dict[str, str] | None = None, keychain_keys: list[str] | None = None,
+        ready_regex: str | None = None, wait_ready_ms: int | None = None, auto_wake: bool = True,
+    ) -> ServiceInfo:
+        _validate_path_segment(name, "service_name")
+        payload = _compact({
+            "name": name, "command": command, "workdir": workdir, "env": env or {}, "auto_wake": auto_wake,
+            "ready_regex": ready_regex, "wait_ready_ms": wait_ready_ms, "keychain_keys": _validate_keychain_keys(keychain_keys),
+        })
+        return ServiceInfo.from_dict(await self._data_request(sandbox_id, "POST", "services", json_body=payload, idempotent=False, timeout=_effective_timeout(self.timeout, wait_ready_ms), vault_sensitive=True))
 
     async def service_list(self, sandbox_id: str) -> list[ServiceInfo]: return [ServiceInfo.from_dict(r) for r in _unwrap_list_field(await self._data_request(sandbox_id, "GET", "services", idempotent=True), "services")]
 
     async def service_logs(self, sandbox_id: str, name: str, *, tail: int | None = None, since_seq: int | None = None, auto_wake: bool = True) -> ServiceLogsResult:
         params = _compact({"auto_wake": str(auto_wake).lower(), "tail": tail, "since_seq": since_seq})
-        return ServiceLogsResult.from_dict(await self._data_request(sandbox_id, "GET", f"services/{_q(name)}/logs", params=params, idempotent=True))
+        return ServiceLogsResult.from_dict(await self._data_request(sandbox_id, "GET", f"services/{_seg(name, 'service_name')}/logs", params=params, idempotent=True))
 
-    async def service_stop(self, sandbox_id: str, name: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "DELETE", f"services/{_q(name)}", idempotent=True)
+    async def service_stop(self, sandbox_id: str, name: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "DELETE", f"services/{_seg(name, 'service_name')}", idempotent=True)
 
     # ---------------- Snapshots & Keychain ----------------
 
     async def snapshot_list(self, sandbox_id: str) -> dict[str, Any]: return await self._ctrl_request("GET", _sbx_path(sandbox_id, "snapshots"))
-    async def snapshot_create(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]: return await self._ctrl_request("POST", _sbx_path(sandbox_id, "snapshots"), json_body={"name": name, "auto_wake": auto_wake})
-    async def snapshot_restore(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]: return await self._ctrl_request("POST", _sbx_path(sandbox_id, f"snapshots/{_q(name)}/restore"), params={"auto_wake": str(auto_wake).lower()})
-    async def snapshot_delete(self, sandbox_id: str, name: str) -> dict[str, Any]: return await self._ctrl_request("DELETE", _sbx_path(sandbox_id, f"snapshots/{_q(name)}"))
+    async def snapshot_create(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]:
+        _validate_path_segment(name, "snapshot_name")
+        return await self._ctrl_request("POST", _sbx_path(sandbox_id, "snapshots"), json_body={"name": name, "auto_wake": auto_wake})
+    async def snapshot_restore(self, sandbox_id: str, name: str, *, auto_wake: bool = True) -> dict[str, Any]: return await self._ctrl_request("POST", _sbx_path(sandbox_id, f"snapshots/{_seg(name, 'snapshot_name')}/restore"), params={"auto_wake": str(auto_wake).lower()})
+    async def snapshot_delete(self, sandbox_id: str, name: str) -> dict[str, Any]: return await self._ctrl_request("DELETE", _sbx_path(sandbox_id, f"snapshots/{_seg(name, 'snapshot_name')}"))
     async def keychain_list(self, sandbox_id: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "GET", "keychain", idempotent=True)
     async def keychain_get(self, sandbox_id: str, key: str, *, raw_ref: bool = False) -> dict[str, Any]:
+        sub = _keychain_path(key)
         if raw_ref:
-            return await self._ctrl_request("GET", _sbx_path(sandbox_id, _keychain_path(key)), params={"raw_ref": "true"})
-        res = await self._data_request(sandbox_id, "GET", _keychain_path(key), idempotent=True)
+            return await self._ctrl_request("GET", _sbx_path(sandbox_id, sub), params={"raw_ref": "true"})
+        res = await self._data_request(sandbox_id, "GET", sub, idempotent=True)
         if isinstance(res, dict) and res.get("source") == "vault" and not res.get("value"):
-            return await self._ctrl_request("GET", _sbx_path(sandbox_id, _keychain_path(key)))
+            return await self._ctrl_request("GET", _sbx_path(sandbox_id, sub))
         return res
     async def keychain_set(self, sandbox_id: str, key: str, value: str | None = None, *, vault_ref: str | None = None) -> dict[str, Any]:
         if (value is None) == (vault_ref is None):
             raise ValueError("keychain_set requires exactly one of value or vault_ref")
+        sub = _keychain_path(key)
         if vault_ref is not None:
-            return await self._ctrl_request("PUT", _sbx_path(sandbox_id, _keychain_path(key)), json_body={"vault_ref": vault_ref})
-        return await self._data_request(sandbox_id, "PUT", _keychain_path(key), json_body={"value": value}, idempotent=True)
-    async def keychain_delete(self, sandbox_id: str, key: str) -> dict[str, Any]: return await self._data_request(sandbox_id, "DELETE", _keychain_path(key), idempotent=True)
+            res = await self._ctrl_request("PUT", _sbx_path(sandbox_id, sub), json_body={"vault_ref": vault_ref})
+            self._leases.invalidate(sandbox_id)
+            return res
+        return await self._data_request(sandbox_id, "PUT", sub, json_body={"value": value}, idempotent=True)
+    async def keychain_delete(self, sandbox_id: str, key: str) -> dict[str, Any]:
+        sub = _keychain_path(key)
+        had_vault = bool((cached := self._leases.get(sandbox_id)) is not None and cached.has_vault_keychain)
+        res = await self._data_request(sandbox_id, "DELETE", sub, idempotent=True, vault_sensitive=True)
+        if had_vault or ((after := self._leases.get(sandbox_id)) is not None and after.has_vault_keychain):
+            self._leases.invalidate(sandbox_id)
+        return res

@@ -9,9 +9,14 @@ import { fileURLToPath } from "node:url";
 import {
   LeaseTicketCache,
   RSandboxClient,
+  RSandboxError,
+  closeVercelAiTools,
   createAnthropicTools,
   createOpenAiTools,
   createVercelAiTools,
+  parseNdjsonStream,
+  validateKeychainKey,
+  validatePathSegment,
 } from "../dist/esm/index.js";
 
 test("CommonJS consumers can typecheck the package and adapter exports", async () => {
@@ -550,5 +555,364 @@ test("Vault keychainSet routes vault_ref via controller and keychainGet resolves
   assert.equal(raw.value, "");
   assert.equal(seen[0].url, "http://ctrl.local:8080/v1/sandboxes/sbx-v/keychain/app/secret");
   assert.deepEqual(seen[0].body, { vault_ref: "vault://secret/app#k" });
-  assert.throws(() => client.keychainSet("sbx-v", "app/secret", { value: "a", vault_ref: "vault://secret/a#b" }));
+  await assert.rejects(() => client.keychainSet("sbx-v", "app/secret", { value: "a", vault_ref: "vault://secret/a#b" }));
+});
+
+test("OR-01: path segment & keychain validation + narrow 403 direct fallback", async () => {
+  const seen = [];
+  const mockFetch = async (input) => {
+    const url = String(input);
+    seen.push(url);
+    if (url.endsWith("/v1/sandboxes/sbx-1")) {
+      return new Response(JSON.stringify({ id: "sbx-1", profile: "p1", state: "running", encrypted: false, lease_epoch: 1 }), { status: 200 });
+    }
+    if (url.endsWith("/lease-ticket")) {
+      return new Response(JSON.stringify({
+        sandbox_id: "sbx-1", node_id: "n1", lease_epoch: 1,
+        worker_direct_url: "http://worker.local:9100", ticket: "tk-1",
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      }), { status: 200 });
+    }
+    if (url === "http://worker.local:9100/worker/v1/sandboxes/sbx-1/fs/read") {
+      return new Response(JSON.stringify({ error: { code: "FORBIDDEN", message: "lease ticket is scoped to sandbox 'sbx-1', not 'sbx-2'" } }), { status: 403 });
+    }
+    if (url === "http://worker.local:9100/worker/v1/sandboxes/sbx-1/fs/list") {
+      return new Response(JSON.stringify({ error: { code: "FORBIDDEN", message: "lease ticket is scoped to node 'n1', not 'n2'" } }), { status: 403 });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-1/fs/list") {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const client = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: true, fetch: mockFetch });
+  for (const bad of ["", ".", "..", "a/b", "a\\b", "a?x=1", "a#frag", "a%20b", "x\x00y", "x\ny", "x\x7fy"]) {
+    assert.throws(() => validatePathSegment(bad, "id"), RSandboxError);
+    await assert.rejects(() => client.getSandbox(bad), RSandboxError);
+    await assert.rejects(() => client.sessionClose("sbx-1", bad), RSandboxError);
+    await assert.rejects(() => client.serviceStop("sbx-1", bad), RSandboxError);
+    await assert.rejects(() => client.serviceStart("sbx-1", bad, ["/bin/true"]), RSandboxError);
+    await assert.rejects(() => client.snapshotDelete("sbx-1", bad), RSandboxError);
+    await assert.rejects(() => client.killExec("sbx-1", bad), RSandboxError);
+  }
+  for (const badKey of ["", "/", "///", ".", "..", "../../sbx2/keychain/secret", "a/./b", "a/../b", "a..b", "a//b", "a/b/", " a", "a b", "a?x=1", "a#f", "a%20b", "a\\b", "a\x00b", "x".repeat(129)]) {
+    assert.throws(() => validateKeychainKey(badKey), RSandboxError);
+    await assert.rejects(() => client.keychainGet("sbx-1", badKey), RSandboxError);
+    await assert.rejects(() => client.keychainSet("sbx-1", badKey, "v"), RSandboxError);
+    await assert.rejects(() => client.keychainDelete("sbx-1", badKey), RSandboxError);
+  }
+  assert.equal(seen.length, 0);
+
+  // Adapter rejects service_manage stop '..'
+  const sbx = await client.sandbox("sbx-1");
+  const openai = createOpenAiTools(sbx, { includeServices: true, includeShell: false, includeSqlite: false });
+  const stopRes = JSON.parse(await openai.executeToolCall("service_manage", { action: "stop", name: ".." }));
+  assert.ok("error" in stopRes);
+
+  // 403 sandbox scope mismatch must NOT fall back to controller
+  seen.length = 0;
+  await assert.rejects(() => client.fsRead("sbx-1", "/workspace/a"), RSandboxError);
+  assert.ok(!seen.includes("http://ctrl.local:8080/v1/sandboxes/sbx-1/fs/read"));
+
+  // 403 node mismatch MUST fall back to controller
+  seen.length = 0;
+  assert.deepEqual(await client.fsList("sbx-1"), []);
+  assert.ok(seen.includes("http://ctrl.local:8080/v1/sandboxes/sbx-1/fs/list"));
+});
+
+test("OR-13: non-idempotent direct fallback rejects 503 and post-exec/self-fenced 409", async () => {
+  let workerReply = { status: 503, body: { error: { code: "WORKER_UNAVAILABLE", message: "busy" } } };
+  let ctrlExecHits = 0;
+  let ctrlReadHits = 0;
+
+  const mockFetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/lease-ticket")) {
+      return new Response(JSON.stringify({
+        sandbox_id: "sbx-13", node_id: "n1", lease_epoch: 1,
+        worker_direct_url: "http://w.local:9100", ticket: "tk-13",
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      }), { status: 200 });
+    }
+    if (url.startsWith("http://w.local:9100/")) {
+      return new Response(JSON.stringify(workerReply.body), { status: workerReply.status });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-13/exec") {
+      ctrlExecHits++;
+      return new Response(JSON.stringify({
+        sandbox_id: "sbx-13", exec_id: "ex-1", node_id: "n1", lease_epoch: 2,
+        exit_code: 0, signal: null, timed_out: false, duration_ms: 1,
+        stdout: "ok", stderr: "", stdout_truncated: false, stderr_truncated: false,
+      }), { status: 200 });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-13/fs/read") {
+      ctrlReadHits++;
+      return new Response(JSON.stringify({ path: "/workspace/a", size_bytes: 2, truncated: false, encoding: "utf-8", content: "ok" }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const client = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: true, fetch: mockFetch });
+  await assert.rejects(() => client.exec("sbx-13", ["/bin/echo", "hi"]), RSandboxError);
+  assert.equal(ctrlExecHits, 0);
+
+  // Idempotent read may still fall back on 503
+  assert.equal((await client.fsRead("sbx-13", "/workspace/a")).content, "ok");
+  assert.equal(ctrlReadHits, 1);
+
+  for (const body of [
+    { error: { code: "LEASE_FENCED", message: "worker 'n1' became self-fenced while spawning exec" } },
+    { error: { code: "LEASE_FENCED", message: "worker 'n1' is self-fenced after losing controller heartbeat" } },
+    { error: { code: "LEASE_FENCED", message: "stale fence on sync_push" } },
+    { error: { code: "CONFLICT", message: "sandbox 'sbx-13' started shutting down while spawning exec" } },
+    { error: { code: "CONFLICT", message: "sandbox 'sbx-13' is closing on worker 'n1'" } },
+  ]) {
+    workerReply = { status: 409, body };
+    await assert.rejects(() => client.exec("sbx-13", ["/bin/echo", "hi"]), RSandboxError);
+  }
+  assert.equal(ctrlExecHits, 0);
+
+  for (const reply of [
+    { status: 401, body: { error: { code: "UNAUTHORIZED", message: "ticket expired" } } },
+    { status: 404, body: { error: { code: "NOT_FOUND", message: "sandbox 'sbx-13' is not loaded on worker 'n1'" } } },
+    { status: 409, body: { error: { code: "LEASE_FENCED", message: "lease epoch mismatch for sandbox 'sbx-13': request=1, worker=2" } } },
+  ]) {
+    workerReply = reply;
+    const out = await client.exec("sbx-13", ["/bin/echo", "hi"]);
+    assert.equal(out.stdout, "ok");
+  }
+  assert.equal(ctrlExecHits, 3);
+});
+
+test("OR-10: has_vault_keychain routing, worker 403 controller-required fallback, and keychain_keys", async () => {
+  const seen = [];
+  let hasVault = true;
+
+  const mockFetch = async (input, init) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+    seen.push({ method: init?.method ?? "GET", url, body });
+    if (url.endsWith("/lease-ticket")) {
+      return new Response(JSON.stringify({
+        sandbox_id: "sbx-v10", node_id: "n1", lease_epoch: 1,
+        worker_direct_url: "http://w.local:9100", ticket: `tk-${hasVault}`,
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        has_vault_keychain: hasVault,
+      }), { status: 200 });
+    }
+    if (url === "http://w.local:9100/worker/v1/sandboxes/sbx-v10/fs/read") {
+      return new Response(JSON.stringify({ path: "/workspace/a", size_bytes: 1, truncated: false, encoding: "utf-8", content: "x" }), { status: 200 });
+    }
+    if (url === "http://w.local:9100/worker/v1/sandboxes/sbx-v10/exec") {
+      return new Response(JSON.stringify({ error: { code: "FORBIDDEN", message: "sandbox uses Vault keychain references and requires the Controller API" } }), { status: 403 });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-v10/exec") {
+      return new Response(JSON.stringify({
+        sandbox_id: "sbx-v10", exec_id: "ex-1", node_id: "n1", lease_epoch: 1,
+        exit_code: 0, signal: null, timed_out: false, duration_ms: 1, stdout: "ctrl", stderr: "",
+        stdout_truncated: false, stderr_truncated: false,
+      }), { status: 200 });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-v10/exec/stream") {
+      return new Response(JSON.stringify({ event: "exit", exec_id: "ex-s", exit_code: 0, signal: null, timed_out: false, duration_ms: 1, resource_usage: { cgroup_enforced: true } }) + "\n", { status: 200 });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-v10/sessions") {
+      return new Response(JSON.stringify({ session_id: "s-1", sandbox_id: "sbx-v10", kind: "shell", status: "running", cwd: "/workspace", exec_count: 0, idle_timeout_secs: 900, created_at: "", last_active_at: "", keychain_isolated: true }), { status: 201 });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-v10/services") {
+      return new Response(JSON.stringify({ name: "svc-1", sandbox_id: "sbx-v10", command: ["/bin/true"], workdir: "/workspace", status: "running", started_at: "", updated_at: "", log_lines: 0, log_bytes: 0, ready_matched: false, keychain_isolated: true }), { status: 201 });
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-v10/keychain/app/tok" && init?.method === "DELETE") {
+      return new Response(JSON.stringify({ deleted: true }), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${init?.method ?? "GET"} ${url}`);
+  };
+
+  const client = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: true, fetch: mockFetch });
+  assert.equal((await client.fsRead("sbx-v10", "/workspace/a")).content, "x");
+  assert.equal((await client.exec("sbx-v10", ["/bin/echo", "hi"], { keychain_keys: ["app/tok"] })).stdout, "ctrl");
+  const evs = [];
+  for await (const ev of client.execStream("sbx-v10", ["/bin/echo", "hi"], { keychain_keys: [] })) evs.push(ev);
+  assert.equal(evs[0].resource_usage.cgroup_enforced, true);
+  assert.equal((await client.sessionCreate("sbx-v10", { keychain_keys: [] })).keychain_isolated, true);
+  assert.equal((await client.serviceStart("sbx-v10", "svc-1", ["/bin/true"], { keychain_keys: [] })).keychain_isolated, true);
+  await client.keychainDelete("sbx-v10", "app/tok");
+
+  assert.deepEqual(seen.find((c) => c.url.endsWith("/v1/sandboxes/sbx-v10/exec")).body.keychain_keys, ["app/tok"]);
+  assert.deepEqual(seen.find((c) => c.url.endsWith("/v1/sandboxes/sbx-v10/sessions")).body.keychain_keys, []);
+  assert.deepEqual(seen.find((c) => c.url.endsWith("/v1/sandboxes/sbx-v10/services")).body.keychain_keys, []);
+
+  // Stale has_vault_keychain=false ticket falls back on worker 403 "requires the Controller API"
+  hasVault = false;
+  seen.length = 0;
+  assert.equal((await client.exec("sbx-v10", ["/bin/echo", "hi"])).stdout, "ctrl");
+  assert.ok(seen.some((c) => c.url === "http://w.local:9100/worker/v1/sandboxes/sbx-v10/exec"));
+  assert.ok(seen.some((c) => c.url === "http://ctrl.local:8080/v1/sandboxes/sbx-v10/exec"));
+});
+
+test("OR-24: TS adapters error prefix, null args, timeout clamp, singleflight session & close()", async () => {
+  const created = [];
+  const closed = [];
+  const seenTimeouts = [];
+  let execState = { exit_code: 1, timed_out: false };
+
+  const mockFetch = async (input, init) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+    if (url.endsWith("/v1/sandboxes/sbx-ad")) {
+      return new Response(JSON.stringify({ id: "sbx-ad", profile: "p1", state: "running", encrypted: false, lease_epoch: 1 }), { status: 200 });
+    }
+    if (url.endsWith("/sessions") && init?.method === "POST") {
+      await new Promise((r) => setTimeout(r, 20));
+      const sid = `sess-${created.length + 1}`;
+      created.push(sid);
+      return new Response(JSON.stringify({ session_id: sid, sandbox_id: "sbx-ad", kind: body.kind, status: "running", cwd: "/workspace", exec_count: 0, idle_timeout_secs: 900, created_at: "", last_active_at: "" }), { status: 200 });
+    }
+    if (url.includes("/sessions/") && url.endsWith("/exec")) {
+      seenTimeouts.push(body.timeout_ms);
+      return new Response(JSON.stringify({
+        session_id: "sess-1", sandbox_id: "sbx-ad", exit_code: execState.exit_code,
+        stdout: "", stderr: "", stdout_truncated: false, stderr_truncated: false,
+        timed_out: execState.timed_out, cwd: "/workspace", duration_ms: 4,
+      }), { status: 200 });
+    }
+    if (url.includes("/sessions/") && init?.method === "DELETE") {
+      closed.push(url.split("/").pop());
+      return new Response(JSON.stringify({ closed: true }), { status: 200 });
+    }
+    if (url.endsWith("/fs/glob")) {
+      return new Response(JSON.stringify({ base_path: "/workspace", pattern: body.pattern, entries: [], truncated: false }), { status: 200 });
+    }
+    if (url.endsWith("/fs/list")) {
+      return new Response(JSON.stringify([{ path: "/workspace/a.txt", name: "a.txt", kind: "file", size: 3, mode: "0644" }]), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${init?.method ?? "GET"} ${url}`);
+  };
+
+  const client = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: false, fetch: mockFetch });
+  const sbx = await client.sandbox("sbx-ad");
+
+  const openai = createOpenAiTools(sbx, { includeShell: true, includeSqlite: false });
+  // Concurrent shell calls must create only ONE session
+  const [r1, r2, r3] = await Promise.all([
+    openai.executeToolCall("shell_exec", { code: "false", timeout_ms: 9_999_999 }),
+    openai.executeToolCall("shell_exec", { code: "false", timeout_ms: 5 }),
+    openai.executeToolCall("shell_exec", { code: "false", timeout_ms: null, reset: null }),
+  ]);
+  assert.equal(created.length, 1);
+  assert.ok(r1.startsWith("[error") && r1.includes("exit_code=1") && r1 !== "(ok)");
+  assert.ok(r2.startsWith("[error") && r2.includes("exit_code=1"));
+  assert.ok(r3.startsWith("[error") && r3.includes("exit_code=1"));
+  assert.ok(seenTimeouts.includes(300_000));
+  assert.ok(seenTimeouts.includes(100));
+  assert.ok(seenTimeouts.includes(undefined));
+
+  // Explicit null optional args on fs_glob and fs_list
+  assert.equal(await openai.executeToolCall("fs_glob", { pattern: "*", max_results: null, base_path: null }), "(no matches)");
+  const listOut = JSON.parse(await openai.executeToolCall("fs_list", { path: null }));
+  assert.equal(listOut[0].mode, "0644");
+  await openai.close();
+  assert.deepEqual(closed, ["sess-1"]);
+
+  // Vercel AI adapter propagates timeout error prefix and closes cleanly without exposing 'close' as an enumerable tool key
+  execState = { exit_code: 0, timed_out: true };
+  closed.length = 0;
+  const vercel = createVercelAiTools(sbx, { includeShell: true, includeSqlite: false });
+  assert.ok(!Object.keys(vercel).includes("close"));
+  const vOut = await vercel.shell_exec.execute({ code: "sleep 99" });
+  assert.ok(vOut.startsWith("[error: timed out") && vOut !== "(ok)");
+  await closeVercelAiTools(vercel);
+  assert.equal(closed.length, 1);
+});
+
+test("OR-28 & OR-31: LRU cache cap, 400/409 mint backoff, singleflight abort isolation, fallback timeout composition, NDJSON object check & create_new", async () => {
+  // 1) LRU cap + backoff cap
+  const cache = new LeaseTicketCache(15, 5, 2);
+  const now = Date.parse("2026-12-06T12:00:00Z");
+  const mk = (id) => ({ sandbox_id: id, node_id: "n1", lease_epoch: 1, worker_direct_url: "http://w:9000", ticket: `t-${id}`, expires_at: "2026-12-06T12:05:00Z" });
+  cache.put("a", mk("a"), now);
+  cache.put("b", mk("b"), now);
+  assert.ok(cache.get("a", now)); // touch 'a', making 'b' LRU
+  cache.put("c", mk("c"), now);
+  assert.equal(cache.get("b", now), undefined);
+  assert.ok(cache.get("a", now));
+  assert.ok(cache.get("c", now));
+  for (let i = 0; i < 6; i++) cache.markUnreachable(`dead-${i}`, undefined, 60_000);
+  assert.equal(cache.backoffSize, 2);
+
+  // 2) Singleflight caller A abort must not cancel caller B
+  let mintCalls = 0;
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const pA = cache.getOrMint("sf", async () => {
+    mintCalls++;
+    await new Promise((r) => setTimeout(r, 40));
+    return { sandbox_id: "sf", node_id: "n1", lease_epoch: 1, worker_direct_url: "http://w:9000", ticket: "t-sf", expires_at: new Date(Date.now() + 60_000).toISOString() };
+  }, acA.signal);
+  const pB = cache.getOrMint("sf", async () => {
+    mintCalls++;
+    return undefined;
+  }, acB.signal);
+  acA.abort(new DOMException("caller A aborted", "AbortError"));
+  await assert.rejects(() => pA);
+  const resB = await pB;
+  assert.equal(resB?.ticket, "t-sf");
+  assert.equal(mintCalls, 1);
+
+  // 3) 400/409 mint failure applies short backoff
+  let mint400Hits = 0;
+  let lastWriteBody = null;
+  const mockFetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/lease-ticket")) {
+      mint400Hits++;
+      return new Response(JSON.stringify({ error: { code: "BAD_REQUEST", message: "no direct_url" } }), { status: 400 });
+    }
+    if (url.endsWith("/fs/write")) {
+      lastWriteBody = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ path: "/workspace/x", bytes_written: 1 }), { status: 200 });
+    }
+    if (url.endsWith("/fs/download")) {
+      return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { "x-rsandbox-file-path": "/workspace/bin" } });
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+  const client = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: true, fetch: mockFetch });
+  for (let i = 0; i < 4; i++) await client.fsList("sbx-nd");
+  assert.equal(mint400Hits, 1);
+
+  // 4) fsWrite create_new and fsDownload
+  await client.fsWrite("sbx-nd", "/workspace/x", "a", { create_new: true });
+  assert.equal(lastWriteBody.create_new, true);
+  const dl = await client.fsDownload("sbx-nd", "/workspace/bin");
+  assert.deepEqual([...dl.bytes], [1, 2, 3, 4]);
+  assert.equal(dl.path, "/workspace/bin");
+
+  // 5) Fallback timeout composition when AbortSignal.any is unavailable
+  const origAny = AbortSignal.any;
+  AbortSignal.any = undefined;
+  try {
+    const slowClient = new RSandboxClient({
+      baseUrl: "http://ctrl.local:8080",
+      directWorker: false,
+      timeoutMs: 30,
+      fetch: async (_url, init) => new Promise((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      }),
+    });
+    const callerAc = new AbortController();
+    await assert.rejects(() => slowClient.exec("sbx-t", ["/bin/sleep", "10"], { signal: callerAc.signal, timeout_ms: 0 }));
+  } finally {
+    AbortSignal.any = origAny;
+  }
+
+  // 6) parseNdjsonStream rejects non-object JSON frames (null, primitive, array)
+  for (const frame of ["null\n", "42\n", "\"hello\"\n", "[1,2]\n"]) {
+    const body = new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode(frame)); c.close(); },
+    });
+    await assert.rejects(async () => {
+      for await (const _ of parseNdjsonStream(body)) { /* noop */ }
+    }, RSandboxError);
+  }
 });

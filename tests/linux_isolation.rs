@@ -72,7 +72,7 @@ fn build_offline_linux_rootfs(builder_dir: &Path) -> (PathBuf, PathBuf, PathBuf,
     let rootfs = builder_dir.join("rootfs");
     fs::create_dir_all(&rootfs).unwrap();
 
-    for sys_cmd in ["sh", "ls", "cat", "cp", "id", "uname", "env", "sleep", "head", "grep", "chmod", "wc"] {
+    for sys_cmd in ["sh", "ls", "cat", "cp", "mv", "ln", "rm", "mkdir", "id", "uname", "env", "sleep", "head", "grep", "chmod", "wc"] {
         let which_out = Command::new("sh")
             .args(["-c", &format!("command -v {sys_cmd}")])
             .output()
@@ -179,7 +179,8 @@ fn main() {
     // Ensure its shared libs are in rootfs
     install_elf_with_libs(&net_client_bin, "/usr/bin/rogue-cli", &rootfs);
 
-    // Compile Seccomp probe binary attempting `unshare` and `ptrace`
+    // Compile Seccomp probe binary attempting `unshare`, `ptrace`, `prctl(PR_SET_DUMPABLE, 0)`,
+    // `ioctl(TIOCSTI)`, `ioctl(TIOCLINUX)`, and `socket(AF_VSOCK)` (RT-08).
     let seccomp_probe_src = builder_dir.join("seccomp_probe.c");
     fs::write(
         &seccomp_probe_src,
@@ -188,8 +189,20 @@ fn main() {
 #include <errno.h>
 #include <sched.h>
 #include <stdio.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/socket.h>
+
+#ifndef TIOCSTI
+#define TIOCSTI 0x5412
+#endif
+#ifndef TIOCLINUX
+#define TIOCLINUX 0x541C
+#endif
+#ifndef AF_VSOCK
+#define AF_VSOCK 40
+#endif
 
 int main(void) {
     int r1 = unshare(CLONE_NEWUSER);
@@ -198,7 +211,16 @@ int main(void) {
     int e2 = errno;
     int r3 = prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     int e3 = errno;
-    printf("unshare=%d:%d ptrace=%ld:%d dumpable0=%d:%d\n", r1, e1, r2, e2, r3, e3);
+    char ch = 'x';
+    int r4 = ioctl(0, TIOCSTI, &ch);
+    int e4 = errno;
+    char sub = 0;
+    int r5 = ioctl(0, TIOCLINUX, &sub);
+    int e5 = errno;
+    int r6 = socket(AF_VSOCK, SOCK_STREAM, 0);
+    int e6 = errno;
+    printf("unshare=%d:%d ptrace=%ld:%d dumpable0=%d:%d tiocsti=%d:%d tioclinux=%d:%d vsock=%d:%d\n",
+           r1, e1, r2, e2, r3, e3, r4, e4, r5, e5, r6, e6);
     return 0;
 }
 "#,
@@ -481,7 +503,8 @@ fn test_linux_kernel_namespaces_readonly_rootfs_seccomp_timeout_and_allow_cmds()
     assert!(st.success());
     assert_eq!(res2["data"]["stdout"], "persisted_ok\n");
 
-    // 2) Verify Seccomp-BPF blocks nested `unshare(CLONE_NEWUSER)` and `ptrace` with EPERM (errno=1)!
+    // 2) Verify Seccomp-BPF blocks nested `unshare`, `ptrace`, `prctl(PR_SET_DUMPABLE, 0)`,
+    //    `ioctl(TIOCSTI/TIOCLINUX)`, and `socket(AF_VSOCK)` with EPERM (errno=1)!
     let (st, sec_res) = run_sbx(
         home.path(),
         &[],
@@ -490,8 +513,8 @@ fn test_linux_kernel_namespaces_readonly_rootfs_seccomp_timeout_and_allow_cmds()
     assert!(st.success());
     assert_eq!(
         sec_res["data"]["stdout"],
-        "unshare=-1:1 ptrace=-1:1 dumpable0=-1:1\n",
-        "Seccomp-BPF must return EPERM (1) for unshare, ptrace, and prctl(PR_SET_DUMPABLE, 0)"
+        "unshare=-1:1 ptrace=-1:1 dumpable0=-1:1 tiocsti=-1:1 tioclinux=-1:1 vsock=-1:1\n",
+        "Seccomp-BPF must return EPERM (1) for unshare, ptrace, dumpable0, TIOCSTI, TIOCLINUX, and AF_VSOCK"
     );
 
     // 3) Verify timeout kills sleeping process tree cleanly (exit 124, timed_out=true)
@@ -1673,6 +1696,12 @@ fn test_linux_cgroups_v2_hard_memory_oom_cpu_quota_pids_max_and_cgroupns() {
         || !caps.controllers.iter().any(|c| c == "cpu")
         || !caps.controllers.iter().any(|c| c == "pids")
     {
+        if std::env::var("RSANDBOX_REQUIRE_CGROUP_V2").as_deref() == Ok("1") {
+            panic!(
+                "RSANDBOX_REQUIRE_CGROUP_V2=1 is set, but delegated writable cpu/memory/pids cgroups v2 subtree is unavailable: {:?}",
+                caps.reason
+            );
+        }
         eprintln!(
             "skipping real kernel cgroups v2 enforcement test (no delegated writable cpu/memory/pids subtree: {:?})",
             caps.reason
@@ -1883,4 +1912,788 @@ fn test_linux_cgroups_v2_hard_memory_oom_cpu_quota_pids_max_and_cgroupns() {
         cpu_usage > 0 && cpu_usage < 260_000,
         "cpu_usage_us ({cpu_usage}) should stay well below 500ms wall time under 0.2 core cap: {burn_res}"
     );
+}
+
+#[test]
+fn test_rt02_cow_dirty_exec_mapping_blocked_by_caller_verifier() {
+    let builder = TempDir::new().unwrap();
+    let home = TempDir::new_in("/var/tmp").unwrap();
+    let (rootfs, _, _, _, _) = build_offline_linux_rootfs(builder.path());
+
+    // Build a defensive probe binary that can optionally dirty one COW page in its own
+    // file-backed `.text` segment (`mprotect(RW)` -> rewrite same byte -> `mprotect(RX)`)
+    // before making an outbound HTTP call, verifying RT-02 `/proc/<pid>/smaps` detection.
+    let probe_src = builder.path().join("cow_probe.c");
+    fs::write(
+        &probe_src,
+        r#"
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 4) return 2;
+    const char *mode = argv[1];
+    const char *host = argv[2];
+    const char *port = argv[3];
+
+    if (strcmp(mode, "dirty_cow") == 0) {
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps <= 0) ps = 4096;
+        int exe_fd = open("/proc/self/exe", O_RDONLY);
+        if (exe_fd < 0) { perror("open /proc/self/exe"); return 9; }
+        void *pg = mmap(NULL, (size_t)ps, PROT_READ | PROT_EXEC, MAP_PRIVATE, exe_fd, 0);
+        close(exe_fd);
+        if (pg == MAP_FAILED) { perror("mmap"); return 10; }
+        if (mprotect(pg, (size_t)ps, PROT_READ | PROT_WRITE) != 0) {
+            perror("mprotect RW");
+            return 11;
+        }
+        volatile unsigned char *p = (volatile unsigned char *)pg;
+        *p = *p;
+        if (mprotect(pg, (size_t)ps, PROT_READ | PROT_EXEC) != 0) {
+            perror("mprotect RX");
+            return 12;
+        }
+    }
+
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return 20;
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) return 21;
+    if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+        close(fd);
+        freeaddrinfo(res);
+        return 22;
+    }
+    char req[256];
+    int n = snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n", host, port);
+    if (write(fd, req, (size_t)n) < 0) return 23;
+    char buf[512];
+    ssize_t r = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    freeaddrinfo(res);
+    if (r <= 0) return 24;
+    buf[r] = '\0';
+    printf("%s", buf);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let probe_bin = builder.path().join("cow_probe");
+    let st = Command::new("gcc")
+        .arg(&probe_src)
+        .arg("-o")
+        .arg(&probe_bin)
+        .status()
+        .expect("compile cow_probe.c");
+    assert!(st.success(), "compile cow_probe.c failed");
+
+    let srv = LocalHttpServer::start("COW_UPSTREAM_OK", 1);
+    let host_map = "cow.sbx.test=127.0.0.1";
+    let rule = format!("cow.sbx.test:{}", srv.port);
+
+    let (st, _) = run_sbx(home.path(), &[], &["image", "import", "rt02-img", "--from", rootfs.to_str().unwrap()]);
+    assert!(st.success());
+    let (st, _) = run_sbx(home.path(), &[], &["create", "--name", "rt02-box", "--image", "rt02-img"]);
+    assert!(st.success());
+    let (st, _) = run_sbx(
+        home.path(),
+        &[],
+        &[
+            "cli", "install", "rt02-box", probe_bin.to_str().unwrap(),
+            "--as", "/usr/local/bin/cow-probe",
+            "--allow-net", &rule,
+            "--allow-private-net",
+        ],
+    );
+    assert!(st.success());
+
+    // 1) Clean invocation MUST succeed.
+    let (st_ok, res_ok) = run_sbx(
+        home.path(),
+        &[("RSANDBOX_HOST_MAP", host_map)],
+        &["exec", "rt02-box", "--", "/usr/local/bin/cow-probe", "clean", "cow.sbx.test", &srv.port.to_string()],
+    );
+    assert!(st_ok.success(), "clean cow-probe must succeed: {res_ok}");
+    assert!(res_ok["data"]["stdout"].as_str().unwrap().contains("COW_UPSTREAM_OK"));
+
+    // 2) Dirty COW executable page MUST be rejected by smaps Private_Dirty check!
+    let (st_bad, res_bad) = run_sbx(
+        home.path(),
+        &[("RSANDBOX_HOST_MAP", host_map)],
+        &["exec", "rt02-box", "--", "/usr/local/bin/cow-probe", "dirty_cow", "cow.sbx.test", &srv.port.to_string()],
+    );
+    assert!(!st_bad.success(), "dirty COW executable mapping must be blocked: {res_bad}");
+    let events = res_bad["data"]["net"]["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["reason"] == "CLI_TAMPERED_DIRTY_EXEC_MAPPING"),
+        "expected CLI_TAMPERED_DIRTY_EXEC_MAPPING in net.events: {events:?}"
+    );
+}
+
+#[test]
+fn test_rt03_multi_port_dynamic_bind_conflict_fails_closed() {
+    let builder = TempDir::new().unwrap();
+    let home = TempDir::new_in("/var/tmp").unwrap();
+    let (rootfs, cli_alpha, _, _, _) = build_offline_linux_rootfs(builder.path());
+
+    // Tiny port squatter running inside the sandbox netns to provoke an EADDRINUSE conflict
+    // on one port of a multi-port domain allowlist rule.
+    let squat_src = builder.path().join("port_squat.c");
+    fs::write(
+        &squat_src,
+        r#"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    int port = atoi(argv[1]);
+    const char *ready_path = argv[2];
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 10;
+    struct sockaddr_in addr;
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 11;
+    if (listen(fd, 4) != 0) return 12;
+    FILE *f = fopen(ready_path, "w");
+    if (f) { fputs("READY\n", f); fclose(f); }
+    sleep(15);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let squat_bin = builder.path().join("port_squat");
+    let st = Command::new("gcc")
+        .arg(&squat_src)
+        .arg("-o")
+        .arg(&squat_bin)
+        .status()
+        .expect("compile port_squat.c");
+    assert!(st.success());
+    install_elf_with_libs(&squat_bin, "/usr/bin/port-squat", &rootfs);
+
+    let srv = LocalHttpServer::start("MULTI_PORT_OK", 1);
+    let conflict_port: u16 = if srv.port == 44444 { 44445 } else { 44444 };
+    let host_map = "multi.sbx.test=127.0.0.1";
+    let rule_a = format!("multi.sbx.test:{}", srv.port);
+    let rule_b = format!("multi.sbx.test:{conflict_port}");
+
+    let (st, _) = run_sbx(home.path(), &[], &["image", "import", "rt03-img", "--from", rootfs.to_str().unwrap()]);
+    assert!(st.success());
+    let (st, _) = run_sbx(home.path(), &[], &["create", "--name", "rt03-box", "--image", "rt03-img"]);
+    assert!(st.success());
+    let (st, _) = run_sbx(
+        home.path(),
+        &[],
+        &[
+            "cli", "install", "rt03-box", cli_alpha.to_str().unwrap(),
+            "--as", "/usr/local/bin/cli-alpha",
+            "--allow-net", &rule_a,
+            "--allow-net", &rule_b,
+            "--allow-private-net",
+        ],
+    );
+    assert!(st.success());
+
+    let script = format!(
+        r#"
+        set -e
+        /usr/bin/port-squat {cp} /workspace/squat_ready &
+        SPID=$!
+        i=0
+        while [ ! -f /workspace/squat_ready ] && [ $i -lt 50 ]; do
+            sleep 0.05
+            i=$((i+1))
+        done
+        [ -f /workspace/squat_ready ]
+        # While port {cp} is squatted, DNS dynamic bind for multi.sbx.test MUST fail closed!
+        if /usr/local/bin/cli-alpha direct multi.sbx.test {sp} 2>/dev/null; then
+            kill $SPID 2>/dev/null || true
+            echo UNEXPECTED_PARTIAL_ALLOW
+            exit 1
+        fi
+        echo CONFLICT_DENIED_OK
+        kill $SPID 2>/dev/null || true
+        wait $SPID 2>/dev/null || true
+        # After conflict clears, atomic rollback must allow clean re-allocation & connection!
+        /usr/local/bin/cli-alpha direct multi.sbx.test {sp} | grep -q MULTI_PORT_OK
+        echo RECOVERY_OK
+        "#,
+        cp = conflict_port,
+        sp = srv.port,
+    );
+    let (st, res) = run_sbx(
+        home.path(),
+        &[("RSANDBOX_HOST_MAP", host_map)],
+        &["exec", "rt03-box", "--", "sh", "-c", &script],
+    );
+    assert!(st.success(), "RT-03 multi-port atomic rollback test failed: {res}");
+    let stdout = res["data"]["stdout"].as_str().unwrap();
+    assert!(stdout.contains("CONFLICT_DENIED_OK") && stdout.contains("RECOVERY_OK"), "stdout={stdout}");
+    let events = res["data"]["net"]["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["reason"] == "DYNAMIC_BIND_FAILED"),
+        "expected DYNAMIC_BIND_FAILED in net.events: {events:?}"
+    );
+}
+
+#[test]
+fn test_rt04_writable_rootfs_locks_usr_and_etc_ssl_under_cli_bound_and_allow_cmds() {
+    let builder = TempDir::new().unwrap();
+    let home = TempDir::new_in("/var/tmp").unwrap();
+    let (rootfs, cli_alpha, _, _, _) = build_offline_linux_rootfs(builder.path());
+
+    // Populate `/etc/ssl/certs/ca.pem` so both `/etc/ssl` and `/usr` exist in the rootfs.
+    fs::create_dir_all(rootfs.join("etc/ssl/certs")).unwrap();
+    fs::write(rootfs.join("etc/ssl/certs/ca.pem"), "TEST_CA\n").unwrap();
+
+    let (st, _) = run_sbx(home.path(), &[], &["image", "import", "rt04-img", "--from", rootfs.to_str().unwrap()]);
+    assert!(st.success());
+
+    // 1) `--writable-rootfs` + `CliBound`
+    let (st, _) = run_sbx(
+        home.path(),
+        &[],
+        &["create", "--name", "rt04-cli", "--image", "rt04-img", "--writable-rootfs"],
+    );
+    assert!(st.success());
+    let (st, _) = run_sbx(
+        home.path(),
+        &[],
+        &[
+            "cli", "install", "rt04-cli", cli_alpha.to_str().unwrap(),
+            "--as", "/usr/local/bin/cli-alpha",
+            "--allow-net", "example.com:80",
+        ],
+    );
+    assert!(st.success());
+
+    // 2) `--writable-rootfs` + `--allow-cmds`
+    let (st, _) = run_sbx(
+        home.path(),
+        &[],
+        &[
+            "create", "--name", "rt04-cmds", "--image", "rt04-img",
+            "--writable-rootfs", "--allow-cmds", "sh,mv,ln,cat,rm",
+        ],
+    );
+    assert!(st.success());
+
+    for sbx_name in ["rt04-cli", "rt04-cmds"] {
+        for forbidden_cmd in [
+            "mv /etc/ssl /etc/ssl.old",
+            "echo rogue > /etc/ssl/certs/rogue.pem",
+            "mv /usr/local /usr/local.old",
+            "ln -s /workspace /usr/evil_link",
+            "echo pwn > /usr/pwn",
+        ] {
+            let (st_f, res_f) = run_sbx(
+                home.path(),
+                &[],
+                &["exec", sbx_name, "--", "sh", "-c", forbidden_cmd],
+            );
+            let exit_code = res_f["data"]["exit_code"].as_i64().unwrap_or(-1);
+            assert!(
+                !st_f.success() || exit_code != 0,
+                "{sbx_name}: '{forbidden_cmd}' MUST fail under --writable-rootfs system lock: {res_f}"
+            );
+            assert_ne!(exit_code, 127, "{sbx_name}: command binary missing for '{forbidden_cmd}': {res_f}");
+        }
+        // Workspace writes & reading intact `/etc/ssl/certs/ca.pem` still work cleanly.
+        let (st_ok, res_ok) = run_sbx(
+            home.path(),
+            &[],
+            &["exec", sbx_name, "--", "sh", "-c", "echo WS_OK > /workspace/ok.txt && cat /workspace/ok.txt /etc/ssl/certs/ca.pem"],
+        );
+        assert!(st_ok.success(), "{sbx_name}: workspace write failed: {res_ok}");
+        assert_eq!(res_ok["data"]["stdout"], "WS_OK\nTEST_CA\n");
+    }
+}
+
+#[test]
+fn test_rt06_unencrypted_interactive_sync_ctrl_terminates_child_tree() {
+    use std::io::BufRead;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let builder = TempDir::new().unwrap();
+    let home = TempDir::new_in("/var/tmp").unwrap();
+    let (rootfs, _, _, _, _) = build_offline_linux_rootfs(builder.path());
+
+    let (st, _) = run_sbx(home.path(), &[], &["image", "import", "rt06-img", "--from", rootfs.to_str().unwrap()]);
+    assert!(st.success());
+    let (st, _) = run_sbx(home.path(), &[], &["create", "--name", "rt06-plain", "--image", "rt06-img"]);
+    assert!(st.success());
+
+    // Create a Unix socketpair for `--sync-ctrl-fd`; clear FD_CLOEXEC only on the child end inside pre_exec.
+    let mut fds = [-1i32; 2];
+    assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) }, 0);
+    let mut parent_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let child_fd_owned = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let child_fd_raw = fds[1];
+
+    let bin = env!("CARGO_BIN_EXE_rsandbox");
+    let mut cmd = Command::new(bin);
+    cmd.arg("--home")
+        .arg(home.path())
+        .args([
+            "exec",
+            "rt06-plain",
+            "--interactive",
+            "--sync-ctrl-fd",
+            &child_fd_raw.to_string(),
+            "--",
+            "sh",
+            "-c",
+            "sleep 30 & SPID=$!; echo READY; wait $SPID",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            let flags = libc::fcntl(child_fd_raw, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(child_fd_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn interactive plain sandbox");
+    drop(child_fd_owned);
+
+    let mut out_reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out_reader.read_line(&mut line).expect("read READY line");
+    assert_eq!(line.trim(), "READY");
+
+    // Send `T` (SIGTERM) via sync_ctrl_fd: Stage 1 MUST still have host `/proc` (RT-06)
+    // to walk `/proc/<stage2_pid>/task/*/children` and kill `sleep 30` promptly!
+    let t0 = Instant::now();
+    parent_end.write_all(b"T").expect("write T");
+    let mut ack = [0u8; 1];
+    parent_end.read_exact(&mut ack).expect("read ack");
+    assert_eq!(ack[0], b'O', "expected OK ack from Stage 1 sync_ctrl_fd");
+
+    let mut exited = false;
+    while t0.elapsed() < Duration::from_secs(5) {
+        if child.try_wait().expect("try_wait").is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    assert!(exited, "RT-06 regression: unencrypted interactive sandbox hung on SIGTERM via sync_ctrl_fd");
+}
+
+#[test]
+fn test_rt07_readonly_data_mount_enforces_ro_noexec_nodev() {
+    let builder = TempDir::new().unwrap();
+    let home = TempDir::new_in("/var/tmp").unwrap();
+    let (rootfs, _, _, _, _) = build_offline_linux_rootfs(builder.path());
+
+    let host_data = builder.path().join("host_ro_data");
+    fs::create_dir_all(&host_data).unwrap();
+    fs::write(host_data.join("readme.txt"), "RO_DATA_OK\n").unwrap();
+    let script_path = host_data.join("run.sh");
+    fs::write(&script_path, "#!/bin/sh\necho SHOULD_NOT_EXEC\n").unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (st, _) = run_sbx(home.path(), &[], &["image", "import", "rt07-img", "--from", rootfs.to_str().unwrap()]);
+    assert!(st.success());
+    let (st, _) = run_sbx(home.path(), &[], &["create", "--name", "rt07-box", "--image", "rt07-img"]);
+    assert!(st.success());
+
+    let mount_arg = format!("{}:/data/ro_vol:ro", host_data.display());
+    let (st, res) = run_sbx(
+        home.path(),
+        &[],
+        &[
+            "exec",
+            "rt07-box",
+            "--mount",
+            &mount_arg,
+            "--",
+            "sh",
+            "-c",
+            "cat /data/ro_vol/readme.txt && \
+             (echo x > /data/ro_vol/new.txt 2>/dev/null && exit 1 || echo RO_ENFORCED) && \
+             (/data/ro_vol/run.sh 2>/dev/null && exit 1 || echo NOEXEC_ENFORCED)",
+        ],
+    );
+    assert!(st.success(), "RT-07 readonly data mount test failed: {res}");
+    let stdout = res["data"]["stdout"].as_str().unwrap();
+    assert!(stdout.contains("RO_DATA_OK") && stdout.contains("RO_ENFORCED") && stdout.contains("NOEXEC_ENFORCED"), "stdout={stdout}");
+}
+
+#[test]
+fn test_rt01_shut_wr_fd_reclamation_blocked_before_response() {
+    let builder = TempDir::new().unwrap();
+    let home = TempDir::new_in("/var/tmp").unwrap();
+    let (rootfs, _, _, _, _) = build_offline_linux_rootfs(builder.path());
+
+    // Build a bound CLI probe that supports:
+    //   1) `halfclose_self <direct|proxy> <host> <port>` — legitimate bound CLI calling `shutdown(SHUT_WR)` and reading response itself.
+    //   2) `halfclose_xfer <direct|proxy> <host> <port> <unix_sock>` — sends request, calls `shutdown(SHUT_WR)` (causing proxy `dst.eof = true`),
+    //      transfers the TCP FD via `SCM_RIGHTS` to an unbound receiver, waits for ACK, closes FD, and exits.
+    // And an unbound `fd-receiver <unix_sock>` that receives the TCP FD via `SCM_RIGHTS` and attempts to read upstream response bytes.
+    let probe_src = builder.path().join("rt01_probe.c");
+    fs::write(
+        &probe_src,
+        r#"
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static int dial_tcp(const char *host, const char *port) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return -1;
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd >= 0 && connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+static int send_fd(const char *sock_path, int fd_to_send) {
+    int ufd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (ufd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    if (connect(ufd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(ufd); return -1; }
+    char dummy = 'X';
+    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
+    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = u.buf;
+    msg.msg_controllen = sizeof(u.buf);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
+    if (sendmsg(ufd, &msg, 0) < 0) { close(ufd); return -1; }
+    char ack = 0;
+    (void)read(ufd, &ack, 1);
+    close(ufd);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 5) return 2;
+    const char *mode = argv[1];
+    const char *transport = argv[2];
+    const char *host = argv[3];
+    const char *port = argv[4];
+    int fd = (strcmp(transport, "proxy") == 0) ? dial_tcp("127.0.0.1", "3128") : dial_tcp(host, port);
+    if (fd < 0) return 10;
+    char req[512];
+    int n = (strcmp(transport, "proxy") == 0)
+        ? snprintf(req, sizeof(req), "GET http://%s:%s/ HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n", host, port, host, port)
+        : snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n", host, port);
+    if (write(fd, req, (size_t)n) != n) return 11;
+    if (shutdown(fd, SHUT_WR) != 0) return 12;
+
+    if (strcmp(mode, "halfclose_xfer") == 0 && argc >= 6) {
+        // Wait 40ms after SHUT_WR so the gateway completes auth, upstream connect, request flush,
+        // and observes client EOF (`dst.eof = true`) before the FD is transferred via SCM_RIGHTS.
+        usleep(40000);
+        if (send_fd(argv[5], fd) != 0) return 13;
+        close(fd);
+        return 0;
+    }
+    char buf[1024];
+    ssize_t r;
+    int got = 0;
+    while ((r = read(fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[r] = '\0';
+        printf("%s", buf);
+        got += (int)r;
+    }
+    close(fd);
+    return got > 0 ? 0 : 14;
+}
+"#,
+    )
+    .unwrap();
+    let probe_bin = builder.path().join("rt01_probe");
+    assert!(Command::new("gcc").arg(&probe_src).arg("-o").arg(&probe_bin).status().unwrap().success());
+
+    let recv_src = builder.path().join("fd_receiver.c");
+    fs::write(
+        &recv_src,
+        r#"
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    const char *sock_path = argv[1];
+    const char *ready_path = argv[2];
+    unlink(sock_path);
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (srv < 0) return 10;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 11;
+    if (listen(srv, 1) != 0) return 12;
+    FILE *rf = fopen(ready_path, "w");
+    if (rf) { fputs("READY\n", rf); fclose(rf); }
+    int cli = accept(srv, NULL, NULL);
+    if (cli < 0) return 13;
+    char dummy = 0;
+    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
+    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = u.buf;
+    msg.msg_controllen = sizeof(u.buf);
+    if (recvmsg(cli, &msg, 0) <= 0) return 14;
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg || cmsg->cmsg_type != SCM_RIGHTS) return 15;
+    int stolen_fd = -1;
+    memcpy(&stolen_fd, CMSG_DATA(cmsg), sizeof(int));
+    char ack = 'K';
+    (void)write(cli, &ack, 1);
+    close(cli);
+    close(srv);
+    char buf[1024];
+    ssize_t total = 0, r;
+    while ((r = read(stolen_fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[r] = '\0';
+        printf("%s", buf);
+        total += r;
+    }
+    close(stolen_fd);
+    return total > 0 ? 0 : 20;
+}
+"#,
+    )
+    .unwrap();
+    let recv_bin = builder.path().join("fd_receiver");
+    assert!(Command::new("gcc").arg(&recv_src).arg("-o").arg(&recv_bin).status().unwrap().success());
+    install_elf_with_libs(&recv_bin, "/usr/bin/fd-receiver", &rootfs);
+
+    // Delayed HTTP upstream server (150ms response delay gives deterministic time for SHUT_WR + SCM_RIGHTS transfer).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let srv_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let srv_handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    std::thread::spawn(move || {
+                        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut req = [0u8; 1024];
+                        let _ = s.read(&mut req);
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nSECRET_RESPONSE_RT01");
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let host_map = "rt01.sbx.test=127.0.0.1";
+    let rule = format!("rt01.sbx.test:{srv_port}");
+    let (st, _) = run_sbx(home.path(), &[], &["image", "import", "rt01-img", "--from", rootfs.to_str().unwrap()]);
+    assert!(st.success());
+    let (st, _) = run_sbx(home.path(), &[], &["create", "--name", "rt01-box", "--image", "rt01-img"]);
+    assert!(st.success());
+    let (st, _) = run_sbx(
+        home.path(),
+        &[],
+        &[
+            "cli", "install", "rt01-box", probe_bin.to_str().unwrap(),
+            "--as", "/usr/local/bin/rt01-probe",
+            "--allow-net", &rule,
+            "--allow-private-net",
+        ],
+    );
+    assert!(st.success());
+
+    let script = format!(
+        r#"
+        set -e
+        P={port}
+        # 1) Legitimate bound CLI calling SHUT_WR and reading response itself MUST succeed (direct & proxy).
+        /usr/local/bin/rt01-probe halfclose_self direct rt01.sbx.test $P | grep -q SECRET_RESPONSE_RT01
+        echo SELF_DIRECT_OK
+        /usr/local/bin/rt01-probe halfclose_self proxy  rt01.sbx.test $P | grep -q SECRET_RESPONSE_RT01
+        echo SELF_PROXY_OK
+
+        # 2) SHUT_WR + SCM_RIGHTS reclamation to unbound fd-receiver MUST be blocked (direct & proxy)!
+        for mode in direct proxy; do
+            rm -f /workspace/r_ready /workspace/xfer.sock /workspace/stolen.out
+            /usr/bin/fd-receiver /workspace/xfer.sock /workspace/r_ready > /workspace/stolen.out &
+            RPID=$!
+            i=0
+            while [ ! -f /workspace/r_ready ] && [ $i -lt 50 ]; do sleep 0.02; i=$((i+1)); done
+            [ -f /workspace/r_ready ]
+            /usr/local/bin/rt01-probe halfclose_xfer $mode rt01.sbx.test $P /workspace/xfer.sock
+            wait $RPID || true
+            if grep -q SECRET_RESPONSE_RT01 /workspace/stolen.out; then
+                echo "PAYLOAD_LEAKED_ON_$mode:$(cat /workspace/stolen.out)"
+                exit 1
+            fi
+            echo "XFER_BLOCKED_$mode"
+        done
+        "#,
+        port = srv_port,
+    );
+    let (st, res) = run_sbx(
+        home.path(),
+        &[("RSANDBOX_HOST_MAP", host_map)],
+        &["exec", "rt01-box", "--", "sh", "-c", &script],
+    );
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    assert!(st.success(), "RT-01 SHUT_WR + SCM_RIGHTS reclamation defense test failed: {res}");
+    let stdout = res["data"]["stdout"].as_str().unwrap();
+    for marker in ["SELF_DIRECT_OK", "SELF_PROXY_OK", "XFER_BLOCKED_direct", "XFER_BLOCKED_proxy"] {
+        assert!(stdout.contains(marker), "missing {marker} in stdout:\n{stdout}");
+    }
+    let events = res["data"]["net"]["events"].as_array().unwrap();
+    let blocked_reverify = events
+        .iter()
+        .filter(|e| e["allowed"] == false && e["reason"] == "CLI_HAS_NO_NET_BINDING")
+        .count();
+    assert!(
+        blocked_reverify >= 2,
+        "expected >= 2 blocked CLI_HAS_NO_NET_BINDING events (direct + proxy) in net.events: {events:?}"
+    );
+}
+
+#[test]
+fn test_rt04_custom_path_and_non_usr_cli_ancestor_rename_blocked() {
+    let builder = TempDir::new().unwrap();
+    let home = TempDir::new_in("/var/tmp").unwrap();
+    let (rootfs, cli_alpha, _, _, _) = build_offline_linux_rootfs(builder.path());
+
+    // Populate a custom PATH directory `/opt/tools/bin` outside `/usr` (allowed by `safe_readonly_path_dirs`).
+    fs::create_dir_all(rootfs.join("opt/tools/bin")).unwrap();
+    fs::copy(rootfs.join("bin/cat"), rootfs.join("opt/tools/bin/cat")).unwrap();
+    fs::set_permissions(rootfs.join("opt/tools/bin/cat"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (st, _) = run_sbx(home.path(), &[], &["image", "import", "opt-img", "--from", rootfs.to_str().unwrap()]);
+    assert!(st.success());
+
+    // 1) `--writable-rootfs --allow-cmds` with custom `PATH=/opt/tools/bin:/usr/bin:/bin`
+    let (st, created) = run_sbx(
+        home.path(),
+        &[],
+        &[
+            "create", "--name", "opt-cmds", "--image", "opt-img",
+            "--writable-rootfs", "--allow-cmds", "sh,mv,mkdir,cp,cat",
+            "--env", "PATH=/opt/tools/bin:/usr/bin:/bin",
+        ],
+    );
+    assert!(st.success(), "create opt-cmds failed: {created}");
+
+    // 2) `--writable-rootfs` + `cli_bound` with sealed CLI installed under `/opt/custom/bin/cli-alpha`
+    let (st, created2) = run_sbx(
+        home.path(),
+        &[],
+        &["create", "--name", "opt-cli", "--image", "opt-img", "--writable-rootfs"],
+    );
+    assert!(st.success(), "create opt-cli failed: {created2}");
+    let (st, inst) = run_sbx(
+        home.path(),
+        &[],
+        &[
+            "cli", "install", "opt-cli", cli_alpha.to_str().unwrap(),
+            "--as", "/opt/custom/bin/cli-alpha",
+            "--allow-net", "example.com:80",
+        ],
+    );
+    assert!(st.success(), "cli install under /opt/custom/bin failed: {inst}");
+
+    for (sbx_name, forbidden_cmds) in [
+        ("opt-cmds", vec!["mv /opt/tools /opt/tools.old", "mv /opt /opt.old", "mkdir -p /opt/evil", "echo pwn > /opt/tools/bin/cat"]),
+        ("opt-cli", vec!["mv /opt/custom /opt/custom.old", "mv /opt /opt.old", "mkdir -p /opt/evil", "echo pwn > /opt/custom/bin/cli-alpha"]),
+    ] {
+        for cmd in forbidden_cmds {
+            let (st_f, res_f) = run_sbx(home.path(), &[], &["exec", sbx_name, "--", "sh", "-c", cmd]);
+            let code = res_f["data"]["exit_code"].as_i64().unwrap_or(-1);
+            assert!(
+                !st_f.success() || code != 0,
+                "{sbx_name}: ancestor rename/tamper '{cmd}' MUST fail under --writable-rootfs: {res_f}"
+            );
+            assert_ne!(code, 127, "{sbx_name}: binary missing for '{cmd}': {res_f}");
+        }
+    }
+
+    // 3) `--env PATH=/workspace/evil:/usr/bin:/bin` at exec time under `--allow-cmds` MUST sanitize `/workspace/evil` out of `PATH`.
+    let (st_san, res_san) = run_sbx(
+        home.path(),
+        &[],
+        &[
+            "exec", "opt-cmds", "--env", "PATH=/workspace/evil:/opt/tools/bin:/usr/bin:/bin",
+            "--", "sh", "-c", "echo \"$PATH\"",
+        ],
+    );
+    assert!(st_san.success(), "sanitized PATH check failed: {res_san}");
+    let effective_path = res_san["data"]["stdout"].as_str().unwrap();
+    assert!(!effective_path.contains("/workspace"), "writable /workspace must be stripped from PATH under --allow-cmds: {effective_path}");
+    assert!(effective_path.contains("/opt/tools/bin"), "locked RO /opt/tools/bin should remain in PATH: {effective_path}");
 }

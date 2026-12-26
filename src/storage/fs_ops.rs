@@ -3,9 +3,9 @@ use crate::image::force_remove_dir_all;
 use crate::storage::patch::{
     FsGlobEntry, FsGlobOptions, FsGlobOutput, FsGrepMatch, FsGrepOptions, FsGrepOutput,
     FsPatchOutput, FsPatchSpec, MAX_FS_PATCH_BYTES, MAX_GLOB_RESULTS, MAX_GREP_DURATION,
-    MAX_GREP_FILE_BYTES, MAX_GREP_MATCHES, MAX_GREP_TOTAL_SCAN_BYTES, apply_workspace_patch,
-    compile_glob_matcher, compile_grep_regex, detect_mime_type, grep_text_bytes, is_likely_binary,
-    matches_grep_glob_filter,
+    MAX_GREP_FILE_BYTES, MAX_GREP_MATCHES, MAX_GREP_OUTPUT_BYTES, MAX_GREP_TOTAL_SCAN_BYTES,
+    apply_workspace_patch, compile_glob_matcher, compile_grep_regex, detect_mime_type,
+    grep_text_bytes_with_budget, is_likely_binary, matches_grep_glob_filter,
 };
 use crate::storage::{SandboxLayout, rel_to_str, validate_safe_symlink_target};
 use base64::Engine;
@@ -14,7 +14,9 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+#[cfg(not(target_os = "linux"))]
+use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
@@ -282,10 +284,316 @@ mod linux_imp {
         let proc_path = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
         Ok((dir_fd, proc_path))
     }
+
+    fn readlinkat_path(dir_fd: libc::c_int, cname: &std::ffi::CStr) -> Result<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = unsafe { libc::readlinkat(dir_fd, cname.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+            if n < 0 { return Err(std::io::Error::last_os_error().into()); }
+            let n = n as usize;
+            if n < buf.len() {
+                buf.truncate(n);
+                return Ok(PathBuf::from(OsString::from_vec(buf)));
+            }
+            if buf.len() >= 64 * 1024 {
+                return Err(SandboxError::invalid_arg("symlink target exceeds 64 KiB"));
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    }
+
+    /// Walks `rel` beneath `workspace_root` using strictly anchored `openat(O_DIRECTORY|O_NOFOLLOW)`
+    /// and `mkdirat`, preventing intermediate-directory symlink swap TOCTOU (ST-02).
+    /// Returns `(opened_dir_fd, resolved_rel_from_workspace_root)`.
+    pub(crate) fn ensure_confined_dir_beneath(
+        workspace_root: &Path,
+        rel: &Path,
+        mkdirs: bool,
+    ) -> Result<(fs::File, PathBuf)> {
+        let root_fd = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(workspace_root)?;
+        if rel.as_os_str().is_empty() {
+            return Ok((root_fd, PathBuf::new()));
+        }
+        let mut worklist = VecDeque::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(s) => worklist.push_back(WorkComp::Normal(s.to_os_string())),
+                Component::CurDir => {}
+                _ => return Err(SandboxError::path_escape("path traversal denied outside /workspace")),
+            }
+        }
+        let mut rel_stack: Vec<OsString> = Vec::new();
+        let mut cur_fd = root_fd.try_clone()?;
+        let mut hops = 0usize;
+        let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        while let Some(item) = worklist.pop_front() {
+            match item {
+                WorkComp::Parent => {
+                    if rel_stack.pop().is_none() {
+                        return Err(SandboxError::path_escape("symlink '..' escapes /workspace boundary"));
+                    }
+                    // Re-anchor cleanly from `root_fd` along the verified `rel_stack`.
+                    let mut next_fd = root_fd.try_clone()?;
+                    for seg in &rel_stack {
+                        let cseg = CString::new(seg.as_bytes())
+                            .map_err(|_| SandboxError::invalid_arg("path contains interior NUL"))?;
+                        let fd = unsafe { libc::openat(next_fd.as_raw_fd(), cseg.as_ptr(), dir_flags) };
+                        if fd < 0 {
+                            return Err(SandboxError::io(rel.display(), std::io::Error::last_os_error()));
+                        }
+                        next_fd = unsafe { fs::File::from_raw_fd(fd) };
+                    }
+                    cur_fd = next_fd;
+                }
+                WorkComp::Normal(seg) => {
+                    if rel_stack.len() >= MAX_WALK_DEPTH {
+                        return Err(SandboxError::invalid_arg(format!(
+                            "workspace directory nesting exceeds maximum supported depth ({MAX_WALK_DEPTH})"
+                        )));
+                    }
+                    let cseg = CString::new(seg.as_bytes())
+                        .map_err(|_| SandboxError::invalid_arg("path contains interior NUL"))?;
+                    let fd = unsafe { libc::openat(cur_fd.as_raw_fd(), cseg.as_ptr(), dir_flags) };
+                    if fd >= 0 {
+                        cur_fd = unsafe { fs::File::from_raw_fd(fd) };
+                        rel_stack.push(seg);
+                        continue;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        Some(libc::ENOENT) => {
+                            if !mkdirs {
+                                return Err(SandboxError::not_found(format!("path '/workspace/{}' not found", rel.display())));
+                            }
+                            if unsafe { libc::mkdirat(cur_fd.as_raw_fd(), cseg.as_ptr(), 0o755) } < 0 {
+                                let mk_err = std::io::Error::last_os_error();
+                                if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                                    return Err(SandboxError::io(rel.display(), mk_err));
+                                }
+                            }
+                            let retry = unsafe { libc::openat(cur_fd.as_raw_fd(), cseg.as_ptr(), dir_flags) };
+                            if retry < 0 {
+                                let rerr = std::io::Error::last_os_error();
+                                return Err(match rerr.raw_os_error() {
+                                    Some(libc::ELOOP) => SandboxError::path_escape(format!("refusing to follow symlink at '/workspace/{}'", rel.display())),
+                                    Some(libc::ENOTDIR) => SandboxError::invalid_arg(format!("path '/workspace/{}' already exists and is not a directory", rel.display())),
+                                    _ => SandboxError::io(rel.display(), rerr),
+                                });
+                            }
+                            cur_fd = unsafe { fs::File::from_raw_fd(retry) };
+                            rel_stack.push(seg);
+                        }
+                        Some(libc::ELOOP) => {
+                            hops += 1;
+                            if hops > MAX_SYMLINK_HOPS {
+                                return Err(SandboxError::path_escape("symlink loop or hop limit exceeded inside /workspace"));
+                            }
+                            let target = readlinkat_path(cur_fd.as_raw_fd(), &cseg)?;
+                            if target.is_absolute() {
+                                return Err(SandboxError::path_escape(format!("symlink points to absolute path '{}' outside /workspace", target.display())));
+                            }
+                            let mut expanded = Vec::new();
+                            for c in target.components() {
+                                match c {
+                                    Component::CurDir => {}
+                                    Component::Normal(s) => expanded.push(WorkComp::Normal(s.to_os_string())),
+                                    Component::ParentDir => expanded.push(WorkComp::Parent),
+                                    _ => return Err(SandboxError::path_escape("symlink escapes /workspace boundary")),
+                                }
+                            }
+                            for x in expanded.into_iter().rev() { worklist.push_front(x); }
+                        }
+                        Some(libc::ENOTDIR) => {
+                            // `openat(..., O_DIRECTORY | O_NOFOLLOW)` returns ENOTDIR for symlinks on some kernels
+                            // or for regular files; distinguish via `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
+                            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                            if unsafe { libc::fstatat(cur_fd.as_raw_fd(), cseg.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0
+                                && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                            {
+                                hops += 1;
+                                if hops > MAX_SYMLINK_HOPS {
+                                    return Err(SandboxError::path_escape("symlink loop or hop limit exceeded inside /workspace"));
+                                }
+                                let target = readlinkat_path(cur_fd.as_raw_fd(), &cseg)?;
+                                if target.is_absolute() {
+                                    return Err(SandboxError::path_escape(format!("symlink points to absolute path '{}' outside /workspace", target.display())));
+                                }
+                                let mut expanded = Vec::new();
+                                for c in target.components() {
+                                    match c {
+                                        Component::CurDir => {}
+                                        Component::Normal(s) => expanded.push(WorkComp::Normal(s.to_os_string())),
+                                        Component::ParentDir => expanded.push(WorkComp::Parent),
+                                        _ => return Err(SandboxError::path_escape("symlink escapes /workspace boundary")),
+                                    }
+                                }
+                                for x in expanded.into_iter().rev() { worklist.push_front(x); }
+                                continue;
+                            }
+                            return Err(SandboxError::invalid_arg(format!("path '/workspace/{}' already exists and is not a directory", rel.display())));
+                        }
+                        _ => return Err(SandboxError::io(rel.display(), err)),
+                    }
+                }
+            }
+        }
+        let resolved: PathBuf = rel_stack.into_iter().collect();
+        Ok((cur_fd, resolved))
+    }
+
+    /// Resolves a confined target file path `(parent_dir_fd, leaf_name, resolved_rel)` anchored via
+    /// `openat(O_DIRECTORY|O_NOFOLLOW)` and `mkdirat`, following safe in-workspace symlinks up to
+    /// `MAX_SYMLINK_HOPS`. When `follow_leaf_symlink` is false, the final component is not followed.
+    pub(crate) fn resolve_confined_leaf_beneath(
+        workspace_root: &Path,
+        rel: &Path,
+        mkdirs: bool,
+        follow_leaf_symlink: bool,
+    ) -> Result<(fs::File, OsString, PathBuf)> {
+        let mut worklist = VecDeque::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(s) => worklist.push_back(WorkComp::Normal(s.to_os_string())),
+                Component::CurDir => {}
+                _ => return Err(SandboxError::path_escape("path traversal denied outside /workspace")),
+            }
+        }
+        let mut rel_stack: Vec<OsString> = Vec::new();
+        let mut hops = 0usize;
+        let root_fd = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(workspace_root)?;
+        let mut cur_fd = root_fd.try_clone()?;
+        let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+        while let Some(item) = worklist.pop_front() {
+            let is_last = worklist.is_empty();
+            match item {
+                WorkComp::Parent => {
+                    if rel_stack.pop().is_none() {
+                        return Err(SandboxError::path_escape("symlink '..' escapes /workspace boundary"));
+                    }
+                    let mut next_fd = root_fd.try_clone()?;
+                    for seg in &rel_stack {
+                        let cseg = CString::new(seg.as_bytes())
+                            .map_err(|_| SandboxError::invalid_arg("path contains interior NUL"))?;
+                        let fd = unsafe { libc::openat(next_fd.as_raw_fd(), cseg.as_ptr(), dir_flags) };
+                        if fd < 0 { return Err(SandboxError::io(rel.display(), std::io::Error::last_os_error())); }
+                        next_fd = unsafe { fs::File::from_raw_fd(fd) };
+                    }
+                    cur_fd = next_fd;
+                }
+                WorkComp::Normal(seg) => {
+                    let cseg = CString::new(seg.as_bytes())
+                        .map_err(|_| SandboxError::invalid_arg("path contains interior NUL"))?;
+                    if is_last {
+                        if follow_leaf_symlink {
+                            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                            if unsafe { libc::fstatat(cur_fd.as_raw_fd(), cseg.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0
+                                && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                            {
+                                hops += 1;
+                                if hops > MAX_SYMLINK_HOPS {
+                                    return Err(SandboxError::path_escape("symlink loop or hop limit exceeded inside /workspace"));
+                                }
+                                let target = readlinkat_path(cur_fd.as_raw_fd(), &cseg)?;
+                                if target.is_absolute() {
+                                    return Err(SandboxError::path_escape(format!("symlink points to absolute path '{}' outside /workspace", target.display())));
+                                }
+                                let mut expanded = Vec::new();
+                                for c in target.components() {
+                                    match c {
+                                        Component::CurDir => {}
+                                        Component::Normal(s) => expanded.push(WorkComp::Normal(s.to_os_string())),
+                                        Component::ParentDir => expanded.push(WorkComp::Parent),
+                                        _ => return Err(SandboxError::path_escape("symlink escapes /workspace boundary")),
+                                    }
+                                }
+                                for x in expanded.into_iter().rev() { worklist.push_front(x); }
+                                continue;
+                            }
+                        }
+                        let mut full_rel: PathBuf = rel_stack.into_iter().collect();
+                        full_rel.push(&seg);
+                        return Ok((cur_fd, seg, full_rel));
+                    }
+                    // Intermediate component: must resolve to a confined directory.
+                    if rel_stack.len() >= MAX_WALK_DEPTH {
+                        return Err(SandboxError::invalid_arg(format!(
+                            "workspace directory nesting exceeds maximum supported depth ({MAX_WALK_DEPTH})"
+                        )));
+                    }
+                    let fd = unsafe { libc::openat(cur_fd.as_raw_fd(), cseg.as_ptr(), dir_flags) };
+                    if fd >= 0 {
+                        cur_fd = unsafe { fs::File::from_raw_fd(fd) };
+                        rel_stack.push(seg);
+                        continue;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        Some(libc::ENOENT) => {
+                            if !mkdirs {
+                                return Err(SandboxError::not_found(format!("path '/workspace/{}' not found", rel.display())));
+                            }
+                            if unsafe { libc::mkdirat(cur_fd.as_raw_fd(), cseg.as_ptr(), 0o755) } < 0 {
+                                let mk_err = std::io::Error::last_os_error();
+                                if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                                    return Err(SandboxError::io(rel.display(), mk_err));
+                                }
+                            }
+                            let retry = unsafe { libc::openat(cur_fd.as_raw_fd(), cseg.as_ptr(), dir_flags) };
+                            if retry < 0 {
+                                return Err(SandboxError::io(rel.display(), std::io::Error::last_os_error()));
+                            }
+                            cur_fd = unsafe { fs::File::from_raw_fd(retry) };
+                            rel_stack.push(seg);
+                        }
+                        Some(libc::ELOOP | libc::ENOTDIR) => {
+                            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                            if unsafe { libc::fstatat(cur_fd.as_raw_fd(), cseg.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0
+                                && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                            {
+                                hops += 1;
+                                if hops > MAX_SYMLINK_HOPS {
+                                    return Err(SandboxError::path_escape("symlink loop or hop limit exceeded inside /workspace"));
+                                }
+                                let target = readlinkat_path(cur_fd.as_raw_fd(), &cseg)?;
+                                if target.is_absolute() {
+                                    return Err(SandboxError::path_escape(format!("symlink points to absolute path '{}' outside /workspace", target.display())));
+                                }
+                                let mut expanded = Vec::new();
+                                for c in target.components() {
+                                    match c {
+                                        Component::CurDir => {}
+                                        Component::Normal(s) => expanded.push(WorkComp::Normal(s.to_os_string())),
+                                        Component::ParentDir => expanded.push(WorkComp::Parent),
+                                        _ => return Err(SandboxError::path_escape("symlink escapes /workspace boundary")),
+                                    }
+                                }
+                                for x in expanded.into_iter().rev() { worklist.push_front(x); }
+                                continue;
+                            }
+                            return Err(SandboxError::invalid_arg(format!("parent of '/workspace/{}' is not a directory", rel.display())));
+                        }
+                        _ => return Err(SandboxError::io(rel.display(), err)),
+                    }
+                }
+            }
+        }
+        Err(SandboxError::invalid_arg("target file path cannot be '/workspace'"))
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux_imp::{open_confined_dir, open_file_beneath_linux};
+pub(crate) use linux_imp::{
+    ensure_confined_dir_beneath, open_confined_dir, open_file_beneath_linux,
+    resolve_confined_leaf_beneath,
+};
 
 fn anchor_confined_dir(ws_root: &Path, rel: &Path, fallback_host: Option<&Path>) -> Result<(Option<fs::File>, PathBuf)> {
     #[cfg(target_os = "linux")]
@@ -294,54 +602,66 @@ fn anchor_confined_dir(ws_root: &Path, rel: &Path, fallback_host: Option<&Path>)
     { Ok((None, match fallback_host { Some(h) => h.to_path_buf(), None => resolve_confined_in_workspace(ws_root, rel, false, false)? })) }
 }
 
+#[cfg(target_os = "linux")]
+fn atomic_write_in_dir_fd_with(
+    ws_root: &Path,
+    parent_fd: &fs::File,
+    leaf: &std::ffi::OsStr,
+    mode: u32,
+    mut write_fn: impl FnMut(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+
+    let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| SandboxError::invalid_arg("target filename contains NUL"))?;
+    let stage_parent = ws_root.parent().filter(|p| {
+        p.is_dir()
+            && fs::symlink_metadata(p).ok().map(|m| m.dev())
+                == fs::symlink_metadata(ws_root).ok().map(|m| m.dev())
+    });
+    if let Some(sp) = stage_parent {
+        let mut tmp = tempfile::Builder::new().prefix(".rsbx_ws_tmp_").tempfile_in(sp)?;
+        tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
+        write_fn(tmp.as_file_mut())?;
+        let tmp_name = tmp.path().file_name().ok_or_else(|| SandboxError::io_err("temp file missing name"))?;
+        let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| SandboxError::invalid_arg("temp name contains NUL"))?;
+        let stage_dir_f = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(sp)?;
+        if unsafe { libc::renameat(stage_dir_f.as_raw_fd(), c_tmp.as_ptr(), parent_fd.as_raw_fd(), c_leaf.as_ptr()) } == 0 {
+            let _ = tmp.into_temp_path().keep();
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EXDEV) {
+            return Err(err.into());
+        }
+    }
+    let confined_parent = PathBuf::from(format!("/proc/self/fd/{}", parent_fd.as_raw_fd()));
+    let mut tmp = tempfile::Builder::new().prefix(".rsbx_ws_tmp_").tempfile_in(&confined_parent)?;
+    tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
+    write_fn(tmp.as_file_mut())?;
+    tmp.persist(confined_parent.join(leaf)).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn atomic_write_resolved_confined_with(
     ws_root: &Path,
     resolved_target: &Path,
     mode: u32,
-    mut write_fn: impl FnMut(&mut fs::File) -> std::io::Result<()>,
+    write_fn: impl FnMut(&mut fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::io::AsRawFd;
         let resolved_rel = resolved_target.strip_prefix(&fs::canonicalize(ws_root)?)
             .map_err(|_| SandboxError::path_escape("resolved target escaped /workspace root"))?;
-        let (parent_fd, confined_parent) = open_confined_dir(ws_root, resolved_rel.parent().unwrap_or(Path::new("")))?;
+        let (parent_fd, _) = open_confined_dir(ws_root, resolved_rel.parent().unwrap_or(Path::new("")))?;
         let leaf = resolved_rel.file_name().ok_or_else(|| SandboxError::invalid_arg("target file path missing filename"))?;
-        // Prefer staging temp files in `ws_root.parent()` (outside `/workspace`) when on the same device
-        // so internal temp files never appear inside the workspace directory.
-        let stage_parent = ws_root.parent().filter(|p| {
-            p.is_dir()
-                && fs::symlink_metadata(p).ok().map(|m| m.dev())
-                    == fs::symlink_metadata(ws_root).ok().map(|m| m.dev())
-        });
-        if let Some(sp) = stage_parent {
-            let mut tmp = tempfile::Builder::new().prefix(".rsbx_ws_tmp_").tempfile_in(sp)?;
-            tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
-            write_fn(tmp.as_file_mut())?;
-            let tmp_name = tmp.path().file_name().ok_or_else(|| SandboxError::io_err("temp file missing name"))?;
-            let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| SandboxError::invalid_arg("temp name contains NUL"))?;
-            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| SandboxError::invalid_arg("target filename contains NUL"))?;
-            let stage_dir_f = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(sp)?;
-            if unsafe { libc::renameat(stage_dir_f.as_raw_fd(), c_tmp.as_ptr(), parent_fd.as_raw_fd(), c_leaf.as_ptr()) } == 0 {
-                let _ = tmp.into_temp_path().keep();
-                return Ok(());
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EXDEV) {
-                return Err(err.into());
-            }
-        }
-        let mut tmp = tempfile::Builder::new().prefix(".rsbx_ws_tmp_").tempfile_in(&confined_parent)?;
-        tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
-        write_fn(tmp.as_file_mut())?;
-        tmp.persist(confined_parent.join(leaf)).map_err(|e| e.error)?;
-        Ok(())
+        atomic_write_in_dir_fd_with(ws_root, &parent_fd, leaf, mode, write_fn)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = ws_root;
+        let mut write_fn = write_fn;
         let parent = resolved_target.parent().unwrap_or_else(|| Path::new("."));
         let mut tmp = tempfile::Builder::new().prefix(".rsbx_ws_tmp_").tempfile_in(parent)?;
         tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
@@ -451,14 +771,22 @@ pub fn fs_stat(layout: &SandboxLayout, path: &str) -> Result<FsStatOutput> {
 
 pub fn fs_mkdir(layout: &SandboxLayout, path: &str) -> Result<String> {
     let (sbx_path, rel) = workspace_rel_path(path)?;
-    let target = resolve_confined_in_workspace(&layout.workspace_dir(), &rel, true, true)?;
-    match fs::symlink_metadata(&target) {
-        Ok(m) if m.file_type().is_dir() => {}
-        Ok(_) => return Err(SandboxError::invalid_arg(format!("path '{sbx_path}' already exists and is not a directory"))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&target)?,
-        Err(e) => return Err(SandboxError::io(&sbx_path, e)),
+    #[cfg(target_os = "linux")]
+    {
+        let _ = ensure_confined_dir_beneath(&layout.workspace_dir(), &rel, true)?;
+        Ok(sbx_path)
     }
-    Ok(sbx_path)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let target = resolve_confined_in_workspace(&layout.workspace_dir(), &rel, true, true)?;
+        match fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return Err(SandboxError::invalid_arg(format!("path '{sbx_path}' already exists and is not a directory"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&target)?,
+            Err(e) => return Err(SandboxError::io(&sbx_path, e)),
+        }
+        Ok(sbx_path)
+    }
 }
 
 pub fn fs_read(layout: &SandboxLayout, path: &str, max_bytes: usize, start_line: Option<usize>, end_line: Option<usize>) -> Result<FsReadOutput> {
@@ -498,66 +826,144 @@ pub fn fs_write_with_opts(
     if create_new {
         let leaf = rel.file_name().ok_or_else(|| SandboxError::invalid_arg("target file path missing filename"))?;
         let parent_rel = rel.parent().unwrap_or(Path::new(""));
-        let parent_host = resolve_confined_in_workspace(&ws_root, parent_rel, false, mkdirs)?;
-        if !fs::symlink_metadata(&parent_host)?.file_type().is_dir() {
-            return Err(SandboxError::invalid_arg(format!("parent of '{sbx_path}' is not a directory")));
-        }
-        let target_host = parent_host.join(leaf);
         layout.check_quota_for_write(data.len() as u64, quota_bytes)?;
         let final_mode = parsed_mode | 0o600;
         #[cfg(target_os = "linux")]
-        let mut f = {
-            let resolved_parent_rel = parent_host.strip_prefix(&fs::canonicalize(&ws_root)?)
-                .map_err(|_| SandboxError::path_escape("resolved parent escaped /workspace root"))?;
-            let resolved_rel = if resolved_parent_rel.as_os_str().is_empty() { PathBuf::from(leaf) } else { resolved_parent_rel.join(leaf) };
-            open_file_beneath_linux(&ws_root, &resolved_rel, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, final_mode)?
-        };
-        #[cfg(not(target_os = "linux"))]
-        let mut f = fs::OpenOptions::new()
-            .write(true).create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&target_host)
-            .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists {
-                SandboxError::file_exists(format!("file '{sbx_path}' already exists"))
-            } else { SandboxError::io(&sbx_path, e) })?;
-        if let Err(e) = f.write_all(data).and_then(|()| f.set_permissions(fs::Permissions::from_mode(final_mode))) {
-            drop(f);
-            let _ = fs::remove_file(&target_host);
-            return Err(SandboxError::io(&sbx_path, e));
-        }
-        layout.record_usage_delta(0, data.len() as u64);
-        return Ok(FsWriteOutput { path: sbx_path, bytes_written: data.len(), mode: format!("{final_mode:04o}") });
-    }
-    let target = resolve_confined_in_workspace(&ws_root, &rel, true, mkdirs)?;
-    let (existing_len, existing_mode) = match fs::symlink_metadata(&target) {
-        Ok(m) if !m.file_type().is_file() => return Err(SandboxError::invalid_arg(format!("target '{sbx_path}' is not a regular file"))),
-        Ok(m) => (if append { 0 } else { m.len() }, Some(m.permissions().mode() & 0o0777)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
-        Err(e) => return Err(SandboxError::io(&sbx_path, e)),
-    };
-    layout.check_quota_for_write((data.len() as u64).saturating_sub(existing_len), quota_bytes)?;
-    let final_mode = match (mode_octal, existing_mode) { (None, Some(prev)) if append => prev, _ => parsed_mode } | 0o600;
-
-    if !append {
-        atomic_write_resolved_confined(&ws_root, &target, data, final_mode)?;
-    } else {
-        // Copy-on-write atomic rename even for `append=true` so concurrent open `FsDownloadHandle`
-        // descriptors never observe torn or length-shifted in-place mutations.
-        let mut existing_file = match open_confined_regular_file(&ws_root, &rel) {
-            Ok(f) => Some(f),
-            Err(e) if e.code == ErrorCode::FileNotFound => None,
-            Err(e) => return Err(e),
-        };
-        atomic_write_resolved_confined_with(&ws_root, &target, final_mode, |tmp_f| {
-            if let Some(ref mut src) = existing_file {
-                std::io::Seek::seek(src, std::io::SeekFrom::Start(0))?;
-                std::io::copy(src, tmp_f)?;
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+            let (parent_fd, _) = ensure_confined_dir_beneath(&ws_root, parent_rel, mkdirs)?;
+            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| SandboxError::invalid_arg("target filename contains NUL"))?;
+            let fd = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                    final_mode as libc::mode_t,
+                )
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(match err.raw_os_error() {
+                    Some(libc::EEXIST) => SandboxError::file_exists(format!("file '{sbx_path}' already exists")),
+                    Some(libc::ELOOP) => SandboxError::path_escape(format!("refusing to follow symlink for '{sbx_path}'")),
+                    _ => SandboxError::io(&sbx_path, err),
+                });
             }
-            tmp_f.write_all(data)
-        })?;
+            let mut f = unsafe { fs::File::from_raw_fd(fd) };
+            if let Err(e) = f.write_all(data).and_then(|()| f.set_permissions(fs::Permissions::from_mode(final_mode))) {
+                drop(f);
+                let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), 0) };
+                return Err(SandboxError::io(&sbx_path, e));
+            }
+            layout.record_usage_delta(0, data.len() as u64);
+            return Ok(FsWriteOutput { path: sbx_path, bytes_written: data.len(), mode: format!("{final_mode:04o}") });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let parent_host = resolve_confined_in_workspace(&ws_root, parent_rel, false, mkdirs)?;
+            if !fs::symlink_metadata(&parent_host)?.file_type().is_dir() {
+                return Err(SandboxError::invalid_arg(format!("parent of '{sbx_path}' is not a directory")));
+            }
+            let target_host = parent_host.join(leaf);
+            let mut f = fs::OpenOptions::new()
+                .write(true).create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&target_host)
+                .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    SandboxError::file_exists(format!("file '{sbx_path}' already exists"))
+                } else { SandboxError::io(&sbx_path, e) })?;
+            if let Err(e) = f.write_all(data).and_then(|()| f.set_permissions(fs::Permissions::from_mode(final_mode))) {
+                drop(f);
+                let _ = fs::remove_file(&target_host);
+                return Err(SandboxError::io(&sbx_path, e));
+            }
+            layout.record_usage_delta(0, data.len() as u64);
+            return Ok(FsWriteOutput { path: sbx_path, bytes_written: data.len(), mode: format!("{final_mode:04o}") });
+        }
     }
-    layout.record_usage_delta(existing_len, data.len() as u64);
-    Ok(FsWriteOutput { path: sbx_path, bytes_written: data.len(), mode: format!("{final_mode:04o}") })
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let (parent_fd, leaf, _) = resolve_confined_leaf_beneath(&ws_root, &rel, mkdirs, true)?;
+        let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| SandboxError::invalid_arg("target filename contains NUL"))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let (existing_len, existing_mode) = if unsafe {
+            libc::fstatat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        } == 0 {
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(SandboxError::invalid_arg(format!("target '{sbx_path}' is not a regular file")));
+            }
+            (if append { 0 } else { st.st_size.max(0) as u64 }, Some((st.st_mode as u32) & 0o0777))
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound { (0, None) } else { return Err(SandboxError::io(&sbx_path, err)); }
+        };
+        layout.check_quota_for_write((data.len() as u64).saturating_sub(existing_len), quota_bytes)?;
+        let final_mode = match (mode_octal, existing_mode) { (None, Some(prev)) if append => prev, _ => parsed_mode } | 0o600;
+        if !append {
+            atomic_write_in_dir_fd_with(&ws_root, &parent_fd, &leaf, final_mode, |f| f.write_all(data))?;
+        } else {
+            let fd = unsafe {
+                libc::openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            };
+            let mut existing_file = if fd >= 0 {
+                let f = unsafe { fs::File::from_raw_fd(fd) };
+                if !f.metadata()?.file_type().is_file() {
+                    return Err(SandboxError::invalid_arg(format!("target '{sbx_path}' is not a regular file")));
+                }
+                Some(f)
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound { None } else { return Err(SandboxError::io(&sbx_path, err)); }
+            };
+            atomic_write_in_dir_fd_with(&ws_root, &parent_fd, &leaf, final_mode, |tmp_f| {
+                if let Some(ref mut src) = existing_file {
+                    std::io::Seek::seek(src, std::io::SeekFrom::Start(0))?;
+                    std::io::copy(src, tmp_f)?;
+                }
+                tmp_f.write_all(data)
+            })?;
+        }
+        layout.record_usage_delta(existing_len, data.len() as u64);
+        Ok(FsWriteOutput { path: sbx_path, bytes_written: data.len(), mode: format!("{final_mode:04o}") })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let target = resolve_confined_in_workspace(&ws_root, &rel, true, mkdirs)?;
+        let (existing_len, existing_mode) = match fs::symlink_metadata(&target) {
+            Ok(m) if !m.file_type().is_file() => return Err(SandboxError::invalid_arg(format!("target '{sbx_path}' is not a regular file"))),
+            Ok(m) => (if append { 0 } else { m.len() }, Some(m.permissions().mode() & 0o0777)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+            Err(e) => return Err(SandboxError::io(&sbx_path, e)),
+        };
+        layout.check_quota_for_write((data.len() as u64).saturating_sub(existing_len), quota_bytes)?;
+        let final_mode = match (mode_octal, existing_mode) { (None, Some(prev)) if append => prev, _ => parsed_mode } | 0o600;
+
+        if !append {
+            atomic_write_resolved_confined(&ws_root, &target, data, final_mode)?;
+        } else {
+            // Copy-on-write atomic rename even for `append=true` so concurrent open `FsDownloadHandle`
+            // descriptors never observe torn or length-shifted in-place mutations.
+            let mut existing_file = match open_confined_regular_file(&ws_root, &rel) {
+                Ok(f) => Some(f),
+                Err(e) if e.code == ErrorCode::FileNotFound => None,
+                Err(e) => return Err(e),
+            };
+            atomic_write_resolved_confined_with(&ws_root, &target, final_mode, |tmp_f| {
+                if let Some(ref mut src) = existing_file {
+                    std::io::Seek::seek(src, std::io::SeekFrom::Start(0))?;
+                    std::io::copy(src, tmp_f)?;
+                }
+                tmp_f.write_all(data)
+            })?;
+        }
+        layout.record_usage_delta(existing_len, data.len() as u64);
+        Ok(FsWriteOutput { path: sbx_path, bytes_written: data.len(), mode: format!("{final_mode:04o}") })
+    }
 }
 
 pub fn fs_rm(layout: &SandboxLayout, path: &str, recursive: bool) -> Result<String> {
@@ -566,17 +972,38 @@ pub fn fs_rm(layout: &SandboxLayout, path: &str, recursive: bool) -> Result<Stri
     let leaf_name = rel.file_name().ok_or_else(|| SandboxError::invalid_arg("target path missing filename"))?;
     let (_guard, parent_host) = anchor_confined_dir(&layout.workspace_dir(), rel.parent().unwrap_or(Path::new("")), None)?;
     let leaf = parent_host.join(leaf_name);
-    let meta = fs::symlink_metadata(&leaf).map_err(|e| SandboxError::io(&sbx_path, e))?;
+    let meta = fs::symlink_metadata(&leaf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SandboxError::not_found(format!("path '{sbx_path}' not found"))
+        } else {
+            SandboxError::io(&sbx_path, e)
+        }
+    })?;
     if meta.is_dir() && !meta.file_type().is_symlink() {
         if recursive { force_remove_dir_all(&leaf)?; }
-        else { fs::remove_dir(&leaf).map_err(|e| SandboxError::invalid_arg(format!("cannot remove directory '{sbx_path}' without --recursive: {e}")))?; }
+        else {
+            fs::remove_dir(&leaf).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    SandboxError::not_found(format!("path '{sbx_path}' not found"))
+                } else {
+                    SandboxError::invalid_arg(format!("cannot remove directory '{sbx_path}' without --recursive: {e}"))
+                }
+            })?;
+        }
     } else {
-        fs::remove_file(&leaf)?;
+        fs::remove_file(&leaf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SandboxError::not_found(format!("path '{sbx_path}' not found"))
+            } else {
+                SandboxError::io(&sbx_path, e)
+            }
+        })?;
     }
     layout.invalidate_usage_cache();
     Ok(sbx_path)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn check_dst_regular_file(dst: &Path) -> Result<u64> {
     match fs::symlink_metadata(dst) {
         Ok(m) if m.file_type().is_symlink() => Err(SandboxError::path_escape(format!("refusing to overwrite destination symlink '{}'", dst.display()))),
@@ -587,6 +1014,7 @@ fn check_dst_regular_file(dst: &Path) -> Result<u64> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn copy_regular_file_nofollow_dst(src: &Path, dst: &Path, stage_dir: Option<&Path>) -> Result<()> {
     let mut src_f = open_regular_file_nofollow(src, &src.display().to_string())?;
     check_dst_regular_file(dst)?;
@@ -620,21 +1048,69 @@ pub fn fs_cp_in(layout: &SandboxLayout, host_src: &Path, sandbox_dst: &str, quot
     let src_meta = validate_host_cp_in_source(host_src)?;
     let (sbx_path, rel) = workspace_rel_path(sandbox_dst)?;
     let ws_root = layout.workspace_dir();
-    let dst_host = resolve_confined_in_workspace(&ws_root, &rel, true, true)?;
-    let resolved_rel = dst_host.strip_prefix(&fs::canonicalize(&ws_root)?)
-        .map_err(|_| SandboxError::path_escape("resolved cp-in destination escaped /workspace root"))?;
-    let rel_prefix = rel_to_str(resolved_rel)?;
 
     if src_meta.file_type().is_dir() {
-        let (added, replaced) = walk_confined_tree_in(host_src, &dst_host, &rel_prefix, false, ws_root.parent())?;
-        layout.check_quota_for_write(added.saturating_sub(replaced), quota_bytes)?;
-        walk_confined_tree_in(host_src, &dst_host, &rel_prefix, true, ws_root.parent())?;
-        layout.invalidate_usage_cache();
+        #[cfg(target_os = "linux")]
+        {
+            let (dst_fd, resolved_rel) = ensure_confined_dir_beneath(&ws_root, &rel, true)?;
+            let rel_prefix = rel_to_str(&resolved_rel)?;
+            let (added, replaced) = walk_confined_tree_in_fd(&ws_root, host_src, &dst_fd, &rel_prefix, false, 0)?;
+            layout.check_quota_for_write(added.saturating_sub(replaced), quota_bytes)?;
+            walk_confined_tree_in_fd(&ws_root, host_src, &dst_fd, &rel_prefix, true, 0)?;
+            layout.invalidate_usage_cache();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let dst_host = resolve_confined_in_workspace(&ws_root, &rel, true, true)?;
+            let resolved_rel = dst_host.strip_prefix(&fs::canonicalize(&ws_root)?)
+                .map_err(|_| SandboxError::path_escape("resolved cp-in destination escaped /workspace root"))?;
+            let rel_prefix = rel_to_str(resolved_rel)?;
+            let (added, replaced) = walk_confined_tree_in(host_src, &dst_host, &rel_prefix, false, ws_root.parent(), 0)?;
+            layout.check_quota_for_write(added.saturating_sub(replaced), quota_bytes)?;
+            walk_confined_tree_in(host_src, &dst_host, &rel_prefix, true, ws_root.parent(), 0)?;
+            layout.invalidate_usage_cache();
+        }
     } else {
-        let existing_len = check_dst_regular_file(&dst_host)?;
-        layout.check_quota_for_write(src_meta.len().saturating_sub(existing_len), quota_bytes)?;
-        copy_regular_file_nofollow_dst(host_src, &dst_host, ws_root.parent())?;
-        layout.record_usage_delta(existing_len, src_meta.len());
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::AsRawFd;
+            let (parent_fd, leaf, _) = resolve_confined_leaf_beneath(&ws_root, &rel, true, false)?;
+            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| SandboxError::invalid_arg("filename contains NUL"))?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let existing_len = if unsafe {
+                libc::fstatat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+            } == 0 {
+                let ftype = st.st_mode & libc::S_IFMT;
+                if ftype == libc::S_IFLNK {
+                    return Err(SandboxError::path_escape(format!("refusing to overwrite destination symlink '{sbx_path}'")));
+                }
+                if ftype != libc::S_IFREG {
+                    return Err(SandboxError::invalid_arg(format!("destination '{sbx_path}' is not a regular file")));
+                }
+                st.st_size.max(0) as u64
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound { 0 } else { return Err(SandboxError::io(&sbx_path, err)); }
+            };
+            layout.check_quota_for_write(src_meta.len().saturating_sub(existing_len), quota_bytes)?;
+            let mut src_f = open_regular_file_nofollow(host_src, &host_src.display().to_string())?;
+            let src_mode = src_f.metadata()?.permissions().mode() & 0o0777;
+            atomic_write_in_dir_fd_with(&ws_root, &parent_fd, &leaf, src_mode | 0o600, |dst_f| {
+                std::io::Seek::seek(&mut src_f, std::io::SeekFrom::Start(0))?;
+                std::io::copy(&mut src_f, dst_f).map(|_| ())
+            })?;
+            layout.record_usage_delta(existing_len, src_meta.len());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let dst_host = resolve_confined_in_workspace(&ws_root, &rel, true, true)?;
+            let existing_len = check_dst_regular_file(&dst_host)?;
+            layout.check_quota_for_write(src_meta.len().saturating_sub(existing_len), quota_bytes)?;
+            copy_regular_file_nofollow_dst(host_src, &dst_host, ws_root.parent())?;
+            layout.record_usage_delta(existing_len, src_meta.len());
+        }
     }
     Ok(sbx_path)
 }
@@ -652,6 +1128,154 @@ pub fn fs_cp_out(layout: &SandboxLayout, sandbox_src: &str, host_dst: &Path) -> 
     Ok(sbx_path)
 }
 
+#[cfg(target_os = "linux")]
+fn walk_confined_tree_in_fd(
+    ws_root: &Path,
+    src: &Path,
+    dst_fd: &fs::File,
+    rel_prefix: &str,
+    apply: bool,
+    depth: usize,
+) -> Result<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if depth > MAX_WALK_DEPTH {
+        return Err(SandboxError::invalid_arg(format!(
+            "host source directory nesting exceeds maximum supported depth ({MAX_WALK_DEPTH})"
+        )));
+    }
+    let (mut added, mut replaced) = (0u64, 0u64);
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let (sp, fname) = (entry.path(), entry.file_name());
+        let child_rel = if rel_prefix.is_empty() {
+            fname.to_string_lossy().into_owned()
+        } else {
+            format!("{rel_prefix}/{}", fname.to_string_lossy())
+        };
+        let c_fname = CString::new(fname.as_bytes()).map_err(|_| SandboxError::invalid_arg("filename contains NUL"))?;
+        let meta = fs::symlink_metadata(&sp)?;
+        let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
+        let dst_exists = unsafe {
+            libc::fstatat(dst_fd.as_raw_fd(), c_fname.as_ptr(), &mut dst_st, libc::AT_SYMLINK_NOFOLLOW)
+        } == 0;
+        let dst_ftype = if dst_exists { dst_st.st_mode & libc::S_IFMT } else { 0 };
+
+        if meta.file_type().is_dir() {
+            if dst_exists {
+                if dst_ftype == libc::S_IFLNK {
+                    return Err(SandboxError::path_escape(format!("refusing to follow destination symlink '/workspace/{child_rel}'")));
+                }
+                if dst_ftype != libc::S_IFDIR {
+                    return Err(SandboxError::invalid_arg(format!("destination '/workspace/{child_rel}' exists and is not a directory")));
+                }
+            } else if apply && unsafe { libc::mkdirat(dst_fd.as_raw_fd(), c_fname.as_ptr(), 0o755) } < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(SandboxError::io(&child_rel, err));
+                }
+            }
+            if dst_exists || apply {
+                let child_fd = unsafe {
+                    libc::openat(dst_fd.as_raw_fd(), c_fname.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                };
+                if child_fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(match err.raw_os_error() {
+                        Some(libc::ELOOP) => SandboxError::path_escape(format!("refusing to follow destination symlink '/workspace/{child_rel}'")),
+                        Some(libc::ENOTDIR) => SandboxError::invalid_arg(format!("destination '/workspace/{child_rel}' exists and is not a directory")),
+                        _ => SandboxError::io(&child_rel, err),
+                    });
+                }
+                let child_dir = unsafe { fs::File::from_raw_fd(child_fd) };
+                let (sa, sr) = walk_confined_tree_in_fd(ws_root, &sp, &child_dir, &child_rel, apply, depth + 1)?;
+                added = added.saturating_add(sa);
+                replaced = replaced.saturating_add(sr);
+            } else {
+                // Dry-run sizing pass when destination subdir does not exist yet.
+                let (sa, sr) = walk_dry_run_new_subtree(&sp, &child_rel, depth + 1)?;
+                added = added.saturating_add(sa);
+                replaced = replaced.saturating_add(sr);
+            }
+        } else if meta.file_type().is_symlink() {
+            let target = fs::read_link(&sp)?;
+            let ts = target.to_str().ok_or_else(|| SandboxError::path_escape(format!("non-UTF-8 symlink target in '{}'", sp.display())))?;
+            validate_safe_symlink_target(&child_rel, ts)?;
+            if apply {
+                if dst_exists {
+                    if dst_ftype == libc::S_IFDIR {
+                        let proc_child = PathBuf::from(format!("/proc/self/fd/{}", dst_fd.as_raw_fd())).join(&fname);
+                        force_remove_dir_all(&proc_child)?;
+                    } else if unsafe { libc::unlinkat(dst_fd.as_raw_fd(), c_fname.as_ptr(), 0) } != 0 {
+                        return Err(SandboxError::io(&child_rel, std::io::Error::last_os_error()));
+                    }
+                }
+                let c_target = CString::new(target.as_os_str().as_bytes()).map_err(|_| SandboxError::invalid_arg("symlink target contains NUL"))?;
+                if unsafe { libc::symlinkat(c_target.as_ptr(), dst_fd.as_raw_fd(), c_fname.as_ptr()) } != 0 {
+                    return Err(SandboxError::io(&child_rel, std::io::Error::last_os_error()));
+                }
+            } else if dst_exists {
+                if dst_ftype == libc::S_IFDIR {
+                    return Err(SandboxError::invalid_arg(format!("cannot overwrite existing directory '/workspace/{child_rel}' with a symlink")));
+                }
+                if dst_ftype == libc::S_IFREG {
+                    replaced = replaced.saturating_add(dst_st.st_size.max(0) as u64);
+                }
+            }
+        } else if meta.file_type().is_file() {
+            if dst_exists {
+                if dst_ftype == libc::S_IFLNK {
+                    return Err(SandboxError::path_escape(format!("refusing to overwrite destination symlink '/workspace/{child_rel}'")));
+                }
+                if dst_ftype != libc::S_IFREG {
+                    return Err(SandboxError::invalid_arg(format!("destination '/workspace/{child_rel}' is not a regular file")));
+                }
+            }
+            if apply {
+                let mut src_f = open_regular_file_nofollow(&sp, &sp.display().to_string())?;
+                let src_mode = src_f.metadata()?.permissions().mode() & 0o0777;
+                atomic_write_in_dir_fd_with(ws_root, dst_fd, &fname, src_mode | 0o600, |df| {
+                    std::io::Seek::seek(&mut src_f, std::io::SeekFrom::Start(0))?;
+                    std::io::copy(&mut src_f, df).map(|_| ())
+                })?;
+            } else {
+                if dst_exists { replaced = replaced.saturating_add(dst_st.st_size.max(0) as u64); }
+                added = added.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok((added, replaced))
+}
+
+#[cfg(target_os = "linux")]
+fn walk_dry_run_new_subtree(src: &Path, rel_prefix: &str, depth: usize) -> Result<(u64, u64)> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(SandboxError::invalid_arg(format!(
+            "host source directory nesting exceeds maximum supported depth ({MAX_WALK_DEPTH})"
+        )));
+    }
+    let mut added = 0u64;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let (sp, fname) = (entry.path(), entry.file_name());
+        let child_rel = format!("{rel_prefix}/{}", fname.to_string_lossy());
+        let meta = fs::symlink_metadata(&sp)?;
+        if meta.file_type().is_dir() {
+            added = added.saturating_add(walk_dry_run_new_subtree(&sp, &child_rel, depth + 1)?.0);
+        } else if meta.file_type().is_symlink() {
+            let target = fs::read_link(&sp)?;
+            let ts = target.to_str().ok_or_else(|| SandboxError::path_escape(format!("non-UTF-8 symlink target in '{}'", sp.display())))?;
+            validate_safe_symlink_target(&child_rel, ts)?;
+        } else if meta.file_type().is_file() {
+            added = added.saturating_add(meta.len());
+        }
+    }
+    Ok((added, 0))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn check_dst_dir(dst: &Path, create: bool) -> Result<()> {
     match fs::symlink_metadata(dst) {
         Ok(m) if m.file_type().is_symlink() => Err(SandboxError::path_escape(format!("refusing to follow destination symlink '{}'", dst.display()))),
@@ -662,7 +1286,13 @@ fn check_dst_dir(dst: &Path, create: bool) -> Result<()> {
     }
 }
 
-fn walk_confined_tree_in(src: &Path, dst: &Path, rel_prefix: &str, apply: bool, stage_dir: Option<&Path>) -> Result<(u64, u64)> {
+#[cfg(not(target_os = "linux"))]
+fn walk_confined_tree_in(src: &Path, dst: &Path, rel_prefix: &str, apply: bool, stage_dir: Option<&Path>, depth: usize) -> Result<(u64, u64)> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(SandboxError::invalid_arg(format!(
+            "host source directory nesting exceeds maximum supported depth ({MAX_WALK_DEPTH})"
+        )));
+    }
     check_dst_dir(dst, apply)?;
     let (mut added, mut replaced) = (0u64, 0u64);
     for entry in fs::read_dir(src)? {
@@ -672,7 +1302,7 @@ fn walk_confined_tree_in(src: &Path, dst: &Path, rel_prefix: &str, apply: bool, 
         let child_rel = if rel_prefix.is_empty() { fname.to_string_lossy().into_owned() } else { format!("{rel_prefix}/{}", fname.to_string_lossy()) };
         let meta = fs::symlink_metadata(&sp)?;
         if meta.file_type().is_dir() {
-            let (sa, sr) = walk_confined_tree_in(&sp, &dp, &child_rel, apply, stage_dir)?;
+            let (sa, sr) = walk_confined_tree_in(&sp, &dp, &child_rel, apply, stage_dir, depth + 1)?;
             added = added.saturating_add(sa);
             replaced = replaced.saturating_add(sr);
         } else if meta.file_type().is_symlink() {
@@ -866,7 +1496,7 @@ pub fn fs_grep(layout: &SandboxLayout, opts: &FsGrepOptions) -> Result<FsGrepOut
     let bp = rel_to_str(&base_rel)?;
     let prefix_slash = if bp.is_empty() { String::new() } else { format!("{bp}/") };
     let (ws_root, deadline) = (layout.workspace_dir(), Instant::now() + MAX_GREP_DURATION);
-    let (mut matches, mut files_scanned, mut bytes_scanned, mut truncated) = (Vec::<FsGrepMatch>::new(), 0usize, 0usize, false);
+    let (mut matches, mut files_scanned, mut bytes_scanned, mut output_bytes, mut truncated) = (Vec::<FsGrepMatch>::new(), 0usize, 0usize, 0usize, false);
 
     if visit_confined_plain_entries(&ws_root, &base_rel, false, Some(deadline), MAX_WALK_VISITED_ENTRIES, |rel_str, rel_buf, kind, size| {
         if Instant::now() >= deadline || bytes_scanned >= MAX_GREP_TOTAL_SCAN_BYTES { truncated = true; return Ok(false); }
@@ -886,7 +1516,7 @@ pub fn fs_grep(layout: &SandboxLayout, opts: &FsGrepOptions) -> Result<FsGrepOut
         }
         files_scanned += 1;
         bytes_scanned = bytes_scanned.saturating_add(buf.len());
-        if grep_text_bytes(&format!("/workspace/{rel_str}"), &buf, &regex, opts.context_before, opts.context_after, max_matches, &mut matches) {
+        if grep_text_bytes_with_budget(&format!("/workspace/{rel_str}"), &buf, &regex, opts.context_before, opts.context_after, max_matches, &mut output_bytes, MAX_GREP_OUTPUT_BYTES, &mut matches) {
             truncated = true;
             return Ok(false);
         }

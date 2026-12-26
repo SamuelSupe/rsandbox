@@ -1,6 +1,6 @@
 # Formal Specification, Proofs, and Counterexamples of Implicit Invariants in `rsandbox`
 
-> **Scope**: Exhaustive formal analysis of **42 implicit safety, security, concurrency, crash-recovery, cryptographic, and algorithmic invariants** across `rsandbox` (`src/`), `rsandbox-orch` (`crates/rsandbox-orch/src/`), the Vault/OpenBao secret subsystem (`src/secret/`), the TypeScript/Python SDKs (`sdks/`), and the Web UI (`ui/`).
+> **Scope (`v0.5.7`)**: Exhaustive formal analysis of **44 implicit safety, security, concurrency, crash-recovery, cryptographic, and algorithmic invariants** across `rsandbox` (`src/`), `rsandbox-orch` (`crates/rsandbox-orch/src/`), the Vault/OpenBao secret subsystem (`src/secret/`), the TypeScript/Python SDKs (`sdks/`), and the Web UI (`ui/`). Verified via deterministic property-based test suites (39/39), bounded finite-state model checkers, and Z3 4.13.3 `QF_BV` SMT proofs (23/23 `unsat`) over actual emitted Seccomp-BPF bytecode.
 >
 > **Status Taxonomy**:
 > - **PROVEN**: Holds in the codebase; accompanied by a formal proof and property-based verification.
@@ -16,10 +16,10 @@
 | **I-01** | Crypto | AEAD Chunk Framing Integrity & Cross-Context Non-Transferability | Holds | **PROVEN** | `tests/property_tests.rs::prop_aead_roundtrip_tamper_and_aad_swap_defense` |
 | **I-02** | Crypto | Framed Wire-Length Monotonicity & Non-Overflow | Violated | **RESTORED & PROVEN** | `tests/property_tests.rs::prop_encrypted_framed_size_no_overflow_and_exact_wire_len` |
 | **I-03** | Crypto/FS | Stage 1 Live Tmpfs Confinement (`SYNC_IN` / `FLUSH_NOW`) | Violated (CRITICAL) | **RESTORED & PROVEN** | `src/storage/encrypted_ws.rs` anchored `openat(O_DIRECTORY\|O_NOFOLLOW)` + `(dev,ino)` |
-| **I-04** | Crypto/FS | Delta In-Place Flush Equivalence & Crash-Recovery Atomicity | N/A (new fast path) | **PROVEN** | `tests/property_tests.rs::prop_enc_delta_flush_equivalence_and_crash_recovery` |
+| **I-04** | Crypto/FS | Delta In-Place Flush Equivalence, POSIX Durability & Crash-Recovery Atomicity | Violated (power-loss `FM-02`) | **RESTORED & PROVEN** | `tests/property_tests.rs::prop_enc_delta_flush_equivalence_and_crash_recovery` + 24-state crash MC |
 | **I-05** | Crypto/Sync | Encrypted Sandbox Anti-Downgrade & `sandbox_id` Binding | Violated (HIGH) | **RESTORED & PROVEN** | `tests/property_tests.rs::prop_sync_rejects_sandbox_id_mismatch_and_encryption_downgrade` |
 | **I-06** | Crypto/Sync | Encrypted Index / Sync Blob Completeness (`.rsbx_*` Filenames) | Violated (HIGH) | **RESTORED & PROVEN** | `tests/property_tests.rs::prop_encrypted_ws_rsbx_prefixed_filenames_survive_sync` |
-| **I-07** | Kernel | Seccomp-BPF `prctl(PR_SET_DUMPABLE, 0)` 64-bit Non-Bypass | Violated (CRITICAL) | **RESTORED & PROVEN** | `tests/property_tests.rs::prop_seccomp_prctl_dumpable_blocks_high_bits_and_non_one_arg1` |
+| **I-07** | Kernel | Seccomp-BPF 64-bit Non-Bypass (`prctl`, `ioctl` TTY & `socket`/`socketpair` Domains) | Violated (CRITICAL + `RT-08`) | **RESTORED & PROVEN** | `prop_seccomp_prctl_dumpable_*`, `prop_seccomp_ioctl_tty_and_socket_domain_guards_64bit_non_bypass` + 23/23 Z3 `QF_BV` |
 | **I-08** | Kernel | `CliBound` Executable Mapping Allowlist & OpenSSL Config Masking | Violated (HIGH) | **RESTORED & PROVEN** | `tests/property_tests.rs::prop_caller_id_exec_mapping_allowlist_blocks_writable_paths` |
 | **I-09** | Kernel | Per-CLI Socket Ownership Authenticity (`CallerVerifier`) | Violated (CRITICAL) | **REFUTED (Counterexample C1)** | Architectural OS boundary (`SCM_RIGHTS` in-flight FD hiding) |
 | **I-10** | Network | L7 Host/SNI Canonicality, ECH/ESNI Blocking & RFC 6890 SSRF | Violated (HIGH) | **RESTORED & PROVEN** | `tests/property_tests.rs::prop_net_rule_l7_and_ssrf_reject_multidot_ech_and_special_ipv6` |
@@ -34,7 +34,7 @@
 | **I-19** | Storage | `LocalBucketStore` Prefix-Pruning Exactness | N/A (new fast path) | **PROVEN** | `tests/property_tests.rs::prop_local_bucket_prefix_pruning_matches_full_scan` |
 | **I-20** | Storage | Strict `DataMountSpec` `enc=` Prefix Parsing | Violated (MED) | **RESTORED & PROVEN** | `tests/property_tests.rs::prop_data_mount_parse_strict_enc_prefix` |
 | **I-21** | Distributed | Monotonic `lease_epoch` Fencing & Non-Resurrection After Delete | Violated (HIGH) | **RESTORED & PROVEN** | `tests/property_tests.rs::prop_sync_check_fence_blocks_post_delete_resurrection` |
-| **I-22** | Distributed | Cross-Sandbox `ObjectStoreRw` Prefix Exclusion & Volume Fencing | Violated (HIGH) | **PARTIALLY RESTORED / BOUNDED (C2)** | `crates/rsandbox-orch/tests/property_tests.rs::prop_rw_volume_cross_sandbox_prefix_exclusion` |
+| **I-22** | Distributed | Cross-Sandbox `ObjectStoreRw` Prefix Exclusion & Storage-Level Volume Fencing (`_volumes/`) | Violated (HIGH + `FM-04`) | **RESTORED & BOUNDED (C2)** | `prop_rw_volume_cross_sandbox_prefix_exclusion`, `prop_volume_write_fence_cross_sandbox_exclusion_and_epoch_monotonicity` |
 | **I-23** | Distributed | Cluster Lifecycle Safety (Fork Singleflight, `Terminating` Lease, Offline Uncordon, Local Pin, Warm Digest, Fork Profile) | Violated (CRIT/HIGH) | **RESTORED & PROVEN** | `crates/rsandbox-orch/tests/property_tests.rs::prop_controller_uncordon_heartbeat_pin_warm_claim_and_fork_profile` |
 | **I-24** | Auth/Crypto | HMAC Ticket Domain Separation (`LeaseTicket` vs `PtyTicket`) & KMS File Hygiene | Holds / Violated (KMS) | **RESTORED & PROVEN** | `prop_ticket_domain_separation_and_tamper_rejection`, `prop_kms_key_loading_preserves_spaces_strips_crlf_and_caps_size` |
 | **I-25** | Redaction | Wu-Manber Leftmost-Longest Equivalence, Non-Self-Corruption & Base64 Core Bound | Violated (MED) | **RESTORED & BOUNDED (C4)** | `crates/rsandbox-orch/tests/property_tests.rs::prop_secret_redactor_completeness_variants_and_no_self_corruption` |
@@ -55,6 +55,8 @@
 | **I-40** | OIDC/RBAC | Fail-Closed Console RBAC, Strict Same-Origin/CSRF & Auth-Header Precedence | N/A (`v0.5.0`) | **PROVEN** | `crates/rsandbox-orch/tests/oidc_e2e.rs::oidc_hardened_origin_auth_headers_cooldown_concurrency_and_cli_validation` |
 | **I-41** | Storage/Sync | Crash-Atomic Multi-Layer Commits, Versioned Object GC, Snapshot Generation Isolation & Fail-Closed Deletion Markers | Violated (`v0.5.0` audits R1–R4) | **RESTORED & PROVEN** | `tests/p1_audit_regressions.rs`, `tests/p1_round2_regressions.rs`, `tests/p1_round3_regressions.rs`, `tests/p1_round4_regressions.rs` |
 | **I-42** | Orch/Sessions | Mixed-Version Compatibility, Idempotent Fork Recovery, Snapshot Session Invalidation & Causal REPL Output Draining | Violated (`v0.5.0` audits R1–R4) | **RESTORED & PROVEN** | `crates/rsandbox-orch/tests/p1_orch_regressions.rs`, `crates/rsandbox-orch/tests/pg_ha_e2e.rs` |
+| **I-43** | Concurrency/Sync | Interactive Subprocess Startup-Lock Synchronization & Teardown/Cancellation Flush Mutual Exclusion | Violated (`FM-05`/`FM-06`/`OR-05`/`OR-07`) | **RESTORED & PROVEN** | `prop_session_busy_recovers_to_failed_on_cancellation`, `p1_orch_regressions.rs` + bounded FSM MC |
+| **I-44** | Clients/API | Client URL Single-Segment Path & Keychain Key Canonicalization + Scoped 403 Direct-Worker Fallback | Violated (`OR-01`/`OR-10`/`OR-13`) | **RESTORED & PROVEN** | `sdks/typescript/tests/unit.test.mjs`, `sdks/python/tests/test_unit.py`, `ui/tests/unit.test.mjs`, `ctl.rs` |
 
 ---
 
@@ -107,23 +109,27 @@ $$\forall \text{op} \in \{\text{SYNC\_IN}, \text{FLUSH\_NOW}\}, \forall \text{co
 
 ---
 
-### I-04: Delta In-Place Flush Equivalence & Crash-Recovery Atomicity — **PROVEN**
+### I-04: Delta In-Place Flush Equivalence, POSIX Durability & Crash-Recovery Atomicity — **RESTORED & PROVEN**
 
 **Formal Specification**:
-Let $W$ be the plaintext workspace tree in `tmpfs`, $E_t$ the encrypted on-disk workspace directory, and $I_t = \text{Index}(E_t)$ the authenticated `.encrypted_index.json` at step $t$. Let $\text{FullFlush}(W)$ be the reference full re-encryption, and $\text{DeltaFlush}(W, E_t, I_t)$ be the O($M$) incremental flush for $M$ changed paths.
+Let $W$ be the plaintext workspace tree in `tmpfs`, $E_t$ the encrypted on-disk workspace directory (`ct_root`), and $I_t = \text{Index}(E_t)$ the authenticated `.encrypted_index.json` at step $t$. Let $\text{FullFlush}(W)$ be the reference full re-encryption, and $\text{DeltaFlush}(W, E_t, I_t)$ be the O($M$) incremental flush for $M$ changed paths (`flush_tmpfs_to_encrypted_dir_returning_index` and `commit_encrypted_delta_with_deletes` in `src/storage/encrypted_ws.rs`).
 1. *(Functional Equivalence)* For any mutation sequence $W_0 \to W_1 \to \dots \to W_k$, decrypting $\text{DeltaFlush}(W_k, E_{k-1}, I_{k-1})$ yields a tree bit-for-bit identical (content, mode, symlink targets, directory structure) to decrypting $\text{FullFlush}(W_k)$.
-2. *(Crash Recovery)* If power loss / `SIGKILL` occurs at any atomic step during $\text{DeltaFlush}$:
-   - Before atomic rename of `.encrypted_index.json.pending` $\to$ `.encrypted_index.json`: `recover_flush_paths` restores/keeps every ciphertext file referenced by $I_{t-1}$ (originals are moved to `.rsbx_del_*` staging rather than unlinked until after the new index commits) and removes orphan `.rsbx_new_*` staging blobs, leaving valid state $E_{t-1}$.
-   - After atomic rename of `.encrypted_index.json`: every entry in $I_t$ already has its ciphertext blob renamed into place (for new/modified paths) or untouched (for unchanged paths), and `recover_flush_paths` deletes leftover `.rsbx_del_*` backups, leaving valid state $E_t$.
+2. *(SIGKILL & Power-Loss Crash Atomicity)* If `SIGKILL` or host power loss occurs at any atomic step during $\text{DeltaFlush}$ (or during a full-swap fallback using `.previous` + `.staging`) — or even partway through a prior `recover_flush_paths` attempt (double-crash):
+   - Before durable commit of `.encrypted_index.json.pending` $\to$ `.encrypted_index.json`: `recover_flush_paths` validates the full `.delta_added.json` manifest before unlinking newly added uncommitted blobs, restores replaced/deleted blobs from `.delta_bak` (or swaps `.previous` back to `ct_root`), propagates I/O errors without discarding backups, and yields valid committed state $E_{t-1}$ with zero orphan artifacts.
+   - After durable commit of `.encrypted_index.json`: every entry in $I_t$ already has its fsynced ciphertext blob durably renamed into `ct_root`, and `recover_flush_paths` removes leftover `.delta_bak` / `.delta_added.json` / `.previous` / `.staging`, leaving valid state $E_t$.
 
-**Proof**:
-Every transition in `flush_tmpfs_to_encrypted_delta` follows the strict commit-point order:
-1. Write all new/modified blobs to `.rsbx_new_*` (unreferenced by $I_{t-1}$).
-2. Write `.encrypted_index.json.pending` recording $(I_t, \text{staged ops})$.
-3. Move overwritten/deleted old blobs to `.rsbx_del_*`, move `.rsbx_new_*` into final paths.
-4. **Commit point**: atomic `rename(.encrypted_index.json.pending, .encrypted_index.json)` + `sync_dir`.
-5. Unlink `.rsbx_del_*`.
-Because `.encrypted_index.json` is never mutated before Step 4 and no $I_{t-1}$ blob is destroyed before Step 5, crash at Steps 1–3 rolls back losslessly to $E_{t-1}$, and crash at Steps 4–5 rolls forward cleanly to $E_t$. Verified across randomized mutation & injected-crash schedules in `prop_enc_delta_flush_equivalence_and_crash_recovery`. $\square$
+**Counterexample (`v0.5.6` — `FM-02`)**:
+In `v0.5.6`, `flush_tmpfs_to_encrypted_dir_returning_index` encrypted staged blobs without calling `sync_data()` and renamed `.encrypted_index.json.pending` over `.encrypted_index.json` without `sync_dir` barriers on modified ciphertext directories or the index parent directory. Under host power loss (reordered ext4/XFS metadata/data writeback), the renamed index could survive pointing to an unpersisted or zero-length ciphertext inode (`CryptoAuthFailed`).
+
+**Fix & Proof**:
+Both `flush_tmpfs_to_encrypted_dir_returning_index` and `commit_encrypted_delta_with_deletes` (`src/storage/encrypted_ws.rs`) enforce the strict POSIX durability commit protocol:
+1. Stage all new/modified blobs into `ct_root.staging` via `encrypt_reader_to_stage_synced` (calling `File::sync_data()` before close).
+2. Persist `.encrypted_index.json.pending` via `save_encrypted_index_at` (`atomic_write_file(..., fsync=true)`).
+3. Back up every overwritten/deleted pre-existing blob into `ct_root.delta_bak` (`hard_link` or `copy_file_atomic(..., fsync=true)`), persist newly added relative paths in `ct_root.delta_added.json` (`atomic_write_file(..., fsync=true)`), and call `sync_dirs_for_rels(&delta_bak, ...)`.
+4. Rename staged blobs into `ct_root`, unlink deleted blobs, and issue `sync_dirs_for_rels(ct_root, ...)` + `sync_dir(index_parent)` before the commit point.
+5. **Commit point**: atomic `rename(.encrypted_index.json.pending, .encrypted_index.json)` followed by `sync_dir(index_parent)`.
+6. Clean up `.delta_bak`, `.delta_added.json`, and `.staging`.
+Full-swap fallback likewise calls `sync_dirs_for_rels(&stage_path, ...)`, swaps `ct_root -> .previous` and `.staging -> ct_root`, issues `sync_dir(ct_parent)` / `sync_dir(index_parent)`, commits `.pending -> index_path`, and calls `sync_dir(index_parent)`. Exhaustive bounded model checking over all 24 power-loss & mid-recovery crash states yields **0 violations**; verified with double-crash recovery idempotency in `prop_enc_delta_flush_equivalence_and_crash_recovery`. $\square$
 
 ---
 
@@ -158,17 +164,26 @@ Creating a valid guest file `/workspace/.rsbx_tmp_foo` (or `.rsbx_enc_*`, `.rsbx
 
 ## Domain B — Kernel & Network Isolation (I-07 .. I-11)
 
-### I-07: Seccomp-BPF `prctl(PR_SET_DUMPABLE, 0)` 64-bit Non-Bypass — **RESTORED & PROVEN**
+### I-07: Seccomp-BPF 64-bit Non-Bypass (`prctl`, `ioctl` TTY & `socket`/`socketpair` Domains) — **RESTORED & PROVEN**
 
 **Formal Specification**:
-Let `struct seccomp_data { nr, arch, instruction_pointer, args[6] }` represent an x86_64 or aarch64 syscall invocation where `nr == SYS_prctl`. On Linux, `SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, ...)` truncates `args[0]` to `u32` (`option = args[0] as u32`).
-$$\forall a_0, a_1 \in [0, 2^{64}-1]: \quad ((a_0 \bmod 2^{32}) = \text{PR\_SET\_DUMPABLE} \land a_1 \ne 1) \implies \text{BPF}(SYS\_prctl, a_0, a_1) = \text{SECCOMP\_RET\_ERRNO}(\text{EPERM}).$$
+Let `struct seccomp_data { nr, arch, instruction_pointer, args[6] }` represent an `x86_64` or `aarch64` syscall invocation evaluated by the installed Seccomp-BPF filter (`src/runtime/linux/seccomp.rs`):
+1. *(Architecture & ABI Confinement)* Any `arch != EXPECTED_AUDIT_ARCH` (or `x32` ABI `nr >= 0x4000_0000` on `x86_64`) terminates immediately with `SECCOMP_RET_KILL_PROCESS`.
+2. *(`prctl(PR_SET_DUMPABLE, arg1)` 64-bit Non-Bypass)* Matching `SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, ...)`:
+   $$\forall a_0, a_1 \in [0, 2^{64}-1]: \quad ((a_0 \bmod 2^{32}) = \text{PR\_SET\_DUMPABLE} \land a_1 \ne 1) \implies \text{BPF}(SYS\_prctl, a_0, a_1) = \text{SECCOMP\_RET\_ERRNO}(\text{EPERM}).$$
+3. *(`ioctl` Host-TTY Injection Guard — `RT-08`)* Matching `SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)`:
+   $$\forall a_0, a_1 \in [0, 2^{64}-1]: \quad (a_1 \bmod 2^{32}) \in \{\texttt{TIOCSTI}=0\text{x}5412,\; \texttt{TIOCLINUX}=0\text{x}541\text{C}\} \implies \text{BPF}(SYS\_ioctl, a_0, a_1) = \text{SECCOMP\_RET\_ERRNO}(\text{EPERM}).$$
+4. *(`socket`/`socketpair` Address-Family Allowlist — `RT-08`)* Matching 32-bit `int family` on `args[0]`:
+   $$\forall \text{nr} \in \{SYS\_socket, SYS\_socketpair\}, \forall a_0 \in [0, 2^{64}-1]: \quad (a_0 \bmod 2^{32}) \notin \{1, 2, 10, 16\} \implies \text{BPF}(\text{nr}, a_0, \dots) = \text{SECCOMP\_RET\_ERRNO}(\text{EPERM}),$$
+   blocking non-netns-isolated families (`AF_VSOCK = 40`, `AF_PACKET = 17`, `AF_ALG = 38`, `AF_BLUETOOTH = 31`, `AF_XDP = 44`, etc.) while allowing `AF_UNIX` (1), `AF_INET` (2), `AF_INET6` (10), and `AF_NETLINK` (16).
+5. *(Structural Soundness & Accumulator Preservation)* Every jump offset stays within filter bounds, no guard rule collides with `blocked_syscalls`, and every guard snippet leaves accumulator `A == nr` intact on fallthrough.
 
-**Counterexample (Baseline `97dea76`, `src/runtime/linux/seccomp.rs:154-165`)**:
-`a_0 = (1u64 << 32) | 4` (`PR_SET_DUMPABLE = 4`), `a_1 = 0`. The old BPF loaded `args[0].hi` (offset 20), saw `1 != 0`, and jumped directly to `SECCOMP_RET_ALLOW`, allowing the guest to make itself non-dumpable and blind `/proc/<pid>` inspection.
+**Counterexamples**:
+- *(Baseline `97dea76`, `src/runtime/linux/seccomp.rs:154-165`)*: `a_0 = (1u64 << 32) | 4`, `a_1 = 0` bypassed the old `prctl` BPF check on `args[0].hi != 0`.
+- *(`v0.5.6`, `RT-08`)*: `ioctl(fd, TIOCSTI/TIOCLINUX)` and `socket(AF_VSOCK/AF_PACKET/...)` were not filtered by seccomp, permitting TTY keystroke injection or non-netns socket creation.
 
 **Fix & Proof**:
-The repaired BPF program (`src/runtime/linux/seccomp.rs`) unconditionally checks `args[0].lo == PR_SET_DUMPABLE` (ignoring `args[0].hi` completely, matching the kernel C ABI `int option` truncation!). When `args[0].lo == PR_SET_DUMPABLE`, it allows **only** when `args[1].hi == 0 && args[1].lo == 1` (`SUID_DUMP_USER`), returning `EPERM` for every other `(args[0].hi, args[1])` pair. Exhaustively verified by simulating the BPF bytecode across randomized 64-bit `(hi, lo)` inputs in `prop_seccomp_prctl_dumpable_blocks_high_bits_and_non_one_arg1`. $\square$
+`seccomp_prctl_dumpable_guard`, `seccomp_ioctl_tty_guard`, and `seccomp_socket_domain_guard` (`src/runtime/linux/seccomp.rs`) all match the kernel's exact 32-bit `lo`-word truncation semantics on `int`/`unsigned int` arguments and check full 64-bit `(hi, lo)` for `unsigned long arg1` on `prctl`. Symbolic execution of the complete assembled filter bytecode in Z3 4.13.3 (`QF_BV`) proves **23/23 properties `unsat`** (12 `x86_64` over 147 instructions / 51 blocked syscalls + 11 `aarch64` over 137 instructions / 47 blocked syscalls). Verified by `prop_seccomp_prctl_dumpable_blocks_high_bits_and_non_one_arg1` and `prop_seccomp_ioctl_tty_and_socket_domain_guards_64bit_non_bypass`. $\square$
 
 ---
 
@@ -183,7 +198,7 @@ In rootless `--writable-rootfs` + `CliBound` mode:
 Writing `/etc/libevil.so` + `/etc/ssl/openssl.cnf` in a rootless `--writable-rootfs` image without a pre-existing `openssl.cnf` caused `curl` to load `/etc/libevil.so`; `map_files` returned `EACCES` (fail-open) and `/etc/` was absent from the denylist.
 
 **Fix & Proof**:
-`is_allowed_cli_exec_mapping` switches from denylist to a strict prefix allowlist of read-only-locked library directories (`/lib/`, `/lib64/`, `/usr/lib/`, `/usr/lib64/`, `/usr/libexec/`, plus exact `bound_binary_path` and `[vdso]`/`[vsyscall]` kernel mappings, rejecting `..`, `(deleted)`, `/memfd:`), and `mount.rs` unconditionally creates-and-masks `/etc/ssl/openssl.cnf` with an empty read-only bind mount. Verified by `prop_caller_id_exec_mapping_allowlist_blocks_writable_paths`. $\square$
+`is_allowed_cli_exec_mapping` switches from denylist to a strict prefix allowlist of read-only-locked library directories (`/lib/`, `/lib64/`, `/usr/lib/`, `/usr/lib64/`, `/usr/libexec/`, `/usr/local/lib/`, `/usr/local/lib64/`, plus exact `bound_binary_path` and `[vdso]`/`[vsyscall]` kernel mappings, rejecting `..`, `(deleted)`, `/memfd:`, and `/upper/`), complemented by `/proc/<pid>/smaps` (`Anonymous`/`Swap` non-zero detection for writable/COW-patched code pages) and `/proc/<pid>/mountinfo` read-only mount checks in `caller_id.rs`. `mount.rs` + `landlock.rs` recursively lock `/usr`, `/etc/ssl`, and all `extra_locked_system_paths` (non-standard `--allow-cmds` `PATH` directories and non-`/usr` sealed CLI ancestor trees) read-only while excluding them from Landlock `full_rw`, sanitize writable `PATH` entries, and unconditionally mask `/etc/ssl/openssl.cnf` with an empty read-only bind mount. Verified by `prop_caller_id_exec_mapping_allowlist_blocks_writable_paths` and `tests/linux_isolation.rs`. $\square$
 
 ---
 
@@ -339,7 +354,7 @@ For any untrusted SQL executed via `db_query` / `db_exec` with quota $Q$:
 - `CREATE VIEW v AS SELECT hex(name), sql FROM sqlite_master; SELECT * FROM v;` bypassed top-level catalog filtering.
 
 **Fix & Proof**:
-`with_rw_conn` installs connection hardening + timeout before `PRAGMA journal_mode = DELETE`; `apply_precommit_page_limit` caps both `main.max_page_count` and `temp.max_page_count`; the authorizer rejects `AuthAction::Pragma` when `pragma_value.is_none()` on arg-taking pragmas and rejects `CreateView`/`CreateTempView`/`CreateTrigger` referencing `sqlite_master`/`sqlite_schema`/`sqlite_temp_master`/`sqlite_temp_schema`; `checkpoint_sqlite_wals_in_dir` enforces `depth <= 64`. Verified by `prop_sqlite_blocks_pragma_tvf_view_catalog_and_temp_quota`. $\square$
+`with_rw_conn` installs connection hardening + timeout before `PRAGMA journal_mode = DELETE`; `apply_precommit_page_limit` caps both `main.max_page_count` and `temp.max_page_count`; the authorizer rejects `AuthAction::Pragma` when `pragma_value.is_none()` on arg-taking pragmas and rejects `CreateView`/`CreateTempView`/`CreateTrigger` referencing `sqlite_master`/`sqlite_schema`/`sqlite_temp_master`/`sqlite_temp_schema`; `rewrite_catalog_references` uses a parenthesized scope FSM to filter `__rsandbox_*` strictly at table-reference positions (including single-quoted `'sqlite_master'` / `main.'sqlite_master'` while preserving aliases, column names, DDL, and CTE shadowing); Linux `open_ro_conn` resolves workspace symlinks via `resolve_confined_leaf_beneath` before locating `-wal`/`-shm` sidecars (`ST-06`/`ST-07`); and `checkpoint_sqlite_wals_in_dir` enforces `depth <= 64`. Verified by `prop_sqlite_blocks_pragma_tvf_view_catalog_and_temp_quota` and `tests/storage_and_fs.rs`. $\square$
 
 ---
 
@@ -375,24 +390,28 @@ For `enc=<id>`, `parse` strips **exactly one** leading `"enc="` prefix (and `/da
 Let `epoch` be the monotonically increasing lease counter for sandbox $S$, written to remote object storage via conditional CAS before any managed worker mutates $S$.
 $$\forall e_{\text{stale}} < e_{\text{current}} \text{ and } \forall S \text{ deleted from remote store}: \quad \text{check\_fence}(S, \text{Some}(e_{\text{stale}})) = \text{Err}(\text{LeaseFenced}).$$
 
-**Counterexample (Baseline `97dea76`, `src/storage/object_store/sync.rs:324-346`)**:
-After `delete_remote_sandbox` removed all objects under `sandboxes/{id}/` (including `workspace_manifest.json` and `fence.json`), a partitioned worker calling `sync_push_with_fence(..., Some(old_epoch))` saw `fence == None`, passed `check_fence`, and recreated `workspace_manifest.json` via `put_conditional(..., None)` — resurrecting zombie data in S3.
+**Counterexamples**:
+- *(Baseline `97dea76`, `src/storage/object_store/sync.rs:324-346`)*: After `delete_remote_sandbox` removed all objects under `sandboxes/{id}/` (including `workspace_manifest.json` and `fence.json`), a partitioned worker calling `sync_push_with_fence(..., Some(old_epoch))` saw `fence == None`, passed `check_fence`, and recreated `workspace_manifest.json` via `put_conditional(..., None)` — resurrecting zombie data in S3.
+- *(`v0.5.6`, `FM-03` / `ST-05`)*: `sync_push_with_fence` passed `require_existing_fence = local_state.is_some()`. If a sandbox had received `write_fence` from the controller and was destroyed *before* its first successful push (`local_state == None`), a stale worker passed `require_existing_fence = false` and resurrected the deleted sandbox.
 
 **Fix & Proof**:
-In `check_fence`, when `expected_epoch.is_some()` and `fence.is_none()` (managed fenced pushes always establish a fence via `write_fence` first), fail closed with `ErrorCode::LeaseFenced`. Since `delete_remote_sandbox` removes `fence.json`, any partitioned worker holding an old lease epoch is unconditionally rejected and cannot recreate the deleted sandbox. Verified by `prop_sync_check_fence_blocks_post_delete_resurrection`. $\square$
+`sync_push_with_fence` now passes `require_existing_fence = true` unconditionally whenever `expected_epoch.is_some()` (managed fenced pushes always establish a fence via `write_fence` first). When `fence.is_none()`, `check_fence` fails closed with `ErrorCode::LeaseFenced` regardless of whether `.sync_state.json` exists locally. Bounded FSM verification across all 25 reachable lease/delete/push states yields **0 resurrections**; both `local_state == Some` and `local_state == None` branches are verified by `prop_sync_check_fence_blocks_post_delete_resurrection`. $\square$
 
 ---
 
-### I-22: Cross-Sandbox `ObjectStoreRw` Prefix Exclusion & Volume Fencing — **PARTIALLY RESTORED / BOUNDED (Counterexample C2)**
+### I-22: Cross-Sandbox `ObjectStoreRw` Prefix Exclusion & Storage-Level Volume Fencing — **RESTORED & BOUNDED (Counterexample C2)**
 
 **Formal Specification**:
-1. *(Cluster-level Exclusion — **RESTORED & PROVEN**)* Let $\text{Active}(t)$ be the set of sandboxes in active/transitioning states (`Created`? No — `Provisioning | Running | WarmPooled | Hibernating | Stopping | Migrating | Terminating`) at time $t$, and $\text{RwPrefixes}(s)$ the normalized `ObjectStoreRw` prefixes mounted by sandbox $s$.
+1. *(Cluster-level Exclusion — **RESTORED & PROVEN**)* Let $\text{Active}(t)$ be the set of sandboxes holding or draining an RW volume (`Provisioning | Running | WarmPooled | Hibernating | Stopping | Migrating | Terminating`, plus `Failed` whenever `assigned_node.is_some() || pending_shutdown.is_some()`) at time $t$, and $\text{RwPrefixes}(s)$ the normalized `ObjectStoreRw` prefixes mounted by sandbox $s$.
 $$\forall s_1 \ne s_2 \in \text{Active}(t), \forall p_1 \in \text{RwPrefixes}(s_1), \forall p_2 \in \text{RwPrefixes}(s_2): \quad \neg\text{Overlap}(p_1, p_2),$$
-where $\text{Overlap}(a, b) \iff a = b \lor a \text{ is a path-segment prefix of } b \lor b \text{ is a path-segment prefix of } a$ (with empty root `""` overlapping all prefixes).
-2. *(Storage-level Conditional Delete / ABA — **BOUNDED: Counterexample C2**)*:
-   - **Restored**: Both local (`controller/local_backend.rs`) and PostgreSQL (`pg_store.rs`) `create_or_claim_sandbox` and `begin_wake` invoke `check_rw_volume_conflicts` atomically inside the state lock / `FOR UPDATE` transaction, rejecting overlapping cross-sandbox `ObjectStoreRw` mounts with `409 Conflict`. Verified by `prop_rw_volume_cross_sandbox_prefix_exclusion`.
-   - **Counterexample C2 (Cloud Storage API Boundary)**: On S3-compatible stores that do **not** support `DELETE If-Match`, `volume_write::apply` falls back to `etag(manifest) -> etag(key) -> unconditional delete(key)`. Against a concurrent *external* writer (or a partitioned worker that bypassed the controller lease timeout), an irreducible TOCTOU window exists between `etag(key)` and `delete(key)`. Likewise, per-key `If-None-Match: *` conditional PUT admits an ABA resurrection trace (`W1 prepares None -> D1`, pauses; `W2 creates D2 then deletes key`; `W1 resumes If-None-Match: *` and succeeds).
-   - **Trust Boundary**: Under controller-enforced cluster exclusion (Part 1) + worker lease self-fencing (`lease_ttl_secs > heartbeat_interval_secs`) + absence of external uncoordinated S3 writers, overlapping RW writes are mutually excluded at the orchestrator layer. Strong storage-level fencing against arbitrary partitioned writers requires a backend with native conditional `DELETE If-Match` plus a CAS-versioned volume manifest.
+where $\text{Overlap}(a, b) \iff a = \varepsilon \lor b = \varepsilon \lor a = b \lor a \text{ is a path-segment prefix of } b \lor b \text{ is a path-segment prefix of } a$ (so empty root `""` overlaps every prefix).
+2. *(Storage-level Volume Fencing — **RESTORED & PROVEN (`FM-04` / `OR-02`)**)* Each mounted RW volume prefix $p$ carries an object-store CAS fence record at `_volumes/{sha256(norm(p))}/fence.json` storing `(prefix, owner_sandbox_id, owner_lease_epoch)`.
+   - On sandbox start/wake/handoff, `write_volume_fence` pre-checks overlapping fences against same-sandbox epoch regression (`ErrorCode::LeaseFenced`), atomically CAS-writes the new fence at `_volumes/{sha256(norm(p))}/fence.json`, and scans all strict ancestor (direct hash lookup) and strict descendant (`_volumes/` listing with segment-boundary match) overlapping fences: for any superseded distinct owner whose sandbox manifest/fence exists remotely, it advances `SyncEngine::write_fence(old_owner, ..., old_epoch + 1)` (globally fencing the partitioned prior owner in `publish`) before conditionally deleting the superseded `_volumes/*/fence.json`. This guarantees clean parent$\to$child, concurrent-siblings, and child$\to$parent handoffs without permanent false fencing.
+   - `volume_write::publish` collects all candidate directory prefixes of every uploaded/deleted key and verifies `check_volume_fences` **both** before staging and again immediately before committing the volume plan, rejecting any partitioned prior owner (even on a nested subpath!) with `ErrorCode::LeaseFenced`.
+   - Bounded multi-node partition model checking confirms **0 dual-writes** across 4 partition/handoff states; verified across exact, child$\to$parent, and parent$\to$child/concurrent-siblings handoffs by `prop_rw_volume_cross_sandbox_prefix_exclusion`, `prop_volume_write_fence_cross_sandbox_exclusion_and_epoch_monotonicity`, and `tests/lease_fencing_and_mounts.rs`.
+3. *(Storage-level Conditional Delete / External-Writer ABA — **BOUNDED: Counterexample C2**)*:
+   - **Counterexample C2 (Cloud Storage API Boundary)**: On S3-compatible stores that do **not** support `DELETE If-Match`, `volume_write::apply` falls back to `etag(manifest) -> etag(key) -> unconditional delete(key)`. Against an *external* uncoordinated S3 writer (outside `rsandbox` volume fencing), an irreducible TOCTOU window remains between `etag(key)` and `delete(key)`, and per-key `If-None-Match: *` conditional PUT admits an external ABA resurrection trace.
+   - **Trust Boundary**: Across all orchestrator-managed sandboxes (including partitioned workers whose node went `Offline`), cluster exclusion (Part 1) + `_volumes/{sha256}/fence.json` storage fencing (Part 2) mutually exclude overlapping RW writes. Full protection against external uncoordinated S3 writers requires S3 backends with native conditional `DELETE If-Match` plus a CAS-versioned volume manifest.
 
 ---
 
@@ -418,8 +437,14 @@ Six distinct state-machine invariants in `crates/rsandbox-orch` were violated in
 6. **Fork Target-Profile Policy Completeness (`ORCH-BUG-5`)**:
    - *Counterexample*: Cross-profile fork kept `source.sandbox_type` under a mismatched profile, retained parent `cfg.cli_net_bindings` (`bind_cli_net`, `max_net_mb`, `allow_private_net`), and merged rather than replaced `cfg.env`.
    - *Fix & Proof*: Controller enforces `pname == stype.profile` when `source.sandbox_type` is present; worker replaces `cfg.env` from `target_profile` and clears/rebuilds `cfg.cli_net_bindings` from `target_profile.bind_cli_net` / `max_net_mb` / `allow_private_net`.
+7. **Warm-Pool Placeholder Non-Hijackability (`FM-08`)**:
+   - *Counterexample*: An internal warm-pool placeholder (`is_warm_provisioning == true`) inserted in `Created` state could be started directly by an external `POST /v1/sandboxes/{id}/start`, bypassing warm-pool accounting and running-limit ownership.
+   - *Fix & Proof*: Both local (`local_backend.rs`) and PG (`pg_store.rs`) `begin_wake` reject `sbx.is_warm_provisioning && enforce_running_limit` with `409 Conflict`.
+8. **Cordoned Node Persistence Across `Offline` Recovery (`OR-12`)**:
+   - *Counterexample*: A `Draining` node that timed out to `Offline` lost its drained intent and silently reverted to `NodeState::Ready` on its next `heartbeat_node` or `register_node`, accepting new placements before operator uncordon.
+   - *Fix & Proof*: `NodeRecord` persists explicit `cordoned: bool` in both local `state.json` (with legacy `StateStore::load` backfill) and PostgreSQL (migrations v5/v6 backfilling both the SQL `cordoned` column and `spec` JSONB + defensive backfill in `reconcile_housekeeping_tx` / `heartbeat_node`); `heartbeat_node` and `register_node` recover an `Offline` node to `NodeState::Draining` whenever `cordoned == true`, reverting to `Ready` **only** upon explicit `uncordon_node`.
 
-All 6 transitions are verified jointly in `prop_controller_uncordon_heartbeat_pin_warm_claim_and_fork_profile`. $\square$
+All 8 transitions are verified jointly in `prop_controller_uncordon_heartbeat_pin_warm_claim_and_fork_profile`. $\square$
 
 ---
 
@@ -435,23 +460,26 @@ Verified by `prop_ticket_domain_separation_and_tamper_rejection` and `prop_kms_k
 
 ## Domain E — MCP Security, Redaction, Session Lifecycle & Clients (I-25 .. I-30)
 
-### I-25: Wu-Manber Redactor Equivalence, Non-Self-Corruption & Base64 Core Bound — **RESTORED & BOUNDED (Counterexample C4)**
+### I-25: Wu-Manber / Direct-Scan Redactor Equivalence, Non-Self-Corruption, Wrapped Base64 & JSON Number Redaction — **RESTORED & BOUNDED (Counterexample C4)**
 
 **Formal Specification**:
-Let $\mathcal{N}$ be the deduplicated needle set expanded from secrets $\mathcal{S}$ (raw, JSON-escaped, URL percent-encoded both full and `safe='/'`, standard/URL-safe Base64, and alignment-shifted Base64 cores) and $M = \texttt{"[REDACTED]"}$ the replacement marker.
-1. *(Leftmost-Longest Equivalence — **PROVEN**)* For every input $X \in \{0,1\}^*$, the Wu-Manber 2-byte shift-table matcher (`crates/rsandbox-orch/src/controller/redactor.rs`) outputs the **exact** byte sequence produced by the naive leftmost-longest greedy matcher: at each position $i$, if any needle in $\mathcal{N}$ starts at $i$, replace the longest matching needle $n^*$ with $M$ and advance to $i + |n^*|$; otherwise emit $X[i]$ and advance to $i + 1$.
-2. *(Single-Pass Non-Self-Corruption — **PROVEN**)* If a needle $n \in \mathcal{N}$ is a substring of $M$ (e.g., secret `"REDACT"`), emitted markers $M$ are **never** re-scanned, so output contains exact `[REDACTED]` rather than nested `[[REDACTED]ED]`.
-3. *(Information-Theoretic Boundary — **Counterexample C4**)*:
+Let $\mathcal{N}$ be the deduplicated needle set expanded from secrets $\mathcal{S}$ (raw, JSON-escaped, URL percent-encoded both full and `safe='/'`, form-urlencoded `+`, standard/URL-safe/unpadded Base64, and alignment-shifted Base64 cores, tagged with `is_b64`) and $M_k = \texttt{"[REDACTED:keychain:\{key\}]"}$ the per-key replacement marker.
+1. *(Leftmost-Longest & Dual-Engine Equivalence — **PROVEN**)* For every input $X \in \{0,1\}^*$, both the direct linear-scan fast path (`|N| <= DIRECT_SCAN_MAX_NEEDLES = 4`, skipping the 64 KiB shift table allocation — `PE-06`) and the Wu-Manber 2-byte shift-table matcher (`|N| > 4`, `crates/rsandbox-orch/src/controller/redactor.rs`) output the **exact** byte sequence produced by the naive leftmost-longest greedy matcher: at each position $i$, if any needle in $\mathcal{N}$ starts at $i$, replace the longest matching needle $n^*$ with $M_{k(n^*)}$ and advance to $i + |n^*|$; otherwise emit $X[i]$ and advance to $i + 1$.
+2. *(Single-Pass Non-Self-Corruption — **PROVEN**)* If a needle $n \in \mathcal{N}$ is a substring of $M_k$ (e.g., secret `"REDACT"`, `"keychain"`, `"REDACTED:keychain"`), emitted markers $M_k$ are **never** re-scanned, so output contains exact `[REDACTED:keychain:<key>]` rather than nested corruption.
+3. *(Wrapped Base64 & JSON Number Coverage — **RESTORED & PROVEN (`FM-09` / `OR-03`)**)*:
+   - *Counterexample*: Base64 secrets wrapped at 64 columns (`openssl base64`) or 76 columns (GNU `base64`) contained `\n`/`\r\n` line breaks inside the Base64 sequence, evading contiguous single-line needles (while short fixed sub-chunks risked splitting across 76-col boundaries, missing 12..37B secrets such as 32B API keys / 36B UUIDs, or false-positiving on shared PEM/JWT prefixes); pure-numeric secrets stored as JSON `Value::Number` bypassed `redact_json` which only scanned `Value::String`.
+   - *Fix & Proof*: `SecretRedactor` tags Base64 needles with `is_b64` and tracks `min_b64_len`; in `redact_text` (and `contains_match` for JSON keys), inputs containing `\r`/`\n` run `scan_wrapped_b64` over contiguous multi-line Base64 segments ($\ge \texttt{min\_b64\_len}$), folding only Base64 alphabet characters into a reused buffer with an exact `folded_idx -> orig_byte_idx` offset map and reusing the existing full and alignment-shifted Base64 needles (via both Wu-Manber and direct-scan engines). Pass 1 (single-line) and Pass 2 (wrapped Base64) original-text spans are sorted, merged, and replaced in one pass — giving **0-byte cross-line leakage** across any wrap width (64/76-col, LF/CRLF) for all secrets $L \ge 11$B, **0 false positives** on shared PEM/JWT headers, and **0 overhead** on single-line inputs. `redact_json` additionally stringifies and redacts matching `Value::Number` leaves into `Value::String(M_k)`.
+4. *(Information-Theoretic Boundary — **Counterexample C4**)*:
    Consider secret $s = \texttt{"ABCDEFGH"}$ ($|s| = 8$) embedded as `base64("x" || s || "y")` (alignment shift $r = 1$). The leading byte `'A'` shares its 24-bit Base64 quantum with attacker-chosen `'x'`, and `'H'` shares its quantum with `'y'`. Thus the first 4-char Base64 group depends on `'x'` (256 possible values) and the last depends on `'y'`.
-   - **Theorem (Base64 Core Lower Bound)**: For any secret $s$ with $|s| \ge 6$, trimming the ambiguous leading $(3 - r) \bmod 3$ bytes and trailing $(|s| - ((3 - r) \bmod 3)) \bmod 3$ bytes yields an **alignment-invariant inner Base64 core** of length $4 \cdot \lfloor (|s| - (3-r)\bmod 3)/3 \rfloor$ characters that matches *independent of surrounding prefix/suffix bytes*. Adding all 3 shifts $r \in \{0, 1, 2\}$ guarantees redacting every interior quantum of any embedded Base64 secret, while at most 2 leading and 2 trailing secret bytes can remain in mixed boundary quanta (and arbitrary non-enumerated transforms such as XOR, gzip, or per-character splitting are fundamentally outside substring redaction).
+   - **Theorem (Base64 Core Lower Bound)**: For any secret $s$ with $|s| \ge 6$, trimming the ambiguous leading $(3 - r) \bmod 3$ bytes and trailing $(|s| - ((3 - r) \bmod 3)) \bmod 3$ bytes yields an **alignment-invariant inner Base64 core** of length $4 \cdot \lfloor (|s| - (3-r)\bmod 3)/3 \rfloor$ characters that matches *independent of surrounding prefix/suffix bytes*. Adding all 3 shifts $r \in \{0, 1, 2\}$ together with `scan_wrapped_b64` newline folding guarantees redacting every interior quantum of any embedded or arbitrarily line-wrapped Base64 secret, while at most 2 leading and 2 trailing secret bytes can remain in mixed boundary quanta (and arbitrary non-enumerated transforms such as XOR, gzip, or per-character splitting are fundamentally outside substring redaction).
 
 **Proof of Wu-Manber Shift Soundness**:
 Let $L_{\min} = \min_{n \in \mathcal{N}} |n| \ge 2$. For every 2-byte pair $b \in \{0,1\}^{16}$, the shift table stores
 $$\text{shift}[b] = \min\Big(\{L_{\min} - 1\} \cup \{ L_{\min} - 1 - j \mid \exists n \in \mathcal{N},\; 0 \le j \le L_{\min} - 2,\; n[j..j+2] = b \}\Big).$$
 Suppose the window ends at position $e = i + L_{\min} - 1$ with pair $b = X[e-1..e+1]$.
-- If $\text{shift}[b] = d > 0$, then no needle $n \in \mathcal{N}$ contains $b$ at any index $j > L_{\min} - 1 - d$. Therefore no needle can start at any $i' \in [i, i + d - 1]$ (since starting at $i'$ would place $b$ at index $e - 1 - i' > L_{\min} - 1 - d$). Skipping directly to $i + d$ is therefore **100% lossless**.
+- If $\text{shift}[b] = d > 0$, then no needle $n \in \mathcal{N}$ contains $b$ at any index $j > L_{\min} - 1 - d$. Therefore no needle can start at any $i' \in [i, i + d - 1]$ (since starting at $i'$ would place $b$ at index $e - 1 - i' > L_{\min} - 1 - d$). Skipping directly to $i + d$ is therefore **100% lossless** (also proven symbolically in Z3 4.13.3: `unsat` for all $M \ge 2$).
 - If $\text{shift}[b] = 0$, the algorithm checks buckets sorted by descending needle length at exact start $i$, selecting the longest matching needle first and jumping to $i + |n^*|$.
-Hence Wu-Manber produces bit-for-bit identical output to the naive leftmost-longest matcher (~92–200x faster on 200 keys $\times$ 2 MiB). Verified by `prop_secret_redactor_completeness_variants_and_no_self_corruption`. $\square$
+Hence both Wu-Manber and direct linear scan produce bit-for-bit identical output to the naive leftmost-longest matcher (~92–200x faster on 200 keys $\times$ 2 MiB). Verified by `prop_secret_redactor_completeness_variants_and_no_self_corruption`. $\square$
 
 ---
 
@@ -491,7 +519,7 @@ Sending an HTTP/1.0 request without a `Host` header ran `for h in headers.get_al
 4. *(Bounded session I/O)* The session deadline covers writes to the child and delivery of stdout and stderr to the worker stream. Each worker stream reserves capacity for its final event so a stalled reader cannot block checkpointing during terminal delivery.
 
 **Proof**:
-1. `BusyCancelGuard` is constructed immediately after setting `status = Busy` and disarmed *only* after the status lock updates `status` back to `Running` or `Failed`. Rust's deterministic drop semantics guarantee `Drop::drop` runs on every unwinding, early `?` return (including `flush_encrypted()?`), and Tokio task cancellation.
+1. `BusyCancelGuard` is constructed immediately after setting `status = Busy` and disarmed *only* after the status lock updates `status` back to `Running` or `Failed`. Rust's deterministic drop semantics guarantee `Drop::drop` runs on every unwinding, early `?` return (including `flush_encrypted()?`), and Tokio task cancellation. Furthermore, `BusyCancelGuard::drop` sets `tearing_down.store(true, Ordering::Release)` synchronously *before* marking `status = Failed`, and `flush_encrypted()` / `close_gracefully()` wait on `wait_teardown()` (`FM-06` / `OR-07`, formalized in full under **I-43**).
 2. Because entries in `RingLogBuffer` have strictly consecutive sequence numbers `base, base+1, ..., base+len-1`, the number of entries with `seq <= since_seq` is `skip = min(len, since_seq.saturating_add(1).saturating_sub(base))`, so slicing `[max(skip, len - tail)..len]` is algebraically equivalent to full scan filtering. Verified by `prop_session_busy_recovers_to_failed_on_cancellation` and `prop_ring_log_buffer_snapshot_matches_naive_filter`. $\square$
 
 ---
@@ -552,12 +580,13 @@ Let $M_{\text{opt}}$ be an optional explicit KV mount, $v \in \{\text{Auto}, \te
 2. *(Compiled Fast-Path Equivalence)* For all $(p, v, M_{\text{opt}}, \mathcal{P}_{\text{allow}})$:
 $$\text{CompiledVaultAllowlist::compile}(\mathcal{P}_{\text{allow}}, M_{\text{opt}}).\text{matches}(p, v, M_{\text{opt}}) \equiv \text{vault\_ref\_matches\_allowed\_prefixes}(p, v, M_{\text{opt}}, \mathcal{P}_{\text{allow}}) \equiv \text{NaiveOracle}(p, v, M_{\text{opt}}, \mathcal{P}_{\text{allow}}).$$
 
-**Counterexamples (Pre-Hardening — V-BUG-2)**:
-1. *(KV v1 `/data/` Allowlist Bypass)* With `allowed_prefixes = ["secret/admin"]`, baseline `normalize_vault_path_for_match` unconditionally stripped `/data/` regardless of KV version. Thus `vault+kv1://secret/data/admin#tok` normalized to `secret/admin` and passed the allowlist, even though `VaultClient` fetched literal KV v1 path `/v1/secret/data/admin` (a completely distinct secret subtree).
-2. *(Trailing `/data/` Prefix Silent Denial)* Configuring `allowed_prefixes = ["secret/data/"]` trimmed trailing `/` to `"secret/data"`, failed `sub.strip_prefix("data/")`, and left the normalized prefix as `"secret/data"` — silently denying every child `secret/app` (normalized to `"secret/app"`).
+**Counterexamples**:
+1. *(KV v1 `/data/` Allowlist Bypass — V-BUG-2)* With `allowed_prefixes = ["secret/admin"]`, baseline `normalize_vault_path_for_match` unconditionally stripped `/data/` regardless of KV version. Thus `vault+kv1://secret/data/admin#tok` normalized to `secret/admin` and passed the allowlist, even though `VaultClient` fetched literal KV v1 path `/v1/secret/data/admin` (a completely distinct secret subtree).
+2. *(Trailing `/data/` Prefix Silent Denial — V-BUG-2)* Configuring `allowed_prefixes = ["secret/data/"]` trimmed trailing `/` to `"secret/data"`, failed `sub.strip_prefix("data/")`, and left the normalized prefix as `"secret/data"` — silently denying every child `secret/app` (normalized to `"secret/app"`).
+3. *(KV `Auto` Fallback & KV2 Control-Subpath Bypass — `FM-01` / `RT-05`)* With `VaultKvVersion::Auto` and `allowed_prefixes = ["secret/admin"]`, `vault://secret/data/admin#tok` passed pre-flight normalization (stripping `/data/`), got a KV v2 miss (404 or non-KV2 shape), and fell back to literal KV v1 `/v1/secret/data/admin` — reading an unauthorized KV v1 subtree; similarly, `allowed_prefixes = ["secret/data"]` normalized to `"secret"` and inadvertently matched KV2 control subpaths such as `secret/metadata/...`.
 
 **Fix & Proof**:
-`logical_pair(clean, explicit_mount, strip_data)` (`src/secret/mod.rs`) sets `strip_data = (kv_version != VaultKvVersion::V1)`, handles both `sub == "data"` (normalizing `"secret/data"` $\to$ `"secret"`) and `sub.starts_with("data/")`, and compares `(ta, tb)` against `(pa, pb)` via zero-allocation byte-slice segment matching `pair_starts_with_segment`. `CompiledVaultAllowlist` pre-computes distinct `v1_prefixes` (`strip = false`) and `v2_prefixes` (`strip = true`) vectors at construction. Exact three-way equivalence is verified across 400×5 randomized paths/mounts/KV modes in `prop_vbug2_allowlist_kv1_vs_kv2_data_confinement_and_compiled_equivalence`. $\square$
+`CompiledVaultAllowlist` (`src/secret/mod.rs`) separates `matches_v1` (literal segment matching without `/data/` stripping) from `matches_v2` (normalizing `/data/` while tagging `is_mount_data_prefix` to block KV2 control subpaths like `metadata/`, `config`, `delete/`, `destroy/`), and `VaultClient::read_kv_secret_checked` (`src/secret/vault_client.rs`) re-validates **every actual HTTP request path** (`allow_v2_path` on `api_path`, `allow_v1_path` on `clean` before any `Auto -> V1` fallback, and never unpacks a KV v1 payload returned from an injected `/data/` URL). Bounded model verification over all 294 `(mode, prefix, target, backend_kind)` tuples yields **0 bypasses**; three-way equivalence and `Auto`/KV1 confinement are verified in `tests/vault_property_tests.rs::prop_vbug2_allowlist_kv1_vs_kv2_data_confinement_and_compiled_equivalence`. $\square$
 
 ---
 
@@ -591,9 +620,10 @@ Let $S = (\text{tok}, g, L_0, L_{\text{last}}, t_{\text{exp}}, t_{\text{renew}},
 2. Non-renewable static `Token` with finite TTL set `renew_after = Some(...)` so every `maintain_auth()` tick hammered `lookup-self` endlessly.
 3. `parse_auth_envelope` rejected `renew-self` responses omitting `auth.client_token`.
 4. `renewed_lease` computed `expires_at.saturating_duration_since(Instant::now())` with a second `Instant::now()` call, introducing clock jitter into decay checks.
+5. *(Static-Token `lease_duration == 0` Immortality — `FM-07`)* When a finite static `Token` neared `max_ttl`, Vault returned `lease_duration == 0` from `renew-self`; `parse_auth_envelope` mapped `0` to `expires_at: None` and overwrote the finite deadline, making the expiring static token appear permanently valid in-process.
 
 **Proof**:
-Checked directly on `VaultClient::lookup_token_self`, `parse_auth_envelope`, and `refresh_or_login_locked` (`src/secret/vault_client.rs`), and verified over 300 random leases + 200 decay pairs + live mock Vault FSM in `prop_vbug4_token_lifecycle_renew_bounds_decay_and_fsm`. $\square$
+Checked directly on `VaultClient::lookup_token_self`, `parse_auth_envelope`, and `refresh_or_login_locked` (`src/secret/vault_client.rs`): when `cur.expires_at.is_some() && next.expires_at.is_none() && !self.auth.supports_relogin()`, `refresh_or_login_locked` retains `cur.expires_at`, sets `renewable = false`, and clears `renew_after = None`. Verified by Vault FSM model checking (`0 violations`) and across 300 random leases + 200 decay pairs + live mock Vault FSM in `tests/vault_property_tests.rs::prop_vbug4_token_lifecycle_renew_bounds_decay_and_fsm`. $\square$
 
 ---
 
@@ -647,7 +677,7 @@ Baseline `ControllerEngine::keychain_set` set `has_vault_keychain = true` via `l
 Let `S3ObjectStore` hold `auth_cache: RwLock<Arc<CachedS3Auth>>` containing `(creds, next_refresh_at, signing_date, signing_key)` and `auth_refresh_lock: Mutex<()>`.
 1. *(SigV4 Bit-for-Bit Equivalence)* For every `(secret_key, date_stamp, region)`, the cached `signing_key` is bit-for-bit identical to the standard 4-step AWS SigV4 HMAC-SHA256 derivation `HMAC(HMAC(HMAC(HMAC("AWS4"+sk, date), region), "s3"), "aws4_request")`.
 2. *(O(1) Fast Path & Post-RTT Singleflight)* Within `next_refresh_at` and matching `signing_date`, `current_auth` acquires only `RwLock::read()` (0 provider calls, 0 HMAC derivations). On expiry, `auth_refresh_lock` coalesces concurrent refreshers into 1 provider call and sets `next_refresh_at = done_at + ttl` using `done_at = Instant::now()` captured **after** the provider returns (preventing re-expiry storms when provider RTT $\ge$ TTL).
-3. *(Bounded Outage Backoff & Immediate 403 Rotation)* If the provider fails or returns empty credentials, previous valid credentials are retained and `next_refresh_at = done_at + min(15s, max(ttl, 50ms))`, preventing per-request stalls during a Vault outage. On an initial HTTP `403` from S3, GET, HEAD, PUT (including streaming file uploads), and DELETE re-evaluate a configured credential provider and retry once. This bypasses the signing cache. The underlying Vault KV cache retains its configured C7 visibility window.
+3. *(Bounded Outage Backoff & Immediate 403 Rotation)* If the provider fails or returns empty credentials, previous valid credentials are retained and `next_refresh_at = done_at + min(15s, max(ttl, 50ms))`, preventing per-request stalls during a Vault outage. On an initial HTTP `403` from S3, `GET`, `HEAD`, `PUT`, `put_file`, `put_conditional`, `DELETE`, `list`, and `list_page` (`ST-08`) force-refresh the configured credential provider (bypassing the signing cache) and retry once. The underlying Vault KV cache retains its configured C7 visibility window unless invalidated.
 
 **Counterexamples (Pre-Hardening & Intermediate Rewrite — V-BUG-8)**:
 1. Baseline `S3ObjectStore::current_credentials` invoked `creds_provider()` (3× Vault resolve), acquired `RwLock::write()`, and computed SHA-256 on **every single S3 HTTP request**, and during a Vault outage stalled every file in a 1,000-file sync for the full timeout with zero backoff.
@@ -711,19 +741,52 @@ Covered by `tests/fs_and_fork.rs`, `tests/encrypted_storage.rs`, `tests/p1_audit
 5. *(Periodic session checkpoints)* With object storage and a nonzero checkpoint interval, open persistent sessions remain eligible for periodic checkpoints. Background jobs can write after an evaluation has returned and after the previous checkpoint cleared earlier changes.
 6. *(Bounded session I/O)* Persistent sessions apply the evaluation deadline while writing input and waiting for space in the output queue. The Worker reserves capacity for the terminal event so reporting a timeout cannot hold the sandbox lock indefinitely.
 7. *(HTTP connection reuse)* A checkpoint, snapshot restore, drain, uncordon, kill or interrupt request can carry an empty body or `{}`. These handlers consume the bounded request body before replying, so another operation on the same HTTP/1.1 connection cannot lose its response because the preceding request was left unread.
-8. *(Interactive terminal startup)* Since `v0.5.6`, the Worker keeps its operation guard until the PTY child acknowledges the initial flush. The child handles this request only after releasing the sandbox's shared startup lock. This prevents a file write immediately after startup from conflicting with that lock. The guard does not span the interactive session.
+8. *(Interactive terminal & service startup)* Since `v0.5.6` (and extended to persistent sessions and background services in `v0.5.7` under **I-43**), the Worker keeps its operation guard until interactive children (`spawn_pty_session`, `session_create`, and `service_start`) acknowledge their initial startup barrier after releasing the sandbox's shared startup lock. This prevents a file write immediately after startup from conflicting with `SandboxBusy`. The guard does not span the interactive session.
+9. *(Encrypted `file_blob_gens` Versioned-Blob Capability)* Mixed-version capability fencing checks both plaintext `blob_gens` and encrypted `file_blob_gens` in remote manifests so legacy workers lacking `versioned_object_blobs` are also rejected when waking or forking encrypted sandboxes.
 
 **Verification**:
 Covered by `crates/rsandbox-orch/tests/p1_orch_regressions.rs` (snapshot invalidation, mixed-version operations, periodic checkpoints, blocked session I/O, PTY startup ordering and REPL output) and `crates/rsandbox-orch/tests/pg_ha_e2e.rs` (PostgreSQL HA including crash-interrupted fork with `start=true` and `start=false`). $\square$
 
 ---
 
+## Domain H — Interactive Lifecycle Synchronization & Client Boundary Canonicalization (I-43 .. I-44)
+
+### I-43: Interactive Subprocess Startup-Lock Synchronization & Teardown/Cancellation Flush Mutual Exclusion — **RESTORED & PROVEN (`v0.5.7`)**
+
+**Formal Specification**:
+Let $L_{\text{sbx}}$ be the per-sandbox exclusive `op_lock`, $L_{\text{start}}$ the OS file lock held by a freshly spawned Stage 1 process during initial mount/decrypt setup, and $T_{\text{io}}$ the `io` mutex + `tearing_down: AtomicBool` barrier guarding a `PersistentSessionHandle` or `PtySessionHandle`.
+1. *(Startup-Lock Handshake Completeness — `FM-05` / `OR-05`)* Every long-lived interactive child launcher (`spawn_pty_session`, `session_create`, and `service_start` in `crates/rsandbox-orch/src/worker/`) holds $L_{\text{sbx}}$ across spawn until the child explicitly acknowledges its post-setup barrier (e.g., `b'F'` sync handshake / REPL `ready` event) *after* Stage 1 has released $L_{\text{start}}$. Consequently, no subsequent host operation acquiring $L_{\text{sbx}}$ immediately after API return can ever race with $L_{\text{start}}$ and spuriously fail with `SandboxBusy`.
+2. *(Cancellation & Teardown Flush Mutual Exclusion — `FM-06` / `OR-07`)* Whenever an in-flight `PersistentSessionHandle::eval` is cancelled (future dropped) or fails, or a `PtySessionHandle` terminates:
+   - `BusyCancelGuard::drop` sets `tearing_down = true` synchronously (before transitioning `status` to `Failed` or returning from `Drop`), spawns child teardown acquiring `io`, and clears `tearing_down = false` only after Stage 1 exits and completes any graceful flush.
+   - `flush_encrypted()` and `close_gracefully()` check `tearing_down` and wait on `wait_teardown()` before skipping on `status == Failed` or returning, guaranteeing that no checkpoint, `fs_write`, or `hibernate` can observe `Failed` and overwrite encrypted workspace state concurrently with a live Stage 1 exit flush.
+   - `PtySessionHandle::terminate_and_finish` serializes PTY exit teardown under `op_lock` so encrypted PTY exit flushes never overlap concurrent workspace mutations.
+
+**Counterexamples (`v0.5.6`)**:
+1. *(`FM-05`)* `service_start` released `op_lock` immediately after `cmd.spawn()` without waiting for Stage 1 to release its startup flock, allowing an immediate `fs_write` to hit `SandboxBusy`.
+2. *(`FM-06` / `OR-07`)* Dropping `PersistentSessionHandle::eval` transitioned `status = Failed` before spawning async child teardown; a concurrent `flush_encrypted()` saw `status == Failed`, returned `Ok(())` immediately without waiting for Stage 1's exit flush, and let `sync_push` / `fs_write` race with an in-flight encrypted flush.
+
+**Proof & Verification**:
+Bounded state-space exploration of both the `service_start` startup handshake and the `eval`-cancel / `flush_encrypted` interleaving yields **0 `SandboxBusy` races and 0 concurrent flush races**. Verified directly by `crates/rsandbox-orch/tests/property_tests.rs::prop_session_busy_recovers_to_failed_on_cancellation` and `crates/rsandbox-orch/tests/p1_orch_regressions.rs`. $\square$
+
+---
+
+### I-44: Client URL Single-Segment Path & Keychain Key Canonicalization + Scoped 403 Direct-Worker Fallback — **RESTORED & PROVEN (`v0.5.7`)**
+
+**Formal Specification**:
+1. *(Single-Segment Resource Path Confinement — `OR-01` / `OR-13`)* Across the TypeScript SDK (`sdks/typescript/src/client.ts`), Python SDK (`sdks/python/rsandbox/client.py`), Web UI (`ui/src/api/client.ts`), and CLI (`crates/rsandbox-orch/src/ctl.rs`), every dynamic URL path parameter (`sandboxId`, `profile`, `sandboxType`, `snapshotName`, `sessionId`, `serviceId`, `nodeId`, `imageName`, `datasetId`) is rejected if empty or containing `/`, `\`, `..`, or control characters and is strictly RFC 3986 percent-encoded as a single path segment (never traversing into sibling routes). Keychain keys strip leading `/` and reject empty or `..` segments before per-segment encoding.
+2. *(Scoped 403 Direct-Worker Fallback — `OR-10`)* When a client holds a direct-worker `LeaseTicket`, an HTTP `403` from the worker triggers fallback to the controller (to refresh an expired/revoked lease ticket) **only** when the worker response indicates a lease-ticket auth rejection, **never** silently masking an application-level policy `403` (e.g., command/RBAC denial) or re-executing non-idempotent mutations twice.
+
+**Verification**:
+Verified across randomized adversarial IDs, traversal inputs, keychain keys, and 403 fallback error-code matrices in `sdks/typescript/tests/unit.test.mjs`, `sdks/python/tests/test_unit.py`, `ui/tests/unit.test.mjs`, and `crates/rsandbox-orch/src/ctl.rs` unit tests. $\square$
+
+---
+
 ## Summary of Remaining Architectural & Operational Boundaries (Honest Inventory)
 
-Beyond the 40 proven / restored invariants above, the formal audit surfaced **7 structural boundaries (`C1..C7`)** that represent genuine OS, protocol, or availability-vs-freshness tradeoffs rather than localized bugs:
+Beyond the 42 proven / restored invariants above (out of 44 total, with I-09 and I-16 formally refuted as architectural boundaries), the formal audit surfaced **7 structural boundaries (`C1..C7`)** that represent genuine OS, protocol, or availability-vs-freshness tradeoffs rather than localized bugs:
 
 1. **C1 (`SCM_RIGHTS` FD Hiding in `CallerVerifier`)**: Requires Linux `seccomp_unotify` / eBPF socket-cgroup tagging or seccomp filtering of `sendmsg` ancillary control messages in `CliBound` mode.
-2. **C2 (S3 Non-Conditional-DELETE & Per-Key ABA in `volume_write.rs`)**: Cluster-level `ObjectStoreRw` prefix exclusion is enforced in both local & PG backends, protecting against concurrent orchestrator-managed sandboxes; full storage-level fencing against external/partitioned writers requires S3 backends with conditional `DELETE If-Match` + CAS-versioned volume manifests.
+2. **C2 (S3 Non-Conditional-DELETE & External-Writer ABA in `volume_write.rs`)**: Cluster-level `ObjectStoreRw` prefix exclusion (including `Failed` sandboxes with assigned nodes or pending shutdowns) AND storage-level `_volumes/{sha256}/fence.json` CAS fencing now mutually exclude all orchestrator-managed and partitioned sandboxes; full storage-level fencing against *external* uncoordinated S3 writers requires S3 backends with conditional `DELETE If-Match` + CAS-versioned volume manifests.
 3. **C3 (Local `RSBX_TREE_V1` vs Remote `.tar.gz` `image_digest`)**: Requires splitting `ImageManifest` into distinct `tree_digest` and `archive_sha256` fields across local and remote stores.
 4. **C4 (Base64 Alignment Boundary & Non-Enumerated Encodings in `SecretRedactor`)**: Substring redaction provably covers all interior Base64 quanta at every shift but cannot hide 1–2 mixed boundary bytes or arbitrary user-invented encodings.
 5. **C5 (Residual Operational Hardening)**: Host `/proc/<pid>/cmdline` arg passing (`--env`), legacy non-Vault PG `orch_cluster_kv` fallback `default_keychain_kek_b64` (mitigated when Vault-managed `default_keychain_kek_sha256` is configured), worker wall-clock `observed_at` skew, and interactive PTY exclusive `op_lock` / `HostPath` re-validation.

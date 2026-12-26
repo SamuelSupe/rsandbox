@@ -1,11 +1,16 @@
 import { RSandboxError } from "./errors.js";
 
 function parseJsonFrame<T>(line: string): T {
+  let parsed: unknown;
   try {
-    return JSON.parse(line) as T;
+    parsed = JSON.parse(line);
   } catch (err) {
     throw new RSandboxError(`Malformed NDJSON stream frame: ${err instanceof Error ? err.message : String(err)}`);
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RSandboxError("Malformed NDJSON stream frame: expected JSON object");
+  }
+  return parsed as T;
 }
 
 export async function* parseNdjsonStream<T>(body: ReadableStream<Uint8Array> | null, signal?: AbortSignal): AsyncGenerator<T, void, unknown> {

@@ -464,6 +464,9 @@ async fn audit_endpoint_auth_filtering_and_pagination_local_mode() {
 #[tokio::test]
 async fn pg_ha_audit_events_query_and_pagination() {
     let Ok(db_url) = std::env::var("RSANDBOXD_TEST_DATABASE_URL") else {
+        if matches!(std::env::var("RSANDBOX_REQUIRE_REAL_PG").as_deref(), Ok("1" | "true" | "TRUE")) {
+            panic!("RSANDBOX_REQUIRE_REAL_PG=1 is set, but RSANDBOXD_TEST_DATABASE_URL is unset");
+        }
         eprintln!("skipping pg_ha_audit_events_query_and_pagination (RSANDBOXD_TEST_DATABASE_URL not set)");
         return;
     };

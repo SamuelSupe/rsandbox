@@ -81,6 +81,9 @@ impl TestPostgresInstance {
             .output()
             .is_ok_and(|o| o.status.success());
         if !docker_ok {
+            if matches!(std::env::var("RSANDBOX_REQUIRE_REAL_PG").as_deref(), Ok("1" | "true" | "TRUE")) {
+                panic!("RSANDBOX_REQUIRE_REAL_PG=1 is set, but docker is unavailable and RSANDBOXD_TEST_POSTGRES_URL is unset");
+            }
             eprintln!("SKIP pg_ha_e2e: docker unavailable and RSANDBOXD_TEST_POSTGRES_URL unset");
             return None;
         }
@@ -2783,4 +2786,283 @@ async fn r7_pg_ha_stale_shutdown_generation_and_abort_migrate_fencing() {
         after_abort.pending_shutdown.as_ref().map(|p| p.mode),
         Some(ShutdownMode::Destroy)
     );
+}
+
+/// Phase 2 PG HA regressions: OR-12 (cordoned column survives Offline reconnect), OR-15 (PG profile
+/// immutability), OR-16 (PG OIDC session revocation persistence), PE-03/OR-23 (migration v5 audit indexes
+/// & filtered pagination), and FM-08 (PG warm placeholder hijack rejection).
+#[tokio::test]
+async fn test_p2_pg_ha_cordoned_profile_oidc_audit_and_warm_regressions() {
+    use rsandbox_orch::error::OrchErrorCode;
+    use rsandbox_orch::model::{NodeCapabilities, NodeState, StartSandboxRequest, WorkerHeartbeatRequest};
+
+    let Some(pg) = TestPostgresInstance::start().await else {
+        return;
+    };
+    let (mcp_tx, _) = tokio::sync::broadcast::channel(16);
+    let (store, _) = PgStore::connect_and_init(
+        &pg.url,
+        4,
+        "ctrl-p2-pg".into(),
+        None,
+        6,
+        "p2-pg-cluster-tok",
+        None,
+        mcp_tx,
+    )
+    .await
+    .unwrap();
+
+    // 1. PE-03 / OR-23: Verify migration v5 audit indexes exist and dynamic filtered queries work.
+    let (client, conn) = tokio_postgres::connect(&pg.url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let idx_rows = client
+        .query(
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'orch_audit_events'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let idx_names: std::collections::HashSet<String> = idx_rows.into_iter().map(|r| r.get(0)).collect();
+    for expected in [
+        "idx_orch_audit_events_sandbox_ts",
+        "idx_orch_audit_events_node_ts",
+        "idx_orch_audit_events_kind_ts",
+        "idx_orch_audit_events_ts_id",
+    ] {
+        assert!(idx_names.contains(expected), "missing PG migration v5 index '{expected}'; found {idx_names:?}");
+    }
+
+    // 2. OR-12: Draining node stays cordoned across Offline -> heartbeat and re-register until uncordon.
+    let node_req = WorkerRegisterRequest {
+        node_id: "pg-node-cordon".into(),
+        rpc_url: "http://127.0.0.1:19876".into(),
+        direct_url: None,
+        capabilities: NodeCapabilities::detect_local(),
+        max_sandboxes: 4,
+        cache_budget_bytes: 64 * 1024 * 1024,
+        labels: BTreeMap::new(),
+        images: vec!["default".into()],
+        image_digests: BTreeMap::new(),
+    };
+    store.register_node(node_req.clone()).await.unwrap();
+    let _ = store.set_node_draining_and_list_evictable("pg-node-cordon", false).await.unwrap();
+    client
+        .execute(
+            "UPDATE orch_nodes SET last_heartbeat_at = now() - interval '120 seconds' WHERE node_id = 'pg-node-cordon'",
+            &[],
+        )
+        .await
+        .unwrap();
+    store.reconcile_housekeeping_tx(30, false, None).await.unwrap();
+    let off = store.get_node("pg-node-cordon").await.unwrap().unwrap();
+    assert_eq!(off.state, NodeState::Offline);
+    assert!(off.cordoned);
+    let hb = store
+        .heartbeat_node(
+            WorkerHeartbeatRequest {
+                node_id: "pg-node-cordon".into(),
+                active_sandboxes: 0,
+                cache_used_bytes: 0,
+                images: vec!["default".into()],
+                image_digests: BTreeMap::new(),
+                cached_sandboxes: Vec::new(),
+                cached_datasets: Vec::new(),
+                held_leases: BTreeMap::new(),
+                lease_activity: BTreeMap::new(),
+                busy_sandboxes: Vec::new(),
+                observed_at: Some(chrono::Utc::now()),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb.node_state, NodeState::Draining);
+    let uncord = store.uncordon_node("pg-node-cordon").await.unwrap();
+    assert_eq!(uncord.state, NodeState::Ready);
+    assert!(!uncord.cordoned);
+
+    // 3. OR-15 & FM-08: Profile immutability + warm placeholder hijack rejection in PG.
+    let mut prof = make_profile("pg-p2-prof", "default", 300);
+    store.upsert_profile(&prof).await.unwrap();
+    let now = chrono::Utc::now();
+    let warm_inst = SandboxInstance {
+        id: "sbx_pg_warm_ph".into(),
+        name: None,
+        profile: "pg-p2-prof".into(),
+        sandbox_type: None,
+        state: SandboxState::Created,
+        rsandbox_id: None,
+        assigned_node: None,
+        last_node: None,
+        lease_epoch: 0,
+        sync_revision: None,
+        encrypted: false,
+        sync_strategy: SyncStrategy::WriteBack,
+        idle_ttl_secs: 300,
+        mounts: Vec::new(),
+        env: BTreeMap::new(),
+        node_selector: BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+        last_active_at: now,
+        last_error: None,
+        pending_shutdown: None,
+        shutdown_generation: 0,
+        is_warm_provisioning: true,
+        profile_updated_at: None,
+        image_digest: None,
+        forked_from: None,
+        forked_from_snapshot: None,
+        fork_pending_hibernate: false,
+        requires_versioned_blobs: false,
+        has_vault_keychain: false,
+    };
+    store.insert_warm_placeholder(&warm_inst).await.unwrap();
+    let hijack = store
+        .begin_wake_tx("sbx_pg_warm_ph", &StartSandboxRequest::default(), None, true, None, false, false, None)
+        .await
+        .err()
+        .expect("begin_wake_tx must reject hijacking warm placeholder");
+    assert_eq!(hijack.code, OrchErrorCode::Conflict);
+
+    prof.image = "different-img".into();
+    assert_eq!(store.upsert_profile(&prof).await.unwrap_err().code, OrchErrorCode::Conflict);
+    store.delete_sandbox_row("sbx_pg_warm_ph").await;
+    store.upsert_profile(&prof).await.unwrap();
+
+    // 4. OR-16: PG OIDC session revocation persistence & listing.
+    let exp = chrono::Utc::now().timestamp() + 3600;
+    assert!(!store.is_oidc_session_revoked("sid-pg-test-1").await.unwrap());
+    store.revoke_oidc_session("sid-pg-test-1", exp).await.unwrap();
+    assert!(store.is_oidc_session_revoked("sid-pg-test-1").await.unwrap());
+    let revoked_list = store.list_revoked_oidc_sessions().await.unwrap();
+    assert!(revoked_list.iter().any(|(sid, _)| sid == "sid-pg-test-1"));
+
+    // 5. OR-12 Upgrade regression: simulate a v4 `draining` node (and a buggy-v5 node where SQL
+    //    `cordoned=TRUE` but `spec` JSONB lacks `"cordoned"`) and verify migration v5/v6 +
+    //    `reconcile_housekeeping_tx` backfill `spec.cordoned = true` and keep `Draining` across
+    //    `Offline` -> `heartbeat_node`.
+    let legacy_req = WorkerRegisterRequest {
+        node_id: "pg-node-v4-draining".into(),
+        rpc_url: "http://127.0.0.1:19877".into(),
+        direct_url: None,
+        capabilities: NodeCapabilities::detect_local(),
+        max_sandboxes: 4,
+        cache_budget_bytes: 64 * 1024 * 1024,
+        labels: BTreeMap::new(),
+        images: vec!["default".into()],
+        image_digests: BTreeMap::new(),
+    };
+    store.register_node(legacy_req).await.unwrap();
+    let _ = store.set_node_draining_and_list_evictable("pg-node-v4-draining", false).await.unwrap();
+    // Strip `"cordoned"` from JSONB `spec` and delete migrations 5 & 6 to replay full v4 -> v6 upgrade.
+    client
+        .execute(
+            "UPDATE orch_nodes SET cordoned = FALSE, spec = spec - 'cordoned' WHERE node_id = 'pg-node-v4-draining'",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .execute("DELETE FROM orch_schema_migrations WHERE version IN (5, 6)", &[])
+        .await
+        .unwrap();
+
+    let (mcp_tx2, _) = tokio::sync::broadcast::channel(16);
+    let (store_upgraded, _) = PgStore::connect_and_init(
+        &pg.url,
+        4,
+        "ctrl-p2-pg-upgrade".into(),
+        None,
+        6,
+        "p2-pg-cluster-tok",
+        None,
+        mcp_tx2,
+    )
+    .await
+    .unwrap();
+    let upgraded_node = store_upgraded.get_node("pg-node-v4-draining").await.unwrap().unwrap();
+    assert_eq!(upgraded_node.state, NodeState::Draining);
+    assert!(
+        upgraded_node.cordoned,
+        "OR-12 migration v5/v6 must backfill spec.cordoned=true for legacy draining nodes"
+    );
+
+    // Also test defensive self-heal in `reconcile_housekeeping_tx` even if `spec` lacks `cordoned`
+    // directly before timing out to Offline, and migration v6 self-heal on already-v5 rows.
+    client
+        .execute(
+            "UPDATE orch_nodes SET state = 'draining', cordoned = TRUE, spec = spec - 'cordoned', last_heartbeat_at = now() - interval '120 seconds' WHERE node_id = 'pg-node-v4-draining'",
+            &[],
+        )
+        .await
+        .unwrap();
+    store_upgraded.reconcile_housekeeping_tx(30, false, None).await.unwrap();
+    let off_upgraded = store_upgraded.get_node("pg-node-v4-draining").await.unwrap().unwrap();
+    assert_eq!(off_upgraded.state, NodeState::Offline);
+    assert!(off_upgraded.cordoned, "housekeeping must preserve cordoned=true when Draining node times out");
+
+    let hb_upgraded = store_upgraded
+        .heartbeat_node(
+            WorkerHeartbeatRequest {
+                node_id: "pg-node-v4-draining".into(),
+                active_sandboxes: 0,
+                cache_used_bytes: 0,
+                images: vec!["default".into()],
+                image_digests: BTreeMap::new(),
+                cached_sandboxes: Vec::new(),
+                cached_datasets: Vec::new(),
+                held_leases: BTreeMap::new(),
+                lease_activity: BTreeMap::new(),
+                busy_sandboxes: Vec::new(),
+                observed_at: Some(chrono::Utc::now()),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hb_upgraded.node_state,
+        NodeState::Draining,
+        "upgraded legacy draining node must NOT silently flip to Ready after Offline -> heartbeat"
+    );
+
+    // Verify migration v6 independently repairs a row that ran the pre-fix v5 migration
+    // (state='offline', cordoned=TRUE column, spec missing 'cordoned').
+    client
+        .execute(
+            "UPDATE orch_nodes SET state = 'offline', cordoned = TRUE, spec = (spec - 'cordoned') || '{\"state\":\"offline\"}'::jsonb WHERE node_id = 'pg-node-v4-draining'",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .execute("DELETE FROM orch_schema_migrations WHERE version = 6", &[])
+        .await
+        .unwrap();
+    let (mcp_tx3, _) = tokio::sync::broadcast::channel(16);
+    let (store_v6, _) = PgStore::connect_and_init(
+        &pg.url,
+        4,
+        "ctrl-p2-pg-v6".into(),
+        None,
+        6,
+        "p2-pg-cluster-tok",
+        None,
+        mcp_tx3,
+    )
+    .await
+    .unwrap();
+    let v6_node = store_v6.get_node("pg-node-v4-draining").await.unwrap().unwrap();
+    assert_eq!(v6_node.state, NodeState::Offline);
+    assert!(v6_node.cordoned, "migration v6 must self-heal cordoned=TRUE rows whose spec missed cordoned");
+
+    store_v6.shutdown().await;
+    store_upgraded.shutdown().await;
+    store.shutdown().await;
 }

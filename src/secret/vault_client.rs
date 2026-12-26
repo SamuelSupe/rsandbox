@@ -198,10 +198,17 @@ fn summarize_vault_error(status: u16, resp: ureq::Response) -> String {
     format!("HTTP {status}")
 }
 
+struct ZeroizingJsonGuard(Value);
+impl Drop for ZeroizingJsonGuard {
+    fn drop(&mut self) { zeroize_json_value(&mut self.0); }
+}
+
 /// V-BUG-4 fix: preserves `fallback_token` when `renew-self` omits `auth.client_token`.
 fn parse_auth_envelope(body: &[u8], method: &str, generation: u64, fallback_token: Option<&Arc<Zeroizing<String>>>) -> Result<TokenState> {
-    let parsed: Value = serde_json::from_slice(body).map_err(|e| SandboxError::vault(format!("invalid JSON from Vault {method}: {e}")))?;
-    let auth = parsed.get("auth").and_then(Value::as_object).ok_or_else(|| SandboxError::vault(format!("Vault {method} missing 'auth'")))?;
+    let parsed = ZeroizingJsonGuard(
+        serde_json::from_slice(body).map_err(|e| SandboxError::vault(format!("invalid JSON from Vault {method}: {e}")))?,
+    );
+    let auth = parsed.0.get("auth").and_then(Value::as_object).ok_or_else(|| SandboxError::vault(format!("Vault {method} missing 'auth'")))?;
     let token = match auth.get("client_token").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) => Arc::new(Zeroizing::new(t.to_string())),
         None => fallback_token.cloned().ok_or_else(|| SandboxError::vault(format!("Vault {method} missing 'auth.client_token'")))?,
@@ -294,8 +301,8 @@ impl VaultClient {
         let now = Instant::now();
         let (mut initial_lease, mut last_lease, mut expires_at, mut renew_after, mut renewable) = (None, None, None, None, false);
         match self.send_http("GET", &format!("{}/v1/auth/token/lookup-self", self.base_url), Some(&token), None, "token_lookup_self") {
-            Ok(b) => if let Ok(v) = serde_json::from_slice::<Value>(&b)
-                && let Some(d) = v.get("data").and_then(Value::as_object)
+            Ok(b) => if let Ok(v) = serde_json::from_slice::<Value>(&b).map(ZeroizingJsonGuard)
+                && let Some(d) = v.0.get("data").and_then(Value::as_object)
                 && let Some(ttl) = d.get("ttl").and_then(Value::as_u64).filter(|&t| t > 0)
             {
                 let dur = Duration::from_secs(ttl.min(MAX_VAULT_LEASE_SECS));
@@ -319,14 +326,18 @@ impl VaultClient {
             VaultAuthConfig::Kubernetes { mount, role, jwt_path } => {
                 let jwt = read_secret_file_utf8(jwt_path, "Kubernetes ServiceAccount JWT")?;
                 if jwt.trim().is_empty() { return Err(SandboxError::vault(format!("K8s SA JWT '{}' is empty", jwt_path.display()))); }
-                let payload = Zeroizing::new(json!({ "role": role, "jwt": jwt.trim() }).to_string());
+                let payload_val = ZeroizingJsonGuard(json!({ "role": role, "jwt": jwt.trim() }));
+                let payload = Zeroizing::new(payload_val.0.to_string());
+                drop(payload_val);
                 drop(jwt);
                 self.post_login(mount, &payload, "kubernetes", next_gen)
             }
             VaultAuthConfig::AppRole { mount, role_id, role_id_file, secret_id, secret_id_file } => {
                 let rid = match role_id_file { Some(p) => read_secret_file_utf8(p, "AppRole role_id")?, None => Zeroizing::new(role_id.clone().unwrap_or_default()) };
                 let sid = match secret_id_file { Some(p) => read_secret_file_utf8(p, "AppRole secret_id")?, None => secret_id.clone().unwrap_or_else(|| Zeroizing::new(String::new())) };
-                let payload = Zeroizing::new(json!({ "role_id": rid.trim(), "secret_id": sid.trim() }).to_string());
+                let payload_val = ZeroizingJsonGuard(json!({ "role_id": rid.trim(), "secret_id": sid.trim() }));
+                let payload = Zeroizing::new(payload_val.0.to_string());
+                drop(payload_val);
                 drop(sid);
                 self.post_login(mount, &payload, "approle", next_gen)
             }
@@ -335,7 +346,10 @@ impl VaultClient {
 
     fn ensure_valid_token(&self) -> Result<(Arc<Zeroizing<String>>, u64)> {
         let now = Instant::now();
-        if let Some(ref st) = *rw_read(&self.token_state) && !st.expires_at.is_some_and(|e| now >= e) {
+        if let Some(ref st) = *rw_read(&self.token_state)
+            && !st.expires_at.is_some_and(|e| now >= e)
+            && !(st.renewable && st.renew_after.is_some_and(|r| now >= r))
+        {
             return Ok((Arc::clone(&st.token), st.generation));
         }
         self.refresh_or_login_locked(None, false)
@@ -364,6 +378,20 @@ impl VaultClient {
                 match renew_res {
                     Ok(mut next) => {
                         next.initial_lease = cur.initial_lease.or(next.initial_lease);
+                        if cur.expires_at.is_some() && next.expires_at.is_none() && !self.auth.supports_relogin() {
+                            // FM-07: static token with finite TTL MUST NOT turn immortal (`expires_at=None`)
+                            // when `renew-self` returns `lease_duration == 0` (max_ttl exhausted).
+                            tracing::warn!(
+                                auth_method = self.auth.method_label(),
+                                "Vault renew-self returned lease_duration=0 for finite static token; retaining original expires_at"
+                            );
+                            next.expires_at = cur.expires_at;
+                            next.renewable = false;
+                            next.renew_after = None;
+                            let out = (Arc::clone(&next.token), next.generation);
+                            *rw_write(&self.token_state) = Some(next);
+                            return Ok(out);
+                        }
                         if !(self.auth.supports_relogin() && is_lease_decayed_near_max_ttl(cur.initial_lease, next.last_lease.unwrap_or_default())) {
                             let out = (Arc::clone(&next.token), next.generation);
                             *rw_write(&self.token_state) = Some(next);
@@ -395,57 +423,107 @@ impl VaultClient {
         }
     }
 
-    fn build_kv_v2_url(&self, clean: &str, ver: Option<u64>) -> Result<String> {
+    fn build_kv_v2_api_path(&self, clean: &str) -> Result<String> {
         let (mount, sub) = split_kv_mount_and_subpath(clean, self.explicit_kv_mount.as_deref())?;
-        let api = if sub.starts_with("data/") { format!("{mount}/{sub}") } else { format!("{mount}/data/{sub}") };
-        Ok(ver.map_or_else(|| format!("{}/v1/{api}", self.base_url), |v| format!("{}/v1/{api}?version={v}", self.base_url)))
+        Ok(if sub.starts_with("data/") { format!("{mount}/{sub}") } else { format!("{mount}/data/{sub}") })
+    }
+
+    fn format_kv_v2_url(&self, api_path: &str, ver: Option<u64>) -> String {
+        ver.map_or_else(|| format!("{}/v1/{api_path}", self.base_url), |v| format!("{}/v1/{api_path}?version={v}", self.base_url))
     }
 
     fn extract_kv_owned(body: &[u8], path: &str, v2: bool) -> Result<Option<Value>> {
-        let mut parsed: Value = serde_json::from_slice(body).map_err(|e| SandboxError::vault(format!("invalid KV JSON '{path}': {e}")))?;
-        let res = if v2 {
-            (|| {
-                let outer = parsed.get_mut("data").and_then(Value::as_object_mut).ok_or_else(|| SandboxError::vault(format!("Vault KV v2 '{path}' missing 'data'")))?;
-                if !outer.contains_key("data") && !outer.contains_key("metadata") { return Ok(None); }
-                match outer.remove("data") {
-                    Some(v @ Value::Object(_)) => Ok(Some(v)),
-                    Some(Value::Null) | None => Err(SandboxError::vault(format!("Vault KV v2 '{path}' version is deleted or destroyed"))),
-                    _ => Err(SandboxError::vault(format!("Vault KV v2 '{path}' non-object data"))),
-                }
-            })()
+        let mut parsed = ZeroizingJsonGuard(
+            serde_json::from_slice(body).map_err(|e| SandboxError::vault(format!("invalid KV JSON '{path}': {e}")))?,
+        );
+        if v2 {
+            let outer = parsed.0.get_mut("data").and_then(Value::as_object_mut).ok_or_else(|| SandboxError::vault(format!("Vault KV v2 '{path}' missing 'data'")))?;
+            let is_kv2_shape = outer.get("data").is_some_and(|v| v.is_object() || v.is_null())
+                && (outer.get("metadata").is_some_and(Value::is_object) || outer.len() == 1);
+            if !is_kv2_shape { return Ok(None); }
+            match outer.remove("data") {
+                Some(v @ Value::Object(_)) => Ok(Some(v)),
+                Some(Value::Null) | None => Err(SandboxError::vault(format!("Vault KV v2 '{path}' version is deleted or destroyed"))),
+                _ => Err(SandboxError::vault(format!("Vault KV v2 '{path}' non-object data"))),
+            }
         } else {
-            match parsed.as_object_mut().and_then(|o| o.remove("data")) {
+            match parsed.0.as_object_mut().and_then(|o| o.remove("data")) {
                 Some(v @ Value::Object(_)) => Ok(Some(v)),
                 _ => Err(SandboxError::vault(format!("Vault KV v1 '{path}' missing 'data'"))),
             }
-        };
-        zeroize_json_value(&mut parsed);
-        res
+        }
     }
 
     pub fn read_kv_secret(&self, raw_path: &str, kv_override: VaultKvVersion, version: Option<u64>) -> Result<Value> {
+        self.read_kv_secret_checked(raw_path, kv_override, version, None, None)
+    }
+
+    pub fn read_kv_secret_checked(
+        &self,
+        raw_path: &str,
+        kv_override: VaultKvVersion,
+        version: Option<u64>,
+        allow_v2_path: Option<&dyn Fn(&str) -> bool>,
+        allow_v1_path: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<Value> {
         let clean = validate_vault_secret_path(raw_path)?;
         let eff = match kv_override { VaultKvVersion::Auto => self.default_kv_version, x => x };
         if eff == VaultKvVersion::V1 && version.is_some() { return Err(SandboxError::invalid_arg(format!("Vault KV v1 '{clean}' forbids '?version='"))); }
-        let read_v1 = || {
+        let read_v1 = || -> Result<Value> {
+            if allow_v1_path.is_some_and(|check| !check(&clean)) {
+                return Err(SandboxError::cmd_denied(format!("Vault KV v1 HTTP path '{clean}' denied by allowlist")));
+            }
             let b = self.get_with_reauth(&format!("{}/v1/{clean}", self.base_url), "kv_v1_read").map_err(|(_, m)| SandboxError::vault(format!("Vault KV v1 '{clean}': {m}")))?;
             Self::extract_kv_owned(&b, &clean, false).map(Option::unwrap)
         };
         match eff {
             VaultKvVersion::V1 => read_v1(),
             VaultKvVersion::V2 => {
-                let b = self.get_with_reauth(&self.build_kv_v2_url(&clean, version)?, "kv_v2_read").map_err(|(_, m)| SandboxError::vault(format!("Vault KV v2 '{clean}': {m}")))?;
+                let api_path = self.build_kv_v2_api_path(&clean)?;
+                if allow_v2_path.is_some_and(|check| !check(&api_path)) {
+                    return Err(SandboxError::cmd_denied(format!("Vault KV v2 HTTP path '{api_path}' denied by allowlist")));
+                }
+                let b = self.get_with_reauth(&self.format_kv_v2_url(&api_path, version), "kv_v2_read").map_err(|(_, m)| SandboxError::vault(format!("Vault KV v2 '{clean}': {m}")))?;
                 Self::extract_kv_owned(&b, &clean, true)?.ok_or_else(|| SandboxError::vault(format!("'{clean}' is not KV v2")))
             }
-            VaultKvVersion::Auto => match self.get_with_reauth(&self.build_kv_v2_url(&clean, version)?, "kv_v2_read") {
-                Ok(b) => match Self::extract_kv_owned(&b, &clean, true)? {
-                    Some(obj) => Ok(obj),
-                    None if version.is_none() => Self::extract_kv_owned(&b, &clean, false).map(Option::unwrap),
-                    None => Err(SandboxError::vault(format!("'{clean}' is not KV v2"))),
-                },
-                Err((404, _)) if version.is_none() => read_v1(),
-                Err((_, m)) => Err(SandboxError::vault(format!("Vault KV read '{clean}': {m}"))),
-            },
+            VaultKvVersion::Auto => {
+                let api_path = self.build_kv_v2_api_path(&clean)?;
+                let v2_allowed = allow_v2_path.is_none_or(|check| check(&api_path));
+                let v1_allowed = allow_v1_path.is_none_or(|check| check(&clean));
+                if !v2_allowed {
+                    return if version.is_none() && v1_allowed {
+                        read_v1()
+                    } else {
+                        Err(SandboxError::cmd_denied(format!("Vault HTTP path '{api_path}' denied by allowlist")))
+                    };
+                }
+                match self.get_with_reauth(&self.format_kv_v2_url(&api_path, version), "kv_v2_read") {
+                    Ok(b) => match Self::extract_kv_owned(&b, &clean, true)? {
+                        Some(obj) => Ok(obj),
+                        None if version.is_none() => {
+                            if !v1_allowed {
+                                return Err(SandboxError::cmd_denied(format!("Vault KV v1 fallback for '{clean}' denied by allowlist")));
+                            }
+                            if api_path == clean {
+                                Self::extract_kv_owned(&b, &clean, false).map(Option::unwrap)
+                            } else {
+                                // Never unpack a KV v1 payload returned from an injected `/data/` URL:
+                                // re-issue the verified KV v1 read on `clean` instead.
+                                read_v1()
+                            }
+                        }
+                        None => Err(SandboxError::vault(format!("'{clean}' is not KV v2"))),
+                    },
+                    Err((404, _)) if version.is_none() => {
+                        if v1_allowed {
+                            read_v1()
+                        } else {
+                            Err(SandboxError::cmd_denied(format!("Vault KV v1 fallback for '{clean}' denied by allowlist")))
+                        }
+                    }
+                    Err((_, m)) => Err(SandboxError::vault(format!("Vault KV read '{clean}': {m}"))),
+                }
+            }
         }
     }
 }

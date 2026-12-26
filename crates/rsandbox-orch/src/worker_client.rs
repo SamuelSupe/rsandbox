@@ -147,9 +147,23 @@ fn shared_rpc_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .max_idle_connections(128)
             .max_idle_connections_per_host(32)
+            .build()
+    })
+}
+
+fn shared_fs_download_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(60))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(16)
             .build()
     })
 }
@@ -219,8 +233,8 @@ impl WorkerTransport {
     transport_bool_rpc! {
         kill_exec(WorkerKillExecRpcRequest) : "/internal/v1/exec/kill", "killed", 15;
         session_interrupt(WorkerSessionControlRpcRequest) : "/internal/v1/sessions/interrupt", "interrupted", 15;
-        session_close(WorkerSessionControlRpcRequest) : "/internal/v1/sessions/close", "closed", 30;
-        service_stop(WorkerServiceStopRpcRequest) : "/internal/v1/services/stop", "stopped", 30;
+        session_close(WorkerSessionControlRpcRequest) : "/internal/v1/sessions/close", "closed", 120;
+        service_stop(WorkerServiceStopRpcRequest) : "/internal/v1/services/stop", "stopped", 120;
     }
 
     pub async fn exec(&self, req: WorkerExecRpcRequest) -> Result<ExecResponse> {
@@ -389,12 +403,17 @@ impl WorkerTransport {
                 }
 
                 let (path, size, mut reader) = tokio::task::spawn_blocking(move || -> Result<(String, Option<u64>, Box<dyn Read + Send + Sync>)> {
-                    let mut r = shared_rpc_agent().post(&url)
-                        .timeout(Duration::from_secs(300))
+                    let mut r = shared_fs_download_agent().post(&url)
                         .set("Content-Type", "application/json")
                         .set("X-Cluster-Token", &token);
                     for (hk, hv) in &trace_headers { r = r.set(hk, hv); }
                     let resp = r.send_string(&body).map_err(|e| decode_ureq_err(e, &url))?;
+                    if (300..400).contains(&resp.status()) {
+                        return Err(OrchError::new(
+                            OrchErrorCode::UpstreamError,
+                            format!("worker fs_download {url} returned HTTP {} redirect; redirects are disabled", resp.status()),
+                        ));
+                    }
                     let path = resp.header("x-rsandbox-file-path")
                         .map(|s| s.to_string())
                         .unwrap_or(fallback_path);
@@ -1025,6 +1044,17 @@ fn spawn_tls_ureq_ndjson_stream<E: NdjsonStreamEvent>(
         };
 
         match req.send_string(&body) {
+            Ok(r) if (300..400).contains(&r.status()) => {
+                if !disconnected.load(Ordering::Acquire) {
+                    let _ = send_bounded(
+                        E::err_event(
+                            OrchErrorCode::UpstreamError,
+                            format!("{} {url} returned HTTP {} redirect; redirects are disabled", E::LABEL, r.status()),
+                        ),
+                        Duration::from_secs(5),
+                    );
+                }
+            }
             Ok(r) => {
                 let mut reader = r.into_reader();
                 let mut buf = [0u8; 8192];
@@ -1096,6 +1126,12 @@ fn decode_ureq_response<Resp: DeserializeOwned>(
 ) -> Result<Resp> {
     match res {
         Ok(resp) => {
+            if (300..400).contains(&resp.status()) {
+                return Err(OrchError::new(
+                    OrchErrorCode::UpstreamError,
+                    format!("worker RPC {url} returned HTTP {} redirect; redirects are disabled", resp.status()),
+                ));
+            }
             let bytes = read_ureq_body_bounded(resp, MAX_WORKER_RPC_RESPONSE_BYTES, url)?;
             serde_json::from_slice(&bytes).map_err(|e| {
                 OrchError::outcome_unknown(format!("invalid worker response JSON from {url}: {e}"))

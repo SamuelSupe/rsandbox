@@ -181,9 +181,11 @@ fn offline_app_ctx(home_dir: PathBuf) -> rsandbox::config::AppContext {
 }
 
 fn build_node_record(req: WorkerRegisterRequest, prev: Option<&NodeRecord>, now: DateTime<Utc>) -> NodeRecord {
+    let cordoned = prev.is_some_and(|n| n.cordoned || n.state == NodeState::Draining);
     NodeRecord {
         node_id: req.node_id, rpc_url: req.rpc_url, direct_url: req.direct_url,
-        state: if prev.map(|n| n.state) == Some(NodeState::Draining) { NodeState::Draining } else { NodeState::Ready },
+        state: if cordoned { NodeState::Draining } else { NodeState::Ready },
+        cordoned,
         capabilities: req.capabilities, max_sandboxes: req.max_sandboxes.max(1),
         active_sandboxes: prev.map_or(0, |n| n.active_sandboxes), cache_used_bytes: 0,
         cache_budget_bytes: req.cache_budget_bytes, labels: req.labels, images: req.images,
@@ -291,6 +293,7 @@ pub struct ControllerEngine {
     mcp_progress_tx: broadcast::Sender<McpProgressEvent>,
     mcp_in_flight: std::sync::Mutex<HashMap<String, Vec<InFlightMcpEntry>>>,
     pending_mcp_cancels: std::sync::Mutex<HashMap<String, Instant>>,
+    pub(super) redactor_cache: redactor::RedactorCache,
     mcp_sse_semaphore: Arc<Semaphore>,
     image_pull_semaphore: Arc<Semaphore>,
     image_pull_locks: AsyncMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
@@ -333,6 +336,7 @@ impl ControllerEngine {
             mcp_notify_tx, mcp_progress_tx,
             mcp_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_mcp_cancels: std::sync::Mutex::new(HashMap::new()),
+            redactor_cache: redactor::RedactorCache::default(),
             mcp_sse_semaphore: Arc::new(Semaphore::new(1024)), image_pull_semaphore: Arc::new(Semaphore::new(2)),
             image_pull_locks: AsyncMutex::new(HashMap::new()), image_list_cache: AsyncMutex::new(None),
             shutdown_tx, state_dirty: AtomicBool::new(false), id_seq: AtomicU64::new(1),
@@ -418,6 +422,36 @@ impl ControllerEngine {
         }
 
         let live_auth = opts.live_auth.unwrap_or_else(|| Arc::new(LiveAuthTokens::new(cfg.api_token.clone(), cfg.mcp_token.clone())));
+        if let Some(ref oidc) = opts.oidc {
+            if let Ok(revoked) = pg_store.list_revoked_oidc_sessions().await {
+                oidc.load_revoked_sids(revoked);
+            }
+            let oidc_bg = Arc::clone(oidc);
+            let mut bus_rx = pg_store.subscribe_bus();
+            let ctrl_arc = Self::assemble(
+                cfg, live_auth, opts.oidc, opts.secret_resolver, opts.oci_allowed_prefixes,
+                controller_id, Some(pg_store), store_backend, state_store, ClusterState::default(),
+                (None, None), kms, Zeroizing::new(shared_kek), local_worker, mcp_notify_tx, mcp_progress_tx,
+            );
+            let mut sd_rx = ctrl_arc.subscribe_shutdown();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = sd_rx.changed() => if *sd_rx.borrow() { break; },
+                        ev = bus_rx.recv() => match ev {
+                            Ok(crate::pg_store::PgBusEvent::OidcSessionRevoked { sid, exp_unix, .. }) => {
+                                oidc_bg.revoke_session(&sid, exp_unix);
+                            }
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            });
+            return Ok(ctrl_arc);
+        }
+
         Ok(Self::assemble(
             cfg, live_auth, opts.oidc, opts.secret_resolver, opts.oci_allowed_prefixes,
             controller_id, Some(pg_store), store_backend, state_store, ClusterState::default(),
@@ -866,7 +900,25 @@ impl ControllerEngine {
         if let Some(ref pg) = self.pg {
             pg.upsert_profile(&profile).await?;
         } else {
-            self.state.write().await.profiles.insert(profile.name.clone(), profile.clone());
+            {
+                let mut st = self.state.write().await;
+                if let Some(existing) = st.profiles.get(&profile.name)
+                    && (existing.encrypted != profile.encrypted
+                        || existing.key_ref != profile.key_ref
+                        || existing.image != profile.image)
+                {
+                    let active = st.sandboxes.values()
+                        .filter(|s| s.state != SandboxState::Terminated && s.profile == profile.name)
+                        .count();
+                    if active > 0 {
+                        return Err(OrchError::conflict(format!(
+                            "cannot modify encrypted, key_ref, or image on profile '{}' while {active} non-terminated sandbox(es) reference it",
+                            profile.name
+                        )));
+                    }
+                }
+                st.profiles.insert(profile.name.clone(), profile.clone());
+            }
             self.persist_snapshot().await?;
         }
         self.invalidate_image_digest_cache(&profile.image);
@@ -1056,7 +1108,11 @@ impl ControllerEngine {
         for (id, name) in terminated_indices { st.index_sandbox(&id, name.as_deref(), SandboxState::Terminated); }
 
         let node = st.nodes.get_mut(&req.node_id).unwrap();
-        if node.state == NodeState::Offline { node.state = NodeState::Ready; }
+        if node.state == NodeState::Draining {
+            node.cordoned = true;
+        } else if node.state == NodeState::Offline {
+            node.state = if node.cordoned { NodeState::Draining } else { NodeState::Ready };
+        }
         node.active_sandboxes = req.active_sandboxes.saturating_add(in_flight_provisioning);
         node.cache_used_bytes = req.cache_used_bytes;
         node.images = req.images;
@@ -1112,6 +1168,7 @@ impl ControllerEngine {
                     return Err(OrchError::conflict(format!("cannot uncordon offline node '{node_id}'; wait for worker heartbeat recovery")));
                 }
                 node.state = NodeState::Ready;
+                node.cordoned = false;
                 node.clone()
             };
             self.persist_snapshot().await?;
@@ -1418,7 +1475,11 @@ impl ControllerEngine {
                         }
                     }
                 };
-                let prefer_node = if cur_source.state == SandboxState::Running { cur_source.assigned_node.clone() } else { cur_source.last_node.clone() };
+                let prefer_node = if matches!(cur_source.state, SandboxState::Running | SandboxState::Stopped) {
+                    cur_source.assigned_node.clone().or_else(|| cur_source.last_node.clone())
+                } else {
+                    cur_source.last_node.clone()
+                };
                 let begin_res = match prefer_node {
                     Some(ref preferred) => match ctrl_bg.backend_begin_wake(&ins_id_bg, &mk_start(Some(preferred.clone())), None, true, false).await {
                         Err(e) if matches!(e.code, OrchErrorCode::NoCapacity | OrchErrorCode::WorkerUnavailable) => {
@@ -1500,6 +1561,7 @@ impl ControllerEngine {
                             let (st_c, rid, nid, ep) = (Arc::clone(store), existing_rsbx.clone(), plan.chosen_node.node_id.clone(), plan.new_epoch);
                             tokio::task::spawn_blocking(move || rsandbox::storage::object_store::sync::SyncEngine::write_fence(&rid, &nid, ep, st_c.as_ref()))
                                 .await.map_err(|e| OrchError::internal(format!("fence write join error: {e}")))??;
+                            ctrl_bg.write_rw_volume_fences(&plan.mounts, &existing_rsbx, plan.new_epoch).await?;
                         }
                         let resp = ctrl_bg.transport_for_node(&plan.chosen_node).wake(WorkerWakeRequest {
                             sandbox_id: ins_id_bg.clone(), rsandbox_id: Some(existing_rsbx), profile: plan.profile.clone(),
@@ -1515,14 +1577,26 @@ impl ControllerEngine {
                                 return Err(OrchError::conflict("cross-node fork of a running sandbox requires object storage configured"));
                             }
                             let _ = ctrl_bg.checkpoint_sandbox(&cur_source.id).await?;
+                        } else if cur_source.state == SandboxState::Stopped && !same_node {
+                            if ctrl_bg.store_backend.is_none() {
+                                return Err(OrchError::conflict("cross-node fork of a stopped sandbox requires object storage configured and sandbox hibernated"));
+                            }
+                            if cur_source.sync_strategy == crate::model::SyncStrategy::WriteBack {
+                                return Err(OrchError::conflict(format!(
+                                    "cannot cross-node fork Stopped WriteBack sandbox '{}' (unsynced local changes on node {:?}); hibernate or start it first",
+                                    cur_source.id, cur_source.assigned_node
+                                )));
+                            }
                         }
                         let kek_b64 = ctrl_bg.resolve_kek_from_profile(&plan.profile).await?;
+                        ctrl_bg.write_rw_volume_fences(&plan.mounts, &ins_id_bg, plan.new_epoch).await?;
                         let resp = ctrl_bg.transport_for_node(&plan.chosen_node).fork(WorkerForkRpcRequest {
                             sandbox_id: ins_id_bg.clone(), lease_epoch: plan.new_epoch, source_sandbox_id: cur_source.id.clone(),
                             source_rsandbox_id: cur_source_rsbx_id, source_lease_epoch: same_node.then_some(cur_source.lease_epoch),
                             from_snapshot: req.from_snapshot.clone(), copy_keychain: req.copy_keychain,
                             profile: plan.profile.clone(), mounts: plan.mounts.clone(), env: merged_env.clone(), kek_b64,
                         }).await?;
+                        ctrl_bg.write_rw_volume_fences(&plan.mounts, &resp.rsandbox_id, plan.new_epoch).await?;
                         Ok((resp.rsandbox_id, resp.sync_revision, resp.image_digest, resp.has_vault_keychain))
                     }.await
                 };
@@ -1585,7 +1659,14 @@ impl ControllerEngine {
                 Err(e) => return Err(e),
             }
         }
-        Ok(sbx)
+        if is_done(&sbx) {
+            Ok(sbx)
+        } else {
+            Err(OrchError::conflict(format!(
+                "timed out finalizing inactive fork '{}' (still in state {:?})",
+                sbx.id, sbx.state
+            )))
+        }
     }
 
     pub async fn try_list_sandboxes(&self) -> Result<Vec<SandboxInstance>> {
@@ -2211,9 +2292,13 @@ impl ControllerEngine {
             .into_iter().flat_map(|m| m.iter())
             .filter_map(|(k, v)| v.get("vault_ref").and_then(Value::as_str).map(|u| (k.clone(), u.to_string())))
             .collect();
-        if pairs.is_empty() { return Ok(None); }
+        if pairs.is_empty() {
+            // Return Some(empty) so the worker knows the Controller already resolved/verified
+            // this request (e.g. mixed Vault+literal sandbox selecting only literal keys).
+            return Ok(Some(BTreeMap::new()));
+        }
         let resolved = self.resolve_vault_keychain_batch(pairs).await?;
-        Ok((!resolved.is_empty()).then_some(resolved))
+        Ok(Some(resolved))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2408,6 +2493,7 @@ impl ControllerEngine {
         Ok(LeaseTicketResponse {
             sandbox_id: sbx.id, node_id: node.node_id, lease_epoch: sbx.lease_epoch,
             worker_direct_url: direct_url, ticket, expires_at,
+            has_vault_keychain: sbx.has_vault_keychain,
         })
     }
 
@@ -2513,18 +2599,83 @@ impl ControllerEngine {
     }
 
     pub(super) async fn resolve_kek_from_profile(&self, prof: &SandboxProfile) -> Result<Option<String>> {
-        let kms = Arc::clone(&self.kms);
-        let key_ref = prof.key_ref.clone();
-        let resolved = tokio::task::spawn_blocking(move || kms.resolve_key_b64(key_ref.as_deref()))
-            .await
-            .map_err(|e| OrchError::internal(format!("KMS resolve task failed: {e}")))??;
+        let resolved: Option<String> = match self.kms.try_resolve_cached_b64(prof.key_ref.as_deref()) {
+            Some(Ok(opt)) => opt.map(|arc| (**arc).to_string()),
+            Some(Err(e)) => return Err(e),
+            None => {
+                let kms = Arc::clone(&self.kms);
+                let key_ref = prof.key_ref.clone();
+                tokio::task::spawn_blocking(move || kms.resolve_key_b64(key_ref.as_deref()))
+                    .await
+                    .map_err(|e| OrchError::internal(format!("KMS resolve task failed: {e}")))??
+                    .map(|k| k.to_string())
+            }
+        };
         if !prof.encrypted {
-            return Ok(Some(resolved.map_or_else(|| self.default_keychain_kek_b64.to_string(), |k| k.to_string())));
+            return Ok(Some(resolved.unwrap_or_else(|| self.default_keychain_kek_b64.to_string())));
         }
         let k = resolved.ok_or_else(|| OrchError::forbidden(
             "encrypted profile requires controller master KEK (--key-file, RSANDBOX_MASTER_KEY, or Vault KMS)",
         ))?;
-        Ok(Some(k.to_string()))
+        Ok(Some(k))
+    }
+
+    pub(super) async fn write_rw_volume_fences(&self, mounts: &[VolumeMountRequest], owner_sandbox_id: &str, lease_epoch: u64) -> Result<()> {
+        let Some(ref store) = self.store_backend else { return Ok(()) };
+        let rw_prefixes: Vec<String> = mounts
+            .iter()
+            .filter(|m| m.kind == VolumeKind::ObjectStoreRw)
+            .map(|m| m.source.clone())
+            .collect();
+        if rw_prefixes.is_empty() { return Ok(()); }
+        let (store_c, owner_owned) = (Arc::clone(store), owner_sandbox_id.to_string());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for prefix in &rw_prefixes {
+                rsandbox::storage::object_store::volume_write::write_volume_fence(
+                    store_c.as_ref(), prefix, &owner_owned, lease_epoch,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| OrchError::internal(format!("volume fence write join error: {e}")))?
+    }
+
+    pub(super) async fn write_remote_fences_best_effort(&self, entries: Vec<(String, u64)>, holder: &'static str) {
+        if entries.is_empty() { return; }
+        let Some(ref store) = self.store_backend else { return };
+        let store_c = Arc::clone(store);
+        let _ = tokio::task::spawn_blocking(move || {
+            for (rsbx_id, epoch) in entries {
+                if let Err(e) = rsandbox::storage::object_store::sync::SyncEngine::write_fence(&rsbx_id, holder, epoch, store_c.as_ref()) {
+                    tracing::warn!(rsandbox_id = %rsbx_id, lease_epoch = epoch, error = %e, "best-effort remote fence write failed during housekeeping");
+                }
+            }
+        })
+        .await;
+    }
+
+    pub(crate) async fn revoke_oidc_session(&self, sid: &str, exp_unix: i64) {
+        if let Some(ref oidc) = self.oidc {
+            oidc.revoke_session(sid, exp_unix);
+        }
+        if let Some(ref pg) = self.pg
+            && let Err(e) = pg.revoke_oidc_session(sid, exp_unix).await
+        {
+            tracing::warn!(error = %e, "failed persisting OIDC session revocation to PostgreSQL");
+        }
+    }
+
+    pub(crate) async fn is_oidc_session_revoked(&self, sid: &str) -> bool {
+        if let Some(ref oidc) = self.oidc && oidc.is_session_revoked(sid) {
+            return true;
+        }
+        if let Some(ref pg) = self.pg
+            && let Ok(true) = pg.is_oidc_session_revoked(sid).await
+        {
+            return true;
+        }
+        false
     }
 
     pub(super) async fn resolve_kek_for_profile(&self, profile_name: &str) -> Result<Option<String>> {
@@ -2541,7 +2692,19 @@ impl ControllerEngine {
     pub async fn flush_state(&self) -> Result<()> {
         self.notify_shutdown();
         if let Some(ref pg) = self.pg { pg.shutdown().await; return Ok(()); }
-        if self.state_dirty.swap(false, Ordering::AcqRel) { self.persist_snapshot().await?; }
+        let need_persist = self.state_dirty.load(Ordering::Acquire)
+            || self.persisted_epoch.load(Ordering::Acquire) < self.persist_epoch.load(Ordering::Acquire);
+        if need_persist {
+            self.persist_snapshot().await?;
+        } else {
+            let _guard = self.persist_lock.lock().await;
+            let retry = self.state_dirty.load(Ordering::Acquire)
+                || self.persisted_epoch.load(Ordering::Acquire) < self.persist_epoch.load(Ordering::Acquire);
+            drop(_guard);
+            if retry {
+                self.persist_snapshot().await?;
+            }
+        }
         *lock_sync(&self.local_audit_tx) = None;
         if let Some(handle) = self.local_audit_task.lock().await.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -2678,9 +2841,13 @@ pub(crate) fn validate_mount_security(mounts: &[VolumeMountRequest], sandbox_enc
 }
 
 /// Returns `true` if two `ObjectStoreRw` prefixes are equal or one is a directory ancestor of the other.
+/// An empty prefix represents the bucket root and overlaps every prefix.
 pub fn rw_volume_prefixes_overlap(a: &str, b: &str) -> bool {
     let (na, nb) = (a.trim().trim_matches('/'), b.trim().trim_matches('/'));
-    !na.is_empty() && !nb.is_empty() && (na == nb || is_nested_mount_target(na, nb))
+    if na.is_empty() || nb.is_empty() {
+        return true;
+    }
+    na == nb || is_nested_mount_target(na, nb)
 }
 
 /// Enforces cross-sandbox exclusive ownership of `ObjectStoreRw` prefixes across all active sandboxes.
@@ -2698,7 +2865,7 @@ pub fn check_rw_volume_conflicts<'a>(
                 SandboxState::Running | SandboxState::Provisioning | SandboxState::Migrating
                     | SandboxState::Hibernating | SandboxState::Stopping | SandboxState::Terminating
                     | SandboxState::WarmPooled
-            ) || (sbx.state == SandboxState::Failed && sbx.pending_shutdown.is_some()))
+            ) || (sbx.state == SandboxState::Failed && (sbx.pending_shutdown.is_some() || sbx.assigned_node.is_some())))
         {
             continue;
         }

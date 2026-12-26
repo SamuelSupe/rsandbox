@@ -216,13 +216,19 @@ pub(crate) fn is_offline_node_evacuatable(sbx: &SandboxInstance) -> bool {
             && sbx.pending_shutdown.as_ref().is_none_or(|p| p.mode != ShutdownMode::Destroy))
 }
 
-/// Applies offline-node sandbox evacuation transition. Returns `true` if transitioned to `Terminated`.
+/// Applies offline-node sandbox evacuation transition.
+/// Increments `lease_epoch` whenever a remote sandbox exists so the departed worker's old epoch
+/// can be fenced in object storage before any other sandbox mounts shared RW volumes.
+/// Returns `true` if transitioned to `Terminated`.
 pub(crate) fn apply_offline_node_sandbox(
     sbx: &mut SandboxInstance,
     has_store: bool,
     now: DateTime<Utc>,
 ) -> bool {
     let terminated = sbx.state == SandboxState::WarmPooled;
+    if sbx.rsandbox_id.is_some() {
+        sbx.lease_epoch = sbx.lease_epoch.saturating_add(1);
+    }
     sbx.state = if terminated {
         sbx.fork_pending_hibernate = false;
         SandboxState::Terminated

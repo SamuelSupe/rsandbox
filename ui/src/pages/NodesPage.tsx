@@ -87,6 +87,7 @@ export function NodesPage() {
                         <Server className="h-4 w-4 text-sky-500 shrink-0" />
                         <span className="font-mono text-sm font-semibold">{node.node_id}</span>
                         <NodeStateBadge state={node.state} />
+                        {node.cordoned && node.state !== 'draining' && <Badge tone="amber" className="!text-[10px]">cordoned</Badge>}
                         <span className="rounded border border-hairline px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">{c.os}/{c.arch} · proto v{c.worker_protocol}</span>
                       </div>
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -110,7 +111,7 @@ export function NodesPage() {
                       </div>
                       <ProgressBar pct={cachePct} color="bg-sky-500" />
                     </div>
-                    {isAdmin && (node.state === 'draining'
+                    {isAdmin && (node.state === 'draining' || node.cordoned
                       ? <Btn variant="emeraldSoft" disabled={busyId === node.node_id} onClick={() => void runNodeAction(node, 'uncordon')}><PlayCircle className="h-3.5 w-3.5" /> Uncordon</Btn>
                       : <Btn variant="amber" disabled={busyId === node.node_id} onClick={() => setDrainTarget(node)}><PauseCircle className="h-3.5 w-3.5" /> Drain</Btn>)}
                   </div>
