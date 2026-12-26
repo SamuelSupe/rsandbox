@@ -48,12 +48,12 @@ export PATH="$PWD/target/release:$PATH"
 
 #### 发布 Linux 发行包
 
-先更新 `rsandbox` 和 `rsandbox-orch` 的 Cargo 版本，再向 GitHub 推送对应标签。以下示例使用下一个补丁版本 `v0.5.7`。[Publish Linux Release 工作流](.github/workflows/release-linux.yml) 会构建控制台，用 Rust 1.100.1 构建两个 Linux 架构的二进制，打包固定摘要的 Python 镜像，并将两个安装包和 `SHA256SUMS` 上传到 GitHub Release 草稿。
+先更新 `rsandbox` 和 `rsandbox-orch` 的 Cargo 版本，再向 GitHub 推送对应标签。以下示例使用下一个补丁版本 `v0.5.8`。[Publish Linux Release 工作流](.github/workflows/release-linux.yml) 会构建控制台，用 Rust 1.100.1 构建两个 Linux 架构的二进制，打包固定摘要的 Python 镜像，并将两个安装包和 `SHA256SUMS` 上传到 GitHub Release 草稿。
 
 先用 `git remote -v` 确认 GitHub 远端名称。以下示例假定 `origin` 指向 GitHub。如果使用其他名称，请在 `git push` 中替换 `origin`。
 
 ```sh
-tag=v0.5.7
+tag=v0.5.8
 git tag -a "$tag" -m "rsandbox $tag"
 git push origin "$tag"
 ```
@@ -308,6 +308,8 @@ Controller 和 Worker 默认只监听回环地址。对外提供服务时须设�
 集群控制台的交互式终端通过 WebSocket 直连目标 Worker。浏览器需要能够访问该 Worker 的公布地址。控制台通过 HTTPS 提供时，Worker 的公布地址也应使用 HTTPS，以便浏览器建立 WSS 连接。
 
 从 [v0.5.6](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.6) 起，Worker 会等交互终端（PTY）释放启动锁后再报告就绪，修复了打开终端后首次写文件偶发的“沙箱忙”错误。终端保持打开时，可以同时读写文件、执行命令和创建检查点。集群需要更新 Worker 上的二进制，单机部署则使用新版本重新启动服务。
+
+从 [v0.5.7](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.7) 起，围绕内核安全隔离、存储持久化、控制面安全与查询性能完成了全链路加固：Seccomp-BPF 封堵 `ioctl(TIOCSTI/TIOCLINUX)` 终端注入与非命名空间隔离套接字地址族，`CliBound` 网关修复 `SHUT_WR` 半关闭 FD 回收绕过并在 `--writable-rootfs` 下递归只读锁定自定义 `PATH` 与非 `/usr` CLI 顶层目录；加密与明文文件系统及 SQLite 消除软链 TOCTOU 并默认内存化临时表（零明文落盘、单引号目录表防泄露与符号链接 WAL 侧车对齐）；可写对象卷落地存储级 CAS Fencing（`_volumes/`）及父/子/兄弟交接协议；OIDC 新增登出会话 `sid` 吊销表，密钥脱敏器补齐 64/76 列跨行 Base64 与 JSON 数值脱敏；SDK 与 Web UI 统一单段 URL 路径校验、限定范围 403 直连回退与节点 `cordoned` 持久化；PostgreSQL 审计查询新增组合索引（10 万行稀疏过滤提速 437 倍），全系统 44 条形式化不变量完成 Z3 `QF_BV`（23/23）与确定性属性测试（39/39）验证。
 
 可写对象卷需要独立前缀，系统保留 `sandboxes/` 和 `images/`。Worker 将待写批次登记在租约清单上，接手节点会先完成遗留批次。对象存储持续不可写时，交接会返回错误，修复存储后可重试。
 
@@ -603,4 +605,4 @@ rsandboxd ctl sandbox keychain-set agent-01 github/token \
 rsandboxd ctl sandbox keychain-get agent-01 github/token --raw-ref
 ```
 
-完整安全不变量证明（`I-01 .. I-42`）与架构边界说明请参阅 [docs/INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)，全功能端到端验收清单与实机证据请参阅 [docs/E2E_TEST_CHECKLIST.md](docs/E2E_TEST_CHECKLIST.md)。
+完整安全不变量证明（`I-01 .. I-44`）与架构边界说明请参阅 [docs/INVARIANTS_AND_PROOFS.md](docs/INVARIANTS_AND_PROOFS.md)，全功能端到端验收清单与实机证据请参阅 [docs/E2E_TEST_CHECKLIST.md](docs/E2E_TEST_CHECKLIST.md)。

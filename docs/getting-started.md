@@ -11,10 +11,10 @@ lang: en
 
 Use a Linux host or virtual machine with glibc 2.39 or newer and unprivileged user namespaces enabled. Copy the Linux release archive for your architecture and its matching `SHA256SUMS` into the same directory. For offline installation, transfer both files from a connected machine before running the commands below.
 
-For [v0.5.6](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.6), download [AMD64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.6/rsandbox-v0.5.6-linux-amd64.tar.gz) or [ARM64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.6/rsandbox-v0.5.6-linux-arm64.tar.gz) and [SHA256SUMS](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.6/SHA256SUMS). The commands below detect the CPU architecture. For another release, set `version` to its tag.
+For [v0.5.7](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.7), download [AMD64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.7/rsandbox-v0.5.7-linux-amd64.tar.gz) or [ARM64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.7/rsandbox-v0.5.7-linux-arm64.tar.gz) and [SHA256SUMS](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.7/SHA256SUMS). The commands below detect the CPU architecture. For another release, set `version` to its tag.
 
 ```sh
-version=v0.5.6
+version=v0.5.7
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
   aarch64) arch=arm64 ;;

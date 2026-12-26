@@ -68,7 +68,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 
 三类原生作业按准备阶段记录的附件 ID 下载，交叉校验 GitHub 摘要与 `SHA256SUMS`。安装、并发及故障测试在仅有回环接口的网络命名空间内降权运行。SDK 依赖安装和服务端到端验证单独执行。并发追加和快照创建仅在 `SANDBOX_BUSY` 明确表示尚未开始时退避重试。生产 Kubernetes、真实 AWS S3 和生产 Vault 配置仍需按 L3 单独验收。
 
-发布作业同时检查两组矩阵的结论和本次运行中每个必需作业的最新结果。部分重跑可以复用已通过的作业。缺失、失败、超时、跳过或取消均阻断发布。发布前再次核验标签对象和附件，防止验收后被替换。使用 `gh workflow run release-linux.yml --ref main -f tag=v0.5.6 -f publish=false` 可在不改动 Release 的情况下复验已有附件和标签源码。
+发布作业同时检查两组矩阵的结论和本次运行中每个必需作业的最新结果。部分重跑可以复用已通过的作业。缺失、失败、超时、跳过或取消均阻断发布。发布前再次核验标签对象和附件，防止验收后被替换。使用 `gh workflow run release-linux.yml --ref main -f tag=v0.5.7 -f publish=false` 可在不改动 Release 的情况下复验已有附件和标签源码。
 
 在与目标架构一致的 OrbStack Linux 中，从仓库根目录运行下列命令可复测候选包。先按发行说明校验摘要。脚本要求 Bash、GNU 工具、iproute2、Python 3、C 编译器、允许非特权用户命名空间和可使用 `sudo -n` 的测试环境。仅恢复测试会在独立挂载命名空间内填充临时文件系统。
 
@@ -79,7 +79,7 @@ case "$(uname -m)" in
   aarch64) arch=arm64 ;;
   *) exit 1 ;;
 esac
-tag=v0.5.6
+tag=v0.5.7
 archive="dist/$tag/rsandbox-$tag-linux-$arch.tar.gz"
 for suite in offline concurrency recovery; do
     bash scripts/test-release-package.sh "$suite" "$archive"
@@ -248,7 +248,7 @@ done
 
 | 勾选 | 用例 ID | 门禁项 | 放行标准 | 对应命令 / 资产 |
 | :---: | --- | --- | --- | --- |
-| 回归通过 | **E2E-GATE-01** | 确定性属性测试集全绿（覆盖 **I-01 .. I-38** 与 **V-BUG-1 .. V-BUG-8**） | 0 失败，所有种子化随机用例全部通过。 | `cargo test --test property_tests --test vault_property_tests && cargo test -p rsandbox-orch --test property_tests` |
+| 回归通过 | **E2E-GATE-01** | 确定性属性测试与形式化证明门禁全绿（覆盖 **I-01 .. I-44** 与 **V-BUG-1 .. V-BUG-8**，39/39 属性测试 + 23/23 Z3 `QF_BV` 验证） | 0 失败，所有种子化随机用例与符号证明全部通过。 | `cargo test --test property_tests --test vault_property_tests && cargo test -p rsandbox-orch --test property_tests` |
 | 实机通过 | **E2E-GATE-02** | Vault 热路径性能不退化（`--release`） | `resolve_str_arc` < `50 ns/op`；`CompiledVaultAllowlist` < `100 ns/op`；128 线程冷风暴 Vault HTTP 命中 `= 1`；`S3ObjectStore::snapshot_auth_for_date` < `60 ns/op`。 | `cargo test --release --test vault_perf_benchmark -- --ignored --nocapture` |
 | 实机通过 | **E2E-GATE-03** | 核心存储与编排性能基准不退化（`--release`） | Delta Flush、SIMD Grep、Wu-Manber Redactor、Audit 索引过滤无数量级回退。 | `cargo test --release --test perf_benchmark -- --ignored --nocapture` · `cargo test --release -p rsandbox-orch --test perf_benchmark -- --ignored --nocapture` |
 | 未签核 | **E2E-GATE-04** | 已知架构边界（**C1 .. C7**）发布前合规确认 | 确认生产部署已按 [INVARIANTS_AND_PROOFS.md](./INVARIANTS_AND_PROOFS.md) 配置：`PR_SET_DUMPABLE=0` / 禁 swap（C6）、合理的 `--vault-cache-ttl-secs` 与 `stale_grace`（C7）、非 loopback 强制配置独立强 `cluster_token` / `api_token` / `mcp_token`、PG HA 启用 Vault 托管 `default_keychain_kek_sha256`。 | 人工运维核验 |
@@ -412,3 +412,37 @@ cargo +1.100.1 test --locked -p rsandbox-orch --test p1_orch_regressions \
 在 OrbStack 原生 ARM64 和模拟 AMD64 Linux 上，仅保留回环网络，从空目录执行发布页原始安装命令。两个架构均自动选对安装包，安装的三个文件与包内文件逐字节一致，`rsandbox` 和 `rsandboxd` 均报告 `0.5.6`。另在 ARM64 上确认缺失或错误的摘要会在解压前阻止安装。
 
 ARM64 正式包通过 MCP 使用内置 Python 3.13.17 执行 `task.py`，得到 `120`。再通过 WebSocket 连续打开 25 次交互终端。每次连接后立即写文件、读回、执行命令、创建检查点，并在仍打开的终端内读回本轮写入的内容，25 轮全部通过。
+
+## 17. v0.5.7 深度安全审计、形式化验证与性能回归
+
+2026-12-26 在 OrbStack 原生 ARM64 Linux（`ubuntu`，Linux 7.2.12，Rust 1.100.1）完成全仓深度审计、形式化不变量证明、性能优化与全量 E2E 门禁复测，基线为 `v0.5.6`（`ca05b1f`）。跨版本快照与滚动升级基线为 [v0.5.6](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.6)。
+
+### 安全隔离、存储一致性与控制面加固范围
+
+- **Linux 内核与网络隔离**：Seccomp-BPF 新增 `ioctl(TIOCSTI/TIOCLINUX)` 与 `socket`/`socketpair` 地址族白名单防护；`CallerVerifier` 与网络代理补齐 `SHUT_WR` 半关闭响应侧复验、connect 前后双点复验及 `/proc/<pid>/smaps` COW 代码页检测；`--writable-rootfs` 下自定义 `PATH` 与非 `/usr` sealed CLI 顶层父目录递归只读锁树并从 Landlock `full_rw` 排除；Vault `Auto` 回退 KV v1 时按真实请求路径复验白名单并阻断静态 Token `lease_duration == 0` 永生。
+- **加密/明文存储与 SQLite 加固**：修复明文/加密文件操作与 SQLite 路径软链 TOCTOU，增量加密写回补齐 `sync_data`/`sync_dir` POSIX 持久化屏障与双崩溃幂等恢复；`sync_push_with_fence` 强制要求远端围栏阻断销毁后复活；新增对象存储卷级 CAS Fencing（`_volumes/{sha256}/fence.json`）及严格祖先/后代交接协议；SQLite 启用 `PRAGMA temp_store = MEMORY`、私有 `0700` 暂存与符号链接 WAL 侧车解析，并通过括号作用域状态机过滤单引号及 schema 限定目录表引用，防止隐藏 `__rsandbox_*` 表泄露。
+- **控制面、OIDC、脱敏与多端协议**：`OidcManager` 新增登出会话 `sid` 吊销表防重放；`SecretRedactor` 改为跨行 Base64 折叠偏移映射（`scan_wrapped_b64`）与 JSON 数值脱敏，并增加 `<=4` needle 线性快路径；`NodeRecord.cordoned` 跨 `Offline` 持久化（含 PostgreSQL Migration v5/v6）；持久会话取消/退出与后台服务启动锁互斥（**I-43**）；TypeScript SDK、Python SDK、Web UI 与 `rsandboxd ctl` 统一单段 URL 路径参数校验与限定范围 403 直连回退（**I-44**）。
+
+### 本地 OrbStack 全量门禁与形式化验证结果
+
+| 检查项 | 执行范围与命令 | 实测结果 |
+| --- | --- | --- |
+| 形式化验证 | [docs/INVARIANTS_AND_PROOFS.md](./INVARIANTS_AND_PROOFS.md) 全量 44 条不变量（`I-01 .. I-44`） | Z3 4.13.3 `QF_BV` Seccomp-BPF 符号证明 **23/23 `unsat`**（`x86_64` 12 项 + `aarch64` 11 项）；确定性属性测试 **39/39 PASS**（`tests/property_tests` 20/20、`tests/vault_property_tests` 7/7、`rsandbox-orch/tests/property_tests` 12/12）。 |
+| Clippy 静态检查 | `cargo clippy --offline --locked --workspace --all-targets -- -D warnings` 及 `--all-features` | **0 warnings / 0 errors**（修复前 12 warnings 全部清零）。 |
+| Rust 全量工作区回归 | `RSANDBOX_REQUIRE_REAL_PG=1 cargo test --offline --locked --workspace --no-fail-fast`（真实 PostgreSQL 17） | **312 passed / 0 failed / 5 ignored**（`rsandbox` 179/179、`rsandbox-orch` 133/133，含 `pg_ha_e2e` 10/10、`ui_api_e2e` 5/5、`p1_orch_regressions` 29/29）。 |
+| Delegated Cgroups v2 | `systemd-run Delegate=yes` + `RSANDBOX_REQUIRE_CGROUP_V2=1` 运行 `test_linux_cgroups_v2_hard_memory_oom_cpu_quota_pids_max_and_cgroupns` | **1/1 PASS**（零跳过）。 |
+| Web UI / SDKs / 发布脚本 | UI `typecheck` + `npm test` + `vite build`；TS SDK `typecheck` + `build` + `unit.test.mjs`；Python SDK `pytest tests/test_unit.py`；`release_draft.py` & `release_gate.py` | UI **14/14 PASS**（主包 `286.09 kB`，最大 chunk `xterm` `334.21 kB`，0 条 `>500 kB` 告警）；TS SDK **12/12 PASS**；Python SDK **16/16 PASS**；发布门禁脚本全部通过。 |
+
+### 修复前后性能对比（OrbStack Linux ARM64，`--release` 与 PostgreSQL 17）
+
+| 工作负载 | 修复前基线 | v0.5.7 实测 | 提升 / 门禁结论 |
+| --- | ---: | ---: | --- |
+| PostgreSQL 10 万行 `orch_audit_events` 稀疏 `sandbox_id` 查询（Migration v5/v6） | 13.131 ms | **0.030 ms** | **437.7× 提速**（`idx_orch_audit_events_sandbox_ts`，0 filtered，23 buffers） |
+| PostgreSQL 10 万行无过滤排序 `ORDER BY ts DESC, id DESC LIMIT 51` | Incremental Sort | **0.014 ms** | 零排序（`idx_orch_audit_events_ts_id`，3 buffers） |
+| `enc_ws_flush_1_of_2000_files`（增量加密写回） | 16.976 ms/op | **5.869 ms/op** | **2.89× 提速**（PASS） |
+| `plain_fs_write_with_3000_files` | 0.174 ms/op | **0.036 ms/op** | **4.83× 提速**（PASS） |
+| `plain_fs_grep_10MB_200files` / `enc_fs_grep_5MB_100files` | 3.625 / 3.995 ms/op | **1.912 / 1.781 ms/op** | **1.90× / 2.24× 提速**（PASS） |
+| `force_remove_dir_all_3000_files` | 49.655 ms/op | **4.140 ms/op** | **12.0× 提速**（PASS） |
+| `state_store_list_audit_15k_filtered` | 0.341 ms/op | **0.181 ms/op** | **1.88× 提速**（写入增量更新缓存，不再全清） |
+| Vault `resolve_str_arc` / `CompiledVaultAllowlist` / `CachedS3Auth` | 31.8 / 78.7 / 64.6 ns | **18.5 / 70.5 / 31.3 ns** | 全部满足 GATE-02（`<50 / <100 / <60 ns`，128 线程冷风暴严格 `1` 次 HTTP 请求） |
+| `secret_redactor_200keys_2MB`（含跨行 Base64 折叠扫查） | compile 1.647 ms, scan 0.748 ms | **compile 0.89–1.41 ms, scan 2.18 ms** | 编译提速 14%–46%；新增 64/76 列跨行 Base64 防绕过后吞吐仍达 ~918 MB/s |
