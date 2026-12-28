@@ -1,0 +1,215 @@
+.arch-map,
+.arch-process {
+  container-type: inline-size;
+  margin: 1.5rem 0;
+  padding: clamp(12px, 3%, 22px);
+  color: #51545a;
+  font-size: .85rem;
+  line-height: 1.45;
+  border: 1px solid #e0e1e4;
+  border-radius: 10px;
+  break-inside: avoid;
+}
+
+.arch-map {
+  --route: #65686c;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 8% minmax(0, 1fr);
+  background: radial-gradient(#dedfe1 .8px, transparent 1px) center / 14px 14px #fafafa;
+}
+
+.arch-node,
+.arch-step {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 18px;
+}
+
+.arch-node {
+  background: white;
+  border: 1px solid #cccfd3;
+  border-radius: 7px;
+}
+
+.arch-node svg {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  fill: none;
+  stroke: #202125;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.arch-node strong,
+.arch-step strong {
+  display: block;
+  color: #16171a;
+  font-size: .97rem;
+  font-weight: 630;
+  margin-bottom: 3px;
+}
+
+.arch-across {
+  position: relative;
+  align-self: center;
+  height: 1px;
+  background: var(--route);
+}
+
+.arch-dispatch {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 9px;
+  padding-left: 6%;
+  font-size: .76rem;
+  align-items: center;
+  height: 42px;
+}
+
+.arch-both {
+  position: relative;
+  width: 1px;
+  height: calc(100% - 4px);
+  background: var(--route);
+}
+
+.arch-across::after,
+.arch-both::after,
+.arch-both::before,
+.arch-call::after,
+.arch-merge::before {
+  content: '';
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-bottom: 1.5px solid var(--route);
+  border-right: 1.5px solid var(--route);
+  transform: translateX(-50%) rotate(45deg);
+  bottom: 0;
+}
+
+.arch-across::after {
+  right: 2px;
+  bottom: 50%;
+  transform: translateY(50%) rotate(-45deg);
+}
+
+.arch-both::before {
+  top: 0;
+  bottom: auto;
+  transform: translateX(-50%) rotate(225deg);
+}
+
+.arch-cli { grid-column: 3; }
+
+.arch-merge {
+  grid-column: 1 / -1;
+  position: relative;
+  margin: 0 23% 18px;
+  height: 18px;
+  border: 1px solid var(--route);
+  border-top: none;
+  border-radius: 0 0 6px 6px;
+}
+
+.arch-merge::before {
+  bottom: -17px;
+  left: 50%;
+}
+
+.arch-merge::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  height: 16px;
+  border-left: 1px solid var(--route);
+}
+
+.arch-runtime,
+.arch-storage,
+.arch-sync {
+  grid-column: 1 / -1;
+  justify-self: center;
+}
+
+.arch-runtime,
+.arch-storage {
+  width: min(100%, 380px);
+  justify-content: center;
+}
+
+.arch-runtime {
+  border-color: #252528;
+  background: #fff8dc;
+}
+
+.arch-storage { border-style: dashed; }
+.arch-sync { height: 32px; margin: 3px 0; }
+
+.arch-process {
+  --route: #73767a;
+  background: #fafafa;
+}
+
+.arch-step {
+  background: white;
+  border: 1px solid #dddfe2;
+  border-radius: 7px;
+}
+
+.arch-step > span,
+.arch-call {
+  font: 500 .73rem/1.4 var(--mono, ui-monospace, monospace);
+}
+
+.arch-step > span {
+  flex: 0 0 76px;
+  color: #38393e;
+  letter-spacing: .035em;
+}
+
+.arch-step:last-child {
+  background: #fff8dc;
+  border-color: #252528;
+}
+
+.arch-call {
+  position: relative;
+  padding-left: 12px;
+  margin: 0 0 0 45px;
+  border-left: 1px solid var(--route);
+  line-height: 30px;
+}
+
+.arch-call::after { left: -1px; bottom: 2px; }
+
+@container (max-width: 530px) {
+  .arch-node {
+    padding: 12px 6px;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+    text-align: center;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+    font-size: .78rem;
+  }
+
+  .arch-node svg { width: 22px; height: 22px; }
+  .arch-node strong { font-size: .9rem; }
+
+  .arch-step {
+    padding: 12px 14px;
+    flex-direction: column;
+    align-items: start;
+    gap: 5px;
+  }
+
+  .arch-step > span { flex-basis: auto; }
+  .arch-call { margin-left: 24px; }
+}

@@ -1,0 +1,15 @@
+{%- assign zh = false -%}
+{%- assign suffix = '' -%}
+{%- assign architecture = 'architecture.en.html' -%}
+{%- assign other_lang = 'zh-CN' -%}
+{%- if page.lang == 'zh-CN' -%}
+  {%- assign zh = true -%}
+  {%- assign suffix = '.zh-CN' -%}
+  {%- assign architecture = 'architecture.html' -%}
+  {%- assign other_lang = 'en' -%}
+{%- endif -%}
+{%- assign home = 'index' | append: suffix | append: '.html' -%}
+{%- assign start = 'getting-started' | append: suffix | append: '.html' -%}
+{%- assign integrations = 'integrations' | append: suffix | append: '.html' -%}
+{%- assign deployment = 'deployment' | append: suffix | append: '.html' -%}
+{%- assign alternate = site.pages | where: "section", page.section | where: "lang", other_lang | first -%}

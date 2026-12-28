@@ -1,10 +1,12 @@
 title: rsandbox
 description: Rootless Linux execution sandbox for AI agents
 lang: en
-theme: jekyll-theme-cayman
-defaults:
-  - scope:
-      path: ""
-      type: pages
-    values:
-      layout: default
+url: https://samuelsupe.github.io
+baseurl: /rsandbox
+repository: SamuelSupe/rsandbox
+repo_url: https://github.com/SamuelSupe/rsandbox
+release: v0.5.7
+markdown: kramdown
+kramdown:
+  input: GFM
+  syntax_highlighter: rouge

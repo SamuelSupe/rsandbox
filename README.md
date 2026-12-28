@@ -4,7 +4,7 @@
 
 rsandbox is a rootless Linux execution sandbox for AI agents. Use the daemonless `rsandbox` CLI on one host, or run `rsandboxd` to manage sandboxes through a web console, REST API, or Model Context Protocol (MCP).
 
-[Getting started](https://samuelsupe.github.io/rsandbox/getting-started.html) · [Releases](https://github.com/SamuelSupe/rsandbox/releases) · [Python SDK](sdks/python/README.md) · [TypeScript SDK](sdks/typescript/README.md)
+[Website](https://samuelsupe.github.io/rsandbox/) · [Getting started](https://samuelsupe.github.io/rsandbox/getting-started.html) · [Architecture](https://samuelsupe.github.io/rsandbox/architecture.en.html) · [Releases](https://github.com/SamuelSupe/rsandbox/releases) · [Python SDK](sdks/python/README.md) · [TypeScript SDK](sdks/typescript/README.md)
 
 ## Architecture
 

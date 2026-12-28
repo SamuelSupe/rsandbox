@@ -4,7 +4,7 @@
 
 `rsandbox` 是面向 AI Agent 的 Linux 原生执行沙箱。`rsandbox` CLI 以非特权用户运行，无需守护进程。`rsandboxd` 提供单机和集群控制面、Web 工作台、REST API 和 MCP 服务。
 
-[文档站](https://samuelsupe.github.io/rsandbox/index.zh-CN.html) · [安装与快速上手](https://samuelsupe.github.io/rsandbox/getting-started.zh-CN.html) · [项目架构图](https://samuelsupe.github.io/rsandbox/architecture.html) · [E2E 测试清单](docs/E2E_TEST_CHECKLIST.md) · [不变量与形式化证明](docs/INVARIANTS_AND_PROOFS.md) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
+[官网](https://samuelsupe.github.io/rsandbox/index.zh-CN.html) · [安装与快速上手](https://samuelsupe.github.io/rsandbox/getting-started.zh-CN.html) · [项目架构图](https://samuelsupe.github.io/rsandbox/architecture.html) · [E2E 测试清单](docs/E2E_TEST_CHECKLIST.md) · [不变量与形式化证明](docs/INVARIANTS_AND_PROOFS.md) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
 
 它聚焦于解决 AI Agent 代码/命令执行场景中的四大核心诉求：
 

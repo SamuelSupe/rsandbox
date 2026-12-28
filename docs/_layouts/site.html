@@ -1,0 +1,79 @@
+{% include paths.html -%}
+<!doctype html>
+<html lang="{{ page.lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page.title | escape }} · rsandbox</title>
+  <meta name="description" content="{{ page.description | escape }}">
+  <meta name="theme-color" content="#ffcf23">
+  <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+  <link rel="canonical" href="{{ page.url | absolute_url }}">
+  <link rel="alternate" hreflang="{{ page.lang }}" href="{{ page.url | absolute_url }}">
+  <link rel="alternate" hreflang="{{ other_lang }}" href="{{ alternate.url | absolute_url }}">
+  <link rel="preload" href="assets/fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/{{ page.layout }}.css">
+  {% if page.section == 'architecture' %}<link rel="stylesheet" href="assets/architecture.css">{% endif %}
+  <script src="assets/site.js" defer></script>
+</head>
+<body class="{{ page.layout }}">
+  {% include icons.html %}
+  <a class="skip" href="#main">{% if zh %}跳到正文{% else %}Skip to content{% endif %}</a>
+  <header class="masthead">
+    <div class="wrap topbar">
+      <a class="brand" href="{{ home }}"><img src="assets/mark.svg" alt="" width="34" height="36">rsandbox</a>
+      <nav id="navigation" aria-label="{% if zh %}主导航{% else %}Main{% endif %}">
+        <a href="{{ start }}"{% if page.section == 'getting-started' %} aria-current="page"{% endif %}>{% if zh %}文档{% else %}Documentation{% endif %}</a>
+        <a href="{{ architecture }}"{% if page.section == 'architecture' %} aria-current="page"{% endif %}>{% if zh %}系统架构{% else %}Architecture{% endif %}</a>
+        <details class="dropdown">
+          <summary>SDKs {% include icon.html name='down' %}</summary>
+          <div class="popover">
+            <a href="{{ integrations }}#python">Python SDK</a>
+            <a href="{{ integrations }}#typescript">TypeScript SDK</a>
+            <a href="{{ integrations }}#mcp">MCP</a>
+            <a href="{{ integrations }}#rest">REST API</a>
+          </div>
+        </details>
+        <a href="{{ site.repo_url }}/releases">{% if zh %}版本发布{% else %}Releases{% endif %} {% include icon.html name='external' %}</a>
+      </nav>
+      <div class="utilities">
+        <button type="button" class="search-open" aria-haspopup="dialog" aria-label="{% if zh %}搜索文档{% else %}Search docs{% endif %}">
+          {% include icon.html name='search' %}<span>{% if zh %}搜索文档{% else %}Search docs{% endif %}</span><kbd>⌘ K</kbd>
+        </button>
+        <details class="dropdown languages">
+          <summary aria-label="{% if zh %}切换语言{% else %}Change language{% endif %}">{% include icon.html name='globe' %} {% if zh %}中文{% else %}EN{% endif %} {% include icon.html name='down' %}</summary>
+          <div class="popover">
+            <a lang="en" hreflang="en" href="{% if zh %}{{ alternate.name | replace: '.md', '.html' }}{% else %}{{ page.name | replace: '.md', '.html' }}{% endif %}"{% unless zh %} aria-current="page"{% endunless %}>English {% unless zh %}{% include icon.html name='check' %}{% endunless %}</a>
+            <a lang="zh-CN" hreflang="zh-CN" href="{% if zh %}{{ page.name | replace: '.md', '.html' }}{% else %}{{ alternate.name | replace: '.md', '.html' }}{% endif %}"{% if zh %} aria-current="page"{% endif %}>简体中文 {% if zh %}{% include icon.html name='check' %}{% endif %}</a>
+          </div>
+        </details>
+        <a class="github" href="{{ site.repo_url }}" aria-label="GitHub" title="GitHub">{% include icon.html name='github' %}</a>
+        <button type="button" class="mobile-menu" aria-label="{% if zh %}菜单{% else %}Menu{% endif %}" aria-expanded="false" aria-controls="navigation">{% include icon.html name='menu' %}</button>
+      </div>
+    </div>
+  </header>
+  {{ content }}
+  <footer class="footer">
+    <div class="wrap">
+      <a class="brand" href="{{ home }}"><img src="assets/mark.svg" alt="" width="28" height="30">rsandbox</a>
+      <span>MIT / Apache-2.0</span>
+      <a href="{{ start }}">{% if zh %}文档{% else %}Documentation{% endif %}</a>
+      <a href="{{ site.repo_url }}/releases">{% if zh %}版本发布{% else %}Releases{% endif %}</a>
+      <a href="{{ site.repo_url }}">GitHub {% include icon.html name='external' %}</a>
+    </div>
+  </footer>
+  <dialog class="search-dialog" aria-labelledby="search-label">
+    <form method="dialog">
+      {% include icon.html name='search' %}
+      <label class="sr-only" id="search-label" for="query">{% if zh %}搜索文档{% else %}Search documentation{% endif %}</label>
+      <input id="query" type="search" placeholder="{% if zh %}搜索文档…{% else %}Search documentation…{% endif %}" autocomplete="off" autofocus>
+      <button aria-label="{% if zh %}关闭{% else %}Close{% endif %}">Esc</button>
+    </form>
+    <div class="search-results" aria-live="polite">
+      {% assign guides = site.pages | where: 'layout', 'guide' | where: 'lang', page.lang %}
+      {% for guide in guides %}<a href="{{ guide.name | replace: '.md', '.html' }}">{{ guide.title }}</a>{% endfor %}
+    </div>
+  </dialog>
+</body>
+</html>

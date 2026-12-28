@@ -1,0 +1,126 @@
+---
+layout: site
+---
+{% include paths.html %}
+<main id="main">
+  <section class="hero">
+    <div class="wrap">
+      <div class="intro">
+        <h1>{% if zh %}面向 AI Agent 的<br>Linux 沙箱{% else %}Linux sandboxes<br>for AI agents{% endif %}<span>.</span></h1>
+        <p>{% if zh %}无需 root 权限，即可为每个 Agent 隔离进程、文件和网络访问。用命令行在本机运行，或将任务调度到多台 Linux 主机。{% else %}Run agent code in rootless, isolated environments. Control files, processes, and network access on a single host or across a cluster.{% endif %}</p>
+        <div class="actions">
+          <a class="button primary" href="{{ start }}">{% if zh %}快速上手{% else %}Get started{% endif %} {% include icon.html name='arrow' %}</a>
+          <a class="button" href="{{ site.repo_url }}">{% include icon.html name='github' %} {% if zh %}查看 GitHub{% else %}View on GitHub{% endif %}</a>
+        </div>
+        <a class="release" href="{{ site.repo_url }}/releases/tag/{{ site.release }}">{% include icon.html name='tag' %} {{ site.release }} <span></span> Linux amd64 / arm64</a>
+      </div>
+      <img class="sandbox" src="assets/sandbox.svg" width="740" height="560" fetchpriority="high" alt="">
+    </div>
+  </section>
+  <section class="capabilities" aria-label="{% if zh %}核心能力{% else %}Capabilities{% endif %}">
+    <div class="wrap">
+      <a href="{{ architecture }}#isolation">
+        <svg viewBox="0 0 42 42" aria-hidden="true">
+          <path d="M21 3C16 7 10 9 5 9v11c0 9 8 16 16 19 8-3 16-10 16-19V9c-5 0-11-2-16-6Z" fill="#ffda4a"/>
+          <path d="m21 10 9 4v6c0 6-5 10-9 12-4-2-9-6-9-12v-6Z" fill="white"/>
+          <path d="m17 20 3 3 5-6"/>
+        </svg>
+        <h2>{% if zh %}无特权隔离{% else %}Rootless isolation{% endif %}</h2>
+        <p>{% if zh %}通过 Linux 命名空间、seccomp 和 Landlock 限制进程和文件访问。{% else %}Isolate each process with Linux namespaces, seccomp, and Landlock.{% endif %}</p>
+      </a>
+      <a href="{{ architecture }}#storage">
+        <svg viewBox="0 0 42 42" aria-hidden="true">
+          <path d="m3 29 18-9 18 9-18 9Z" fill="#ffcf23"/><path d="m3 22 18-9 18 9-18 9Z" fill="white"/>
+          <path d="m3 15 18-9 18 9-18 9Z" fill="white"/><path d="m13 15 8-4 8 4-8 4Z" fill="#ffda4a"/>
+        </svg>
+        <h2>{% if zh %}持久工作区{% else %}Persistent workspaces{% endif %}</h2>
+        <p>{% if zh %}保存文件和 SQLite 数据，用快照恢复工作区，或从同一状态创建分支。{% else %}Keep files and SQLite data between runs. Restore snapshots or fork a workspace.{% endif %}</p>
+      </a>
+      <a href="{{ architecture }}#network">
+        <svg viewBox="0 0 42 42" aria-hidden="true">
+          <circle cx="21" cy="21" r="16"/><ellipse cx="21" cy="21" rx="7.4" ry="16"/><path d="M6 16h30M6 26h28"/>
+          <rect x="24" y="23" width="15" height="14" rx="2" fill="#ffda4a"/><path d="M27 23v-3a4.5 4.5 0 0 1 9 0v3M31.5 29v3"/>
+        </svg>
+        <h2>{% if zh %}按命令控制网络{% else %}Network controls{% endif %}</h2>
+        <p>{% if zh %}默认隔离外网。按可信程序指定可访问的域名、IP 地址和端口。{% else %}Start offline and allow specific commands to reach approved hosts and ports.{% endif %}</p>
+      </a>
+      <a href="{{ integrations }}">
+        <svg viewBox="0 0 42 42" aria-hidden="true">
+          <rect x="4" y="6" width="34" height="30" rx="4" fill="white"/><path d="M4 14h34M9 10h1M14 10h1"/>
+          <path d="m11 20 6 5-6 5M21 30h7"/><rect x="28" y="23" width="13" height="13" rx="3" fill="#ffda4a"/>
+          <path d="M34.5 26.5v6m-3-3h6"/>
+        </svg>
+        <h2>{% if zh %}接入 AI Agent{% else %}Agent integrations{% endif %}</h2>
+        <p>{% if zh %}通过 Python、TypeScript、REST API 或 MCP 接入沙箱，运行代码和操作文件。{% else %}Connect with Python, TypeScript, the REST API, or native MCP tools.{% endif %}</p>
+      </a>
+    </div>
+  </section>
+  <section class="examples wrap" id="examples">
+    <div>
+      <h2>{% if zh %}运行第一个沙箱{% else %}Run your first sandbox{% endif %}</h2>
+      <p>{% if zh %}安装 Linux 发行包后，直接用 CLI 运行随包的 Python。使用 SDK 时，先启动单机工作台并注册 <code>default</code> 配置。{% else %}The Linux package includes Python and a ready-to-use image. Try the CLI locally, or start the standalone server and register a <code>default</code> profile for the SDKs.{% endif %}</p>
+      <a class="text-link" href="{{ start }}">{% if zh %}阅读安装指南{% else %}Installation guide{% endif %} {% include icon.html name='arrow' %}</a>
+    </div>
+    <div class="code-demo">
+      <div class="tabs" role="tablist" aria-label="{% if zh %}代码示例{% else %}Code examples{% endif %}">
+        <button role="tab" id="tab-sh" aria-controls="example-sh" aria-selected="true">{% include icon.html name='terminal' %} CLI</button>
+        <button role="tab" id="tab-py" aria-controls="example-py" aria-selected="false" tabindex="-1">Python</button>
+        <button role="tab" id="tab-ts" aria-controls="example-ts" aria-selected="false" tabindex="-1">TypeScript</button>
+      </div>
+      <div id="example-sh" role="tabpanel" aria-labelledby="tab-sh" tabindex="0">
+{% highlight bash %}
+export RSANDBOX_HOME="$(mktemp -d)"
+rsandbox create --name hello --quota-mb 256
+rsandbox exec hello -- python3 -c 'print("hello rsandbox")'
+rsandbox snapshot create hello first-checkpoint
+{% endhighlight %}
+      </div>
+      <div id="example-py" role="tabpanel" aria-labelledby="tab-py" tabindex="0" hidden>
+{% highlight python %}
+import os
+from rsandbox import RSandboxClient
+
+token = os.environ["RSANDBOXD_API_TOKEN"]
+with RSandboxClient("http://127.0.0.1:8080", api_token=token) as client:
+    with client.create_sandbox(profile="default", auto_destroy=True) as box:
+        print(box.exec(["echo", "hello rsandbox"]).stdout)
+{% endhighlight %}
+      </div>
+      <div id="example-ts" role="tabpanel" aria-labelledby="tab-ts" tabindex="0" hidden>
+{% highlight typescript %}
+import { RSandboxClient } from "@rsandbox/sdk";
+
+const client = new RSandboxClient({
+  baseUrl: "http://127.0.0.1:8080",
+  apiToken: process.env.RSANDBOXD_API_TOKEN,
+});
+const box = await client.createSandbox({ profile: "default" });
+try {
+  console.log((await box.exec(["echo", "hello rsandbox"])).stdout);
+} finally {
+  await box.destroy();
+}
+{% endhighlight %}
+      </div>
+    </div>
+  </section>
+  <section class="modes">
+    <div class="wrap">
+      <h2>{% if zh %}选择运行方式{% else %}Choose how you run{% endif %}</h2>
+      <div>
+        <a href="{{ start }}#run-a-sandbox">
+          <strong>{% include icon.html name='terminal' %} {% if zh %}本地命令行{% else %}Local CLI{% endif %}</strong>
+          <span>{% if zh %}直接运行 <code>rsandbox</code>，无需后台服务。{% else %}Use <code>rsandbox</code> on one Linux host without a daemon.{% endif %}</span>{% include icon.html name='arrow' %}
+        </a>
+        <a href="{{ deployment }}#standalone">
+          <strong>{% include icon.html name='server' %} {% if zh %}单机部署{% else %}Standalone{% endif %}</strong>
+          <span>{% if zh %}在同一个进程里运行 Controller 和 Worker，提供工作台、REST 和 MCP。{% else %}Run the console, REST API, and MCP with a single <code>rsandboxd</code> process.{% endif %}</span>{% include icon.html name='arrow' %}
+        </a>
+        <a href="{{ deployment }}#cluster">
+          <strong>{% include icon.html name='layers' %} {% if zh %}多节点集群{% else %}Multi-node{% endif %}</strong>
+          <span>{% if zh %}跨多台 Worker 调度沙箱，共享对象存储，按需配置 PostgreSQL 高可用。{% else %}Schedule across Workers with shared storage and optional PostgreSQL failover.{% endif %}</span>{% include icon.html name='arrow' %}
+        </a>
+      </div>
+    </div>
+  </section>
+</main>

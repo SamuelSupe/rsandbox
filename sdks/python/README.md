@@ -2,7 +2,7 @@
 
 Official lightweight Python SDK for **rsandbox** AI Agent Sandboxes.
 
-[Project documentation](https://samuelsupe.github.io/rsandbox/) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
+[Project documentation](https://samuelsupe.github.io/rsandbox/integrations.html#python) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
 
 - **Minimal dependency**: only `httpx>=0.27`
 - **Sync & Async**: `RSandboxClient` / `Sandbox` and `AsyncRSandboxClient` / `AsyncSandbox` with context managers (`auto_hibernate` / `auto_destroy`)

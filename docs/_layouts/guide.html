@@ -1,0 +1,62 @@
+---
+layout: site
+---
+{% include paths.html %}
+<div class="guide-frame wrap">
+  <aside class="sidebar">
+    <button type="button" aria-controls="topics" aria-expanded="false">{% include icon.html name='book' %} {% if zh %}文档导航{% else %}Browse documentation{% endif %} {% include icon.html name='down' %}</button>
+    <nav id="topics" aria-label="{% if zh %}文档导航{% else %}Documentation{% endif %}">
+      <h2>{% if zh %}入门{% else %}Essentials{% endif %}</h2>
+      <a href="{{ start }}"{% if page.section == 'getting-started' %} aria-current="page"{% endif %}>{% include icon.html name='terminal' %}{% if zh %}快速上手{% else %}Getting started{% endif %}</a>
+      <a href="{{ architecture }}"{% if page.section == 'architecture' %} aria-current="page"{% endif %}>{% include icon.html name='layers' %}{% if zh %}系统架构{% else %}Architecture{% endif %}</a>
+      <a href="{{ architecture }}#execution">{% if zh %}Linux 执行边界{% else %}Linux isolation{% endif %}</a>
+      <h2>{% if zh %}开发{% else %}Development{% endif %}</h2>
+      <a href="{{ integrations }}"{% if page.section == 'integrations' %} aria-current="page"{% endif %}>{% include icon.html name='code' %}{% if zh %}接入 AI Agent{% else %}Agent integrations{% endif %}</a>
+      <a href="{{ integrations }}#python">Python SDK</a>
+      <a href="{{ integrations }}#typescript">TypeScript SDK</a>
+      <a href="{{ integrations }}#mcp">MCP</a>
+      <a href="{{ integrations }}#rest">REST API</a>
+      <h2>{% if zh %}运维{% else %}Operations{% endif %}</h2>
+      <a href="{{ deployment }}"{% if page.section == 'deployment' %} aria-current="page"{% endif %}>{% include icon.html name='server' %}{% if zh %}部署与运维{% else %}Deployment{% endif %}</a>
+      <a href="{{ deployment }}#ha">{% if zh %}高可用{% else %}High availability{% endif %}</a>
+      <a href="{{ start }}#enable-oidc-and-role-based-access">{% if zh %}OIDC 与角色权限{% else %}OIDC and roles{% endif %}</a>
+      <a href="{{ start }}#configure-vault-or-openbao">{% if zh %}Vault 与 OpenBao{% else %}Vault and OpenBao{% endif %}</a>
+      <a href="{{ deployment }}#observability">{% if zh %}可观测性{% else %}Observability{% endif %}</a>
+      <h2>{% if zh %}参考{% else %}Reference{% endif %}</h2>
+      <a href="{{ site.repo_url }}/blob/main/docs/INVARIANTS_AND_PROOFS.md">{% if zh %}不变量与证明{% else %}Invariants and proofs{% endif %}{% include icon.html name='external' %}</a>
+      <a href="{{ site.repo_url }}/blob/main/docs/E2E_TEST_CHECKLIST.md">{% if zh %}端到端测试清单{% else %}E2E checklist{% endif %}{% include icon.html name='external' %}</a>
+      <a href="{{ site.repo_url }}{% if zh %}/blob/main/README.zh-CN.md{% endif %}#readme">{% if zh %}项目说明{% else %}Project README{% endif %}{% include icon.html name='external' %}</a>
+    </nav>
+  </aside>
+  <main id="main">
+    <div class="breadcrumb"><a href="{{ start }}">{% if zh %}文档{% else %}Docs{% endif %}</a> {% include icon.html name='down' %} {{ page.title }}</div>
+    <article>
+      <h1>{{ page.title }}</h1>
+      <p class="lead">{{ page.description }}</p>
+      <details class="local-nav">
+        <summary>{% if zh %}本页目录{% else %}On this page{% endif %} {% include icon.html name='down' %}</summary>
+        <nav></nav>
+      </details>
+      {{ content }}
+    </article>
+    <nav class="pagination" aria-label="{% if zh %}翻页{% else %}Pages{% endif %}">
+      {% case page.section %}
+        {% when 'getting-started' %}
+          <a rel="next" href="{{ architecture }}">{% if zh %}系统架构{% else %}Architecture{% endif %} {% include icon.html name='arrow' %}</a>
+        {% when 'architecture' %}
+          <a rel="prev" href="{{ start }}">{% include icon.html name='arrow' %} {% if zh %}快速上手{% else %}Getting started{% endif %}</a>
+          <a rel="next" href="{{ integrations }}">{% if zh %}接入 AI Agent{% else %}Agent integrations{% endif %} {% include icon.html name='arrow' %}</a>
+        {% when 'integrations' %}
+          <a rel="prev" href="{{ architecture }}">{% include icon.html name='arrow' %} {% if zh %}系统架构{% else %}Architecture{% endif %}</a>
+          <a rel="next" href="{{ deployment }}">{% if zh %}部署与运维{% else %}Deployment{% endif %} {% include icon.html name='arrow' %}</a>
+        {% when 'deployment' %}
+          <a rel="prev" href="{{ integrations }}">{% include icon.html name='arrow' %} {% if zh %}接入 AI Agent{% else %}Agent integrations{% endif %}</a>
+      {% endcase %}
+    </nav>
+  </main>
+  <aside class="toc">
+    <h2>{% if zh %}本页目录{% else %}On this page{% endif %}</h2>
+    <nav></nav>
+    <a class="source" href="{{ site.repo_url }}/blob/main/docs/{{ page.name }}">{% include icon.html name='github' %} {% if zh %}查看源文件{% else %}View source{% endif %} {% include icon.html name='external' %}</a>
+  </aside>
+</div>

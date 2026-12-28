@@ -2,7 +2,7 @@
 
 Official **zero-dependency** TypeScript / JavaScript SDK for **rsandbox** AI Agent Sandboxes.
 
-[Project documentation](https://samuelsupe.github.io/rsandbox/) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
+[Project documentation](https://samuelsupe.github.io/rsandbox/integrations.html#typescript) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
 
 - **Zero runtime dependencies**: built exclusively on native `fetch`, `ReadableStream`, and `AbortSignal` (ESM + CJS + full `.d.ts`)
 - **Automatic 1-Hop `LeaseTicket` acceleration**: per-sandbox ticket cache with pre-expiry refresh and transparent Controller fallback on `401` / `409 LEASE_FENCED` / worker disconnect

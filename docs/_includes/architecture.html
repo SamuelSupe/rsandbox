@@ -1,0 +1,134 @@
+{% include paths.html %}
+
+<h2 id="overview">{% if zh %}系统总览{% else %}System overview{% endif %}</h2>
+{% if zh %}
+<p>本机脚本可以直接调用 <code>rsandbox</code>，无需守护进程。通过工作台、SDK、<code>rsandboxd ctl</code> 或 MCP 发起请求时，Controller 选择 Worker，由 Worker 启动同一个 Linux 运行时。</p>
+{% else %}
+<p>Local scripts can invoke <code>rsandbox</code> directly without a daemon. For requests from the console, an SDK, <code>rsandboxd ctl</code> or MCP, the Controller selects a Worker that launches the same Linux runtime.</p>
+{% endif %}
+
+<figure class="arch-map" aria-labelledby="overview">
+  <div class="arch-node">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="8" y="2" width="8" height="6" rx="1" fill="#ffcf23"/>
+      <path d="M12 8v4m-7 4v-4h14v4"/>
+      <rect x="2" y="16" width="6" height="6" rx="1"/>
+      <rect x="16" y="16" width="6" height="6" rx="1"/>
+    </svg>
+    <div><strong>Controller</strong>{% if zh %}工作台 · REST · MCP{% else %}Console · REST · MCP{% endif %}</div>
+  </div>
+  <span class="arch-across" aria-hidden="true"></span>
+  <div class="arch-node">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <ellipse cx="12" cy="5.5" rx="8" ry="3.5"/>
+      <path d="M4 5.5v13c0 4.6 16 4.6 16 0v-13M4 12c0 4.6 16 4.6 16 0"/>
+    </svg>
+    <div><strong>{% if zh %}控制面状态{% else %}Controller state{% endif %}</strong>{% if zh %}本地文件或 PostgreSQL{% else %}Local files or PostgreSQL{% endif %}</div>
+  </div>
+  <div class="arch-dispatch">
+    <span class="arch-both" aria-hidden="true"></span>
+    {% if zh %}调度与心跳{% else %}Dispatch &amp; heartbeat{% endif %}
+  </div>
+  <div class="arch-node">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="3" y="3" width="18" height="7" rx="1.5"/>
+      <rect x="3" y="14" width="18" height="7" rx="1.5"/>
+      <path d="M7 6.5h1m-1 11h1m4-11h5m-5 11h5"/>
+    </svg>
+    <div><strong>Worker</strong>{% if zh %}缓存 · 会话 · 服务{% else %}Cache · Sessions · Services{% endif %}</div>
+  </div>
+  <div class="arch-node arch-cli">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="2" y="4" width="20" height="16" rx="2"/>
+      <path d="m6 9 3 3-3 3m6 0h5"/>
+    </svg>
+    <div><strong>rsandbox CLI</strong>{% if zh %}终端或本机脚本{% else %}Shell or local script{% endif %}</div>
+  </div>
+  <div class="arch-merge" aria-hidden="true"></div>
+  <div class="arch-node arch-runtime">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="m12 2 9 5v10l-9 5-9-5V7Z" fill="#ffcf23"/>
+      <path d="m3 7 9 5 9-5m-9 5v10M7.5 4.5l9 5v4"/>
+    </svg>
+    <div><strong>{% if zh %}Linux 沙箱运行时{% else %}Linux sandbox runtime{% endif %}</strong>{% if zh %}命令执行 · 隔离 · 工作区{% else %}Commands · Isolation · Workspace{% endif %}</div>
+  </div>
+  <span class="arch-both arch-sync" aria-hidden="true"></span>
+  <div class="arch-node arch-storage">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7 19h11a4.5 4.5 0 0 0 0-9 6.5 6.5 0 0 0-12.8-1A5.1 5.1 0 0 0 7 19Z"/>
+    </svg>
+    <div><strong>{% if zh %}共享对象存储（可选）{% else %}Shared object store (optional){% endif %}</strong>{% if zh %}镜像 · 检查点 · 快照 · 数据卷{% else %}Images · Checkpoints · Snapshots · Volumes{% endif %}</div>
+  </div>
+</figure>
+
+{% if zh %}
+<p><a href="{{ deployment }}">单机部署</a>时，<code>rsandboxd standalone</code> 在同一个进程内运行 Controller 和 Worker。集群部署把这两个角色分开。Worker 注册后定期发送心跳，多个 Controller 可通过 PostgreSQL 共享配置、节点和沙箱状态。</p>
+<h3 id="routing">请求与直连</h3>
+<p>Controller 通过 OIDC 和角色控制工作台访问，并把 MCP 调用路由到沙箱注册的工具。执行支持直连的 <a href="{{ integrations }}">SDK 操作</a>时，客户端可以拿到租约票据，直接请求 Worker。浏览器终端使用独立的 WebSocket 票据，因此浏览器必须能访问 Worker 公布的地址。</p>
+<h3 id="storage">检查点与恢复</h3>
+<p>Worker 在本地缓存镜像和工作区。配置 S3 兼容存储或共享文件后端后，运行时先上传数据，再用 ETag 条件写更新工作区清单。租约世代用于拒绝旧 Worker 提交的写入。迁移时，新 Worker 读取最近一次成功提交的检查点，原节点尚未上传的修改不会随之恢复。</p>
+{% else %}
+<p>In a <a href="{{ deployment }}">standalone deployment</a>, <code>rsandboxd standalone</code> runs the Controller and Worker in one process. In a cluster, Workers register with the Controller and send regular heartbeats. Multiple Controllers can share profiles, node records and sandbox state through PostgreSQL.</p>
+<h3 id="routing">Routing and direct access</h3>
+<p>The Controller supports OIDC and role-based console access. It routes MCP calls to registered sandbox tools. For supported <a href="{{ integrations }}">SDK operations</a>, it can issue a lease ticket so the client can contact the Worker directly. Browser terminals use a separate WebSocket ticket and need network access to the Worker’s advertised address.</p>
+<h3 id="storage">Checkpoints and recovery</h3>
+<p>Workers cache images and workspaces locally. With an S3-compatible store or a shared file backend, the runtime uploads data before updating the workspace manifest with an ETag condition. Lease epochs reject stale writes. A replacement Worker restores the last committed checkpoint. Changes still pending on the old Worker stay there.</p>
+{% endif %}
+
+<h2 id="execution">{% if zh %}Linux 执行边界{% else %}Linux execution boundary{% endif %}</h2>
+<figure class="arch-process" aria-labelledby="execution">
+  <div class="arch-step">
+    <span>HOST</span>
+    <div><strong>{% if zh %}宿主监督进程{% else %}Host supervisor{% endif %}</strong>
+    {% if zh %}管理超时、输出与清理，可通过 cgroup v2 限制资源。{% else %}Tracks timeouts, output and cleanup, with optional cgroup v2 limits.{% endif %}</div>
+  </div>
+  <div class="arch-call">fork</div>
+  <div class="arch-step">
+    <span>STAGE 1</span>
+    <div><strong>{% if zh %}准备命名空间{% else %}Prepare namespaces{% endif %}</strong>
+    {% if zh %}隔离用户、挂载点和进程，按网络策略配置网络命名空间。{% else %}Sets up user, mount and PID namespaces. Network isolation follows the sandbox policy.{% endif %}</div>
+  </div>
+  <div class="arch-call">fork</div>
+  <div class="arch-step">
+    <span>STAGE 2</span>
+    <div><strong>{% if zh %}切换根目录并降权{% else %}Switch roots and drop privileges{% endif %}</strong>
+    {% if zh %}沙箱内的 PID 1 挂载工作区，执行 pivot_root，再应用资源和系统调用限制。{% else %}PID 1 mounts the workspace, calls pivot_root and applies resource and syscall limits.{% endif %}</div>
+  </div>
+  <div class="arch-call">execve</div>
+  <div class="arch-step">
+    <span>PID 1</span>
+    <div><strong>{% if zh %}运行沙箱命令{% else %}Run the sandbox command{% endif %}</strong>
+    {% if zh %}命令替换 Stage 2 进程。默认根文件系统只读，/workspace 可写。{% else %}The command replaces Stage 2. By default, the root filesystem is read-only and /workspace is writable.{% endif %}</div>
+  </div>
+</figure>
+
+{% if zh %}
+<h3 id="isolation">文件与资源</h3>
+<p>普通工作区使用本地目录。对于加密工作区和加密数据卷，Stage 1 将数据解密到私有 <code>tmpfs</code>，并将修改以密文写回。数据卷挂载在 <code>/data/&lt;name&gt;</code> 下。Stage 2 在切换根目录前清理继承的数据密钥。</p>
+<p>运行时使用 <code>rlimit</code>、seccomp 和内核支持的 Landlock 施加限制。若必须强制限制 CPU、内存和进程数，需委派 cgroup v2 子树，并设置 <code>--cgroup-mode required</code>。</p>
+<h3 id="network">网络策略</h3>
+<ul>
+  <li><code>isolated</code> 是默认策略，沙箱没有通往外网的默认路由。</li>
+  <li><code>cli-bound</code> 将访问规则绑定到指定程序。宿主网关核验调用方、目标和流量配额。</li>
+  <li><code>host</code> 与宿主共享网络命名空间，需显式启用。</li>
+</ul>
+{% else %}
+<h3 id="isolation">Files and resource limits</h3>
+<p>A regular workspace uses a local directory. For encrypted workspaces and volumes, Stage 1 decrypts data into a private <code>tmpfs</code> and encrypts changes on writeback. Volumes mount under <code>/data/&lt;name&gt;</code>. Stage 2 clears inherited data keys before switching roots.</p>
+<p>The runtime applies <code>rlimit</code>, seccomp and Landlock where supported. To require hard limits on CPU, memory and process count, delegate a cgroup v2 subtree and set <code>--cgroup-mode required</code>.</p>
+<h3 id="network">Network policies</h3>
+<ul>
+  <li><code>isolated</code> is the default. The sandbox has no default route to external networks.</li>
+  <li><code>cli-bound</code> ties access rules to a specific executable. The host gateway checks the caller, destination and traffic quota.</li>
+  <li><code>host</code> explicitly shares the host network namespace.</li>
+</ul>
+{% endif %}
+
+{% assign repo = site.repo_url | append: '/blob/main' %}
+{% assign orch = repo | append: '/crates/rsandbox-orch/src' %}
+<h2 id="source">{% if zh %}对应源码{% else %}Source code{% endif %}</h2>
+<ul>
+  <li><a href="{{ orch }}/main.rs">{% if zh %}部署入口{% else %}Deployment entry point{% endif %}</a> · <a href="{{ orch }}/controller/mod.rs">Controller</a> · <a href="{{ orch }}/worker.rs">Worker</a> · <a href="{{ orch }}/pg_store.rs">PostgreSQL</a></li>
+  <li><a href="{{ orch }}/api.rs">API &amp; RBAC</a> · <a href="{{ orch }}/oidc.rs">OIDC</a> · <a href="{{ orch }}/ticket.rs">{% if zh %}直连票据{% else %}Direct access tickets{% endif %}</a> · <a href="{{ repo }}/src/secret/mod.rs">Vault / OpenBao</a></li>
+  <li><a href="{{ repo }}/src/runtime/linux/mod.rs">{% if zh %}Linux 运行时{% else %}Linux runtime{% endif %}</a> · <a href="{{ repo }}/src/runtime/net_gateway/mod.rs">{% if zh %}网络网关{% else %}Network gateway{% endif %}</a> · <a href="{{ repo }}/src/storage/object_store/sync.rs">{% if zh %}存储同步{% else %}Storage sync{% endif %}</a></li>
+</ul>
