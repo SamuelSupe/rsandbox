@@ -14,8 +14,24 @@ layout: site
         </div>
         <a class="release" href="{{ site.repo_url }}/releases/tag/{{ site.release }}">{% include icon.html name='tag' %} {{ site.release }} <span></span> Linux amd64 / arm64</a>
       </div>
-      <img class="sandbox" src="assets/sandbox.svg" width="740" height="560" fetchpriority="high" alt="">
+      {% assign film = 'assets/video/rsandbox-90s-' | append: page.lang | append: '.mp4' %}
+      <a class="film-link" href="{{ film }}" aria-haspopup="dialog" aria-controls="film">
+        <img class="sandbox" src="assets/sandbox.svg" width="740" height="560" fetchpriority="high" alt="">
+        <span class="film-label">
+          {% include icon.html name='play' %}
+          {% if zh %}观看宣传片{% else %}Watch the film{% endif %}
+          <span>1:30</span>
+        </span>
+      </a>
     </div>
+    <dialog class="film-dialog" id="film" aria-labelledby="film-title">
+      <header>
+        <h2 id="film-title">{% if zh %}90 秒了解 rsandbox{% else %}rsandbox in 90 seconds{% endif %}</h2>
+        <a href="{{ film }}" target="_blank" rel="noopener" aria-label="{% if zh %}在新标签页打开视频{% else %}Open video in a new tab{% endif %}">{% include icon.html name='external' %}</a>
+        <button type="button" autofocus aria-label="{% if zh %}关闭视频{% else %}Close video{% endif %}">{% include icon.html name='close' %}</button>
+      </header>
+      <video controls playsinline preload="none" aria-labelledby="film-title" data-poster="assets/video/rsandbox-cover-{{ page.lang }}.jpg"></video>
+    </dialog>
   </section>
   <section class="capabilities" aria-label="{% if zh %}核心能力{% else %}Capabilities{% endif %}">
     <div class="wrap">

@@ -6,7 +6,25 @@ h1 span { color: #f5b900; }
 :lang(zh-CN) h1 { font-size: clamp(45px, 5vw, 70px); letter-spacing: -.047em; line-height: 1.2; }
 .intro p { margin: 26px 0 32px; color: var(--body); font-size: clamp(17px, 1.4vw, 20px); line-height: 1.6; letter-spacing: -.012em; max-width: 25.5em; }
 :lang(zh-CN) .intro p { max-width: 25em; line-height: 1.8; }
-.sandbox { display: block; width: 115%; max-width: none; margin-left: -5%; height: auto; user-select: none; }
+.film-link { display: block; width: 115%; margin-left: -5%; }
+.sandbox { display: block; width: 100%; height: auto; user-select: none; }
+.film-label {
+  position: relative; left: 1.25%; width: max-content; margin: calc(15px - 8.8%) auto 0;
+  display: flex; align-items: center; gap: 10px; padding: 7px 16px 7px 8px;
+  border: 1px solid var(--line); border-radius: 30px; background: white;
+  box-shadow: 0 4px 16px #15161812, 0 1px 3px #15161809;
+  font-size: 15px; font-weight: 580; transition: transform .18s, border-color .18s;
+}
+.film-label .icon { width: 32px; height: 32px; padding: 6px; background: var(--gold); border-radius: 50%; }
+.film-label span { color: var(--muted); font: 13px var(--mono); }
+.film-link:is(:hover, :focus-visible) .film-label { transform: translateY(-2px); border-color: var(--gold); }
+.film-dialog { width: min(1200px, 94vw, calc((96dvh - 52px) * 16 / 9)); max-width: none; max-height: none; padding: 0; border: none; border-radius: 12px; background: #151618; color: white; box-shadow: 0 24px 80px #0005; }
+.film-dialog::backdrop { background: #0b0c10d9; backdrop-filter: blur(5px); }
+.film-dialog header { display: flex; align-items: center; padding: 4px 6px 4px 18px; }
+.film-dialog h2 { margin-right: auto; font-size: 16px; font-weight: 550; }
+.film-dialog :is(a, button) { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 8px; }
+.film-dialog :is(a, button):hover { background: #ffffff1f; }
+.film-dialog video { display: block; width: 100%; aspect-ratio: 16/9; background: black; }
 .actions { display: flex; gap: 14px; }
 .button { font-size: 16px; font-weight: 580; letter-spacing: -.015em; border: 1px solid #d8dadd; border-radius: 8px; background: white; display: inline-flex; gap: 10px; align-items: center; justify-content: center; padding: 0 22px; min-height: 50px; box-shadow: 0 2px 3px #00000005; }
 .button .icon { width: 20px; height: 20px; stroke-width: 2; }
@@ -78,7 +96,7 @@ h1 span { color: #f5b900; }
   h1, :lang(zh-CN) h1 { font-size: clamp(37px, 10.3vw, 61px); }
   .intro p, :lang(zh-CN) .intro p { max-width: 30em; }
   .release { margin-top: 18px; font-size: 12px; }
-  .sandbox { width: min(108%, 490px); margin: 0 auto 8px; align-self: center; translate: -3% 0; }
+  .film-link { width: min(108%, 490px); margin-bottom: 32px; margin-left: 0; translate: -1.25% 0; }
   .capabilities a { padding: 0 19px; }
   .capabilities p { font-size: 14px; }
   .modes a { display: grid; grid-template-columns: 1fr auto; gap: 10px; }

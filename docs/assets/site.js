@@ -49,6 +49,34 @@ function setupMenus() {
   window.addEventListener('hashchange', keepSection);
 }
 
+function setupFilm() {
+  const dialog = select('.film-dialog');
+  if (!dialog?.showModal) return;
+  const link = select('.film-link');
+  const video = select('video', dialog);
+  link.addEventListener('click', event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    dialog.showModal();
+    if (!video.src || video.error) {
+      video.poster = video.dataset.poster;
+      video.src = link.href;
+    }
+    video.play().catch(() => {
+      // Leave native controls and the direct link available if playback is blocked.
+    });
+  });
+  select('a', dialog).addEventListener('click', () => video.pause());
+  select('button', dialog).addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', event => {
+    if (event.target === dialog) dialog.close();
+  });
+  dialog.addEventListener('close', () => {
+    video.pause();
+    video.currentTime = 0;
+  });
+}
+
 function setupExamples() {
   const tabs = all('[role=tab]');
   function activate(active) {
@@ -202,7 +230,7 @@ function setupSearch() {
   }
 
   async function open() {
-    if (dialog.open) return;
+    if (select('dialog[open]')) return;
     dialog.showModal();
     query.value = '';
     show();
@@ -241,6 +269,7 @@ function setupSearch() {
 }
 
 setupMenus();
+setupFilm();
 setupExamples();
 setupCopy();
 setupToc();
