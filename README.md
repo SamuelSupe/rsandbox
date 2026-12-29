@@ -6,6 +6,13 @@ rsandbox is a rootless Linux execution sandbox for AI agents. Use the daemonless
 
 [Website](https://samuelsupe.github.io/rsandbox/) · [Getting started](https://samuelsupe.github.io/rsandbox/getting-started.html) · [Architecture](https://samuelsupe.github.io/rsandbox/architecture.en.html) · [Releases](https://github.com/SamuelSupe/rsandbox/releases) · [Python SDK](sdks/python/README.md) · [TypeScript SDK](sdks/typescript/README.md)
 
+<p align="center">
+  <a href="https://samuelsupe.github.io/rsandbox/assets/video/rsandbox-90s-en.mp4">
+    <img src="docs/assets/video/rsandbox-cover-en.jpg" width="800" alt="rsandbox — Give AI room to run. A Linux sandbox for AI agents."><br>
+    <strong>▶ Watch the film · 1:30</strong>
+  </a>
+</p>
+
 ## Architecture
 
 ![rsandbox architecture showing the daemonless CLI, Controller, Worker, Linux sandbox runtime, and persistent storage](docs/rsandbox-architecture.svg)

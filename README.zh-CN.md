@@ -6,6 +6,13 @@
 
 [官网](https://samuelsupe.github.io/rsandbox/index.zh-CN.html) · [安装与快速上手](https://samuelsupe.github.io/rsandbox/getting-started.zh-CN.html) · [项目架构图](https://samuelsupe.github.io/rsandbox/architecture.html) · [E2E 测试清单](docs/E2E_TEST_CHECKLIST.md) · [不变量与形式化证明](docs/INVARIANTS_AND_PROOFS.md) · [GitHub Releases](https://github.com/SamuelSupe/rsandbox/releases)
 
+<p align="center">
+  <a href="https://samuelsupe.github.io/rsandbox/assets/video/rsandbox-90s-zh-CN.mp4">
+    <img src="docs/assets/video/rsandbox-cover-zh-CN.jpg" width="800" alt="rsandbox · 给 AI 行动的空间，面向 AI 智能体的 Linux 沙箱"><br>
+    <strong>▶ 观看宣传片 · 1:30</strong>
+  </a>
+</p>
+
 它聚焦于解决 AI Agent 代码/命令执行场景中的四大核心诉求：
 
 1. **独立的存储 + 1:1 对象存储直映（Isolated Storage Mapped 1:1 to Object Storage）**：
