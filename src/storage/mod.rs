@@ -989,8 +989,9 @@ mod tests {
         fs::remove_file(&meta_path).unwrap();
         symlink("/nonexistent/old_link_target", &meta_path).unwrap();
         let bak_name = ".rsbx_bak_sync_meta_test".to_string();
-        symlink("/nonexistent/old_link_target", layout.root.join(&bak_name)).unwrap();
-        let old_ino = path_ino(&meta_path).unwrap();
+        let bak_path = layout.root.join(&bak_name);
+        symlink("/nonexistent/old_link_target", &bak_path).unwrap();
+        let old_ino = path_ino(&bak_path).unwrap();
         fs::remove_file(&meta_path).unwrap();
         fs::write(&meta_path, b"partial-new").unwrap();
         let txn = SandboxCommitTxn {
