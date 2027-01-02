@@ -7,28 +7,15 @@ from typing import Any
 from ..sandbox import Sandbox
 from ._common import (
     SandboxToolDefinition,
-    SandboxToolList,
+    _ToolkitBase,
     build_sandbox_tool_definitions,
     format_tool_output_text,
+    normalize_tool_args,
 )
 
 
-class OpenAISandboxToolkit:
+class OpenAISandboxToolkit(_ToolkitBase):
     """OpenAI Chat Completions / Responses / OpenAI Agents SDK adapter for rsandbox."""
-
-    def __init__(self, tools: list[SandboxToolDefinition]) -> None:
-        self._defs = tools
-        self._by_name = {t.name: t for t in tools}
-
-    def close(self) -> None:
-        if isinstance(self._defs, SandboxToolList):
-            self._defs.close()
-
-    def __enter__(self) -> OpenAISandboxToolkit:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
 
     @property
     def tools(self) -> list[dict[str, Any]]:
@@ -44,9 +31,7 @@ class OpenAISandboxToolkit:
         if tool is None:
             return json.dumps({"error": f"Unknown tool '{name}'"})
         try:
-            args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments)
-            if not isinstance(args, dict):
-                return json.dumps({"error": "Tool arguments must decode to a JSON object"})
+            args = normalize_tool_args(arguments, allow_json_str=True)
             return format_tool_output_text(tool.handler(args))
         except Exception as exc:
             return json.dumps({"error": str(exc)})
@@ -58,9 +43,7 @@ class OpenAISandboxToolkit:
         def _make_invoker(tool_def: SandboxToolDefinition):
             async def _invoke(_ctx: Any, args_json: str) -> str:
                 try:
-                    parsed = json.loads(args_json) if args_json else {}
-                    if not isinstance(parsed, dict):
-                        return json.dumps({"error": "Tool arguments must decode to a JSON object"})
+                    parsed = normalize_tool_args(args_json, allow_json_str=True)
                     out = await asyncio.to_thread(tool_def.handler, parsed)
                     return format_tool_output_text(out)
                 except Exception as exc:

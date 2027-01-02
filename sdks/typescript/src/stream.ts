@@ -13,13 +13,24 @@ function parseJsonFrame<T>(line: string): T {
   return parsed as T;
 }
 
+function abortErrorFor(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("Aborted", "AbortError");
+}
+
 export async function* parseNdjsonStream<T>(body: ReadableStream<Uint8Array> | null, signal?: AbortSignal): AsyncGenerator<T, void, unknown> {
+  if (signal?.aborted) {
+    if (body) {
+      const reader = body.getReader();
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    throw abortErrorFor(signal);
+  }
   if (!body) return;
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "", finished = false;
   const onAbort = () => void reader.cancel().catch(() => {});
-  if (signal?.aborted) { await reader.cancel().catch(() => {}); reader.releaseLock(); return; }
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     while (!signal?.aborted) {
@@ -33,10 +44,9 @@ export async function* parseNdjsonStream<T>(body: ReadableStream<Uint8Array> | n
       }
       if (start > 0) buffer = buffer.slice(start);
     }
-    if (!signal?.aborted) {
-      const trailing = (buffer + decoder.decode()).trim();
-      if (trailing) yield parseJsonFrame<T>(trailing);
-    }
+    if (signal?.aborted) throw abortErrorFor(signal);
+    const trailing = (buffer + decoder.decode()).trim();
+    if (trailing) yield parseJsonFrame<T>(trailing);
   } finally {
     signal?.removeEventListener("abort", onAbort);
     if (!finished) await reader.cancel().catch(() => {});

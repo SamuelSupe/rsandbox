@@ -573,6 +573,11 @@ impl SandboxManager {
         }
 
         let (layout, mut cfg, shared_lock) = self.resolve_and_hydrate_locked(&args.sandbox, LockMode::Shared)?;
+        if let (Some(ctrl_fd), Some(kc_fd)) = (args.sync_ctrl_fd, args.keychain_fd) && ctrl_fd == kc_fd {
+            return Err(SandboxError::invalid_arg(format!(
+                "--sync-ctrl-fd and --keychain-fd cannot reference the same file descriptor ({ctrl_fd})"
+            )));
+        }
         let worker_managed = match args.sync_ctrl_fd {
             Some(fd) if fd > 2 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 => true,
             Some(fd) => return Err(SandboxError::invalid_arg(format!("invalid --sync-ctrl-fd {fd}: must be an open file descriptor > 2"))),
@@ -1093,9 +1098,15 @@ fn is_nested_mount_path(a: &str, b: &str) -> bool {
     (b.starts_with(a) && b.as_bytes().get(a.len()) == Some(&b'/')) || (a.starts_with(b) && a.as_bytes().get(b.len()) == Some(&b'/'))
 }
 
-pub(crate) fn is_forbidden_cli_bound_env_key(k: &str) -> bool {
-    matches!(k, "LD_PRELOAD" | "LD_AUDIT" | "LD_LIBRARY_PATH" | "OPENSSL_CONF" | "OPENSSL_ENGINES" | "OPENSSL_MODULES" | "GCONV_PATH" | "LOCPATH" | "HOSTALIASES" | "BASH_ENV" | "ENV")
-        || k.starts_with("LD_") || k.starts_with("DYLD_")
+pub fn is_forbidden_cli_bound_env_key(k: &str) -> bool {
+    matches!(
+        k,
+        "LD_PRELOAD" | "LD_AUDIT" | "LD_LIBRARY_PATH" | "GLIBC_TUNABLES"
+            | "OPENSSL_CONF" | "OPENSSL_CONF_INCLUDE" | "OPENSSL_ENGINES" | "OPENSSL_MODULES"
+            | "GCONV_PATH" | "LOCPATH" | "HOSTALIASES" | "BASH_ENV" | "ENV"
+    )
+        || k.starts_with("LD_")
+        || k.starts_with("DYLD_")
 }
 
 fn generate_sandbox_id() -> Result<String> { Ok(format!("sbx_{}", crate::crypto::random_token_hex(6)?)) }
@@ -1127,6 +1138,9 @@ fn read_keychain_overrides_from_fd(fd: i32) -> Result<BTreeMap<String, zeroize::
     const MAX_KEYCHAIN_FD_BYTES: u64 = 4 * 1024 * 1024;
     if fd <= 2 {
         return Err(SandboxError::invalid_arg("--keychain-fd must be > 2 (cannot reuse stdin/stdout/stderr)"));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(SandboxError::invalid_arg(format!("invalid --keychain-fd {fd}: must be an open file descriptor > 2")));
     }
     let file = unsafe { fs::File::from_raw_fd(fd) };
     let mut raw = zeroize::Zeroizing::new(Vec::new());

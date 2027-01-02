@@ -42,11 +42,15 @@ export function OverviewPage() {
         bootstrap?.metrics_enabled ? api.prometheusText(signal) : Promise.resolve(''),
       ]);
       if (mRes.status === 'rejected') throw mRes.reason;
-      const prom = pRes.status === 'fulfilled' && pRes.value ? parsePrometheusText(pRes.value) : [];
+      const promOk = pRes.status === 'fulfilled' && Boolean(pRes.value);
+      const prom = promOk && pRes.status === 'fulfilled' ? parsePrometheusText(pRes.value) : [];
       const audit = aRes.status === 'fulfilled' ? aRes.value.events : [];
-      const apiTotal = sumMetricExcluding(prom, 'rsandboxd_http_requests_total', 'route', UI_AND_PROBE_ROUTES);
-      const delta = prevApiRef.current === null ? 0 : Math.max(0, apiTotal - prevApiRef.current);
-      prevApiRef.current = apiTotal;
+      let delta = 0;
+      if (promOk) {
+        const apiTotal = sumMetricExcluding(prom, 'rsandboxd_http_requests_total', 'route', UI_AND_PROBE_ROUTES);
+        delta = prevApiRef.current === null ? 0 : Math.max(0, apiTotal - prevApiRef.current);
+        prevApiRef.current = apiTotal;
+      }
       setHistory((prev) => [...prev.slice(-59), { running: mRes.value.sandboxes_running, apiReqsDelta: delta }]);
       return { metrics: mRes.value, prom, audit };
     },

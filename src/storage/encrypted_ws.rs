@@ -1,13 +1,14 @@
 use crate::crypto::{
-    CHUNK_SIZE, DecryptReader, Dek, decrypt_bytes, decrypt_stream, encrypt_bytes,
+    CHUNK_SIZE, DecryptReader, Dek, HashingReader, decrypt_bytes, decrypt_stream, encrypt_bytes,
     encrypt_stream_with_hashes, encrypted_framed_size, file_domain_aad, local_index_domain_aad,
     sha256_reader,
 };
-use crate::error::{ErrorCode, Result, SandboxError};
+use crate::error::{Result, SandboxError};
 use crate::image::force_remove_dir_all;
+use crate::storage::confined::open_confined_regular_file_lifting_mode;
 use crate::storage::fs_ops::{
     FsEntryInfo, FsReadOutput, FsStatOutput, FsWriteOutput, MAX_FS_READ_BYTES, finish_fs_patch,
-    format_fs_read_output, open_confined_regular_file, open_regular_file_nofollow,
+    format_fs_read_output, open_regular_file_nofollow,
     parse_octal_mode, validate_host_cp_in_source, validate_line_range, workspace_rel_path,
 };
 use crate::storage::object_store::sync::run_parallel_items_bounded;
@@ -21,9 +22,10 @@ use crate::storage::patch::{
 use crate::storage::{SandboxLayout, copy_file_atomic, prune_empty_dirs, rel_to_str, sync_dir, validate_safe_rel, validate_safe_symlink_target};
 use crate::util::lock_unpoisoned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::io::{self, BufWriter, Cursor, Read, Write};
+use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
@@ -193,13 +195,86 @@ pub fn save_encrypted_index_at(scope_id: &str, idx_path: &Path, dek: &Dek, index
     Ok(())
 }
 
-fn decrypt_file_atomic(dek: &Dek, aad: &str, src_ct: &Path, dst_plain: &Path, mode: u32) -> Result<()> {
+/// Streaming reader wrapper that computes SHA-256 of ciphertext bytes as they flow through
+/// decryption and verifies equality against `expected_cipher_sha256` at EOF (ST-02).
+struct VerifyingCipherReader<R> {
+    inner: R,
+    hasher: Sha256,
+    expected_sha256: String,
+    label: String,
+    verified: bool,
+}
+
+impl<R: Read> VerifyingCipherReader<R> {
+    fn new(inner: R, expected_sha256: &str, label: impl Into<String>) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            expected_sha256: expected_sha256.to_string(),
+            label: label.into(),
+            verified: false,
+        }
+    }
+}
+
+impl<R: Read> Read for VerifyingCipherReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            return Ok(n);
+        }
+        if !self.verified {
+            self.verified = true;
+            let actual = hex::encode(self.hasher.finalize_reset());
+            if actual != self.expected_sha256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    SandboxError::crypto_auth(format!(
+                        "ciphertext digest mismatch for '{}' (possible per-file rollback): expected {}, got {actual}",
+                        self.label, self.expected_sha256
+                    )),
+                ));
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn decrypt_stream_verified<R: Read, W: Write>(
+    dek: &Dek,
+    aad: &str,
+    reader: R,
+    writer: W,
+    expected_cipher_sha256: &str,
+    label: &str,
+) -> Result<u64> {
+    let mut hr = HashingReader::new(reader);
+    let n = decrypt_stream(dek, aad, &mut hr, writer)?;
+    let actual_sha = hr.finalize_hex().1;
+    if actual_sha != expected_cipher_sha256 {
+        return Err(SandboxError::crypto_auth(format!(
+            "ciphertext digest mismatch for '{label}' (possible per-file rollback): expected {expected_cipher_sha256}, got {actual_sha}"
+        )));
+    }
+    Ok(n)
+}
+
+fn decrypt_file_atomic(
+    dek: &Dek,
+    aad: &str,
+    src_ct: &Path,
+    dst_plain: &Path,
+    mode: u32,
+    expected_cipher_sha256: &str,
+    label: &str,
+) -> Result<()> {
     let parent = dst_plain.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::Builder::new().prefix(".rsbx_dec_").tempfile_in(parent)?;
     {
         let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file_mut());
-        decrypt_stream(dek, aad, fs::File::open(src_ct)?, &mut writer)?;
+        decrypt_stream_verified(dek, aad, fs::File::open(src_ct)?, &mut writer, expected_cipher_sha256, label)?;
         writer.flush()?;
     }
     tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
@@ -239,13 +314,13 @@ pub fn populate_tmpfs_from_encrypted_dir(scope_id: &str, ct_root: &Path, index_p
         }
     }
 
-    let file_items: Vec<(String, u32)> = index.entries.iter().filter_map(|(r, m)| match m {
-        EncryptedEntryMeta::File { mode, .. } => Some((r.clone(), *mode)),
+    let file_items: Vec<(String, u32, String)> = index.entries.iter().filter_map(|(r, m)| match m {
+        EncryptedEntryMeta::File { mode, cipher_sha256, .. } => Some((r.clone(), *mode, cipher_sha256.clone())),
         _ => None,
     }).collect();
     let stats_map: Mutex<TmpfsStatMap> = Mutex::new(HashMap::with_capacity(file_items.len()));
     let backdate = SystemTime::now().checked_sub(Duration::from_secs(2));
-    run_parallel_items_bounded(&file_items, 8, |(rel, mode)| {
+    run_parallel_items_bounded(&file_items, 8, |(rel, mode, cipher_sha256)| {
         let src_ct = ct_root.join(rel);
         if !src_ct.is_file() { return Err(SandboxError::crypto_auth(format!("missing encrypted cache file for '{scope_id}/{rel}'"))); }
         let dst = tmpfs_dir.join(rel);
@@ -253,10 +328,23 @@ pub fn populate_tmpfs_from_encrypted_dir(scope_id: &str, ct_root: &Path, index_p
         let mut dst_f = fs::File::create(&dst)?;
         let eff_mode = (*mode & 0o777) | 0o600;
         dst_f.set_permissions(fs::Permissions::from_mode(eff_mode))?;
-        {
+        let dec_res: Result<()> = (|| {
             let mut bw = BufWriter::with_capacity(64 * 1024, &mut dst_f);
-            decrypt_stream(dek, &file_domain_aad(scope_id, rel), fs::File::open(&src_ct)?, &mut bw)?;
+            decrypt_stream_verified(
+                dek,
+                &file_domain_aad(scope_id, rel),
+                fs::File::open(&src_ct)?,
+                &mut bw,
+                cipher_sha256,
+                &format!("{scope_id}/{rel}"),
+            )?;
             bw.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = dec_res {
+            drop(dst_f);
+            let _ = fs::remove_file(&dst);
+            return Err(e);
         }
         if let Some(past) = backdate { let _ = dst_f.set_modified(past); }
         if let Ok(m) = dst_f.metadata() {
@@ -351,46 +439,96 @@ fn open_anchored_tmpfs_dir(tmpfs_root: &Path, rel: &str) -> Result<(Option<fs::F
     }
 }
 
+/// Iteratively deletes all descendants inside `root_dir_fd` using O(1) live directory FDs
+/// (preventing `EMFILE` and stack overflow on deeply nested guest trees, `ST-07`).
 #[cfg(target_os = "linux")]
-fn remove_dir_contents_fd(dir_fd: libc::c_int) -> Result<()> {
+fn remove_dir_contents_fd(root_dir_fd: libc::c_int) -> Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
 
-    let _ = unsafe { libc::fchmod(dir_fd, 0o700) };
-    let fd_path = PathBuf::from(format!("/proc/self/fd/{dir_fd}"));
-    let names: Vec<Vec<u8>> = match fs::read_dir(&fd_path) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name().as_bytes().to_vec()).collect(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    for name in names {
-        let Ok(cname) = CString::new(name) else { continue };
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::NotFound { continue; }
-            return Err(err.into());
-        }
-        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-            match crate::image::linux_open_dir_at_lifting_mode(dir_fd, &cname, 0o700, 0o700) {
-                Ok((child_file, _)) => {
-                    remove_dir_contents_fd(child_file.as_raw_fd())?;
-                    drop(child_file);
+    const MAX_REMOVE_DEPTH: usize = 4096;
+    let open_rel_dir = |segs: &[CString]| -> Result<Option<fs::File>> {
+        let mut cur_fd = root_dir_fd;
+        let mut held: Option<fs::File> = None;
+        for seg in segs {
+            let _ = unsafe { libc::fchmod(cur_fd, 0o700) };
+            match crate::image::linux_open_dir_at_lifting_mode(cur_fd, seg, 0o700, 0o700) {
+                Ok((next_f, _)) => {
+                    cur_fd = next_f.as_raw_fd();
+                    held = Some(next_f);
                 }
-                Err(err) => {
-                    if !matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)) {
-                        return Err(err.into());
+                Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)) => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(held)
+    };
+
+    // `(relative_path_segments, ready_to_rmdir_children_done)`
+    let mut stack: Vec<(Vec<CString>, bool)> = vec![(Vec::new(), false)];
+    while let Some((segs, post_order)) = stack.pop() {
+        if segs.len() > MAX_REMOVE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "encrypted workspace directory nesting exceeds maximum removal depth ({MAX_REMOVE_DEPTH})"
+            )));
+        }
+        if post_order {
+            if let Some((leaf, parent_segs)) = segs.split_last() {
+                let held_parent = open_rel_dir(parent_segs)?;
+                let parent_fd = held_parent.as_ref().map_or(root_dir_fd, AsRawFd::as_raw_fd);
+                if held_parent.is_some() || parent_segs.is_empty() {
+                    let _ = unsafe { libc::fchmod(parent_fd, 0o700) };
+                    if unsafe { libc::unlinkat(parent_fd, leaf.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() != io::ErrorKind::NotFound {
+                            return Err(err.into());
+                        }
                     }
                 }
             }
-            if unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            continue;
+        }
+        let held_dir = if segs.is_empty() {
+            None
+        } else {
+            let Some(f) = open_rel_dir(&segs)? else { continue };
+            Some(f)
+        };
+        let dir_fd = held_dir.as_ref().map_or(root_dir_fd, AsRawFd::as_raw_fd);
+        let _ = unsafe { libc::fchmod(dir_fd, 0o700) };
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{dir_fd}"));
+        let names: Vec<Vec<u8>> = match fs::read_dir(&fd_path) {
+            Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name().as_bytes().to_vec()).collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let mut child_dirs = Vec::new();
+        for name in names {
+            let Ok(cname) = CString::new(name) else { continue };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound { continue; }
+                return Err(err.into());
+            }
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                let mut child_segs = segs.clone();
+                child_segs.push(cname);
+                child_dirs.push(child_segs);
+            } else if unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) } != 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() != io::ErrorKind::NotFound { return Err(err.into()); }
             }
-        } else if unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) } != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::NotFound { return Err(err.into()); }
+        }
+        drop(held_dir);
+        if !segs.is_empty() {
+            stack.push((segs, true));
+        }
+        for child_segs in child_dirs {
+            stack.push((child_segs, false));
         }
     }
     Ok(())
@@ -524,7 +662,7 @@ pub fn sync_encrypted_cache_into_tmpfs(layout: &SandboxLayout, dek: &Dek, tmpfs_
         if prev_index.entries.get(rel) == Some(meta) { continue; }
         let (parent_rel, leaf) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
         match meta {
-            EncryptedEntryMeta::File { mode, .. } => {
+            EncryptedEntryMeta::File { mode, cipher_sha256, .. } => {
                 let src_ct = layout.workspace_dir().join(rel);
                 if !src_ct.is_file() { return Err(SandboxError::crypto_auth(format!("missing encrypted blob for '{}/{rel}'", layout.id))); }
                 let (_g, confined_parent) = open_anchored_tmpfs_dir(tmpfs_dir, parent_rel)?;
@@ -534,7 +672,15 @@ pub fn sync_encrypted_cache_into_tmpfs(layout: &SandboxLayout, dek: &Dek, tmpfs_
                 }
                 let tmpfs_mode = (*mode & 0o777) | 0o600;
                 let cap = now_unix_timespec();
-                decrypt_file_atomic(dek, &file_domain_aad(&layout.id, rel), &src_ct, &dst, tmpfs_mode)?;
+                decrypt_file_atomic(
+                    dek,
+                    &file_domain_aad(&layout.id, rel),
+                    &src_ct,
+                    &dst,
+                    tmpfs_mode,
+                    cipher_sha256,
+                    &format!("{}/{rel}", layout.id),
+                )?;
                 if let Ok(refreshed) = fs::symlink_metadata(&dst) && refreshed.file_type().is_file() {
                     next_stats.insert(rel.clone(), TmpfsFileSig::from_meta(&refreshed, tmpfs_mode, cap, false));
                 }
@@ -599,35 +745,6 @@ fn apply_merged_entry(
     merged.insert(rel, meta);
 }
 
-struct TmpfsDirModeRestore {
-    #[cfg(target_os = "linux")]
-    dirs: Vec<(fs::File, u32)>,
-    #[cfg(not(target_os = "linux"))]
-    dirs: Vec<(PathBuf, u32)>,
-}
-
-impl TmpfsDirModeRestore {
-    fn new() -> Self { Self { dirs: Vec::new() } }
-}
-
-impl Drop for TmpfsDirModeRestore {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::io::AsRawFd;
-            for (f, mode) in self.dirs.drain(..).rev() {
-                let _ = unsafe { libc::fchmod(f.as_raw_fd(), mode as libc::mode_t) };
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            for (p, mode) in self.dirs.drain(..).rev() {
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
-            }
-        }
-    }
-}
-
 fn sync_dirs_for_rels(ct_root: &Path, rels: impl IntoIterator<Item = impl AsRef<str>>) -> Result<()> {
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
     dirs.insert(ct_root.to_path_buf());
@@ -659,6 +776,7 @@ type IsolatedSqliteRecovery = (HashMap<String, Zeroizing<Vec<u8>>>, std::collect
 fn recover_tmpfs_sqlite_sidecars_isolated(
     tmpfs_dir: &Path,
     file_items: &[ScanFileItem],
+    lift_lock: &Mutex<()>,
 ) -> Result<IsolatedSqliteRecovery> {
     let mut file_set: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(file_items.len());
     for it in file_items {
@@ -683,7 +801,7 @@ fn recover_tmpfs_sqlite_sidecars_isolated(
     let mut recovered_dbs = HashMap::new();
     let mut suppressed_sidecars = std::collections::HashSet::new();
     for base_rel in base_rels {
-        let Ok(mut base_f) = open_tmpfs_regular_file_for_flush(tmpfs_dir, Path::new(&base_rel)) else { continue };
+        let Ok(mut base_f) = open_confined_regular_file_lifting_mode(tmpfs_dir, Path::new(&base_rel), Some(lift_lock)) else { continue };
         let mut magic = [0u8; 16];
         if base_f.read_exact(&mut magic).is_err() || &magic != b"SQLite format 3\0" {
             continue;
@@ -699,7 +817,7 @@ fn recover_tmpfs_sqlite_sidecars_isolated(
         for suffix in ["-wal", "-shm", "-journal"] {
             let side_rel = format!("{base_rel}{suffix}");
             if file_set.contains(side_rel.as_str())
-                && let Ok(mut sf) = open_tmpfs_regular_file_for_flush(tmpfs_dir, Path::new(&side_rel))
+                && let Ok(mut sf) = open_confined_regular_file_lifting_mode(tmpfs_dir, Path::new(&side_rel), Some(lift_lock))
             {
                 let mut dst = fs::File::create(stage.path().join(format!("db.sqlite{suffix}")))?;
                 io::copy(&mut sf, &mut dst)?;
@@ -734,16 +852,16 @@ pub fn flush_tmpfs_to_encrypted_dir_returning_index(
     prev_index: &EncryptedWorkspaceIndex,
 ) -> Result<EncryptedWorkspaceIndex> {
     recover_encrypted_dir(ct_root, index_path, !prev_index.entries.is_empty())?;
-    let mut restored_dirs = TmpfsDirModeRestore::new();
     let (mut local_nonfiles, mut file_items) = (BTreeMap::new(), Vec::new());
-    scan_tmpfs_plan_iterative(tmpfs_dir, prev_index, &mut local_nonfiles, &mut file_items, &mut restored_dirs)?;
+    scan_tmpfs_plan_iterative(tmpfs_dir, prev_index, &mut local_nonfiles, &mut file_items)?;
+    let lift_lock = Mutex::new(());
 
     let (mut recovered_dbs, suppressed_sidecars) = if file_items.iter().any(|it| match it {
         ScanFileItem::Unchanged { rel, .. } | ScanFileItem::Dirty { rel, .. } => {
             rel.ends_with("-wal") || rel.ends_with("-journal")
         }
     }) {
-        recover_tmpfs_sqlite_sidecars_isolated(tmpfs_dir, &file_items)?
+        recover_tmpfs_sqlite_sidecars_isolated(tmpfs_dir, &file_items, &lift_lock)?
     } else {
         (HashMap::new(), std::collections::HashSet::new())
     };
@@ -830,7 +948,7 @@ pub fn flush_tmpfs_to_encrypted_dir_returning_index(
             return Ok(());
         }
         let cap = now_unix_timespec();
-        let f = open_tmpfs_regular_file_for_flush(tmpfs_dir, Path::new(rel))?;
+        let f = open_confined_regular_file_lifting_mode(tmpfs_dir, Path::new(rel), Some(&lift_lock))?;
         let pre = f.metadata()?;
         let (plain_size, plain_sha256, cipher_sha256) = encrypt_reader_to_stage_synced(scope_id, &stage_path, dek, rel, &f)?;
         let post = f.metadata().unwrap_or_else(|_| pre.clone());
@@ -1175,98 +1293,29 @@ fn commit_encrypted_delta(
     commit_encrypted_delta_with_deletes(layout, dek, stage_dir, updated_rels, &[], next_index)
 }
 
-#[cfg(target_os = "linux")]
-fn readlinkat_string(dir_fd: libc::c_int, cname: &std::ffi::CStr) -> Result<String> {
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let n = unsafe { libc::readlinkat(dir_fd, cname.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-        if n < 0 { return Err(io::Error::last_os_error().into()); }
-        let n = n as usize;
-        if n < buf.len() {
-            buf.truncate(n);
-            return Ok(String::from_utf8_lossy(&buf).into_owned());
-        }
-        if buf.len() >= 64 * 1024 {
-            return Err(SandboxError::invalid_arg("symlink target exceeds 64 KiB"));
-        }
-        buf.resize(buf.len() * 2, 0);
-    }
-}
-
-fn open_tmpfs_regular_file_for_flush(tmpfs_dir: &Path, rel: &Path) -> Result<fs::File> {
-    match open_confined_regular_file(tmpfs_dir, rel) {
-        Ok(f) => Ok(f),
-        Err(first_err) if first_err.code == ErrorCode::IoError => {
-            #[cfg(target_os = "linux")]
-            {
-                use std::ffi::CString;
-                use std::os::unix::ffi::OsStrExt;
-                use std::os::unix::io::{AsRawFd, FromRawFd};
-                let (parent_fd, _) = crate::storage::fs_ops::open_confined_dir(tmpfs_dir, rel.parent().unwrap_or(Path::new("")))?;
-                let leaf = rel.file_name().ok_or(first_err)?;
-                let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| SandboxError::invalid_arg("filename contains NUL"))?;
-                // Pin exact leaf inode via O_PATH | O_NOFOLLOW (ST-01): eliminates fchmodat symlink TOCTOU.
-                let pfd = unsafe { libc::openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-                if pfd < 0 { return Err(io::Error::last_os_error().into()); }
-                let pfile = unsafe { fs::File::from_raw_fd(pfd) };
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe { libc::fstat(pfile.as_raw_fd(), &mut st) } != 0 {
-                    return Err(io::Error::last_os_error().into());
-                }
-                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                    return Err(SandboxError::invalid_arg(format!("path '/workspace/{}' is not a regular file", rel.display())));
-                }
-                let orig_mode = (st.st_mode as u32) & 0o7777;
-                if (orig_mode & 0o400) != 0 {
-                    return open_confined_regular_file(tmpfs_dir, rel);
-                }
-                crate::image::linux_chmod_opath_fd(pfile.as_raw_fd(), orig_mode | 0o400)?;
-                let proc_fd = CString::new(format!("/proc/self/fd/{}", pfile.as_raw_fd()))
-                    .map_err(|_| SandboxError::invalid_arg("NUL in fd path"))?;
-                let fd = unsafe { libc::open(proc_fd.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-                if fd < 0 {
-                    let err = io::Error::last_os_error();
-                    let _ = crate::image::linux_chmod_opath_fd(pfile.as_raw_fd(), orig_mode);
-                    return Err(err.into());
-                }
-                let f = unsafe { fs::File::from_raw_fd(fd) };
-                let _ = unsafe { libc::fchmod(f.as_raw_fd(), orig_mode as libc::mode_t) };
-                if !f.metadata()?.file_type().is_file() {
-                    return Err(SandboxError::invalid_arg(format!("path '/workspace/{}' is not a regular file", rel.display())));
-                }
-                Ok(f)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let host = tmpfs_dir.join(rel);
-                let meta = fs::symlink_metadata(&host)?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(first_err);
-                }
-                let orig = meta.permissions().mode() & 0o7777;
-                if (orig & 0o400) != 0 { return Err(first_err); }
-                fs::set_permissions(&host, fs::Permissions::from_mode(orig | 0o400))?;
-                let res = open_confined_regular_file(tmpfs_dir, rel);
-                let _ = fs::set_permissions(&host, fs::Permissions::from_mode(orig));
-                res
-            }
-        }
-        Err(e) => Err(e),
-    }
-}
-
 fn scan_tmpfs_plan_iterative(
     tmpfs_root: &Path,
     prev_index: &EncryptedWorkspaceIndex,
     nonfiles: &mut BTreeMap<String, EncryptedEntryMeta>,
     files: &mut Vec<ScanFileItem>,
-    restored_dirs: &mut TmpfsDirModeRestore,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        struct DirRestoreHandle {
+            file: fs::File,
+            orig_mode: Option<u32>,
+        }
+        impl Drop for DirRestoreHandle {
+            fn drop(&mut self) {
+                if let Some(orig) = self.orig_mode {
+                    let _ = unsafe { libc::fchmod(self.file.as_raw_fd(), orig as libc::mode_t) };
+                }
+            }
+        }
 
         let root_fd = fs::OpenOptions::new()
             .read(true)
@@ -1287,10 +1336,10 @@ fn scan_tmpfs_plan_iterative(
             Ok(out)
         };
 
-        type DirFrame = (fs::File, String, Vec<(String, CString)>, usize);
+        type DirFrame = (DirRestoreHandle, String, Vec<(String, CString)>, usize);
         let root_names = read_names(root_fd.as_raw_fd())?;
-        let mut stack: Vec<DirFrame> = vec![(root_fd, String::new(), root_names, 0)];
-        while let Some((dir_f, prefix, mut names, depth)) = stack.pop() {
+        let mut stack: Vec<DirFrame> = vec![(DirRestoreHandle { file: root_fd, orig_mode: None }, String::new(), root_names, 0)];
+        while let Some((dir_h, prefix, mut names, depth)) = stack.pop() {
             if depth > crate::storage::MAX_WORKSPACE_DEPTH {
                 return Err(SandboxError::invalid_arg(format!(
                     "encrypted workspace directory nesting exceeds maximum supported depth ({})",
@@ -1300,7 +1349,7 @@ fn scan_tmpfs_plan_iterative(
             while let Some((name, cname)) = names.pop() {
                 let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe { libc::fstatat(dir_f.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                if unsafe { libc::fstatat(dir_h.file.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
                     let err = io::Error::last_os_error();
                     if err.kind() == io::ErrorKind::NotFound { continue; }
                     return Err(err.into());
@@ -1312,31 +1361,27 @@ fn scan_tmpfs_plan_iterative(
                         Some(EncryptedEntryMeta::Dir { mode: old }) if mode == ((*old & 0o777) | 0o700) => *old,
                         _ => mode,
                     };
-                    // Pin directory via O_DIRECTORY|O_NOFOLLOW (lifting 0000/0400 via O_PATH+fstat)
-                    // and store cloned OwnedFd in `restored_dirs` so restore uses `fchmod(fd)` (ST-01).
+                    // Pin directory via O_DIRECTORY|O_NOFOLLOW (lifting <0o500 via O_PATH+fstat)
+                    // and restore its original mode immediately when its frame pops (zero sibling FD accumulation, ST-07).
                     let (child_file, lifted_orig) = match crate::image::linux_open_dir_at_lifting_mode(
-                        dir_f.as_raw_fd(),
+                        dir_h.file.as_raw_fd(),
                         &cname,
                         0o500,
-                        0o700,
+                        0o500,
                     ) {
                         Ok(res) => res,
                         Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)) => continue,
                         Err(err) => return Err(err.into()),
                     };
-                    if let Some(orig_mode) = lifted_orig
-                        && let Ok(dup) = child_file.try_clone()
-                    {
-                        restored_dirs.dirs.push((dup, orig_mode));
-                    }
-                    let child_names = read_names(child_file.as_raw_fd())?;
+                    let child_h = DirRestoreHandle { file: child_file, orig_mode: lifted_orig };
+                    let child_names = read_names(child_h.file.as_raw_fd())?;
                     nonfiles.insert(rel.clone(), EncryptedEntryMeta::Dir { mode: final_mode });
                     // Push current frame back so stack depth stays <= MAX_WORKSPACE_DEPTH + 1.
-                    stack.push((dir_f, prefix, names, depth));
-                    stack.push((child_file, rel, child_names, depth + 1));
+                    stack.push((dir_h, prefix, names, depth));
+                    stack.push((child_h, rel, child_names, depth + 1));
                     break;
                 } else if ftype == libc::S_IFLNK {
-                    let target = match readlinkat_string(dir_f.as_raw_fd(), &cname) {
+                    let target = match crate::storage::confined::readlinkat_string(dir_h.file.as_raw_fd(), &cname) {
                         Ok(t) => t,
                         Err(e) if matches!(e.code, crate::error::ErrorCode::FileNotFound) => continue,
                         Err(e) => return Err(e),
@@ -1372,7 +1417,7 @@ fn scan_tmpfs_plan_iterative(
                         }
                         let cap = now_unix_timespec();
                         let fd = unsafe {
-                            libc::openat(dir_f.as_raw_fd(), cname.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                            libc::openat(dir_h.file.as_raw_fd(), cname.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
                         };
                         if fd >= 0 {
                             let f = unsafe { fs::File::from_raw_fd(fd) };
@@ -1408,6 +1453,7 @@ fn scan_tmpfs_plan_iterative(
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let mut restored_dirs = crate::storage::confined::ModeRestoreGuard::new();
         let mut stack: Vec<(PathBuf, usize)> = vec![(tmpfs_root.to_path_buf(), 0)];
         while let Some((cur, depth)) = stack.pop() {
             if depth > crate::storage::MAX_WORKSPACE_DEPTH {
@@ -1421,23 +1467,11 @@ fn scan_tmpfs_plan_iterative(
                 && sm.is_dir()
                 && (sm.permissions().mode() & 0o500) != 0o500
             {
-                let orig = sm.permissions().mode() & 0o7777;
-                fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
-                restored_dirs.dirs.push((cur.clone(), orig));
+                let _ = restored_dirs.temp_chmod_dir_path(&cur);
             }
             let entries = match fs::read_dir(&cur) {
                 Ok(rd) => rd,
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    let sm = fs::symlink_metadata(&cur)?;
-                    if !sm.file_type().is_symlink() && sm.is_dir() {
-                        let orig = sm.permissions().mode() & 0o7777;
-                        fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
-                        restored_dirs.dirs.push((cur.clone(), orig));
-                        fs::read_dir(&cur)?
-                    } else {
-                        return Err(e.into());
-                    }
-                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && restored_dirs.temp_chmod_dir_path(&cur) => fs::read_dir(&cur)?,
                 Err(e) => return Err(e.into()),
             };
             for entry in entries {
@@ -1475,7 +1509,7 @@ fn scan_tmpfs_plan_iterative(
                             continue;
                         }
                         let cap = now_unix_timespec();
-                        let f = open_confined_regular_file(tmpfs_root, Path::new(&rel))?;
+                        let f = open_confined_regular_file_lifting_mode(tmpfs_root, Path::new(&rel), None)?;
                         if sha256_reader(&f)? == *op {
                             let post = f.metadata().unwrap_or_else(|_| meta.clone());
                             let preserved = if mode == ((*om & 0o777) | 0o600) { *om } else { mode };
@@ -1616,16 +1650,33 @@ pub fn enc_fs_mkdir(layout: &SandboxLayout, dek: &Dek, path: &str) -> Result<Str
     Ok(sbx_path)
 }
 
-fn resolve_encrypted_file_path(layout: &SandboxLayout, index: &EncryptedWorkspaceIndex, path: &str, root_err: &str) -> Result<(String, Option<(String, PathBuf)>)> {
+struct ResolvedEncryptedFile {
+    resolved: String,
+    ct_path: PathBuf,
+    cipher_sha256: String,
+    plain_size: u64,
+}
+
+fn resolve_encrypted_file_path(
+    layout: &SandboxLayout,
+    index: &EncryptedWorkspaceIndex,
+    path: &str,
+    root_err: &str,
+) -> Result<(String, Option<ResolvedEncryptedFile>)> {
     let (sbx_path, rel_buf) = workspace_rel_path(path)?;
     let rel = rel_to_str(&rel_buf)?;
     if rel.is_empty() { return Err(SandboxError::invalid_arg(root_err)); }
     let resolved = resolve_index_symlinks(index, &rel, 40)?;
     match index.entries.get(&resolved) {
-        Some(EncryptedEntryMeta::File { .. }) => {
-            let ct = layout.workspace_dir().join(&resolved);
-            if !ct.is_file() { return Err(SandboxError::crypto_auth(format!("missing encrypted blob for '{sbx_path}'"))); }
-            Ok((sbx_path, Some((resolved, ct))))
+        Some(EncryptedEntryMeta::File { cipher_sha256, plain_size, .. }) => {
+            let ct_path = layout.workspace_dir().join(&resolved);
+            if !ct_path.is_file() { return Err(SandboxError::crypto_auth(format!("missing encrypted blob for '{sbx_path}'"))); }
+            Ok((sbx_path, Some(ResolvedEncryptedFile {
+                resolved,
+                ct_path,
+                cipher_sha256: cipher_sha256.clone(),
+                plain_size: *plain_size,
+            })))
         }
         Some(EncryptedEntryMeta::Dir { .. }) => Err(SandboxError::invalid_arg(format!("'{sbx_path}' is a directory"))),
         _ => Ok((sbx_path, None)),
@@ -1640,9 +1691,16 @@ pub fn enc_entry_exists_with_index(layout: &SandboxLayout, dek: &Dek, path: &str
 
 pub fn enc_read_file_bytes(layout: &SandboxLayout, dek: &Dek, path: &str) -> Result<Option<(String, Vec<u8>)>> {
     let index = load_encrypted_index(layout, dek)?;
-    let (sbx_path, Some((resolved, ct))) = resolve_encrypted_file_path(layout, &index, path, "database path cannot be '/workspace' root")? else { return Ok(None); };
+    let (sbx_path, Some(f)) = resolve_encrypted_file_path(layout, &index, path, "database path cannot be '/workspace' root")? else { return Ok(None); };
     let mut plain = Vec::new();
-    decrypt_stream(dek, &file_domain_aad(&layout.id, &resolved), fs::File::open(&ct)?, &mut plain)?;
+    decrypt_stream_verified(
+        dek,
+        &file_domain_aad(&layout.id, &f.resolved),
+        fs::File::open(&f.ct_path)?,
+        &mut plain,
+        &f.cipher_sha256,
+        &sbx_path,
+    )?;
     Ok(Some((sbx_path, plain)))
 }
 
@@ -1666,25 +1724,37 @@ pub fn enc_fs_read(layout: &SandboxLayout, dek: &Dek, path: &str, max_bytes: usi
     validate_line_range(start_line, end_line)?;
     let eff_max = max_bytes.min(MAX_FS_READ_BYTES);
     let index = load_encrypted_index(layout, dek)?;
-    let (sbx_path, Some((resolved, ct))) = resolve_encrypted_file_path(layout, &index, path, "cannot `fs read` directory '/workspace'")? else {
+    let (sbx_path, Some(f)) = resolve_encrypted_file_path(layout, &index, path, "cannot `fs read` directory '/workspace'")? else {
         return Err(SandboxError::not_found(format!("file '{path}' not found")));
     };
     let mut sink = BoundedPlainSink::new(eff_max.saturating_add(1));
-    decrypt_stream(dek, &file_domain_aad(&layout.id, &resolved), fs::File::open(&ct)?, &mut sink)?;
+    decrypt_stream_verified(
+        dek,
+        &file_domain_aad(&layout.id, &f.resolved),
+        fs::File::open(&f.ct_path)?,
+        &mut sink,
+        &f.cipher_sha256,
+        &sbx_path,
+    )?;
     Ok(format_fs_read_output(sbx_path, &sink.buf[..sink.buf.len().min(eff_max)], sink.total_seen > eff_max as u64, start_line, end_line))
 }
 
 pub fn enc_fs_open_download(layout: &SandboxLayout, dek: &Dek, path: &str) -> Result<(String, u64, DecryptReader<fs::File>)> {
     let index = load_encrypted_index(layout, dek)?;
-    let (sbx_path, Some((resolved, ct))) = resolve_encrypted_file_path(layout, &index, path, "cannot download directory '/workspace'")? else {
+    let (sbx_path, Some(f)) = resolve_encrypted_file_path(layout, &index, path, "cannot download directory '/workspace'")? else {
         return Err(SandboxError::not_found(format!("file '{path}' not found")));
     };
-    let plain_size = match index.entries.get(&resolved) {
-        Some(EncryptedEntryMeta::File { plain_size, .. }) => *plain_size,
-        _ => return Err(SandboxError::invalid_arg(format!("path '{sbx_path}' is not a regular file"))),
-    };
-    let reader = DecryptReader::new(dek, &file_domain_aad(&layout.id, &resolved), fs::File::open(&ct)?)?;
-    Ok((sbx_path, plain_size, reader))
+    let mut file = fs::File::open(&f.ct_path)?;
+    let actual_sha = sha256_reader(&mut file)?;
+    if actual_sha != f.cipher_sha256 {
+        return Err(SandboxError::crypto_auth(format!(
+            "ciphertext digest mismatch for '{sbx_path}' (possible per-file rollback): expected {}, got {actual_sha}",
+            f.cipher_sha256
+        )));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let reader = DecryptReader::new(dek, &file_domain_aad(&layout.id, &f.resolved), file)?;
+    Ok((sbx_path, f.plain_size, reader))
 }
 
 fn enc_current_usage(layout: &SandboxLayout, index: &EncryptedWorkspaceIndex) -> u64 {
@@ -1726,20 +1796,21 @@ fn enc_write_with_index_inner(
             None => return Err(SandboxError::not_found(format!("parent directory '/workspace/{parent}' does not exist"))),
         }
     }
-    let (existing_size, existing_mode) = match index.entries.get(&resolved) {
+    let (existing_size, existing_mode, existing_cipher_sha) = match index.entries.get(&resolved) {
         Some(_) if create_new => return Err(SandboxError::file_exists(format!("file '{sbx_path}' already exists"))),
         Some(EncryptedEntryMeta::Dir { .. }) => return Err(SandboxError::invalid_arg(format!("cannot overwrite directory '{sbx_path}' with a file"))),
-        Some(EncryptedEntryMeta::File { plain_size, mode, .. }) => (Some(*plain_size), Some(*mode)),
-        _ => (None, None),
+        Some(EncryptedEntryMeta::File { plain_size, mode, cipher_sha256, .. }) => (Some(*plain_size), Some(*mode), Some(cipher_sha256.clone())),
+        _ => (None, None, None),
     };
     let new_plain = if append { existing_size.unwrap_or(0).saturating_add(data.len() as u64) } else { data.len() as u64 };
     check_encrypted_quota(layout, index, encrypted_framed_size(new_plain).saturating_sub(existing_size.map_or(0, encrypted_framed_size)), quota_bytes)?;
 
     let stage = tempfile::Builder::new().prefix(".rsbx_enc_stage_").tempdir_in(&layout.root)?;
-    let (plain_size, plain_sha256, cipher_sha256) = if append && existing_size.is_some() {
+    let (plain_size, plain_sha256, cipher_sha256) = if append && let Some(ref exp_sha) = existing_cipher_sha {
         let ct_file = layout.workspace_dir().join(&resolved);
         if !ct_file.is_file() { return Err(SandboxError::crypto_auth(format!("missing encrypted ciphertext blob for '{sbx_path}'"))); }
-        let dec = DecryptReader::new(dek, &file_domain_aad(&layout.id, &resolved), fs::File::open(&ct_file)?)?;
+        let verified_ct = VerifyingCipherReader::new(fs::File::open(&ct_file)?, exp_sha, &sbx_path);
+        let dec = DecryptReader::new(dek, &file_domain_aad(&layout.id, &resolved), verified_ct)?;
         encrypt_reader_to_dir(&layout.id, stage.path(), dek, &resolved, Read::chain(dec, Cursor::new(data)))?
     } else {
         encrypt_reader_to_dir(&layout.id, stage.path(), dek, &resolved, Cursor::new(data))?
@@ -1776,13 +1847,23 @@ pub(crate) fn enc_read_bytes_with_index(layout: &SandboxLayout, dek: &Dek, sbx_p
     let (_, rel_buf) = workspace_rel_path(sbx_path)?;
     let index = load_encrypted_index(layout, dek)?;
     if rel_buf.as_os_str().is_empty() { return Ok((index, None)); }
-    let (_, Some((resolved, ct))) = resolve_encrypted_file_path(layout, &index, sbx_path, "database path cannot be '/workspace' root")? else { return Ok((index, None)); };
+    let (_, Some(f)) = resolve_encrypted_file_path(layout, &index, sbx_path, "database path cannot be '/workspace' root")? else { return Ok((index, None)); };
     let mut out = Zeroizing::new(Vec::new());
-    decrypt_stream(dek, &file_domain_aad(&layout.id, &resolved), fs::File::open(&ct)?, &mut *out)?;
-    Ok((index, Some((resolved, out))))
+    decrypt_stream_verified(
+        dek,
+        &file_domain_aad(&layout.id, &f.resolved),
+        fs::File::open(&f.ct_path)?,
+        &mut *out,
+        &f.cipher_sha256,
+        sbx_path,
+    )?;
+    Ok((index, Some((f.resolved, out))))
 }
 
 pub(crate) fn enc_remaining_quota_bytes(layout: &SandboxLayout, index: &EncryptedWorkspaceIndex, existing_plain_len: u64, quota_bytes: u64) -> u64 {
+    if quota_bytes == 0 {
+        return u64::MAX;
+    }
     let old_framed = if existing_plain_len > 0 { encrypted_framed_size(existing_plain_len) } else { 0 };
     quota_bytes.saturating_sub(enc_current_usage(layout, index).saturating_sub(old_framed))
 }
@@ -1864,7 +1945,15 @@ fn export_encrypted_subtree(layout: &SandboxLayout, dek: &Dek, index: &Encrypted
         let dst = host_dst.join(sub);
         match meta {
             EncryptedEntryMeta::Dir { mode } => { fs::create_dir_all(&dst)?; let _ = fs::set_permissions(&dst, fs::Permissions::from_mode((*mode & 0o777) | 0o700)); }
-            EncryptedEntryMeta::File { mode, .. } => decrypt_file_atomic(dek, &file_domain_aad(&layout.id, k), &layout.workspace_dir().join(k), &dst, *mode)?,
+            EncryptedEntryMeta::File { mode, cipher_sha256, .. } => decrypt_file_atomic(
+                dek,
+                &file_domain_aad(&layout.id, k),
+                &layout.workspace_dir().join(k),
+                &dst,
+                *mode,
+                cipher_sha256,
+                &format!("/workspace/{k}"),
+            )?,
             EncryptedEntryMeta::Symlink { target } => {
                 validate_safe_symlink_target(sub, target)?;
                 if let Some(p) = dst.parent() { fs::create_dir_all(p)?; }
@@ -1883,9 +1972,17 @@ pub fn enc_fs_cp_out(layout: &SandboxLayout, dek: &Dek, sandbox_src: &str, host_
     if rel.is_empty() { export_encrypted_subtree(layout, dek, &index, "", host_dst)?; return Ok(sbx_path); }
     let resolved = resolve_index_symlinks(&index, &rel, 40)?;
     match index.entries.get(&resolved) {
-        Some(EncryptedEntryMeta::File { mode, .. }) => {
+        Some(EncryptedEntryMeta::File { mode, cipher_sha256, .. }) => {
             validate_safe_rel(&resolved)?;
-            decrypt_file_atomic(dek, &file_domain_aad(&layout.id, &resolved), &layout.workspace_dir().join(&resolved), host_dst, *mode)?;
+            decrypt_file_atomic(
+                dek,
+                &file_domain_aad(&layout.id, &resolved),
+                &layout.workspace_dir().join(&resolved),
+                host_dst,
+                *mode,
+                cipher_sha256,
+                &sbx_path,
+            )?;
             Ok(sbx_path)
         }
         Some(EncryptedEntryMeta::Dir { .. }) => { export_encrypted_subtree(layout, dek, &index, &format!("{resolved}/"), host_dst)?; Ok(sbx_path) }
@@ -2039,8 +2136,8 @@ pub fn enc_fs_patch(layout: &SandboxLayout, dek: &Dek, path: &str, spec: &FsPatc
     let mut index = load_encrypted_index(layout, dek)?;
     let resolved = resolve_index_symlinks(&index, &rel, 40)?;
     if resolved.is_empty() { return Err(SandboxError::invalid_arg("cannot `fs patch` directory '/workspace'")); }
-    let (plain_size, file_mode) = match index.entries.get(&resolved) {
-        Some(EncryptedEntryMeta::File { plain_size, mode, .. }) => (*plain_size, *mode),
+    let (plain_size, file_mode, expected_cipher_sha) = match index.entries.get(&resolved) {
+        Some(EncryptedEntryMeta::File { plain_size, mode, cipher_sha256, .. }) => (*plain_size, *mode, cipher_sha256.clone()),
         Some(EncryptedEntryMeta::Dir { .. }) => return Err(SandboxError::invalid_arg(format!("path '{sbx_path}' is a directory, not a regular file"))),
         _ => return Err(SandboxError::not_found(format!("file '{sbx_path}' not found"))),
     };
@@ -2050,7 +2147,14 @@ pub fn enc_fs_patch(layout: &SandboxLayout, dek: &Dek, path: &str, spec: &FsPatc
     let ct_path = layout.workspace_dir().join(&resolved);
     if !ct_path.is_file() { return Err(SandboxError::crypto_auth(format!("missing encrypted ciphertext blob for '{sbx_path}'"))); }
     let mut sink = BoundedPlainSink::new(MAX_FS_PATCH_BYTES + 1);
-    decrypt_stream(dek, &file_domain_aad(&layout.id, &resolved), fs::File::open(&ct_path)?, &mut sink)?;
+    decrypt_stream_verified(
+        dek,
+        &file_domain_aad(&layout.id, &resolved),
+        fs::File::open(&ct_path)?,
+        &mut sink,
+        &expected_cipher_sha,
+        &sbx_path,
+    )?;
     if sink.total_seen > MAX_FS_PATCH_BYTES as u64 || sink.buf.len() > MAX_FS_PATCH_BYTES {
         return Err(SandboxError::invalid_arg(format!("file '{sbx_path}' exceeds maximum patchable size ({MAX_FS_PATCH_BYTES} bytes)")));
     }
@@ -2135,8 +2239,8 @@ pub fn enc_fs_grep(layout: &SandboxLayout, dek: &Dek, opts: &FsGrepOptions) -> R
 
     let mut candidates = Vec::new();
     for_each_index_under_base(&index, &resolved_base, &prefix_slash, |rel_str, rel_under, meta| {
-        if let EncryptedEntryMeta::File { plain_size, .. } = meta && *plain_size <= max_file_bytes as u64 && matches_grep_glob_filter(glob_matcher.as_ref(), rel_str, rel_under) {
-            candidates.push((rel_str.to_string(), *plain_size));
+        if let EncryptedEntryMeta::File { plain_size, cipher_sha256, .. } = meta && *plain_size <= max_file_bytes as u64 && matches_grep_glob_filter(glob_matcher.as_ref(), rel_str, rel_under) {
+            candidates.push((rel_str.to_string(), *plain_size, cipher_sha256.clone()));
         }
         true
     });
@@ -2158,9 +2262,9 @@ pub fn enc_fs_grep(layout: &SandboxLayout, dek: &Dek, opts: &FsGrepOptions) -> R
         let rem_out_chunk = MAX_GREP_OUTPUT_BYTES.saturating_sub(output_bytes);
         let shared_scanned = AtomicUsize::new(bytes_scanned);
         let shared_out = AtomicUsize::new(output_bytes);
-        let indexed: Vec<(usize, &(String, u64))> = chunk.iter().enumerate().collect();
+        let indexed: Vec<(usize, &(String, u64, String))> = chunk.iter().enumerate().collect();
         let results: Mutex<Vec<EncGrepFileResult>> = Mutex::new(Vec::with_capacity(indexed.len()));
-        run_parallel_items_bounded(&indexed, 8, |(pos, (rel_str, plain_size))| {
+        run_parallel_items_bounded(&indexed, 8, |(pos, (rel_str, plain_size, expected_cipher_sha))| {
             if Instant::now() >= deadline
                 || shared_scanned.load(Ordering::Relaxed) >= MAX_GREP_TOTAL_SCAN_BYTES
                 || shared_out.load(Ordering::Relaxed) >= MAX_GREP_OUTPUT_BYTES
@@ -2176,10 +2280,18 @@ pub fn enc_fs_grep(layout: &SandboxLayout, dek: &Dek, opts: &FsGrepOptions) -> R
             let ct_path = ws_dir.join(rel_str);
             if !ct_path.is_file() { return Err(SandboxError::crypto_auth(format!("missing encrypted ciphertext blob for '/workspace/{rel_str}'"))); }
             let plain: Zeroizing<Vec<u8>> = if *plain_size <= CHUNK_SIZE as u64 {
-                Zeroizing::new(decrypt_bytes(dek, &file_domain_aad(sbx_id, rel_str), &fs::read(&ct_path)?)?)
+                let raw_ct = fs::read(&ct_path)?;
+                let actual_sha = hex::encode(Sha256::digest(&raw_ct));
+                if actual_sha != *expected_cipher_sha {
+                    return Err(SandboxError::crypto_auth(format!(
+                        "ciphertext digest mismatch for '/workspace/{rel_str}' (possible per-file rollback): expected {expected_cipher_sha}, got {actual_sha}"
+                    )));
+                }
+                Zeroizing::new(decrypt_bytes(dek, &file_domain_aad(sbx_id, rel_str), &raw_ct)?)
             } else {
                 let mut buf = Zeroizing::new(Vec::with_capacity((*plain_size as usize).min(64 * 1024)));
-                DecryptReader::new(dek, &file_domain_aad(sbx_id, rel_str), fs::File::open(&ct_path)?)?.take((max_file_bytes as u64) + 1).read_to_end(&mut buf)?;
+                let verified_ct = VerifyingCipherReader::new(fs::File::open(&ct_path)?, expected_cipher_sha, format!("/workspace/{rel_str}"));
+                DecryptReader::new(dek, &file_domain_aad(sbx_id, rel_str), verified_ct)?.take((max_file_bytes as u64) + 1).read_to_end(&mut buf)?;
                 buf
             };
             let oversized = plain.len() > max_file_bytes;
@@ -2261,14 +2373,15 @@ pub fn reencrypt_workspace_for_fork(
                 validate_safe_symlink_target(rel, target)?;
                 dst_entries.insert(rel.clone(), EncryptedEntryMeta::Symlink { target: target.clone() });
             }
-            EncryptedEntryMeta::File { mode, .. } => files.push((rel.clone(), *mode)),
+            EncryptedEntryMeta::File { mode, cipher_sha256, .. } => files.push((rel.clone(), *mode, cipher_sha256.clone())),
         }
     }
     let reencrypted: Mutex<Vec<(String, EncryptedEntryMeta)>> = Mutex::new(Vec::with_capacity(files.len()));
-    run_parallel_items_bounded(&files, 8, |(rel, mode)| {
+    run_parallel_items_bounded(&files, 8, |(rel, mode, expected_cipher_sha)| {
         let src_ct = src_ws_dir.join(rel);
         if !src_ct.is_file() { return Err(SandboxError::crypto_auth(format!("missing source encrypted blob for '{src_scope_id}/{rel}'"))); }
-        let dec = DecryptReader::new(src_dek, &file_domain_aad(src_scope_id, rel), fs::File::open(&src_ct)?)?;
+        let verified_ct = VerifyingCipherReader::new(fs::File::open(&src_ct)?, expected_cipher_sha, format!("{src_scope_id}/{rel}"));
+        let dec = DecryptReader::new(src_dek, &file_domain_aad(src_scope_id, rel), verified_ct)?;
         let (plain_size, plain_sha256, cipher_sha256) = encrypt_reader_to_dir_opts(&dst_layout.id, &dst_layout.workspace_dir(), dst_dek, rel, dec, false)?;
         lock_unpoisoned(&reencrypted).push((rel.clone(), EncryptedEntryMeta::File { plain_size, plain_sha256, cipher_sha256, mode: *mode }));
         Ok(())

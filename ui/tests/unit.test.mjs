@@ -9,20 +9,22 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
   server: { middlewareMode: true, watch: null, ws: false },
 });
-const [prometheus, client, fileOps, streamMod] = await Promise.all([
+const [prometheus, client, fileOps, streamMod, uiHelpers] = await Promise.all([
   vite.ssrLoadModule('/src/api/prometheus.ts'),
   vite.ssrLoadModule('/src/api/client.ts'),
   vite.ssrLoadModule('/src/utils/fileOps.ts'),
   vite.ssrLoadModule('/src/api/stream.ts'),
+  vite.ssrLoadModule('/src/utils/uiHelpers.ts'),
 ]).finally(() => vite.close());
 const { parsePrometheusText, sumMetric, sumMetricExcluding, getHistogramStats } = prometheus;
 const {
-  api, ApiError, CSRF_HEADER_NAME, encodeKeychainKey, keychainPath, mapOidcErrorKey,
+  api, ApiError, CSRF_HEADER_NAME, encodeKeychainKey, isReachabilityError, keychainPath, mapOidcErrorKey,
   parseMcpResponse, sanitizeReturnToPath, setApiToken, setOnUnauthorized,
   validateKeychainKey, validatePathSegment,
 } = client;
-const { copyToClipboard, filenameFromPath, prepareFileDownload, resolveActiveFile } = fileOps;
+const { buildSafeImageDataUrl, copyToClipboard, filenameFromPath, isSafePreviewImageMime, prepareFileDownload, resolveActiveFile } = fileOps;
 const { readNdjsonStream } = streamMod;
+const { buildPtyAuthFrame, buildPtyWsUrl, mergeAuditPages, parseProfileJson, parseSandboxTypeJson, pullHint } = uiHelpers;
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -600,4 +602,110 @@ test('OR-27 & OR-32: readNdjsonStream throws on malformed/non-object JSON and co
     if (origDesc) Object.defineProperty(globalThis, 'navigator', origDesc);
     else delete globalThis.navigator;
   }
+});
+
+test('SU-04: buildSafeImageDataUrl allows only safe raster images with valid base64 and blocks SVG/arbitrary MIME', async () => {
+  assert.equal(isSafePreviewImageMime('image/png'), true);
+  assert.equal(isSafePreviewImageMime('IMAGE/WEBP'), true);
+  assert.equal(isSafePreviewImageMime('image/svg+xml'), false);
+  assert.equal(isSafePreviewImageMime('text/html'), false);
+  assert.equal(isSafePreviewImageMime(null), false);
+
+  assert.equal(buildSafeImageDataUrl('image/png', 'iVBORw0KGgo='), 'data:image/png;base64,iVBORw0KGgo=');
+  assert.equal(buildSafeImageDataUrl('image/svg+xml', 'PHN2Zz48L3N2Zz4='), null);
+  assert.equal(buildSafeImageDataUrl('image/png;charset=utf-8', 'AQID'), null);
+  assert.equal(buildSafeImageDataUrl('image/png', 'bad"base64<script>'), null);
+  assert.equal(buildSafeImageDataUrl('image/png', ''), null);
+
+  const { readFile } = await import('node:fs/promises');
+  for (const rel of ['../src/pages/sandbox/FilesTab.tsx', '../src/components/McpPlayground.tsx', '../src/pages/sandbox/SessionsServicesTab.tsx']) {
+    const src = await readFile(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+    assert.match(src, /buildSafeImageDataUrl/);
+    assert.doesNotMatch(src, /src=\{`data:\$\{/);
+  }
+});
+
+test('SU-05: PTY WS URL never carries ticket in query params and sends auth JSON as first frame', async () => {
+  const wsUrl = buildPtyWsUrl('wss://ctrl.example/v1/sandboxes/sbx-1/pty', {
+    cols: 120,
+    rows: 40,
+    shell: '/bin/bash',
+    workdir: '/workspace/app',
+  });
+  const parsed = new URL(wsUrl);
+  assert.equal(parsed.searchParams.has('ticket'), false);
+  assert.equal(parsed.searchParams.get('cols'), '120');
+  assert.equal(parsed.searchParams.get('rows'), '40');
+  assert.equal(parsed.searchParams.get('shell'), '/bin/bash');
+  assert.equal(parsed.searchParams.get('workdir'), '/workspace/app');
+
+  const frame = buildPtyAuthFrame('secret-pty-ticket.sig');
+  assert.deepEqual(JSON.parse(frame), { type: 'auth', ticket: 'secret-pty-ticket.sig' });
+
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(fileURLToPath(new URL('../src/pages/sandbox/PtyTerminalPane.tsx', import.meta.url)), 'utf8');
+  assert.match(src, /ws\.send\(buildPtyAuthFrame\(res\.ticket\)\)/);
+  assert.doesNotMatch(src, /URLSearchParams\(\{[^}]*ticket:/);
+});
+
+test('SU-08: isReachabilityError distinguishes transport/gateway errors from 4xx/500 API errors', () => {
+  assert.equal(isReachabilityError(new TypeError('Failed to fetch')), true);
+  assert.equal(isReachabilityError(new ApiError(502, 'BAD_GATEWAY', 'bad gateway')), true);
+  assert.equal(isReachabilityError(new ApiError(503, 'WORKER_UNAVAILABLE', 'unavailable')), true);
+  assert.equal(isReachabilityError(new ApiError(504, 'CLIENT_TIMEOUT', 'timeout')), true);
+  assert.equal(isReachabilityError(new ApiError(400, 'BAD_REQUEST', 'bad')), false);
+  assert.equal(isReachabilityError(new ApiError(401, 'UNAUTHORIZED', 'unauth')), false);
+  assert.equal(isReachabilityError(new ApiError(403, 'FORBIDDEN', 'viewer')), false);
+  assert.equal(isReachabilityError(new ApiError(404, 'NOT_FOUND', 'missing')), false);
+  assert.equal(isReachabilityError(new ApiError(500, 'INTERNAL', 'app err')), false);
+  assert.equal(isReachabilityError(new DOMException('Aborted', 'AbortError')), false);
+});
+
+test('SU-09, SU-10, SU-12: JSON validation, audit page merge, pullHint uppercase OrchErrorCode, and SandboxDetailPage key isolation', async () => {
+  // SU-09: parseMcpResponse rejects non-object JSON
+  await assert.rejects(
+    () => parseMcpResponse(new Response('null', { status: 200, headers: { 'content-type': 'application/json' } })),
+    (err) => err instanceof ApiError && err.code === 'INVALID_MCP_RESPONSE',
+  );
+  await assert.rejects(
+    () => parseMcpResponse(new Response('[1,2]', { status: 200, headers: { 'content-type': 'application/json' } })),
+    (err) => err instanceof ApiError && err.code === 'INVALID_MCP_RESPONSE',
+  );
+
+  // SU-09: parseProfileJson & parseSandboxTypeJson reject primitives/arrays and supply safe defaults
+  const fallbackProfile = {
+    name: '', image: 'default', writable_rootfs: false, storage_driver: 'auto', allow_cmds: null,
+    network_policy: 'isolated', bind_cli_net: [], max_net_mb: 64, allow_private_net: false,
+    limits: { timeout_ms: 30000, max_output_bytes: 1048576, max_file_size_bytes: 134217728, max_open_files: 512, storage_quota_bytes: 536870912, cpu_period_us: 100000, cgroup_mode: 'auto' },
+    encrypted: false, key_ref: null, sync_strategy: 'write_back', checkpoint_interval_secs: 30, idle_ttl_secs: 300, min_warm_pool: 0,
+    env: {}, default_mounts: [], node_selector: {},
+  };
+  assert.throws(() => parseProfileJson('null', fallbackProfile), /must be an object/);
+  assert.throws(() => parseProfileJson('{"limits": 123}', fallbackProfile), /limits/);
+  const mergedProfile = parseProfileJson('{"name":"p1"}', fallbackProfile);
+  assert.equal(mergedProfile.limits.cgroup_mode, 'auto');
+
+  assert.throws(() => parseSandboxTypeJson('[]'), /must be an object/);
+  assert.throws(() => parseSandboxTypeJson('{"tools": "bad"}'), /must be an array/);
+  const normType = parseSandboxTypeJson('{"name":"t1","tools":[{}]}', 'default');
+  assert.equal(normType.tools[0].name, '');
+  assert.equal(normType.tools[0].binding.kind, 'exec_argv');
+
+  // SU-10: mergeAuditPages preserves older paginated events and deduplicates overlaps
+  const merged = mergeAuditPages(
+    [{ id: 3, timestamp: '2026-12-06T00:00:03Z', kind: 'sandbox.create', detail: 'new' }, { id: 2, timestamp: '2026-12-06T00:00:02Z', kind: 'sandbox.running', detail: 'mid' }],
+    [{ id: 2, timestamp: '2026-12-06T00:00:02Z', kind: 'sandbox.running', detail: 'mid' }, { id: 1, timestamp: '2026-12-06T00:00:01Z', kind: 'node.register', detail: 'old' }],
+  );
+  assert.deepEqual(merged.map((e) => e.id), [3, 2, 1]);
+
+  // SU-12: pullHint matches uppercase OrchErrorCode values even without HTTP status (streaming)
+  assert.match(pullHint('CONFLICT', 'alias taken') ?? '', /--force/);
+  assert.match(pullHint('UPSTREAM_ERROR', 'registry 503') ?? '', /Upstream registry/);
+  assert.match(pullHint('TIMEOUT', 'timed out') ?? '', /Upstream registry/);
+
+  // SU-02 & SU-09: SandboxDetailPage keys tab panel by sandbox.id and wraps in per-tab ErrorBoundary
+  const { readFile } = await import('node:fs/promises');
+  const detailSrc = await readFile(fileURLToPath(new URL('../src/pages/sandbox/SandboxDetailPage.tsx', import.meta.url)), 'utf8');
+  assert.match(detailSrc, /key=\{sandbox\.id\}/);
+  assert.match(detailSrc, /<ErrorBoundary resetKey=\{`\$\{sandbox\.id\}:\$\{tab\}`\}>/);
 });

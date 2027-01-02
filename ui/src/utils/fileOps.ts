@@ -88,3 +88,22 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     return false;
   }
 }
+
+export const SAFE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const BASE64_BODY_RE = /^[A-Za-z0-9+/=\r\n]+$/;
+
+export function isSafePreviewImageMime(mime: string | null | undefined): boolean {
+  if (typeof mime !== 'string') return false;
+  return SAFE_IMAGE_MIMES.has(mime.trim().toLowerCase());
+}
+
+export function buildSafeImageDataUrl(mime: string | null | undefined, base64: string | null | undefined): string | null {
+  if (!isSafePreviewImageMime(mime) || typeof base64 !== 'string') return null;
+  const cleanB64 = base64.replace(/\s+/g, '');
+  if (!cleanB64 || !BASE64_BODY_RE.test(cleanB64)) return null;
+  return `data:${mime!.trim().toLowerCase()};base64,${cleanB64}`;
+}
+
+export function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}

@@ -1,5 +1,5 @@
 import type { Sandbox } from "../client.js";
-import { buildSandboxTools, formatToolOutputText, type AdapterOptions } from "./common.js";
+import { buildSandboxTools, formatToolOutputText, normalizeToolArgs, type AdapterOptions } from "./common.js";
 
 const VERCEL_AI_SCHEMA_SYMBOL = Symbol.for("vercel.ai.schema");
 const CLOSE_TOOLS_SYMBOL = Symbol.for("rsandbox.closeTools");
@@ -40,7 +40,7 @@ export function createVercelAiTools<S>(sandbox: Sandbox, opts: AdapterOptions & 
       description: def.description,
       inputSchema: makeSchema(def.inputSchema),
       execute: async (args) => {
-        try { return formatToolOutputText(await def.execute(args ?? {})); }
+        try { return formatToolOutputText(await def.execute(normalizeToolArgs(args))); }
         catch (err) { return JSON.stringify({ error: err instanceof Error ? err.message : String(err) }); }
       },
     };

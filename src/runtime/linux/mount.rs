@@ -68,7 +68,6 @@ pub fn setup_mounts_and_pivot_root(
     workspace_src_override: Option<&Path>,
     upper_work_override: Option<(&Path, &Path)>,
     data_mounts: &[ResolvedDataMount],
-    extra_path_env: Option<&str>,
 ) -> Result<()> {
     mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None::<&str>)
         .map_err(|e| SandboxError::isolation(format!("mount('/', MS_REC|MS_PRIVATE) failed: {e}")))?;
@@ -121,10 +120,10 @@ pub fn setup_mounts_and_pivot_root(
         lock_system_libs_readonly_for_cli_bound(&layout.root, &merged)?;
     }
     if lock_allow_cmds {
-        lock_trusted_bins_readonly_for_allow_cmds(&layout.root, &merged, cfg, extra_path_env)?;
+        lock_trusted_bins_readonly_for_allow_cmds(&layout.root, &merged, cfg)?;
     }
     if lock_cli_bound || lock_allow_cmds {
-        let extra_locked = extra_locked_system_paths(cfg, extra_path_env);
+        let extra_locked = extra_locked_system_paths(cfg);
         lock_system_parent_trees_readonly(&layout.root, &merged, &extra_locked)?;
     }
 
@@ -379,10 +378,10 @@ fn lock_or_mask_ro_dir(
 }
 
 /// Collects extra relative rootfs paths (top-level directories like `"opt"` or `/etc/<entry>`)
-/// that host custom `PATH` directories (under `--allow-cmds`) or non-`/usr` sealed CLIs
-/// (under `cli_bound`). Locking these parent trees RO in both mount namespace and Landlock
+/// that host creation-time custom `PATH` directories (under `--allow-cmds`) or non-`/usr` sealed
+/// CLIs (under `cli_bound`). Locking these parent trees RO in both mount namespace and Landlock
 /// prevents ancestor-directory renames (e.g. `mv /opt/tools /opt/tools.old && mkdir -p /opt/tools/bin`).
-pub fn extra_locked_system_paths(cfg: &SandboxConfig, extra_path_env: Option<&str>) -> Vec<String> {
+pub fn extra_locked_system_paths(cfg: &SandboxConfig) -> Vec<String> {
     let mut out = std::collections::BTreeSet::new();
     let mut record_path = |abs_path: &str| {
         let mut comps = abs_path.trim_start_matches('/').split('/').filter(|s| !s.is_empty());
@@ -391,7 +390,7 @@ pub fn extra_locked_system_paths(cfg: &SandboxConfig, extra_path_env: Option<&st
             return;
         }
         if first == "etc" {
-            if let Some(second) = comps.next() && second != "ssl" {
+            if let Some(second) = comps.next() && !matches!(second, "ssl" | "pki") {
                 out.insert(format!("etc/{second}"));
             }
             return;
@@ -399,10 +398,8 @@ pub fn extra_locked_system_paths(cfg: &SandboxConfig, extra_path_env: Option<&st
         out.insert(first.to_string());
     };
     if cfg.allow_cmds.is_some() {
-        for path_str in [cfg.env.get("PATH").map(String::as_str), extra_path_env].into_iter().flatten() {
-            for dir in crate::image::oci::safe_readonly_path_dirs(path_str) {
-                record_path(&dir);
-            }
+        for dir in super::allow_cmds_trusted_bin_dirs(cfg) {
+            record_path(&dir);
         }
     }
     if matches!(cfg.network_policy, NetworkPolicy::CliBound) {
@@ -417,18 +414,12 @@ fn lock_trusted_bins_readonly_for_allow_cmds(
     sandbox_root: &Path,
     merged: &Path,
     cfg: &SandboxConfig,
-    extra_path_env: Option<&str>,
 ) -> Result<()> {
     let empty_ro_dir = ensure_empty_ro_dir(sandbox_root)?;
-    let mut dirs: Vec<String> = crate::util::STANDARD_SYSTEM_BIN_REL_DIRS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    for path_env in [cfg.env.get("PATH").map(String::as_str), extra_path_env].into_iter().flatten() {
-        for extra in crate::image::oci::safe_readonly_path_dirs(path_env) {
-            let norm = extra.trim_matches('/').to_string();
-            if !norm.is_empty() && !dirs.contains(&norm) { dirs.push(norm); }
-        }
+    let mut dirs: Vec<String> = Vec::new();
+    for abs_dir in super::allow_cmds_trusted_bin_dirs(cfg) {
+        let norm = abs_dir.trim_matches('/').to_string();
+        if !norm.is_empty() && !dirs.contains(&norm) { dirs.push(norm); }
     }
     // Lock deeper paths before shallower paths so usrmerge symlinks (e.g. `/bin -> usr/bin`)
     // resolve to already-locked read-only directories and missing parent dirs remain creatable.
@@ -442,8 +433,7 @@ fn lock_trusted_bins_readonly_for_allow_cmds(
 fn lock_system_libs_readonly_for_cli_bound(sandbox_root: &Path, merged: &Path) -> Result<()> {
     let empty_ro_dir = ensure_empty_ro_dir(sandbox_root)?;
     // Deepest-first order ensures `/usr/lib*` are locked before `/lib*` usrmerge symlinks are checked.
-    let lib_dirs: Vec<String> = ["usr/local/lib64", "usr/local/lib", "usr/lib64", "usr/lib", "lib64", "lib"]
-        .into_iter().map(String::from).collect();
+    let lib_dirs: Vec<String> = super::LOCKED_RO_LIB_REL_DIRS.iter().map(|s| (*s).to_string()).collect();
     for rel_dir in &lib_dirs {
         lock_or_mask_ro_dir(merged, &empty_ro_dir, rel_dir, &lib_dirs, "cli_bound")?;
     }
@@ -473,11 +463,25 @@ fn lock_system_libs_readonly_for_cli_bound(sandbox_root: &Path, merged: &Path) -
                 Err(e) => return Err(SandboxError::isolation(format!("stat '/{rel_path}' for cli_bound failed: {e}"))),
             }
         }
+        // RHEL/Fedora/Rocky/Amazon Linux images place OpenSSL config under `/etc/pki/tls/openssl.cnf`.
+        match fs::symlink_metadata(merged.join("etc/pki")) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(SandboxError::path_escape("refusing to run cli_bound with symlink '/etc/pki'"));
+            }
+            Ok(m) if m.file_type().is_dir() => {
+                lock_or_mask_ro_file(merged, &empty_ro, "etc/pki/tls/openssl.cnf")?;
+            }
+            Ok(_) => {
+                return Err(SandboxError::isolation("refusing to run cli_bound with non-directory '/etc/pki'"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(SandboxError::isolation(format!("stat '/etc/pki' for cli_bound failed: {e}"))),
+        }
     }
     // Unconditionally lock `/etc/ssl/openssl.cnf` RO if present, or mask with 0-byte RO file if absent.
     lock_or_mask_ro_file(merged, &empty_ro, "etc/ssl/openssl.cnf")?;
 
-    let mut mask_files: Vec<String> = vec!["etc/ld.so.preload".into(), "etc/ld-musl-x86_64.path".into(), "etc/ld-musl-aarch64.path".into()];
+    let mut mask_files = super::default_ld_mask_files_for_arch(std::env::consts::ARCH);
     if etc_exists && let Ok(entries) = fs::read_dir(merged.join("etc")) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() && name.starts_with("ld-musl-") && name.ends_with(".path") {
@@ -494,21 +498,27 @@ fn lock_system_libs_readonly_for_cli_bound(sandbox_root: &Path, merged: &Path) -
     Ok(())
 }
 
-/// Locks `/usr`, `/etc/ssl`, and all extra top-level parent trees hosting custom `PATH` dirs
-/// or non-`/usr` sealed CLIs read-only as mountpoints whenever `--writable-rootfs` is combined
-/// with `cli_bound` or `--allow-cmds`, blocking ancestor-directory `rename()` (`mv /usr/local ...`,
-/// `mv /etc/ssl ...`, `mv /opt/tools ...`) and symlink replacement inside locked trees.
+/// Locks `/usr`, `/etc/ssl`, `/etc/pki` (when present), and all extra top-level parent trees
+/// hosting custom `PATH` dirs or non-`/usr` sealed CLIs read-only as mountpoints whenever
+/// `--writable-rootfs` is combined with `cli_bound` or `--allow-cmds`, blocking ancestor-directory
+/// `rename()` (`mv /usr/local ...`, `mv /etc/ssl ...`, `mv /etc/pki ...`, `mv /opt/tools ...`).
 fn lock_system_parent_trees_readonly(sandbox_root: &Path, merged: &Path, extra_locked: &[String]) -> Result<()> {
     let empty_ro_dir = ensure_empty_ro_dir(sandbox_root)?;
     let mut targets: Vec<String> = vec!["usr".into(), "etc/ssl".into()];
+    if verify_confined_ancestors(merged, "etc/pki", "system_tree_lock")?
+        && fs::symlink_metadata(merged.join("etc/pki")).is_ok()
+    {
+        targets.push("etc/pki".into());
+    }
     for rel in extra_locked {
         if !targets.contains(rel) {
             targets.push(rel.clone());
         }
     }
     for rel_dir in &targets {
+        let ancestors_ok = verify_confined_ancestors(merged, rel_dir, "system_tree_lock")?;
         let p = merged.join(rel_dir);
-        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+        if ancestors_ok && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
             bind_mount(&p, &p, false, &format!("bind-mount '/{rel_dir}' read-only for system_tree_lock failed"))?;
             remount_rdonly(&p)?;
             continue;
@@ -521,28 +531,6 @@ fn lock_system_parent_trees_readonly(sandbox_root: &Path, merged: &Path, extra_l
     Ok(())
 }
 
-pub(crate) fn unescape_mountinfo_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
-        {
-            let val = ((bytes[i + 1] - b'0') << 6)
-                | ((bytes[i + 2] - b'0') << 3)
-                | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 pub(crate) fn parse_descendant_mountpoints(mountinfo: &str, target: &str) -> Vec<String> {
     let norm_target = if target == "/" { "/" } else { target.trim_end_matches('/') };
     let mut seen = std::collections::BTreeSet::new();
@@ -550,7 +538,7 @@ pub(crate) fn parse_descendant_mountpoints(mountinfo: &str, target: &str) -> Vec
     for line in mountinfo.lines() {
         let mut fields = line.split(' ');
         let Some(raw_mp) = fields.nth(4) else { continue };
-        let mp = unescape_mountinfo_path(raw_mp);
+        let mp = super::unescape_mountinfo_path(raw_mp);
         let norm_mp = if mp == "/" { "/" } else { mp.trim_end_matches('/') };
         let is_desc = if norm_target == "/" {
             norm_mp != "/" && norm_mp.starts_with('/')
@@ -614,7 +602,8 @@ fn remount_bind_flags_inner(target: &Path, readonly: bool, enforce_noexec: bool,
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_descendant_mountpoints, unescape_mountinfo_path};
+    use super::parse_descendant_mountpoints;
+    use super::super::unescape_mountinfo_path;
 
     #[test]
     fn mountinfo_descendant_parser_handles_nested_siblings_and_octal_escapes() {

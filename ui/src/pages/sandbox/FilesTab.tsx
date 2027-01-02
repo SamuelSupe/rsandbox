@@ -10,11 +10,10 @@ import { useI18n } from '../../state/i18n';
 import { useToast } from '../../state/toast';
 import { ConfirmModal } from '../../components/SlideOver';
 import { Btn, CheckBox, Input, ModeToggle, Textarea } from '../../components/ui';
-import { prepareFileDownload, resolveActiveFile, triggerBrowserDownload } from '../../utils/fileOps';
+import { buildSafeImageDataUrl, prepareFileDownload, resolveActiveFile, triggerBrowserDownload } from '../../utils/fileOps';
 import { formatBytes } from '../../utils/format';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const PREVIEW_IMG = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const KW_RE = /\b(fn|pub|let|mut|const|var|function|return|if|else|for|while|match|struct|enum|impl|import|from|export|async|await|def|class|try|except|SELECT|FROM|WHERE|INSERT|INTO|VALUES|CREATE|TABLE|UPDATE|DELETE)\b/g;
 
 const blobToBase64 = (blob: Blob) => new Promise<string>((resolve, reject) => {
@@ -469,26 +468,31 @@ export function FilesTab({ sandboxId }: { sandboxId: string }) {
             </div>
           ) : !readableText ? (
             <div className="p-5 space-y-3 text-xs">
-              {activeFile.encoding === 'base64' && !activeFile.truncated && activeFile.mime_type && PREVIEW_IMG.has(activeFile.mime_type) ? (
-                <div className="space-y-3">
-                  <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-emerald-800 dark:text-emerald-300">
-                    <ImageIcon className="h-4 w-4 shrink-0" /> Image preview ({activeFile.mime_type}, {formatBytes(activeFile.size_bytes ?? activeFile.size)})
+              {(() => {
+                const safeImgSrc = activeFile.encoding === 'base64' && !activeFile.truncated
+                  ? buildSafeImageDataUrl(activeFile.mime_type, activeFile.content)
+                  : null;
+                return safeImgSrc ? (
+                  <div className="space-y-3">
+                    <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-emerald-800 dark:text-emerald-300">
+                      <ImageIcon className="h-4 w-4 shrink-0" /> Image preview ({activeFile.mime_type}, {formatBytes(activeFile.size_bytes ?? activeFile.size)})
+                    </div>
+                    <div className="rounded-xl border border-hairline bg-slate-100/70 dark:bg-[#0b0d12] p-4 flex items-center justify-center">
+                      <img src={safeImgSrc} alt={activeFile.path} className="max-h-96 max-w-full rounded shadow-sm object-contain" />
+                    </div>
                   </div>
-                  <div className="rounded-xl border border-hairline bg-slate-100/70 dark:bg-[#0b0d12] p-4 flex items-center justify-center">
-                    <img src={`data:${activeFile.mime_type};base64,${activeFile.content}`} alt={activeFile.path} className="max-h-96 max-w-full rounded shadow-sm object-contain" />
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300 flex items-center gap-2">
-                    <AlertTriangle className="h-4 w-4 shrink-0" />
-                    <span>{activeFile.truncated
-                      ? `Preview truncated at ${formatBytes(activeFile.size_bytes ?? activeFile.size)} — inline editing disabled; use Download above to fetch the full file.`
-                      : `Binary file (${activeFile.mime_type ?? activeFile.encoding}, ${formatBytes(activeFile.size_bytes ?? activeFile.size)}) — use Download above to save locally.`}</span>
-                  </div>
-                  <pre className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 font-mono text-[11px] overflow-auto max-h-80 break-all">{activeFile.content.slice(0, 4000)}</pre>
-                </>
-              )}
+                ) : (
+                  <>
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      <span>{activeFile.truncated
+                        ? `Preview truncated at ${formatBytes(activeFile.size_bytes ?? activeFile.size)} — inline editing disabled; use Download above to fetch the full file.`
+                        : `Binary file (${activeFile.mime_type ?? activeFile.encoding}, ${formatBytes(activeFile.size_bytes ?? activeFile.size)}) — use Download above to save locally.`}</span>
+                    </div>
+                    <pre className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 font-mono text-[11px] overflow-auto max-h-80 break-all">{activeFile.content.slice(0, 4000)}</pre>
+                  </>
+                );
+              })()}
             </div>
           ) : showHighlighted ? (
             <div className="flex-1 overflow-auto bg-slate-50/50 dark:bg-[#0b0d12] p-3 font-mono text-xs leading-relaxed">

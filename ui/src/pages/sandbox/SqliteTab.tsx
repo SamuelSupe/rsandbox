@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Database, Play, RefreshCw, ShieldAlert, Table2 } from 'lucide-react';
-import { api, describeError } from '../../api/client';
+import { api, describeError, isAbortError } from '../../api/client';
 import type { DbExecOutput, DbQueryOutput, DbSchemaOutput } from '../../api/types';
 import { useAuth } from '../../state/auth';
 import { useToast } from '../../state/toast';
@@ -27,42 +27,75 @@ export function SqliteTab({ sandboxId }: { sandboxId: string }) {
   const [runError, setRunError] = useState<string | null>(null);
   const [confirmExecOpen, setConfirmExecOpen] = useState(false);
 
-  const loadSchema = async (path = dbPath) => {
+  const aborts = useRef<{ schema?: AbortController; sql?: AbortController }>({});
+  const sbxGenRef = useRef(0);
+
+  const loadSchema = useCallback(async (path: string) => {
+    aborts.current.schema?.abort();
+    const ac = (aborts.current.schema = new AbortController());
+    const gen = sbxGenRef.current;
     setLoadingSchema(true); setSchemaError(null);
-    try { setSchema(await api.dbSchema(sandboxId, path, isAdmin)); }
-    catch (err) { setSchemaError(describeError(err)); pushError('Failed to inspect SQLite schema', err); }
-    finally { setLoadingSchema(false); }
-  };
+    try {
+      const res = await api.dbSchema(sandboxId, path, isAdmin, ac.signal);
+      if (ac.signal.aborted || gen !== sbxGenRef.current) return;
+      setSchema(res);
+    } catch (err) {
+      if (ac.signal.aborted || isAbortError(err) || gen !== sbxGenRef.current) return;
+      setSchemaError(describeError(err)); pushError('Failed to inspect SQLite schema', err);
+    } finally {
+      if (!ac.signal.aborted && gen === sbxGenRef.current) setLoadingSchema(false);
+    }
+  }, [sandboxId, isAdmin, pushError]);
 
   const effectiveMode: 'query' | 'exec' = isAdmin ? mode : 'query';
 
   useEffect(() => {
-    setQueryOut(null); setExecOut(null); setRunError(null);
+    sbxGenRef.current += 1;
+    Object.values(aborts.current).forEach((c) => c?.abort());
+    aborts.current = {};
+    setDbPath(DEFAULT_DB_PATH);
+    setSchema(null); setSchemaError(null);
+    setQueryOut(null); setExecOut(null); setRunError(null); setConfirmExecOpen(false); setRunning(false);
     void loadSchema(DEFAULT_DB_PATH);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sandboxId, isAdmin]);
+    return () => {
+      sbxGenRef.current += 1;
+      Object.values(aborts.current).forEach((c) => c?.abort());
+    };
+  }, [sandboxId, isAdmin, loadSchema]);
 
   const executeSql = async (isWrite: boolean) => {
     let params: unknown;
     try { params = paramsText.trim() ? JSON.parse(paramsText.trim()) : undefined; }
     catch (e) { setQueryOut(null); setExecOut(null); setRunError(`Invalid JSON params: ${describeError(e)}`); pushError('Invalid JSON params', e); return; }
 
+    aborts.current.sql?.abort();
+    const ac = (aborts.current.sql = new AbortController());
+    const gen = sbxGenRef.current;
     setRunning(true); setRunError(null);
     if (isWrite) setQueryOut(null); else setExecOut(null);
     try {
       if (isWrite) {
-        const out = await api.dbExec(sandboxId, sql, params, dbPath);
+        const out = await api.dbExec(sandboxId, sql, params, dbPath, true, ac.signal);
+        if (ac.signal.aborted || gen !== sbxGenRef.current) return;
         setExecOut(out); setConfirmExecOpen(false);
         pushSuccess('SQLite write executed', `${out.statements_executed} stmt(s), ${out.changes} row(s) changed`);
         await loadSchema(dbPath);
       } else {
-        setQueryOut(await api.dbQuery(sandboxId, sql, params, dbPath, 200, isAdmin));
+        const out = await api.dbQuery(sandboxId, sql, params, dbPath, 200, isAdmin, ac.signal);
+        if (ac.signal.aborted || gen !== sbxGenRef.current) return;
+        setQueryOut(out);
       }
     } catch (err) {
+      if (ac.signal.aborted || isAbortError(err) || gen !== sbxGenRef.current) return;
       if (isWrite) { setExecOut(null); setConfirmExecOpen(false); } else setQueryOut(null);
       setRunError(describeError(err));
       pushError(isWrite ? 'SQLite exec failed' : 'SQLite query failed', err);
-    } finally { setRunning(false); }
+    } finally {
+      if (aborts.current.sql === ac) {
+        aborts.current.sql = undefined;
+        if (gen === sbxGenRef.current) setRunning(false);
+      }
+    }
   };
 
   const triggerSubmit = () => { if (!sql.trim() || running) return; if (effectiveMode === 'query') void executeSql(false); else setConfirmExecOpen(true); };

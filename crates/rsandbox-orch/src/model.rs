@@ -746,6 +746,108 @@ pub struct FsPathRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsMkdirRequest { pub path: String, #[serde(default = "default_true")] pub auto_wake: bool }
 
+pub fn validate_fs_path(path: &str) -> crate::error::Result<String> {
+    Ok(rsandbox::storage::fs_ops::workspace_rel_path(path)?.0)
+}
+
+pub fn validate_fs_read_max_bytes(max_bytes: usize) -> crate::error::Result<usize> {
+    let cap = rsandbox::storage::fs_ops::MAX_FS_READ_BYTES;
+    if max_bytes == 0 || max_bytes > cap {
+        return Err(crate::error::OrchError::bad_request(format!(
+            "max_bytes ({max_bytes}) must be between 1 and {cap}"
+        )));
+    }
+    Ok(max_bytes)
+}
+
+impl FsReadRequest {
+    pub fn into_worker_rpc(self) -> crate::error::Result<WorkerFsRpcRequest> {
+        let path = validate_fs_path(&self.path)?;
+        let max_bytes = validate_fs_read_max_bytes(self.max_bytes)?;
+        Ok(WorkerFsRpcRequest { max_bytes, ..WorkerFsRpcRequest::new("read", path) })
+    }
+}
+
+impl FsWriteRequest {
+    pub fn into_worker_rpc(self) -> crate::error::Result<WorkerFsRpcRequest> {
+        if self.append && self.create_new {
+            return Err(crate::error::OrchError::bad_request("cannot combine append and create_new"));
+        }
+        let path = validate_fs_path(&self.path)?;
+        // Dedicated op name for `create_new` so legacy workers fail closed instead of silently overwriting.
+        let op = if self.create_new { "create_new" } else { "write" };
+        Ok(WorkerFsRpcRequest {
+            content: Some(self.content),
+            encoding: self.encoding,
+            append: self.append,
+            create_new: self.create_new,
+            ..WorkerFsRpcRequest::new(op, path)
+        })
+    }
+}
+
+impl FsPatchRequest {
+    pub fn into_worker_rpc(self) -> crate::error::Result<WorkerFsRpcRequest> {
+        let path = validate_fs_path(&self.path)?;
+        Ok(WorkerFsRpcRequest {
+            patch_spec: Some(self.spec),
+            dry_run: self.dry_run,
+            ..WorkerFsRpcRequest::new("patch", path)
+        })
+    }
+}
+
+impl FsGlobRequest {
+    pub fn into_worker_rpc(self) -> crate::error::Result<WorkerFsRpcRequest> {
+        let base_path = self.base_path.as_deref().map(validate_fs_path).transpose()?;
+        let path = base_path.clone().unwrap_or_else(|| "/workspace".to_string());
+        let opts = rsandbox::storage::patch::FsGlobOptions {
+            pattern: self.pattern,
+            base_path,
+            include_dirs: self.include_dirs,
+            max_results: self.max_results,
+        };
+        Ok(WorkerFsRpcRequest { glob_opts: Some(opts), ..WorkerFsRpcRequest::new("glob", path) })
+    }
+}
+
+impl FsGrepRequest {
+    pub fn into_worker_rpc(self) -> crate::error::Result<WorkerFsRpcRequest> {
+        let base_path = self.base_path.as_deref().map(validate_fs_path).transpose()?;
+        let path = base_path.clone().unwrap_or_else(|| "/workspace".to_string());
+        let opts = rsandbox::storage::patch::FsGrepOptions {
+            pattern: self.pattern,
+            fixed_strings: self.fixed_strings,
+            case_insensitive: self.case_insensitive,
+            base_path,
+            glob: self.glob,
+            context_before: self.context_before,
+            context_after: self.context_after,
+            max_matches: self.max_matches,
+            max_file_bytes: self.max_file_bytes,
+        };
+        Ok(WorkerFsRpcRequest { grep_opts: Some(opts), ..WorkerFsRpcRequest::new("grep", path) })
+    }
+}
+
+impl FsPathRequest {
+    pub fn into_list_worker_rpc(self) -> crate::error::Result<WorkerFsRpcRequest> {
+        let path = validate_fs_path(&self.path)?;
+        Ok(WorkerFsRpcRequest::new("list", path))
+    }
+    pub fn into_delete_worker_rpc(self) -> crate::error::Result<WorkerFsRpcRequest> {
+        let path = validate_fs_path(&self.path)?;
+        Ok(WorkerFsRpcRequest { recursive: self.recursive, ..WorkerFsRpcRequest::new("delete", path) })
+    }
+}
+
+impl FsMkdirRequest {
+    pub fn into_worker_rpc(self) -> crate::error::Result<WorkerFsRpcRequest> {
+        let path = validate_fs_path(&self.path)?;
+        Ok(WorkerFsRpcRequest::new("mkdir", path))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbQueryRequest {
     #[serde(default = "default_sqlite_db_path")] pub db_path: String,
@@ -1262,10 +1364,64 @@ redacted_debug!(PtyTicketResponse; fields: [sandbox_id, node_id, lease_epoch, ex
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct PtyWsQuery {
-    pub ticket: String,
+    /// Deprecated/forbidden in URL query strings; present only so the WS upgrade handler can
+    /// explicitly reject `?ticket=...` with a descriptive 400 error instead of ignoring it.
+    #[serde(default)] pub ticket: Option<String>,
     #[serde(default)] pub cols: Option<u16>,
     #[serde(default)] pub rows: Option<u16>,
     #[serde(default)] pub shell: Option<String>,
     #[serde(default)] pub workdir: Option<String>,
 }
-redacted_debug!(PtyWsQuery; fields: [cols, rows, shell, workdir]; redact_str: [ticket]; redact_opt: []);
+redacted_debug!(PtyWsQuery; fields: [cols, rows, shell, workdir]; redact_str: []; redact_opt: [ticket]);
+
+#[cfg(test)]
+mod fs_rpc_tests {
+    use super::*;
+
+    #[test]
+    fn fs_requests_into_worker_rpc_validate_and_preserve_create_new() {
+        let w = FsWriteRequest {
+            path: "/workspace/a.txt".into(),
+            content: "hi".into(),
+            encoding: Default::default(),
+            append: false,
+            create_new: true,
+            auto_wake: true,
+        }
+        .into_worker_rpc()
+        .unwrap();
+        assert_eq!(w.op, "create_new");
+        assert!(w.create_new);
+
+        assert!(FsWriteRequest {
+            path: "/workspace/a.txt".into(),
+            content: "hi".into(),
+            encoding: Default::default(),
+            append: true,
+            create_new: true,
+            auto_wake: true,
+        }
+        .into_worker_rpc()
+        .is_err());
+
+        assert!(FsReadRequest { path: "/workspace/a.txt".into(), max_bytes: 0, auto_wake: true }
+            .into_worker_rpc()
+            .is_err());
+        assert!(FsReadRequest { path: "/etc/passwd".into(), max_bytes: 128, auto_wake: true }
+            .into_worker_rpc()
+            .is_err());
+
+        let g = FsGlobRequest {
+            pattern: "*.rs".into(),
+            base_path: Some("/workspace/sub/".into()),
+            include_dirs: false,
+            max_results: 10,
+            auto_wake: true,
+        }
+        .into_worker_rpc()
+        .unwrap();
+        assert_eq!(g.op, "glob");
+        assert_eq!(g.path, "/workspace/sub");
+        assert_eq!(g.glob_opts.unwrap().base_path.as_deref(), Some("/workspace/sub"));
+    }
+}

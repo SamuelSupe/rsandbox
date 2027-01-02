@@ -264,7 +264,8 @@ pub fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
 
 const SPECIAL_V4_CIDRS: &[(Ipv4Addr, u8)] = &[
     (Ipv4Addr::new(0, 0, 0, 0), 8), (Ipv4Addr::new(100, 64, 0, 0), 10),
-    (Ipv4Addr::new(192, 0, 0, 0), 24), (Ipv4Addr::new(198, 18, 0, 0), 15), (Ipv4Addr::new(240, 0, 0, 0), 4),
+    (Ipv4Addr::new(192, 0, 0, 0), 24), (Ipv4Addr::new(192, 88, 99, 0), 24),
+    (Ipv4Addr::new(198, 18, 0, 0), 15), (Ipv4Addr::new(240, 0, 0, 0), 4),
 ];
 const SPECIAL_V6_CIDRS: &[(Ipv6Addr, u8)] = &[
     (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),       // 100::/64
@@ -282,7 +283,7 @@ pub fn is_private_or_special_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast()
-                || v4.is_multicast() || v4.is_unspecified()
+                || v4.is_multicast() || v4.is_unspecified() || v4.is_documentation()
                 || SPECIAL_V4_CIDRS.iter().any(|&(net, p)| ip_in_cidr(ip, IpAddr::V4(net), p))
         }
         IpAddr::V6(v6) => {
@@ -327,6 +328,8 @@ pub const MAX_CPU_PERIOD_US: u64 = 1_000_000;
 pub const MIN_CPU_QUOTA_US: u64 = 1_000;
 pub const MIN_CPU_WEIGHT: u32 = 1;
 pub const MAX_CPU_WEIGHT: u32 = 10_000;
+pub const MIN_MAX_OPEN_FILES: u64 = 16;
+pub const MIN_MAX_FILE_SIZE_BYTES: u64 = 4096;
 
 const fn def_u64<const V: u64>() -> u64 { V }
 const fn def_usize<const V: usize>() -> usize { V }
@@ -380,6 +383,18 @@ impl ResourceLimits {
         }
         if self.pids_max == Some(0) {
             return Err(SandboxError::invalid_arg("pids_max must be >= 1 (use None / --pids-max 0 for unlimited)"));
+        }
+        if self.max_open_files < MIN_MAX_OPEN_FILES {
+            return Err(SandboxError::invalid_arg(format!(
+                "max_open_files ({}) must be at least {MIN_MAX_OPEN_FILES}",
+                self.max_open_files
+            )));
+        }
+        if self.max_file_size_bytes < MIN_MAX_FILE_SIZE_BYTES {
+            return Err(SandboxError::invalid_arg(format!(
+                "max_file_size_bytes ({}) must be at least {MIN_MAX_FILE_SIZE_BYTES} bytes",
+                self.max_file_size_bytes
+            )));
         }
         Ok(())
     }
@@ -598,7 +613,7 @@ mod tests {
         let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
         assert!(!ip_in_cidr(v6, v6, 129) && ip_in_cidr(v6, v6, 128));
 
-        for special in ["100.64.0.1", "169.254.169.254", "64:ff9b::127.0.0.1", "2002:7f00:0001::1", "2001:0000::1"] {
+        for special in ["100.64.0.1", "169.254.169.254", "192.0.2.1", "198.51.100.1", "203.0.113.1", "192.88.99.1", "64:ff9b::127.0.0.1", "2002:7f00:0001::1", "2001:0000::1"] {
             assert!(is_private_or_special_ip(special.parse().unwrap()));
         }
         assert!(!is_private_or_special_ip("8.8.8.8".parse().unwrap()));
@@ -631,6 +646,10 @@ mod tests {
             ResourceLimits { memory_limit_bytes: Some(512), ..Default::default() },
             ResourceLimits { memory_limit_bytes: Some(16 * 1024 * 1024), memory_high_bytes: Some(32 * 1024 * 1024), ..Default::default() },
             ResourceLimits { pids_max: Some(0), ..Default::default() },
+            ResourceLimits { max_open_files: 0, ..Default::default() },
+            ResourceLimits { max_open_files: 15, ..Default::default() },
+            ResourceLimits { max_file_size_bytes: 0, ..Default::default() },
+            ResourceLimits { max_file_size_bytes: 4095, ..Default::default() },
         ] {
             assert!(invalid.validate().is_err());
         }

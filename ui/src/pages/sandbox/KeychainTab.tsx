@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Clock, Eye, EyeOff, KeyRound, Lock, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
-import { api, describeError } from '../../api/client';
+import { api, describeError, isAbortError } from '../../api/client';
 import type { KeychainMeta, KeychainValueSource } from '../../api/types';
 import { useToast } from '../../state/toast';
 import { ConfirmModal, SlideOver } from '../../components/SlideOver';
@@ -27,6 +27,9 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const aborts = useRef<{ list?: AbortController; reveal?: AbortController; rotate?: AbortController }>({});
+  const sbxGenRef = useRef(0);
+
   const hasRevealed = Object.keys(revealed).length > 0;
   useEffect(() => {
     if (!hasRevealed) return;
@@ -41,31 +44,61 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
     return () => window.clearInterval(id);
   }, [hasRevealed]);
 
-  const load = async () => {
+  const load = useCallback(async () => {
+    aborts.current.list?.abort();
+    const ac = (aborts.current.list = new AbortController());
+    const gen = sbxGenRef.current;
     setLoading(true); setLoadError(null);
-    try { setKeys((await api.keychainList(sandboxId)).keys ?? []); }
-    catch (err) { setLoadError(describeError(err)); pushError('Failed to load keychain keys', err); }
-    finally { setLoading(false); }
-  };
+    try {
+      const res = await api.keychainList(sandboxId, undefined, ac.signal);
+      if (ac.signal.aborted || gen !== sbxGenRef.current) return;
+      setKeys(res.keys ?? []);
+    } catch (err) {
+      if (ac.signal.aborted || isAbortError(err) || gen !== sbxGenRef.current) return;
+      setLoadError(describeError(err)); pushError('Failed to load keychain keys', err);
+    } finally {
+      if (!ac.signal.aborted && gen === sbxGenRef.current) setLoading(false);
+    }
+  }, [sandboxId, pushError]);
 
-  useEffect(() => { setRevealed({}); void load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [sandboxId]);
+  useEffect(() => {
+    sbxGenRef.current += 1;
+    Object.values(aborts.current).forEach((c) => c?.abort());
+    aborts.current = {};
+    setKeys([]); setRevealed({}); setLoadError(null); setBusyKey(null);
+    setSetOpen(false); setKeyInput(''); setValueInput(''); setVaultRefInput(''); setSourceMode('literal');
+    setDeleteTarget(null);
+    void load();
+    return () => {
+      sbxGenRef.current += 1;
+      Object.values(aborts.current).forEach((c) => c?.abort());
+    };
+  }, [sandboxId, load]);
 
   const toggleReveal = async (key: string) => {
     if (revealed[key] !== undefined) {
       setRevealed((prev) => { const n = { ...prev }; delete n[key]; return n; });
       return;
     }
+    aborts.current.reveal?.abort();
+    const ac = (aborts.current.reveal = new AbortController());
+    const gen = sbxGenRef.current;
     setBusyKey(key);
     try {
-      const entry = await api.keychainGet(sandboxId, key);
+      const entry = await api.keychainGet(sandboxId, key, undefined, false, ac.signal);
+      if (ac.signal.aborted || gen !== sbxGenRef.current) return;
       const now = Date.now();
       setNowMs(now);
       setRevealed((prev) => ({ ...prev, [key]: { value: entry.value, vaultRef: entry.vault_ref, expiresAtMs: now + REVEAL_TTL_MS } }));
-    } catch (err) { pushError('Failed to reveal secret', err); }
-    finally { setBusyKey(null); }
+    } catch (err) {
+      if (!ac.signal.aborted && !isAbortError(err) && gen === sbxGenRef.current) pushError('Failed to reveal secret', err);
+    } finally {
+      if (gen === sbxGenRef.current) setBusyKey((cur) => (cur === key ? null : cur));
+    }
   };
 
   const openRotate = async (item: KeychainMeta) => {
+    aborts.current.rotate?.abort();
     setKeyInput(item.key);
     setValueInput('');
     setVaultRefInput('');
@@ -73,8 +106,11 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
     setSourceMode(mode);
     setSetOpen(true);
     if (mode === 'vault') {
+      const ac = (aborts.current.rotate = new AbortController());
+      const gen = sbxGenRef.current;
       try {
-        const metaEntry = await api.keychainGet(sandboxId, item.key, undefined, true);
+        const metaEntry = await api.keychainGet(sandboxId, item.key, undefined, true, ac.signal);
+        if (ac.signal.aborted || gen !== sbxGenRef.current) return;
         if (metaEntry.vault_ref) setVaultRefInput(metaEntry.vault_ref);
       } catch { /* non-fatal: user can enter new vault_ref manually */ }
     }
@@ -85,27 +121,45 @@ export function KeychainTab({ sandboxId }: { sandboxId: string }) {
     const k = keyInput.trim();
     if (!k) return;
     if (sourceMode === 'vault' && !vaultRefInput.trim()) return;
+    const gen = sbxGenRef.current;
     setSaving(true);
     try {
       const payload = sourceMode === 'vault' ? { vault_ref: vaultRefInput.trim() } : { value: valueInput };
       await api.keychainSet(sandboxId, k, payload);
+      if (gen !== sbxGenRef.current) return;
+      const normKey = k.replace(/^\/+/, '');
+      setRevealed((prev) => {
+        if (prev[k] === undefined && prev[normKey] === undefined) return prev;
+        const next = { ...prev };
+        delete next[k];
+        delete next[normKey];
+        return next;
+      });
       setValueInput(''); setVaultRefInput(''); setKeyInput(''); setSetOpen(false);
       pushSuccess(sourceMode === 'vault' ? 'Vault reference stored in encrypted keychain' : 'Secret stored in encrypted keychain', k);
       await load();
-    } catch (err) { pushError('Failed to store secret', err); }
-    finally { setSaving(false); }
+    } catch (err) {
+      if (gen === sbxGenRef.current) pushError('Failed to store secret', err);
+    } finally {
+      if (gen === sbxGenRef.current) setSaving(false);
+    }
   };
 
   const handleDelete = async (key: string) => {
+    const gen = sbxGenRef.current;
     setDeleting(true);
     try {
       await api.keychainDelete(sandboxId, key);
+      if (gen !== sbxGenRef.current) return;
       setRevealed((prev) => { const n = { ...prev }; delete n[key]; return n; });
       setDeleteTarget(null);
       pushSuccess('Secret deleted', key);
       await load();
-    } catch (err) { pushError('Delete secret failed', err); }
-    finally { setDeleting(false); }
+    } catch (err) {
+      if (gen === sbxGenRef.current) pushError('Delete secret failed', err);
+    } finally {
+      if (gen === sbxGenRef.current) setDeleting(false);
+    }
   };
 
   return (

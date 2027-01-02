@@ -256,8 +256,16 @@ mod imp {
         shutdown: &Arc<ShutdownSignal>,
     ) {
         if auth.allowed_l7 == AllowedL7::AnyTcp {
+            if firewall.reverify_active_caller(&auth).is_err() {
+                let _ = client.shutdown(Shutdown::Both);
+                return;
+            }
             match connect_nonblocking_with_shutdown(auth.remote_addr, auth.connect_timeout, shutdown) {
                 Ok(upstream) => {
+                    if firewall.reverify_active_caller(&auth).is_err() {
+                        shutdown_pair(&client, &upstream);
+                        return;
+                    }
                     firewall.record_connection_allowed(&auth);
                     if write_reply_brief(&mut client, ok_reply, shutdown) {
                         let init = (!leftover.is_empty()).then_some(leftover.as_slice());
@@ -411,7 +419,17 @@ mod imp {
                 if !read_exact_deadline(&mut client, &mut dlen, deadline, shutdown) || dlen[0] == 0 { return; }
                 let mut dom = vec![0u8; dlen[0] as usize];
                 if !read_exact_deadline(&mut client, &mut dom, deadline, shutdown) { return; }
-                match String::from_utf8(dom) { Ok(s) if !s.is_empty() => s, _ => return }
+                let Ok(raw_dom) = String::from_utf8(dom) else {
+                    let _ = write_reply_brief(&mut client, &socks5_err(0x01), shutdown);
+                    return;
+                };
+                match parse_host_header_value(&raw_dom) {
+                    Some((valid_host, None)) if !valid_host.is_empty() => valid_host,
+                    _ => {
+                        let _ = write_reply_brief(&mut client, &socks5_err(0x01), shutdown);
+                        return;
+                    }
+                }
             }
             0x04 => {
                 let mut ip6 = [0u8; 16];
@@ -739,6 +757,85 @@ mod imp {
             return Some((host, port, raw_url.to_string()));
         }
         None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::runtime::net_gateway::CliUsageCounters;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[test]
+        fn rt03_finish_proxy_tunnel_anytcp_reverify_blocks_before_connect_and_leftover() {
+            let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let upstream_addr = upstream_listener.local_addr().unwrap();
+            upstream_listener.set_nonblocking(true).unwrap();
+            let accepted = Arc::new(AtomicBool::new(false));
+            let acc_bg = Arc::clone(&accepted);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let up_thread = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if upstream_listener.accept().is_ok() {
+                        acc_bg.store(true, Ordering::Release);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+
+            let client_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client_addr = client_listener.local_addr().unwrap();
+            let mut client_peer = TcpStream::connect(client_addr).unwrap();
+            client_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (server_side_client, _) = client_listener.accept().unwrap();
+
+            let shutdown = Arc::new(ShutdownSignal::new().unwrap());
+            let (_, helper_fd) = nix::sys::socket::socketpair(
+                nix::sys::socket::AddressFamily::Unix,
+                nix::sys::socket::SockType::SeqPacket,
+                None,
+                nix::sys::socket::SockFlag::SOCK_CLOEXEC,
+            )
+            .unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let fw = Arc::new(
+                PerCliNetFirewall::new(std::process::id() as i32, tmp.path().to_path_buf(), BTreeMap::new(), helper_fd, Arc::clone(&shutdown))
+                    .unwrap(),
+            );
+            // Construct an `AuthorizedTarget` with `AnyTcp` whose `sock_inode` is not owned by the bound CLI
+            // (simulating post-auth FD swap / caller disappearance right before upstream connect).
+            let auth = AuthorizedTarget::new_for_test(
+                "/usr/bin/sealed-cli",
+                999_999_999,
+                "127.0.0.1",
+                upstream_addr.port(),
+                upstream_addr,
+                AllowedL7::AnyTcp,
+                Arc::new(CliUsageCounters::new_for_test()),
+            );
+
+            finish_proxy_tunnel(
+                server_side_client,
+                b"SMUGGLED_LEFTOVER".to_vec(),
+                auth,
+                HTTP_200_CONN,
+                HTTP_502,
+                &fw,
+                &shutdown,
+            );
+
+            let mut reply = Vec::new();
+            let _ = client_peer.read_to_end(&mut reply);
+            assert!(reply.is_empty(), "must abort without sending 200 OK; got {:?}", String::from_utf8_lossy(&reply));
+            stop.store(true, Ordering::Relaxed);
+            let _ = up_thread.join();
+            assert!(!accepted.load(Ordering::Acquire), "must not dial upstream when pre-connect reverify fails");
+            let summary = fw.build_summary();
+            assert_eq!(summary.allowed_connections, 0);
+            assert!(summary.blocked_requests >= 1);
+        }
     }
 }
 

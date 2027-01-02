@@ -3,25 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 from ..sandbox import Sandbox
-from ._common import SandboxToolDefinition, SandboxToolList, build_sandbox_tool_definitions
+from ._common import _ToolkitBase, build_sandbox_tool_definitions, normalize_tool_args
 
 
-class AnthropicSandboxToolkit:
+class AnthropicSandboxToolkit(_ToolkitBase):
     """Anthropic Claude Messages API adapter with native multimodal image tool_result support."""
-
-    def __init__(self, tools: list[SandboxToolDefinition]) -> None:
-        self._defs = tools
-        self._by_name = {t.name: t for t in tools}
-
-    def close(self) -> None:
-        if isinstance(self._defs, SandboxToolList):
-            self._defs.close()
-
-    def __enter__(self) -> AnthropicSandboxToolkit:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
 
     @property
     def tools(self) -> list[dict[str, Any]]:
@@ -38,11 +24,9 @@ class AnthropicSandboxToolkit:
         def _res(content: Any, is_error: bool) -> dict[str, Any]:
             return {"type": "tool_result", "tool_use_id": tool_use_id, "is_error": is_error, "content": content}
 
-        if raw_input is None:
-            args: dict[str, Any] = {}
-        elif isinstance(raw_input, dict):
-            args = dict(raw_input)
-        else:
+        try:
+            args = normalize_tool_args(raw_input)
+        except Exception:
             return _res("Tool input must be a JSON object", True)
 
         tool = self._by_name.get(name)

@@ -102,7 +102,10 @@ pub async fn handle_mcp_sse(ctrl: Arc<ControllerEngine>, pinned_sandbox_id: Opti
                 }
                 prog_res = progress_rx.recv() => match prog_res {
                     Ok(ev) => {
-                        if filter_sandbox_id.as_deref().is_none_or(|pid| ev.sandbox_id.as_deref() == Some(pid)) && session_id == ev.session_id {
+                        if session_id.is_some()
+                            && session_id == ev.session_id
+                            && filter_sandbox_id.as_deref().is_none_or(|pid| ev.sandbox_id.as_deref() == Some(pid))
+                        {
                             let mut params = Map::from_iter([("progressToken".into(), ev.progress_token), ("progress".into(), json!(ev.progress))]);
                             if let Some(total) = ev.total { params.insert("total".into(), json!(total)); }
                             if let Some(msg) = ev.message { params.insert("message".into(), Value::String(msg)); }
@@ -165,7 +168,11 @@ async fn dispatch_single(ctrl: &Arc<ControllerEngine>, pinned_sandbox_id: Option
             crate::telemetry::record_mcp_request(&method, "error");
             return (Some(jsonrpc_error(id, -32600, "JSON-RPC notifications must not include an 'id' field".into())), None);
         }
-        if method == "notifications/cancelled" && let Some(req_id) = params.get("requestId") && matches!(req_id, Value::String(_) | Value::Number(_)) {
+        if method == "notifications/cancelled"
+            && session_id.is_some()
+            && let Some(req_id) = params.get("requestId")
+            && matches!(req_id, Value::String(_) | Value::Number(_))
+        {
             let _ = ctrl.cancel_mcp_in_flight(session_id, pinned_sandbox_id, req_id);
         }
         crate::telemetry::record_mcp_request(&method, "ok");
@@ -346,19 +353,8 @@ fn render_mcp_content_block(block: ToolContentBlock) -> Value {
 enum ParsedResourceUri { WorkspaceFile { sandbox_id: String, abs_path: String }, SqliteSchema { sandbox_id: String } }
 
 fn percent_decode_segment(input: &str) -> std::result::Result<String, String> {
-    let (bytes, mut out, mut i) = (input.as_bytes(), Vec::with_capacity(input.len()), 0);
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() { return Err("malformed percent-encoding in resource URI".into()); }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| "invalid percent-encoding bytes".to_string())?;
-            out.push(u8::from_str_radix(hex, 16).map_err(|_| format!("invalid percent-encoding '%{hex}'"))?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "resource URI path is not valid UTF-8".into())
+    crate::endpoint_pool::percent_decode_strict(input)
+        .ok_or_else(|| "malformed percent-encoding or invalid UTF-8 in resource URI".to_string())
 }
 
 fn parse_rsandbox_resource_uri(uri: &str) -> std::result::Result<ParsedResourceUri, String> {

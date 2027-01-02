@@ -209,6 +209,10 @@ impl Kek {
     pub fn load_from_fd(fd: i32) -> Result<Self> {
         use std::os::fd::FromRawFd;
         if fd <= 2 { return Err(SandboxError::invalid_arg("--key-fd must be > 2 (cannot reuse stdin/stdout/stderr)")); }
+        #[cfg(unix)]
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            return Err(SandboxError::invalid_arg(format!("invalid --key-fd {fd}: must be an open file descriptor > 2")));
+        }
         let file = unsafe { fs::File::from_raw_fd(fd) };
         Self::from_raw_material(&read_bounded_key_material(file, &format!("master key from --key-fd {fd}"))?)
     }

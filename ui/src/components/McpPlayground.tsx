@@ -10,6 +10,7 @@ import { useAuth } from '../state/auth';
 import { useI18n } from '../state/i18n';
 import { useObservability } from '../state/observability';
 import { useToast } from '../state/toast';
+import { buildSafeImageDataUrl, isPlainObject } from '../utils/fileOps';
 import { Btn, CheckBox, ErrorBanner, Input, ModeToggle, Select, Textarea } from './ui';
 
 interface JsonSchemaProp { type?: string | string[]; description?: string; enum?: unknown[]; default?: unknown; }
@@ -181,8 +182,14 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
 
   const switchMode = (nextMode: 'form' | 'json') => {
     if (nextMode === 'form' && mode === 'json') {
-      try { setFormValues(JSON.parse(rawJson || '{}') as Record<string, unknown>); setJsonErr(null); }
-      catch (err) { setJsonErr(err instanceof Error ? err.message : 'Invalid JSON'); return; }
+      try {
+        const parsed: unknown = JSON.parse(rawJson || '{}');
+        if (!isPlainObject(parsed)) {
+          setJsonErr('Tool arguments must be a JSON object');
+          return;
+        }
+        setFormValues(parsed); setJsonErr(null);
+      } catch (err) { setJsonErr(err instanceof Error ? err.message : 'Invalid JSON'); return; }
     } else if (nextMode === 'json') {
       setRawJson(JSON.stringify(formValues, null, 2)); setJsonErr(null);
     }
@@ -199,17 +206,25 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
   };
 
   const executeTool = async () => {
-    if (!selectedTool || !canCallMcp) return;
+    if (!selectedTool || !canCallMcp || calling) return;
     let args: Record<string, unknown>;
     if (mode === 'json') {
-      try { args = JSON.parse(rawJson || '{}') as Record<string, unknown>; setJsonErr(null); }
-      catch (err) { setJsonErr(err instanceof Error ? err.message : 'Invalid JSON'); return; }
+      try {
+        const parsed: unknown = JSON.parse(rawJson || '{}');
+        if (!isPlainObject(parsed)) {
+          setJsonErr('Tool arguments must be a JSON object');
+          return;
+        }
+        args = parsed; setJsonErr(null);
+      } catch (err) { setJsonErr(err instanceof Error ? err.message : 'Invalid JSON'); return; }
     } else args = { ...formValues };
 
     const rpcId = `ui_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const progressToken = `pt_${rpcId}`;
     activeRpcIdRef.current = rpcId;
     setCalling(true); setProgressInfo({ progress: 0, message: 'Dispatching…' });
+    aborts.current.call?.abort();
+    aborts.current.sse?.abort();
     const callAc = (aborts.current.call = new AbortController());
     const sseAc = (aborts.current.sse = new AbortController());
     const tok = mcpToken.trim() || getApiToken();
@@ -350,18 +365,21 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
                 <div className="py-10 text-center text-slate-500">Select a resource or enter an <code className="font-mono">rsandbox://</code> URI and click Read.</div>
               ) : resOutcome.rpcError ? (
                 <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 font-mono text-rose-700 dark:text-rose-300">[{resOutcome.rpcError.code}] {resOutcome.rpcError.message}</div>
-              ) : resContents.map((entry, idx) => (
-                <div key={idx} className="space-y-2">
-                  <div className="font-mono text-[11px] text-slate-500 break-all">{entry.uri} {entry.mimeType ? `(${entry.mimeType})` : ''}</div>
-                  {entry.blob && entry.mimeType?.startsWith('image/') ? (
-                    <div className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 flex justify-center">
-                      <img src={`data:${entry.mimeType};base64,${entry.blob}`} alt={entry.uri ?? 'resource image'} className="max-h-80 max-w-full rounded object-contain" />
-                    </div>
-                  ) : (
-                    <pre className="rounded-lg bg-[#0d1117] p-3 font-mono text-[11px] text-emerald-200 overflow-auto max-h-80 whitespace-pre-wrap break-words">{entry.text ?? entry.blob ?? '(empty)'}</pre>
-                  )}
-                </div>
-              ))}
+              ) : resContents.map((entry, idx) => {
+                const safeImg = buildSafeImageDataUrl(entry.mimeType, entry.blob);
+                return (
+                  <div key={idx} className="space-y-2">
+                    <div className="font-mono text-[11px] text-slate-500 break-all">{entry.uri} {entry.mimeType ? `(${entry.mimeType})` : ''}</div>
+                    {safeImg ? (
+                      <div className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 flex justify-center">
+                        <img src={safeImg} alt={entry.uri ?? 'resource image'} className="max-h-80 max-w-full rounded object-contain" />
+                      </div>
+                    ) : (
+                      <pre className="rounded-lg bg-[#0d1117] p-3 font-mono text-[11px] text-emerald-200 overflow-auto max-h-80 whitespace-pre-wrap break-words">{entry.text ?? entry.blob ?? '(empty)'}</pre>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -493,27 +511,34 @@ export function McpPlayground({ endpoint, initialToolName, compact = false }: { 
                       [{outcome.rpcError.code}] {outcome.rpcError.message}
                     </div>
                   )}
-                  {resultContent.map((part, idx) => (
-                    <div key={idx}>
-                      <div className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">content[{idx}] ({part.type ?? 'text'}{part.mimeType ? ` · ${part.mimeType}` : ''})</div>
-                      {part.type === 'image' && part.data && part.mimeType ? (
-                        <div className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 flex justify-center">
-                          <img src={`data:${part.mimeType};base64,${part.data}`} alt={`MCP image output ${idx}`} className="max-h-72 max-w-full rounded object-contain" />
-                        </div>
-                      ) : part.type === 'resource' && part.resource ? (
-                        <div className="rounded-lg border border-hairline bg-[#0d1117] p-3 text-xs font-mono text-sky-200 space-y-1">
-                          <div className="text-[11px] text-slate-400 break-all">{part.resource.uri} {part.resource.mimeType ? `(${part.resource.mimeType})` : ''}</div>
-                          <pre className="overflow-auto max-h-48 whitespace-pre-wrap break-words text-emerald-200">
-                            {part.resource.text ?? (part.resource.blob ? `[base64 blob: ${part.resource.blob.length} chars]` : '(empty)')}
+                  {resultContent.map((part, idx) => {
+                    const safeImg = part.type === 'image' ? buildSafeImageDataUrl(part.mimeType, part.data) : null;
+                    return (
+                      <div key={idx}>
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">content[{idx}] ({part.type ?? 'text'}{part.mimeType ? ` · ${part.mimeType}` : ''})</div>
+                        {safeImg ? (
+                          <div className="rounded-lg border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-3 flex justify-center">
+                            <img src={safeImg} alt={`MCP image output ${idx}`} className="max-h-72 max-w-full rounded object-contain" />
+                          </div>
+                        ) : part.type === 'image' ? (
+                          <pre className="overflow-auto rounded-lg bg-[#0d1117] p-3 text-xs font-mono text-amber-300 whitespace-pre-wrap break-words max-h-60">
+                            {`[inline image preview blocked for MIME type '${part.mimeType ?? 'unknown'}' (${part.data ? `${part.data.length} base64 chars` : 'empty'})]`}
                           </pre>
-                        </div>
-                      ) : (
-                        <pre className="overflow-auto rounded-lg bg-[#0d1117] p-3 text-xs font-mono text-emerald-200 whitespace-pre-wrap break-words max-h-60">
-                          {part.text ?? JSON.stringify(part, null, 2)}
-                        </pre>
-                      )}
-                    </div>
-                  ))}
+                        ) : part.type === 'resource' && part.resource ? (
+                          <div className="rounded-lg border border-hairline bg-[#0d1117] p-3 text-xs font-mono text-sky-200 space-y-1">
+                            <div className="text-[11px] text-slate-400 break-all">{part.resource.uri} {part.resource.mimeType ? `(${part.resource.mimeType})` : ''}</div>
+                            <pre className="overflow-auto max-h-48 whitespace-pre-wrap break-words text-emerald-200">
+                              {part.resource.text ?? (part.resource.blob ? `[base64 blob: ${part.resource.blob.length} chars]` : '(empty)')}
+                            </pre>
+                          </div>
+                        ) : (
+                          <pre className="overflow-auto rounded-lg bg-[#0d1117] p-3 text-xs font-mono text-emerald-200 whitespace-pre-wrap break-words max-h-60">
+                            {part.text ?? JSON.stringify(part, null, 2)}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
                   {structured !== undefined && (
                     <div>
                       <div className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">structuredContent</div>

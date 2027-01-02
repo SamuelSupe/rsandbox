@@ -36,9 +36,23 @@ export function ExecConsoleTab({ sandboxId, onExecFinished }: { sandboxId: strin
 
   const abortRef = useRef<AbortController | null>(null);
   const outEndRef = useRef<HTMLDivElement | null>(null);
+  const sbxIdRef = useRef(sandboxId);
+  sbxIdRef.current = sandboxId;
 
   useEffect(() => { outEndRef.current?.scrollIntoView({ behavior: 'auto' }); }, [lines]);
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setRunning(false);
+    setActiveExecId(null);
+    setLines([]);
+    setLastExit(null);
+    setRuns([]);
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [sandboxId]);
 
   const buildCommand = (): string[] => {
     if (mode === 'shell') return ['/bin/sh', '-c', cmdInput];
@@ -52,11 +66,14 @@ export function ExecConsoleTab({ sandboxId, onExecFinished }: { sandboxId: strin
     const command = buildCommand();
     if (command.length === 0) return;
 
+    const targetId = sandboxId;
     const ac = (abortRef.current = new AbortController());
     setRunning(true); setActiveExecId(null); setLastExit(null);
     const runId = runSeq++, startedAt = new Date().toLocaleTimeString(), runOutput: OutputLine[] = [];
     let runExit: ExitSummary | null = null;
+    const isStale = () => ac.signal.aborted || sbxIdRef.current !== targetId;
     const pushLine = (stream: OutputLine['stream'], text: string) => {
+      if (sbxIdRef.current !== targetId) return;
       const item: OutputLine = { id: lineSeq++, stream, text };
       runOutput.push(item);
       setLines((p) => [...p.slice(-1500), item]);
@@ -64,11 +81,12 @@ export function ExecConsoleTab({ sandboxId, onExecFinished }: { sandboxId: strin
 
     pushLine('meta', `$ ${mode === 'shell' ? cmdInput : JSON.stringify(command)}`);
     try {
-      await api.execStream(sandboxId, {
+      await api.execStream(targetId, {
         command, workdir: opts.workdir.trim() || '/workspace', timeout_ms: Number(opts.timeoutMs) || 30_000, auto_wake: opts.autoWake,
         ...(opts.stdin ? { stdin: opts.stdin } : {}),
         ...(opts.env.trim() ? { env: parseKvLines(opts.env) } : {}),
       }, (ev: ExecStreamEvent) => {
+        if (isStale()) return;
         if (ev.event === 'started') { setActiveExecId(ev.exec_id); pushLine('meta', `[started exec=${ev.exec_id} node=${ev.node_id} epoch=${ev.lease_epoch}]`); }
         else if (ev.event === 'stdout' || ev.event === 'stderr') pushLine(ev.event, ev.data);
         else if (ev.event === 'exit') {
@@ -77,14 +95,19 @@ export function ExecConsoleTab({ sandboxId, onExecFinished }: { sandboxId: strin
           pushLine('meta', `[exit code=${ev.exit_code ?? 'null'} signal=${ev.signal ?? 'none'} duration=${ev.duration_ms}ms]`);
         } else if (ev.event === 'error') pushLine('error', `[error ${ev.code}] ${ev.message}`);
       }, ac.signal);
-      void onExecFinished();
+      if (!isStale()) void onExecFinished();
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') pushLine('meta', '[stream aborted by client]');
-      else { pushLine('error', `[request error] ${err instanceof Error ? err.message : String(err)}`); pushError('Exec failed', err); }
+      if (sbxIdRef.current === targetId) {
+        if ((err as Error)?.name === 'AbortError') pushLine('meta', '[stream aborted by client]');
+        else { pushLine('error', `[request error] ${err instanceof Error ? err.message : String(err)}`); pushError('Exec failed', err); }
+      }
     } finally {
-      setRuns((p) => [{ id: runId, command: cmdInput, mode, startedAt, exit: runExit, output: runOutput.slice(-400) }, ...p].slice(0, 20));
+      if (sbxIdRef.current === targetId) {
+        setRuns((p) => [{ id: runId, command: cmdInput, mode, startedAt, exit: runExit, output: runOutput.slice(-400) }, ...p].slice(0, 20));
+      }
       if (abortRef.current === ac) {
-        setRunning(false); setActiveExecId(null); abortRef.current = null;
+        if (sbxIdRef.current === targetId) { setRunning(false); setActiveExecId(null); }
+        abortRef.current = null;
       }
     }
   };

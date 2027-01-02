@@ -13,6 +13,7 @@ import { useToast } from '../../state/toast';
 import { SandboxStateBadge } from '../../components/StatusBadge';
 import { ConfirmModal } from '../../components/SlideOver';
 import { CopyButton } from '../../components/CopyButton';
+import { ErrorBoundary } from '../../components/ErrorBoundary';
 import { ForkSandboxModal } from '../../components/ForkSandboxModal';
 import { Badge, Btn, Card, CheckBox, ErrorBanner, Field, Select } from '../../components/ui';
 import { OverviewTab } from './OverviewTab';
@@ -217,16 +218,18 @@ export function SandboxDetailPage() {
         </div>
       </Card>
 
-      <div id={`wb-panel-${tab}`} role="tabpanel" aria-labelledby={`wb-tab-${tab}`}>
-        {tab === 'overview' && <OverviewTab sandbox={sandbox} onUpdated={fetchSandbox} />}
-        {tab === 'exec' && (isAdmin ? <ExecConsoleTab sandboxId={sandbox.id} onExecFinished={fetchSandbox} /> : <Card className="p-8 text-center text-xs text-slate-600 dark:text-slate-400">{t('role.execAdminOnly')}</Card>)}
-        {tab === 'sessions' && <SessionsServicesTab sandboxId={sandbox.id} />}
-        {tab === 'files' && <FilesTab sandboxId={sandbox.id} />}
-        {tab === 'sqlite' && <SqliteTab sandboxId={sandbox.id} />}
-        {tab === 'keychain' && (isAdmin ? <KeychainTab sandboxId={sandbox.id} /> : <Card className="p-8 text-center text-xs text-slate-600 dark:text-slate-400">{t('role.keychainAdminOnly')}</Card>)}
-        {tab === 'snapshots' && <SnapshotsTab sandboxId={sandbox.id} onMutated={fetchSandbox} />}
-        {tab === 'network' && <NetworkTab sandbox={sandbox} />}
-        {tab === 'access' && <AccessMcpTab sandbox={sandbox} />}
+      <div key={sandbox.id} id={`wb-panel-${tab}`} role="tabpanel" aria-labelledby={`wb-tab-${tab}`}>
+        <ErrorBoundary resetKey={`${sandbox.id}:${tab}`}>
+          {tab === 'overview' && <OverviewTab sandbox={sandbox} onUpdated={fetchSandbox} />}
+          {tab === 'exec' && (isAdmin ? <ExecConsoleTab sandboxId={sandbox.id} onExecFinished={fetchSandbox} /> : <Card className="p-8 text-center text-xs text-slate-600 dark:text-slate-400">{t('role.execAdminOnly')}</Card>)}
+          {tab === 'sessions' && <SessionsServicesTab sandboxId={sandbox.id} />}
+          {tab === 'files' && <FilesTab sandboxId={sandbox.id} />}
+          {tab === 'sqlite' && <SqliteTab sandboxId={sandbox.id} />}
+          {tab === 'keychain' && (isAdmin ? <KeychainTab sandboxId={sandbox.id} /> : <Card className="p-8 text-center text-xs text-slate-600 dark:text-slate-400">{t('role.keychainAdminOnly')}</Card>)}
+          {tab === 'snapshots' && <SnapshotsTab sandboxId={sandbox.id} onMutated={fetchSandbox} />}
+          {tab === 'network' && <NetworkTab sandbox={sandbox} />}
+          {tab === 'access' && <AccessMcpTab sandbox={sandbox} />}
+        </ErrorBoundary>
       </div>
 
       <ForkSandboxModal sandbox={forkOpen ? sandbox : null} onClose={() => setForkOpen(false)} onForked={(child) => navigate(`/sandboxes/${encodeURIComponent(child.id)}`)} />

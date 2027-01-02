@@ -299,9 +299,8 @@ fn collect_candidate_volume_prefixes<'a>(keys: impl IntoIterator<Item = &'a str>
         if segs.is_empty() {
             continue;
         }
-        let limit = if segs.len() > 1 { segs.len() - 1 } else { 1 };
         let mut cur = String::new();
-        for seg in &segs[..limit] {
+        for seg in &segs {
             if !cur.is_empty() {
                 cur.push('/');
             }
@@ -602,4 +601,45 @@ fn apply(
         return Err(SandboxError::conflict("RW volume changed outside the recorded operation"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::object_store::local_bucket::LocalBucketStore;
+
+    #[test]
+    fn st10_candidate_prefixes_include_exact_key_and_publish_blocks_exact_prefix_write() {
+        let prefixes = collect_candidate_volume_prefixes(["team/proj", "solo"]);
+        assert!(prefixes.contains(&"team".to_string()));
+        assert!(prefixes.contains(&"team/proj".to_string()), "exact full key must be included: {prefixes:?}");
+        assert!(prefixes.contains(&"solo".to_string()));
+
+        // End-to-end check: sandbox B fences "team/proj"; sandbox A tries to publish a file
+        // whose exact key is "team/proj" -> MUST be rejected with LeaseFenced.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalBucketStore::new(tmp.path().to_path_buf(), String::new()).unwrap();
+        let manifest_key = SyncEngine::manifest_key("sbx_a");
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "sandbox_id": "sbx_a",
+            "revision": 1,
+            "owner": { "node_id": "n1", "lease_epoch": 1 }
+        });
+        store.put(&manifest_key, &serde_json::to_vec(&manifest).unwrap(), None).unwrap();
+        write_volume_fence(&store, "team/proj", "sbx_b", 2).unwrap();
+
+        let payload = tmp.path().join("payload.bin");
+        std::fs::write(&payload, b"hijack").unwrap();
+        let err = publish(
+            "sbx_a",
+            1,
+            &[("team/proj".to_string(), payload)],
+            &[],
+            &store,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::LeaseFenced);
+        assert!(store.get("team/proj").unwrap().is_none());
+    }
 }

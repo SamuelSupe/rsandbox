@@ -1,6 +1,6 @@
 use crate::endpoint_pool::{
-    EndpointPool, MAX_HTTP_BODY_BYTES, encode_path_segment, read_bounded_line,
-    read_ureq_body_bounded,
+    EndpointPool, MAX_HTTP_BODY_BYTES, UreqAgentOptions, build_ureq_agent, read_bounded_line,
+    read_ureq_body_bounded, validate_path_segment,
 };
 use crate::error::Result;
 use clap::Args;
@@ -58,14 +58,12 @@ pub fn run_mcp_stdio_with_resolver(mut args: McpStdioArgs, resolver: &rsandbox::
         }
     };
     let pool = EndpointPool::parse(&args.url)?;
-    let path_suffix = match args.sandbox.as_deref().map(str::trim) {
-        Some(sbx) if !sbx.is_empty() => format!("/mcp/sandboxes/{}", encode_path_segment(sbx)),
-        _ => "/mcp".to_string(),
-    };
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(args.timeout_secs.max(1)))
-        .build();
+    let path_suffix = resolve_mcp_path_suffix(args.sandbox.as_deref())?;
+    let agent = build_ureq_agent(UreqAgentOptions {
+        timeout_connect: Some(Duration::from_secs(10)),
+        timeout: Some(Duration::from_secs(args.timeout_secs.max(1))),
+        ..Default::default()
+    })?;
 
     let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
     let (mut reader, mut out) = (stdin.lock(), stdout.lock());
@@ -112,6 +110,14 @@ pub fn run_mcp_stdio_with_resolver(mut args: McpStdioArgs, resolver: &rsandbox::
 
         match send_res {
             Ok(resp) => {
+                if (300..400).contains(&resp.status()) {
+                    write_synthesized_error(
+                        &mut out,
+                        Some(&parsed_req),
+                        &format!("orchestrator MCP returned HTTP {} redirect; redirects are disabled", resp.status()),
+                    )?;
+                    continue;
+                }
                 if let Some(sid) = resp.header("mcp-session-id") && !sid.is_empty() {
                     session_id = Some(sid.to_string());
                 }
@@ -188,6 +194,13 @@ fn emit_non_json_error<W: Write>(out: &mut W, parsed_req: Option<&Value>, compac
     write_synthesized_error(out, parsed_req, &format!("orchestrator MCP returned non-JSON response ({err}): {preview}"))
 }
 
+fn resolve_mcp_path_suffix(sandbox: Option<&str>) -> Result<String> {
+    match sandbox.map(str::trim) {
+        Some(sbx) if !sbx.is_empty() => Ok(format!("/mcp/sandboxes/{}", validate_path_segment(sbx, "sandbox")?)),
+        _ => Ok("/mcp".to_string()),
+    }
+}
+
 fn synthesize_error_response(parsed_req: Option<&Value>, message: &str) -> Option<Value> {
     let mk = |id: Value| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": message } });
     match parsed_req? {
@@ -197,5 +210,20 @@ fn synthesize_error_response(parsed_req: Option<&Value>, message: &str) -> Optio
             (!errs.is_empty()).then_some(Value::Array(errs))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_stdio_validates_sandbox_path_segment() {
+        assert_eq!(resolve_mcp_path_suffix(None).unwrap(), "/mcp");
+        assert_eq!(resolve_mcp_path_suffix(Some("  ")).unwrap(), "/mcp");
+        assert_eq!(resolve_mcp_path_suffix(Some("orch_abc123")).unwrap(), "/mcp/sandboxes/orch_abc123");
+        for bad in [".", "..", "../other", "a/b", "a\\b", "a?x=1", "a#frag", "a%2fb"] {
+            assert!(resolve_mcp_path_suffix(Some(bad)).is_err(), "must reject {bad:?}");
+        }
     }
 }

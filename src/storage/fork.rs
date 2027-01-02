@@ -50,15 +50,7 @@ pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
             && fs::symlink_metadata(p).ok().map(|m| m.dev())
                 == fs::symlink_metadata(dst_root).ok().map(|m| m.dev())
     });
-    struct SrcModeRestore(Vec<(PathBuf, u32)>);
-    impl Drop for SrcModeRestore {
-        fn drop(&mut self) {
-            for (p, m) in self.0.drain(..).rev() {
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
-            }
-        }
-    }
-    let mut src_restore = SrcModeRestore(Vec::new());
+    let mut src_restore = crate::storage::confined::ModeRestoreGuard::new();
     let (mut stack, mut dir_modes) = (vec![(PathBuf::new(), 0usize)], Vec::new());
     while let Some((rel, depth)) = stack.pop() {
         if depth > crate::storage::MAX_WORKSPACE_DEPTH {
@@ -75,23 +67,13 @@ pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
             && sm.is_dir()
             && (sm.permissions().mode() & 0o500) != 0o500
         {
-            let orig = sm.permissions().mode() & 0o7777;
-            fs::set_permissions(&host_cur_src, fs::Permissions::from_mode(orig | 0o700))?;
-            src_restore.0.push((host_cur_src.clone(), orig));
+            let _ = src_restore.temp_chmod_dir_path(&host_cur_src);
         }
         #[cfg(target_os = "linux")]
         let (_dir_fd, cur_src) = match crate::storage::fs_ops::open_confined_dir(src_root, &rel) {
             Ok(ok) => ok,
-            Err(e) if e.code == crate::error::ErrorCode::IoError => {
-                let sm = fs::symlink_metadata(&host_cur_src)?;
-                if !sm.file_type().is_symlink() && sm.is_dir() && (sm.permissions().mode() & 0o700) != 0o700 {
-                    let orig = sm.permissions().mode() & 0o7777;
-                    fs::set_permissions(&host_cur_src, fs::Permissions::from_mode(orig | 0o700))?;
-                    src_restore.0.push((host_cur_src.clone(), orig));
-                    crate::storage::fs_ops::open_confined_dir(src_root, &rel)?
-                } else {
-                    return Err(e);
-                }
+            Err(e) if e.code == crate::error::ErrorCode::IoError && src_restore.temp_chmod_dir_path(&host_cur_src) => {
+                crate::storage::fs_ops::open_confined_dir(src_root, &rel)?
             }
             Err(e) => return Err(e),
         };
@@ -100,16 +82,8 @@ pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
 
         let entries: Vec<_> = match fs::read_dir(&cur_src) {
             Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                let sm = fs::symlink_metadata(&host_cur_src)?;
-                if !sm.file_type().is_symlink() && sm.is_dir() {
-                    let orig = sm.permissions().mode() & 0o7777;
-                    fs::set_permissions(&host_cur_src, fs::Permissions::from_mode(orig | 0o700))?;
-                    src_restore.0.push((host_cur_src.clone(), orig));
-                    fs::read_dir(&cur_src)?.collect::<std::io::Result<Vec<_>>>()?
-                } else {
-                    return Err(e.into());
-                }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && src_restore.temp_chmod_dir_path(&host_cur_src) => {
+                fs::read_dir(&cur_src)?.collect::<std::io::Result<Vec<_>>>()?
             }
             Err(e) => return Err(e.into()),
         };
@@ -130,21 +104,7 @@ pub fn copy_workspace_cow(src_root: &Path, dst_root: &Path) -> Result<()> {
                     symlink(target, &dp)?;
                 }
             } else if ft.is_file() {
-                let mut src_f = match crate::storage::fs_ops::open_confined_regular_file(src_root, &child_rel) {
-                    Ok(f) => f,
-                    Err(e) if e.code == crate::error::ErrorCode::IoError => {
-                        let host_f = src_root.join(&child_rel);
-                        let orig = meta.permissions().mode() & 0o7777;
-                        if (orig & 0o400) == 0 {
-                            fs::set_permissions(&host_f, fs::Permissions::from_mode(orig | 0o400))?;
-                            src_restore.0.push((host_f, orig));
-                            crate::storage::fs_ops::open_confined_regular_file(src_root, &child_rel)?
-                        } else {
-                            return Err(e);
-                        }
-                    }
-                    Err(e) => return Err(e),
-                };
+                let mut src_f = crate::storage::confined::open_confined_regular_file_lifting_mode(src_root, &child_rel, None)?;
                 copy_opened_file_cow_or_stream(&mut src_f, &dp, stage_parent)?;
             }
         }
@@ -182,7 +142,7 @@ pub struct ForkSourcePaths {
     pub _snapshot_lock: Option<crate::storage::SandboxLock>,
 }
 
-fn tree_has_restricted_entries(root: &Path) -> bool {
+pub(crate) fn tree_has_restricted_entries(root: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((cur, depth)) = stack.pop() {
@@ -222,9 +182,14 @@ pub fn resolve_fork_source(
             crate::storage::SandboxLock::shared(&parent_layout.snapshot_lock_path(snap_name))?
         };
         // ST-10: If a plaintext snapshot contains restricted (`0000`/`0100`/`0400`) dirs or files
-        // that require temporary `chmod` during copy, upgrade to an exclusive lock so concurrent
-        // `fork --from-snapshot` calls never race restoring permissions (EACCES).
-        if parent_dek.is_none() && tree_has_restricted_entries(&snap_dir.join("workspace")) {
+        // in `workspace/` or `upper/` that require temporary `chmod` during copy or verification,
+        // upgrade to an exclusive lock (unless `sync_snapshot_from_remote_locked` already returned one)
+        // so concurrent `fork --from-snapshot` calls never race (`EACCES`).
+        if parent_dek.is_none()
+            && !snap_lock.is_exclusive()
+            && (tree_has_restricted_entries(&snap_dir.join("workspace"))
+                || tree_has_restricted_entries(&snap_dir.join("upper")))
+        {
             drop(snap_lock);
             snap_lock = crate::storage::SandboxLock::exclusive_blocking(&parent_layout.snapshot_lock_path(snap_name))?;
             if let Some(st) = store

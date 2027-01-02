@@ -101,7 +101,7 @@ fn ensure_vault_keychain_allowed(
     if has_vault_keychain && resolved_keychain_values.is_none() && !explicitly_isolated {
         return Err(OrchError::forbidden(
             "sandbox uses Vault keychain references and requires the Controller API",
-        ));
+        ).with_pre_exec_fallback_safe());
     }
     Ok(())
 }
@@ -1203,7 +1203,10 @@ impl WorkerEngine {
             let mut hydrated_from_remote = false;
             if parent_slot.is_none() {
                 if self.store.is_some() {
-                    let _ = self.run_rsandbox_sync_pull(&req.source_rsandbox_id, false, req.kek_b64.as_deref()).await?;
+                    // `parent_slot.is_none()` and `src_trans_guard` is held after Controller ensured
+                    // remote durability, so force-pulling safely overwrites any stale/dirty local
+                    // cache left from an earlier run or crash on this worker.
+                    let _ = self.run_rsandbox_sync_pull(&req.source_rsandbox_id, true, req.kek_b64.as_deref()).await?;
                     hydrated_from_remote = true;
                 } else {
                     let src_cfg = self.cfg.home_dir.join("sandboxes").join(&req.source_rsandbox_id).join("config.json");
@@ -1859,7 +1862,7 @@ impl WorkerEngine {
                 s.dirty = true;
                 old
             };
-            let (data, has_vault_kc) = self.run_in_process(sync_mode_for(locked.profile.sync_strategy), kek, Some(lease_epoch), move |mgr| {
+            let (mut data, has_vault_kc) = self.run_in_process(sync_mode_for(locked.profile.sync_strategy), kek, Some(lease_epoch), move |mgr| {
                 let val = serde_json::to_value(mgr.snapshot_restore(&rsandbox_id, &snap_name)?.1)?;
                 let has_v = mgr
                     .keychain_has_vault_refs(&rsandbox_id, rsandbox::storage::sqlite::DEFAULT_SQLITE_DB_PATH)
@@ -1871,6 +1874,9 @@ impl WorkerEngine {
                 if s.lease_epoch == lease_epoch {
                     s.has_vault_keychain = has_vault_kc;
                 }
+            }
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("_has_vault_refs".to_string(), Value::Bool(has_vault_kc));
             }
             touch_slot_epoch(&locked.slot_mtx, lease_epoch, Some(was_dirty || locked.profile.sync_strategy == SyncStrategy::WriteBack)).await;
             return Ok(data);
@@ -2122,7 +2128,7 @@ impl WorkerEngine {
             if let Err(err) = self.verify_same_slot(&req.sandbox_id, &prep.slot_mtx, Some(&req.rsandbox_id), req.lease_epoch).await {
                 prep.sessions.lock().await.remove(&session_id);
                 handle.close_gracefully().await;
-                return Err(err);
+                return Err(err.without_pre_exec_fallback_safe());
             }
             touch_slot_epoch(&prep.slot_mtx, req.lease_epoch, None).await;
             Ok(info)
@@ -2464,7 +2470,7 @@ impl WorkerEngine {
             if let Err(err) = self.verify_same_slot(&req.sandbox_id, &prep.slot_mtx, Some(&req.rsandbox_id), req.lease_epoch).await {
                 prep.services.lock().await.remove(&req.req.name);
                 handle.stop_gracefully().await;
-                return Err(err);
+                return Err(err.without_pre_exec_fallback_safe());
             }
             // Wait for Stage 1 to drop its startup lock before releasing `op_lock` (matching
             // `spawn_pty_session`). Ignore `Ok(false)` so short-lived services that exit early
@@ -2748,7 +2754,10 @@ impl WorkerEngine {
 
     fn ensure_not_fenced(&self) -> Result<()> {
         if self.is_fenced() {
-            return Err(OrchError::lease_fenced(format!("worker '{}' is self-fenced after losing controller heartbeat", self.cfg.node_id)));
+            return Err(OrchError::lease_fenced(format!(
+                "worker '{}' is self-fenced after losing controller heartbeat",
+                self.cfg.node_id
+            )).with_pre_exec_fallback_safe());
         }
         Ok(())
     }
@@ -2759,18 +2768,30 @@ impl WorkerEngine {
 
     async fn get_fenced_slot_checked(&self, sandbox_id: &str, expected_rsandbox_id: Option<&str>, lease_epoch: u64) -> Result<Arc<Mutex<LocalSandboxSlot>>> {
         let slot_mtx = self.slots.read().await.get(sandbox_id).cloned()
-            .ok_or_else(|| OrchError::not_found(format!("sandbox '{sandbox_id}' is not loaded on worker '{}'", self.cfg.node_id)))?;
+            .ok_or_else(|| OrchError::not_found(format!(
+                "sandbox '{sandbox_id}' is not loaded on worker '{}'",
+                self.cfg.node_id
+            )).with_pre_exec_fallback_safe())?;
         self.ensure_not_fenced()?;
         {
             let s = slot_mtx.lock().await;
             if s.closing.load(Ordering::Acquire) {
-                return Err(OrchError::conflict(format!("sandbox '{sandbox_id}' is shutting down on worker '{}'", self.cfg.node_id)));
+                return Err(OrchError::conflict(format!(
+                    "sandbox '{sandbox_id}' is shutting down on worker '{}'",
+                    self.cfg.node_id
+                )).with_pre_exec_fallback_safe());
             }
             if lease_epoch != s.lease_epoch {
-                return Err(OrchError::lease_fenced(format!("lease epoch mismatch for sandbox '{sandbox_id}': request={lease_epoch}, worker={}", s.lease_epoch)));
+                return Err(OrchError::lease_fenced(format!(
+                    "lease epoch mismatch for sandbox '{sandbox_id}': request={lease_epoch}, worker={}",
+                    s.lease_epoch
+                )).with_pre_exec_fallback_safe());
             }
             if let Some(rid) = expected_rsandbox_id && s.rsandbox_id != rid {
-                return Err(OrchError::lease_fenced(format!("rsandbox_id mismatch for sandbox '{sandbox_id}': request={rid}, worker={}", s.rsandbox_id)));
+                return Err(OrchError::lease_fenced(format!(
+                    "rsandbox_id mismatch for sandbox '{sandbox_id}': request={rid}, worker={}",
+                    s.rsandbox_id
+                )).with_pre_exec_fallback_safe());
             }
         }
         Ok(slot_mtx)
@@ -2779,7 +2800,9 @@ impl WorkerEngine {
     async fn verify_same_slot(&self, sandbox_id: &str, expected: &Arc<Mutex<LocalSandboxSlot>>, expected_rid: Option<&str>, epoch: u64) -> Result<()> {
         let cur = self.get_fenced_slot_checked(sandbox_id, expected_rid, epoch).await?;
         if !Arc::ptr_eq(&cur, expected) {
-            return Err(OrchError::lease_fenced(format!("sandbox '{sandbox_id}' slot was replaced while awaiting op_lock")));
+            return Err(OrchError::lease_fenced(format!(
+                "sandbox '{sandbox_id}' slot was replaced while awaiting op_lock"
+            )).with_pre_exec_fallback_safe());
         }
         Ok(())
     }
@@ -2893,7 +2916,10 @@ impl WorkerEngine {
     ) -> Result<(tokio::process::Child, ActiveExecGuard)> {
         self.ensure_not_fenced()?;
         if slot_closing.load(Ordering::Acquire) {
-            return Err(OrchError::conflict(format!("sandbox '{sandbox_id}' is shutting down on worker '{}'", self.cfg.node_id)));
+            return Err(OrchError::conflict(format!(
+                "sandbox '{sandbox_id}' is shutting down on worker '{}'",
+                self.cfg.node_id
+            )).with_pre_exec_fallback_safe());
         }
         let mode = if stream_stdio { ExecCmdMode::StreamStdio } else { ExecCmdMode::UnaryJson };
         let (mut cmd, key_pipe_r, keychain_fd_r) = self.build_rsandbox_exec_cmd(

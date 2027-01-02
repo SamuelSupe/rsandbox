@@ -352,20 +352,21 @@ mod imp {
                     pfd_count += 1;
                 };
                 if let Some(ref wfd) = stdin_w { push(wfd.as_fd(), PollFlags::POLLOUT, 1); }
-                // Apply backpressure to child stdout/stderr reads while downstream mirror queue is full
-                // so slow consumers never cause silent chunk drops, without ever blocking the poll loop.
-                if streams[0].open && !streams[0].is_mirror_backpressured() {
+                // Snapshot backpressure once per iteration so if the mirror thread drains `in_flight`
+                // to 0 or sets `closed` between checks, `wake_r` is still polled (no lost wakeup).
+                let bp = [streams[0].is_mirror_backpressured(), streams[1].is_mirror_backpressured()];
+                if streams[0].open && !bp[0] {
                     push(streams[0].fd.as_fd(), PollFlags::POLLIN, 2);
                 }
-                if streams[1].open && !streams[1].is_mirror_backpressured() {
+                if streams[1].open && !bp[1] {
                     push(streams[1].fd.as_fd(), PollFlags::POLLIN, 3);
                 }
                 if status_open { push(status_r.as_fd(), PollFlags::POLLIN, 4); }
                 if flush_deadline.is_none() && let Some(pfd) = effective_pidfd { push(pfd.as_fd(), PollFlags::POLLIN, 5); }
-                if streams[0].has_pending_mirror() && let Some(ref m) = streams[0].mirror {
+                if (bp[0] || streams[0].has_pending_mirror()) && let Some(ref m) = streams[0].mirror {
                     push(m.wake_r.as_fd(), PollFlags::POLLIN, 6);
                 }
-                if streams[1].has_pending_mirror() && let Some(ref m) = streams[1].mirror {
+                if (bp[1] || streams[1].has_pending_mirror()) && let Some(ref m) = streams[1].mirror {
                     push(m.wake_r.as_fd(), PollFlags::POLLIN, 7);
                 }
                 if pfd_count == 0 { break; }

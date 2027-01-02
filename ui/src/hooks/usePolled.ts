@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { describeError, isAbortError } from '../api/client';
+import { describeError, isAbortError, isReachabilityError } from '../api/client';
 import { usePolling } from '../state/polling';
 import { useToast } from '../state/toast';
 
@@ -38,7 +38,10 @@ export function usePolledData<T>(
   const pollKey = opts.poll === false ? 0 : tick;
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setLoading(false);
+      return;
+    }
     const ac = new AbortController();
     setLoading(true);
     void fetcherRef
@@ -55,7 +58,7 @@ export function usePolledData<T>(
       .catch((err) => {
         if (ac.signal.aborted || isAbortError(err)) return;
         setError(describeError(err));
-        if (opts.reportReachability !== false) reportReachabilityFailure(err);
+        if (opts.reportReachability !== false && isReachabilityError(err)) reportReachabilityFailure(err);
         if (opts.errorTitle && (!opts.notifyOnce || !hadErrRef.current)) {
           hadErrRef.current = true;
           pushError(opts.errorTitle, err, opts.dedupeKey);

@@ -293,36 +293,28 @@ impl ControllerEngine {
             }
             MaterializedAction::FsRead { req, multimodal } => Box::pin(self.execute_fs_read_action(sandbox_id, preloaded, req, multimodal)).await,
             MaterializedAction::FsWrite(req) => {
-                let mut rpc = WorkerFsRpcRequest::new("write", req.path);
-                (rpc.content, rpc.encoding, rpc.append) = (Some(req.content), req.encoding, req.append);
-                self.run_fs_outcome(sandbox_id, preloaded, req.auto_wake, rpc, false).await
+                let auto_wake = req.auto_wake;
+                self.run_fs_outcome(sandbox_id, preloaded, auto_wake, req.into_worker_rpc()?, false).await
             }
-            MaterializedAction::FsList(req) => self.run_fs_outcome(sandbox_id, preloaded, req.auto_wake, WorkerFsRpcRequest::new("list", req.path), true).await,
+            MaterializedAction::FsList(req) => {
+                let auto_wake = req.auto_wake;
+                self.run_fs_outcome(sandbox_id, preloaded, auto_wake, req.into_list_worker_rpc()?, true).await
+            }
             MaterializedAction::FsDelete(req) => {
-                let mut rpc = WorkerFsRpcRequest::new("delete", req.path);
-                rpc.recursive = req.recursive;
-                self.run_fs_outcome(sandbox_id, preloaded, req.auto_wake, rpc, false).await
+                let auto_wake = req.auto_wake;
+                self.run_fs_outcome(sandbox_id, preloaded, auto_wake, req.into_delete_worker_rpc()?, false).await
             }
             MaterializedAction::FsPatch(req) => {
-                let mut rpc = WorkerFsRpcRequest::new("patch", req.path);
-                (rpc.patch_spec, rpc.dry_run) = (Some(req.spec), req.dry_run);
-                self.run_fs_outcome(sandbox_id, preloaded, req.auto_wake, rpc, true).await
+                let auto_wake = req.auto_wake;
+                self.run_fs_outcome(sandbox_id, preloaded, auto_wake, req.into_worker_rpc()?, true).await
             }
             MaterializedAction::FsGlob(req) => {
-                let mut rpc = WorkerFsRpcRequest::new("glob", req.base_path.clone().unwrap_or_else(|| "/workspace".into()));
-                rpc.glob_opts = Some(rsandbox::storage::patch::FsGlobOptions {
-                    pattern: req.pattern, base_path: req.base_path, include_dirs: req.include_dirs, max_results: req.max_results,
-                });
-                self.run_fs_outcome(sandbox_id, preloaded, req.auto_wake, rpc, true).await
+                let auto_wake = req.auto_wake;
+                self.run_fs_outcome(sandbox_id, preloaded, auto_wake, req.into_worker_rpc()?, true).await
             }
             MaterializedAction::FsGrep(req) => {
-                let mut rpc = WorkerFsRpcRequest::new("grep", req.base_path.clone().unwrap_or_else(|| "/workspace".into()));
-                rpc.grep_opts = Some(rsandbox::storage::patch::FsGrepOptions {
-                    pattern: req.pattern, fixed_strings: req.fixed_strings, case_insensitive: req.case_insensitive,
-                    base_path: req.base_path, glob: req.glob, context_before: req.context_before,
-                    context_after: req.context_after, max_matches: req.max_matches, max_file_bytes: req.max_file_bytes,
-                });
-                self.run_fs_outcome(sandbox_id, preloaded, req.auto_wake, rpc, true).await
+                let auto_wake = req.auto_wake;
+                self.run_fs_outcome(sandbox_id, preloaded, auto_wake, req.into_worker_rpc()?, true).await
             }
             MaterializedAction::SessionExec { kind, workdir, code, session_id, reset, timeout_ms, auto_attach_images } => {
                 Box::pin(self.execute_session_exec_action(sandbox_id, tool_name, kind, workdir, code, session_id, reset, timeout_ms, auto_attach_images, mcp_ctx)).await
@@ -462,10 +454,10 @@ impl ControllerEngine {
         self: &Arc<Self>, sandbox_id: &str, preloaded: Option<PreloadedTarget>,
         req: crate::model::FsReadRequest, multimodal: bool,
     ) -> Result<ToolExecutionOutcome> {
-        let req_path = req.path.clone();
-        let mut rpc = WorkerFsRpcRequest::new("read", req.path);
-        rpc.max_bytes = req.max_bytes;
-        let (val, node_id) = self.run_fs_rpc_with_recovery(sandbox_id, preloaded, req.auto_wake, rpc).await?;
+        let auto_wake = req.auto_wake;
+        let rpc = req.into_worker_rpc()?;
+        let req_path = rpc.path.clone();
+        let (val, node_id) = self.run_fs_rpc_with_recovery(sandbox_id, preloaded, auto_wake, rpc).await?;
 
         let encoding = val.get("encoding").and_then(Value::as_str).unwrap_or("utf-8");
         let mime_type = val.get("mime_type").and_then(Value::as_str).map(str::to_string);

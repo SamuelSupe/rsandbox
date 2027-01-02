@@ -1,8 +1,8 @@
 use crate::endpoint_pool::{
-    EndpointPool, MAX_HTTP_BODY_BYTES, encode_path_segment, percent_encode, read_bounded_line,
-    read_ureq_body_bounded,
+    EndpointPool, MAX_HTTP_BODY_BYTES, UreqAgentOptions, build_ureq_agent, encode_path_segment,
+    percent_encode, read_bounded_line, read_ureq_body_bounded, validate_path_segment,
 };
-use crate::error::{OrchError, Result};
+use crate::error::{OrchError, OrchErrorCode, Result};
 use crate::model::{
     CreateSandboxRequest, DbExecRequest, DbQueryRequest, DbSchemaRequest, ExecRequest,
     ExecStreamEvent, ForkSandboxRequest, FsReadRequest, FsWriteRequest, KeychainSetRequest,
@@ -264,8 +264,15 @@ impl CtlClient {
     fn new(raw_urls: &str, token: Option<String>) -> Result<Self> {
         Ok(Self {
             pool: EndpointPool::parse(raw_urls)?,
-            agent: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(180)).build(),
-            stream_agent: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).build(),
+            agent: build_ureq_agent(UreqAgentOptions {
+                timeout_connect: Some(Duration::from_secs(10)),
+                timeout: Some(Duration::from_secs(180)),
+                ..Default::default()
+            })?,
+            stream_agent: build_ureq_agent(UreqAgentOptions {
+                timeout_connect: Some(Duration::from_secs(10)),
+                ..Default::default()
+            })?,
             token: token.filter(|t| !t.trim().is_empty()),
         })
     }
@@ -303,6 +310,12 @@ impl CtlClient {
         } else {
             self.pool.execute_ureq_non_idempotent(call)
         }.map_err(|e| decode_ctl_ureq_err(*e))?;
+        if (300..400).contains(&resp.status()) {
+            return Err(OrchError::new(
+                OrchErrorCode::UpstreamError,
+                format!("controller returned HTTP {} redirect for {path}; redirects are disabled", resp.status()),
+            ));
+        }
         let bytes = read_ureq_body_bounded(resp, MAX_HTTP_BODY_BYTES, path)?;
         let text = String::from_utf8_lossy(&bytes);
         Ok(serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.into_owned())))
@@ -326,6 +339,12 @@ impl CtlClient {
                 .set("Content-Type", "application/json")
                 .send_string(&payload).map_err(Box::new)
         }).map_err(|e| decode_ctl_ureq_err(*e))?;
+        if (300..400).contains(&resp.status()) {
+            return Err(OrchError::new(
+                OrchErrorCode::UpstreamError,
+                format!("controller returned HTTP {} redirect for {path}; redirects are disabled", resp.status()),
+            ));
+        }
 
         let mut reader = BufReader::new(resp.into_reader());
         let (mut stdout, mut stderr) = (std::io::stdout().lock(), std::io::stderr().lock());
@@ -388,19 +407,6 @@ fn emit_stdout(value: std::fmt::Arguments<'_>) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         result => Ok(result?),
     }
-}
-
-fn validate_path_segment(value: &str, label: &str) -> Result<String> {
-    if value.is_empty()
-        || value == "."
-        || value == ".."
-        || value.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%' | '\0') || c.is_control())
-    {
-        return Err(OrchError::bad_request(format!(
-            "invalid {label} '{value}': must be a single non-empty path segment without '.', '..', '/', '\\', '?', '#', '%', or control characters"
-        )));
-    }
-    Ok(encode_path_segment(value))
 }
 
 fn sbx_path(sandbox: &str, suffix: &str) -> Result<String> {
@@ -767,5 +773,45 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "a\\b", "a?x=1", "a#frag", "a%2fb", "a\nb", "a\0b"] {
             assert!(validate_path_segment(bad, "sandbox").is_err(), "must reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn ctl_client_rejects_redirects_without_forwarding_bearer_token() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_srv = Arc::clone(&target_hit);
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = target.accept() {
+                target_hit_srv.store(true, Ordering::Release);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            }
+        });
+
+        let redir = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = redir.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = CtlClient::new(&format!("http://{redir_addr}"), Some("secret-bearer".into())).unwrap();
+        let err = client.get("/v1/sandboxes").unwrap_err();
+        assert_eq!(err.code, OrchErrorCode::UpstreamError);
+        assert!(err.message.contains("redirect"), "unexpected err: {err}");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!target_hit.load(Ordering::Acquire), "ctl must not follow redirects");
     }
 }

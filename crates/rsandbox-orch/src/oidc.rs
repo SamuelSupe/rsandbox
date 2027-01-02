@@ -17,14 +17,10 @@ use ring::signature::{
     RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, RSA_PSS_2048_8192_SHA256,
     RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512, RsaPublicKeyComponents, UnparsedPublicKey,
 };
-use rustls::RootCertStore;
-use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -1163,29 +1159,18 @@ fn normalize_oidc_url(raw: &str, label: &str, allow_insecure_http: bool) -> Resu
 }
 
 fn build_oidc_http_agent(ca_cert: Option<&Path>) -> Result<ureq::Agent> {
-    let mut roots = RootCertStore::empty();
-    if let Some(ca_path) = ca_cert {
-        let f = fs::File::open(ca_path).map_err(|e| OrchError::bad_request(format!("failed opening --oidc-ca-cert '{}': {e}", ca_path.display())))?;
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(f))
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|e| OrchError::bad_request(format!("failed parsing --oidc-ca-cert '{}': {e}", ca_path.display())))?;
-        if certs.is_empty() {
-            return Err(OrchError::bad_request(format!("no PEM certificates found in --oidc-ca-cert '{}'", ca_path.display())));
-        }
-        for c in certs {
-            roots.add(c).map_err(|e| OrchError::bad_request(format!("invalid certificate in --oidc-ca-cert: {e}")))?;
-        }
-    } else {
-        for c in rustls_native_certs::load_native_certs().certs { let _ = roots.add(c); }
-    }
-    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions().map_err(|e| OrchError::internal(format!("OIDC TLS config error: {e}")))?
-        .with_root_certificates(roots).with_no_client_auth();
     let timeout = Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS);
-    Ok(ureq::AgentBuilder::new()
-        .timeout_connect(timeout).timeout_read(timeout).timeout_write(timeout)
-        .redirects(0).try_proxy_from_env(true).max_idle_connections(16).max_idle_connections_per_host(8)
-        .tls_config(Arc::new(tls_cfg)).build())
+    crate::endpoint_pool::build_ureq_agent(crate::endpoint_pool::UreqAgentOptions {
+        timeout_connect: Some(timeout),
+        timeout_read: Some(timeout),
+        timeout_write: Some(timeout),
+        max_idle_connections: Some(16),
+        max_idle_connections_per_host: Some(8),
+        try_proxy_from_env: true,
+        ca_cert_path: ca_cert,
+        ca_label: "--oidc-ca-cert",
+        ..Default::default()
+    })
 }
 
 fn normalize_optional_secret(secret: Option<Zeroizing<String>>) -> Option<Zeroizing<String>> {

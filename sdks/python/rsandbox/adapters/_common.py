@@ -7,11 +7,12 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
 from ..client import _validate_path_segment
-from ..errors import NotFoundError
+from ..errors import NotFoundError, RSandboxError
 from ..sandbox import Sandbox
 
 IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 _S, _B, _I = {"type": "string"}, {"type": "boolean"}, {"type": "integer"}
+_FS_WRITE_ENCODINGS = frozenset({"utf-8", "base64"})
 
 MIN_TIMEOUT_MS = 100
 MAX_TIMEOUT_MS = 300_000
@@ -55,6 +56,36 @@ class SandboxToolList(list[Any]):
         self._close_fn()
 
     def __enter__(self) -> SandboxToolList:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def normalize_tool_args(raw_args: Any, *, allow_json_str: bool = False) -> dict[str, Any]:
+    if raw_args is None:
+        return {}
+    if allow_json_str and isinstance(raw_args, str):
+        parsed = json.loads(raw_args) if raw_args.strip() else {}
+    else:
+        parsed = raw_args
+    if not isinstance(parsed, dict):
+        raise ValueError("Tool arguments must decode to a JSON object")
+    return dict(parsed)
+
+
+class _ToolkitBase:
+    """Shared lifecycle and lookup base for Python agent framework toolkits."""
+
+    def __init__(self, tools: list[SandboxToolDefinition]) -> None:
+        self._defs = tools
+        self._by_name = {t.name: t for t in tools}
+
+    def close(self) -> None:
+        if isinstance(self._defs, SandboxToolList):
+            self._defs.close()
+
+    def __enter__(self):
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -107,6 +138,71 @@ def _opt_str(args: dict[str, Any], key: str, default: str | None = None) -> str 
     return val
 
 
+def _opt_enum(args: dict[str, Any], key: str, allowed: frozenset[str], default: str) -> str:
+    val = _opt_str(args, key, None)
+    if val is None:
+        return default
+    if val not in allowed:
+        choices = ", ".join(sorted(allowed))
+        raise ValueError(f"Invalid argument '{key}': expected one of {choices}")
+    return val
+
+
+def _require_str_list(args: dict[str, Any], key: str) -> list[str]:
+    val = args.get(key)
+    if not isinstance(val, list) or not val or not all(isinstance(item, str) for item in val):
+        raise ValueError(f"Invalid argument '{key}': expected non-empty array of strings")
+    return list(val)
+
+
+def _opt_patch_edits(args: dict[str, Any]) -> list[dict[str, Any]] | None:
+    raw = args.get("edits")
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("Invalid argument 'edits': expected non-empty array of edit objects")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid argument 'edits[{idx}]': expected object")
+        old_s = item.get("old_string")
+        new_s = item.get("new_string")
+        if not isinstance(old_s, str) or not old_s:
+            raise ValueError(f"Invalid argument 'edits[{idx}].old_string': expected non-empty string")
+        if not isinstance(new_s, str):
+            raise ValueError(f"Invalid argument 'edits[{idx}].new_string': expected string")
+        edit: dict[str, Any] = {"old_string": old_s, "new_string": new_s}
+        if item.get("replace_all") is not None:
+            if not isinstance(item["replace_all"], bool):
+                raise ValueError(f"Invalid argument 'edits[{idx}].replace_all': expected boolean")
+            edit["replace_all"] = item["replace_all"]
+        if item.get("expected_occurrences") is not None:
+            occ = _opt_int(item, "expected_occurrences", min_val=1)
+            edit["expected_occurrences"] = occ
+        out.append(edit)
+    return out
+
+
+def _opt_sql_statements(args: dict[str, Any]) -> list[dict[str, Any]] | None:
+    raw = args.get("statements")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("Invalid argument 'statements': expected array")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid argument 'statements[{idx}]': expected object")
+        sql = item.get("sql")
+        if not isinstance(sql, str) or not sql:
+            raise ValueError(f"Invalid argument 'statements[{idx}].sql': expected non-empty string")
+        stmt: dict[str, Any] = {"sql": sql}
+        if "params" in item:
+            stmt["params"] = item["params"]
+        out.append(stmt)
+    return out
+
+
 def _opt_bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
     val = args.get(key)
     if val is None:
@@ -155,6 +251,7 @@ def build_sandbox_tool_definitions(
     session_cache: dict[str, str] = {}
     session_lock = threading.Lock()
     kind_locks: dict[str, threading.Lock] = {}
+    closed = False
 
     def _kind_lock(kind: str) -> threading.Lock:
         with session_lock:
@@ -165,12 +262,15 @@ def build_sandbox_tool_definitions(
             return lock
 
     def _get_session(kind: str, reset: bool = False) -> str:
-        if not reset:
-            with session_lock:
-                if (cached := session_cache.get(kind)) is not None:
-                    return cached
+        with session_lock:
+            if closed:
+                raise RSandboxError("Sandbox tool sessions have been closed")
+            if not reset and (cached := session_cache.get(kind)) is not None:
+                return cached
         with _kind_lock(kind):
             with session_lock:
+                if closed:
+                    raise RSandboxError("Sandbox tool sessions have been closed")
                 sid = session_cache.get(kind)
             if sid and reset:
                 try:
@@ -182,16 +282,41 @@ def build_sandbox_tool_definitions(
                         session_cache.pop(kind, None)
                 sid = None
             if not sid:
-                sid = sandbox.sessions.create(kind=kind).session_id
+                created_sid = sandbox.sessions.create(kind=kind).session_id
                 with session_lock:
-                    session_cache[kind] = sid
+                    if closed:
+                        should_close = True
+                    else:
+                        session_cache[kind] = created_sid
+                        should_close = False
+                if should_close:
+                    try:
+                        sandbox.sessions.close(created_sid)
+                    except Exception:
+                        pass
+                    raise RSandboxError("Sandbox tool sessions have been closed")
+                sid = created_sid
             return sid
 
     def _close_sessions() -> None:
+        nonlocal closed
         with session_lock:
+            closed = True
+            locks = list(kind_locks.values())
             sids = list(session_cache.values())
             session_cache.clear()
+        # Drain any in-flight create/reset holding a per-kind lock before final sweep.
+        for lock in locks:
+            with lock:
+                pass
+        with session_lock:
+            sids.extend(session_cache.values())
+            session_cache.clear()
+        seen: set[str] = set()
         for sid in sids:
+            if sid in seen:
+                continue
+            seen.add(sid)
             try:
                 sandbox.sessions.close(sid)
             except Exception:
@@ -242,14 +367,14 @@ def build_sandbox_tool_definitions(
         path, content = _require_str(args, "path"), args.get("content")
         if not isinstance(content, str):
             raise ValueError("Missing or invalid required string argument 'content'")
-        encoding = _opt_str(args, "encoding", "utf-8") or "utf-8"
+        encoding = _opt_enum(args, "encoding", _FS_WRITE_ENCODINGS, "utf-8")
         out = sandbox.fs.write(path, content, encoding=encoding, append=_opt_bool(args, "append", False))
         return ToolExecutionOutput(text=json.dumps(out), data=out)
 
     def _run_fs_patch(args: dict[str, Any]) -> ToolExecutionOutput:
         res = sandbox.fs.patch(
             _require_str(args, "path"),
-            edits=args.get("edits"),
+            edits=_opt_patch_edits(args),
             diff=_opt_str(args, "diff", None),
             dry_run=_opt_bool(args, "dry_run", False),
         )
@@ -309,13 +434,11 @@ def build_sandbox_tool_definitions(
                 return _json_out(res, dump=[asdict(s) for s in res])
             if action == "start":
                 name = _validate_path_segment(_require_str(args, "name"), "service_name")
-                command = args.get("command")
-                if not isinstance(command, list) or not command:
-                    raise ValueError("service_manage action='start' requires non-empty 'command' list")
+                command = _require_str_list(args, "command")
                 workdir = _opt_str(args, "workdir", "/workspace") or "/workspace"
                 info = sandbox.services.start(
                     name,
-                    [str(c) for c in command],
+                    command,
                     workdir=workdir,
                     ready_regex=_opt_str(args, "ready_regex", None),
                     wait_ready_ms=_opt_int(args, "wait_ready_ms", None, min_val=MIN_TIMEOUT_MS, max_val=MAX_WAIT_READY_MS),
@@ -340,9 +463,7 @@ def build_sandbox_tool_definitions(
 
     if include_sqlite:
         def _run_sqlite_exec(args: dict[str, Any]) -> ToolExecutionOutput:
-            stmts = args.get("statements")
-            if stmts is not None and not isinstance(stmts, list):
-                raise ValueError("Invalid argument 'statements': expected array")
+            stmts = _opt_sql_statements(args)
             return _json_out(sandbox.db.exec(_opt_str(args, "sql", None), params=args.get("params"), statements=stmts))
 
         tools.extend([

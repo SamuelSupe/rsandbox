@@ -28,6 +28,6 @@ sudo -n unshare --net --mount --propagation private -- bash -euc '
     else
         set -- release_stability.py "$1" "$2"
     fi
-    exec setpriv --reuid nobody --regid nogroup --clear-groups --no-new-privs \
+    exec setpriv --reuid nobody --regid "$(id -g nobody)" --clear-groups --no-new-privs \
         env -i PATH=/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin python3 -u "$@"
 ' release-test "$suite" "$(basename "$archive")"

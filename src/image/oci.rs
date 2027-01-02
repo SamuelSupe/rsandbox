@@ -643,9 +643,13 @@ struct OciRegistryClient {
 impl OciRegistryClient {
     fn new(registry: String, creds: RegistryCredentials, insecure_http: bool, use_docker_config: bool, deadline: Instant) -> Self {
         let initial_bearer = creds.static_bearer.clone();
-        let agent = ureq::AgentBuilder::new()
+        let mut ab = ureq::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT).timeout_read(READ_TIMEOUT).redirects(0)
-            .user_agent(concat!("rsandbox/", env!("CARGO_PKG_VERSION"))).build();
+            .user_agent(concat!("rsandbox/", env!("CARGO_PKG_VERSION")));
+        if !insecure_http {
+            ab = ab.resolver(PublicOnlyResolver);
+        }
+        let agent = ab.build();
         Self {
             agent, registry, scheme: if insecure_http { "http" } else { "https" }, creds, insecure_http, use_docker_config, deadline,
             auth: Mutex::new(AuthState { bearer: initial_bearer, use_basic_on_v2: false, generation: 0 }),
@@ -758,7 +762,10 @@ impl OciRegistryClient {
             let (auth_header, seen_gen) = self.current_auth_header();
             let outcome = match self.send_get_following_redirects(url, accept, auth_header.as_deref().map(String::as_str)) {
                 Ok(r) => r,
-                Err(e) if e.code == ErrorCode::RegistryError && retries < 2 => {
+                Err(e) if e.code == ErrorCode::RegistryError
+                    && !e.message.contains("refusing ")
+                    && retries < 2 =>
+                {
                     retries += 1;
                     std::thread::sleep(Duration::from_millis(400 * retries as u64));
                     continue;
@@ -840,7 +847,7 @@ impl OciRegistryClient {
 
     fn send_get_following_redirects(&self, initial_url: &str, accept: &str, auth_header: Option<&str>) -> Result<ureq::Response> {
         check_pull_deadline(self.deadline)?;
-        enforce_https_unless_insecure(initial_url, self.insecure_http)?;
+        validate_public_remote_url(initial_url, self.insecure_http)?;
         let initial_origin = parse_url_origin(initial_url)?;
         let mut current_url = initial_url.to_string();
 
@@ -976,10 +983,14 @@ pub fn merge_safe_oci_env(image_default_env: &BTreeMap<String, String>, user_env
 
 pub(crate) fn is_forbidden_oci_env_key(key: &str) -> bool {
     let u = key.to_ascii_uppercase();
-    u.starts_with("LD_") || u.starts_with("DYLD_") || u.starts_with("RSANDBOX_") || u.starts_with("RSANDBOXD_")
-        || matches!(u.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY" | "FTP_PROXY" | "SANDBOX_ID"
-            | "OPENSSL_CONF" | "OPENSSL_ENGINES" | "OPENSSL_MODULES" | "GCONV_PATH" | "LOCPATH" | "HOSTALIASES"
-            | "BASH_ENV" | "ENV" | "PYTHONSTARTUP" | "NODE_OPTIONS" | "GIT_SSH_COMMAND")
+    crate::runtime::is_forbidden_cli_bound_env_key(&u)
+        || u.starts_with("RSANDBOX_")
+        || u.starts_with("RSANDBOXD_")
+        || matches!(
+            u.as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY" | "FTP_PROXY"
+                | "SANDBOX_ID" | "PYTHONSTARTUP" | "NODE_OPTIONS" | "GIT_SSH_COMMAND"
+        )
 }
 
 fn normalize_sha256_digest(raw: &str) -> Result<String> {
@@ -1055,75 +1066,76 @@ fn enforce_https_unless_insecure(url: &str, insecure_http: bool) -> Result<()> {
     Err(SandboxError::invalid_arg(format!("unsupported URL scheme in '{url}'")))
 }
 
-fn is_forbidden_ssrf_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || a == 0
-                // CGNAT / shared address space (100.64.0.0/10, including cloud metadata 100.100.100.200)
-                || (a == 100 && (b & 0b1100_0000) == 64)
+/// Single-resolution SSRF-safe socket resolver for `ureq`: resolves `netloc` once and
+/// rejects loopback names and any RFC 6890 non-public IP (`crate::config::is_private_or_special_ip`),
+/// eliminating DNS rebinding TOCTOU between validation and TCP dial.
+pub fn resolve_public_socket_addrs(netloc: &str) -> io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let host = if let Some(rest) = netloc.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(netloc)
+    } else {
+        netloc.rsplit_once(':').map(|(h, _)| h).unwrap_or(netloc)
+    };
+    let host_trim = host.trim_end_matches('.');
+    if host_trim.is_empty()
+        || host_trim.eq_ignore_ascii_case("localhost")
+        || host_trim.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing non-public loopback host '{host}'"),
+        ));
+    }
+    let addrs: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("remote host '{host}' resolved to no addresses"),
+        ));
+    }
+    for addr in &addrs {
+        if crate::config::is_private_or_special_ip(addr.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing non-public IP address '{}' resolved for '{host}'", addr.ip()),
+            ));
         }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(mapped));
-            }
-            if let Some(compat) = v6.to_ipv4() {
-                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(compat));
-            }
-            let s0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s0 & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (s0 & 0xffc0) == 0xfe80 // link-local fe80::/10
-        }
+    }
+    Ok(addrs)
+}
+
+pub(super) struct PublicOnlyResolver;
+
+impl ureq::Resolver for PublicOnlyResolver {
+    fn resolve(&self, netloc: &str) -> io::Result<Vec<std::net::SocketAddr>> {
+        resolve_public_socket_addrs(netloc)
     }
 }
 
-pub(super) fn validate_public_remote_url(url: &str, insecure_http: bool) -> Result<()> {
+/// Validates remote URL scheme, origin syntax, loopback names, and literal RFC 6890 non-public IPs.
+/// Hostname DNS resolution + IP verification is enforced atomically at dial time by `PublicOnlyResolver`.
+pub fn validate_public_remote_url(url: &str, insecure_http: bool) -> Result<()> {
     enforce_https_unless_insecure(url, insecure_http)?;
+    let origin = parse_url_origin(url)?;
     if insecure_http {
         return Ok(());
     }
-    let origin = parse_url_origin(url)?;
     let host_trim = origin.host.trim_end_matches('.');
-    if host_trim.eq_ignore_ascii_case("localhost") || host_trim.ends_with(".localhost") {
+    if host_trim.is_empty()
+        || host_trim.eq_ignore_ascii_case("localhost")
+        || host_trim.to_ascii_lowercase().ends_with(".localhost")
+    {
         return Err(SandboxError::registry(format!(
-            "refusing redirect/auth URL '{url}' targeting loopback host '{}'",
+            "refusing remote URL '{url}' targeting loopback host '{}'",
             origin.host
         )));
     }
-    if let Ok(ip) = host_trim.parse::<std::net::IpAddr>() {
-        if is_forbidden_ssrf_ip(ip) {
-            return Err(SandboxError::registry(format!(
-                "refusing redirect/auth URL '{url}' targeting non-public IP address '{ip}'"
-            )));
-        }
-        return Ok(());
-    }
-    use std::net::ToSocketAddrs;
-    let addrs = (host_trim, origin.port).to_socket_addrs().map_err(|e| {
-        SandboxError::registry(format!("failed to resolve remote host '{}' for '{url}': {e}", origin.host))
-    })?;
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
-        if is_forbidden_ssrf_ip(addr.ip()) {
-            return Err(SandboxError::registry(format!(
-                "refusing redirect/auth URL '{url}' resolving to non-public IP address '{}'",
-                addr.ip()
-            )));
-        }
-    }
-    if !saw_any {
-        return Err(SandboxError::registry(format!("remote host '{}' resolved to no addresses", origin.host)));
+    if let Ok(ip) = host_trim.parse::<std::net::IpAddr>()
+        && crate::config::is_private_or_special_ip(ip)
+    {
+        return Err(SandboxError::registry(format!(
+            "refusing remote URL '{url}' targeting non-public IP address '{ip}'"
+        )));
     }
     Ok(())
 }
@@ -1160,7 +1172,11 @@ pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Result<Str
     let host_fmt = if origin.host.contains(':') { format!("[{}]", origin.host) } else { origin.host.clone() };
     let is_def = (origin.scheme == "https" && origin.port == 443) || (origin.scheme == "http" && origin.port == 80);
     let origin_prefix = if is_def { format!("{}://{host_fmt}", origin.scheme) } else { format!("{}://{host_fmt}:{}", origin.scheme, origin.port) };
-    if let Some(scheme_rel) = loc.strip_prefix("//") { return Ok(format!("{}://{scheme_rel}", origin.scheme)); }
+    if let Some(scheme_rel) = loc.strip_prefix("//") {
+        let full = format!("{}://{scheme_rel}", origin.scheme);
+        parse_url_origin(&full)?;
+        return Ok(full);
+    }
     if loc.starts_with('/') { return Ok(format!("{origin_prefix}{loc}")); }
     let base_no_query = &base_url[..base_url.find(['?', '#']).unwrap_or(base_url.len())];
     if loc.starts_with('?') { return Ok(format!("{base_no_query}{loc}")); }
@@ -1313,5 +1329,26 @@ mod tests {
         assert!(validate_public_remote_url("http://127.0.0.1:5000/v2/", true).is_ok());
         // Public IP literal over HTTPS is permitted.
         assert!(validate_public_remote_url("https://1.1.1.1/token", false).is_ok());
+        // RT-02: RFC 6890 IPv6 transition/special ranges & scheme-relative authority confusion must be blocked.
+        for extra_bad in [
+            "https://[64:ff9b::169.254.169.254]/token",
+            "https://[64:ff9b:1::1]/token",
+            "https://[2002:a9fe:a9fe::1]/token",
+            "https://[2001:0000::1]/token",
+            "https://[::ffff:0:169.254.169.254]/token",
+            "https://[fec0::1]/token",
+            "https://[100::1]/token",
+            "https://[2001:2::1]/token",
+            "https://[2001:db8::1]/token",
+            "https://198.18.0.1/token",
+            "https://240.0.0.1/token",
+        ] {
+            assert!(
+                validate_public_remote_url(extra_bad, false).is_err(),
+                "RFC 6890 special URL '{extra_bad}' must be rejected"
+            );
+        }
+        assert!(resolve_redirect_url("https://registry.example/v2/", "//evil@registry.example/x").is_err());
+        assert!(resolve_redirect_url("https://registry.example/v2/", "//[::1]garbage/x").is_err());
     }
 }

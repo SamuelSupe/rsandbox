@@ -1,6 +1,11 @@
-pub(crate) const LOCKED_RO_LIB_PREFIXES: &[&str] = &[
-    "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/lib64",
-];
+use crate::runtime::linux::{LOCKED_RO_LIB_PREFIXES, unescape_mountinfo_path};
+use std::io::{BufRead, BufReader, Read};
+use std::net::Ipv4Addr;
+
+pub const MAX_PROC_SMAPS_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketProto { Tcp, Udp }
 
 /// Strict allowlist for file-backed executable memory mappings when `/proc/<pid>/map_files/<addr>`
 /// is not kernel-inspectable (e.g. rootless userns `EACCES`). Rejects any deleted, relative,
@@ -23,25 +28,6 @@ pub fn is_allowed_cli_exec_mapping(mapped_path: &str, bound_cli_path: &str) -> b
         || LOCKED_RO_LIB_PREFIXES.iter().any(|p| mapped_path.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
 }
 
-fn unescape_mountinfo_field(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
-        {
-            out.push(((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0'));
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Checks `/proc/<pid>/mountinfo` to verify whether the topmost mount covering `mapped_path`
 /// has the `ro` flag (either mount-level or superblock-level). Fails closed (`false`) if no
 /// matching read-only mount exists.
@@ -55,7 +41,7 @@ pub fn is_mountinfo_path_readonly(mountinfo: &str, mapped_path: &str) -> bool {
         let Some(raw_mp) = pre_fields.nth(4) else { continue };
         let Some(mnt_opts) = pre_fields.next() else { continue };
         let Some(super_opts) = post.split(' ').nth(2) else { continue };
-        let mp = unescape_mountinfo_field(raw_mp);
+        let mp = unescape_mountinfo_path(raw_mp);
         let norm_mp = if mp == "/" { "/" } else { mp.trim_end_matches('/') };
         let matches = norm_path == norm_mp
             || norm_mp == "/"
@@ -80,12 +66,38 @@ pub fn is_mountinfo_path_readonly(mountinfo: &str, mapped_path: &str) -> bool {
 pub fn check_smaps_exec_mappings(
     smaps: &str,
     bound_cli_path: &str,
+    is_ro_mapping: impl FnMut(&str, &str) -> bool,
+) -> Option<&'static str> {
+    check_smaps_exec_mappings_reader(std::io::Cursor::new(smaps.as_bytes()), usize::MAX, bound_cli_path, is_ro_mapping)
+}
+
+/// Bounded streaming `/proc/<pid>/smaps` validator (prevents host OOM on VMA-dense guests).
+/// Fails closed with `CLI_PROC_UNREADABLE` if the stream exceeds `max_bytes` or errors.
+pub fn check_smaps_exec_mappings_reader<R: Read>(
+    reader: R,
+    max_bytes: usize,
+    bound_cli_path: &str,
     mut is_ro_mapping: impl FnMut(&str, &str) -> bool,
 ) -> Option<&'static str> {
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut br = BufReader::with_capacity(16 * 1024, reader.take(cap));
+    let mut line = String::with_capacity(256);
+    let mut total_bytes: usize = 0;
     let mut in_checked_exec_vma = false;
     let mut saw_any_vma = false;
-    for line in smaps.lines() {
-        let mut fields = line.split_whitespace();
+    loop {
+        line.clear();
+        let n = match br.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Some("CLI_PROC_UNREADABLE"),
+        };
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > max_bytes {
+            return Some("CLI_PROC_UNREADABLE");
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let mut fields = trimmed.split_whitespace();
         let Some(first) = fields.next() else { continue };
         let is_vma_header = !first.ends_with(':') && first.contains('-');
         if is_vma_header {
@@ -95,7 +107,7 @@ pub fn check_smaps_exec_mappings(
             if !perms.contains('x') { continue; }
             if perms.contains('w') { return Some("CLI_TAMPERED_RWX_MAPPING"); }
             // Extract optional 6th column (pathname, preserving internal spaces).
-            let mut rest = line.trim_start();
+            let mut rest = trimmed.trim_start();
             let mut has_path = true;
             for _ in 0..5 {
                 match rest.find(char::is_whitespace) {
@@ -122,9 +134,107 @@ pub fn check_smaps_exec_mappings(
     None
 }
 
+#[inline]
+fn encode_u32_hex_upper(v: u32) -> [u8; 8] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    std::array::from_fn(|i| HEX[((v >> ((7 - i) * 4)) & 0xF) as usize])
+}
+
+#[inline]
+fn ipv4_proc_hex_bytes(ip: Ipv4Addr) -> [u8; 8] { encode_u32_hex_upper(u32::from_ne_bytes(ip.octets())) }
+
+#[inline]
+fn matches_v6_for_v4(v6_hex: &str, v4_hex: &[u8; 8], allow_unspecified: bool) -> bool {
+    let b = v6_hex.as_bytes();
+    if b.len() != 32 { return false; }
+    if allow_unspecified && b == b"00000000000000000000000000000000" { return true; }
+    let v4_mapped_word = encode_u32_hex_upper(u32::from_ne_bytes([0x00, 0x00, 0xFF, 0xFF]));
+    if &b[..16] == b"0000000000000000" && b[16..24].eq_ignore_ascii_case(&v4_mapped_word) && b[24..32].eq_ignore_ascii_case(v4_hex) {
+        return true;
+    }
+    let loopback_v4_hex = ipv4_proc_hex_bytes(Ipv4Addr::LOCALHOST);
+    let v6_lo_word = encode_u32_hex_upper(u32::from_ne_bytes([0x00, 0x00, 0x00, 0x01]));
+    v4_hex.eq_ignore_ascii_case(&loopback_v4_hex) && &b[..24] == b"000000000000000000000000" && b[24..32].eq_ignore_ascii_case(&v6_lo_word)
+}
+
+/// Parses a `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` table and returns matching `(inode, specificity)`
+/// entries (`specificity`: 2 = exact local+remote tuple, 1 = exact local IP, 0 = wildcard local IP).
+pub fn parse_proc_net_matching_inodes(
+    content: &str,
+    is_v6: bool,
+    proto: SocketProto,
+    peer_ip: Ipv4Addr,
+    peer_port: u16,
+    local_ip: Ipv4Addr,
+    local_port: u16,
+) -> Vec<(u64, u8)> {
+    let (peer_ip_hex, local_ip_hex) = (ipv4_proc_hex_bytes(peer_ip), ipv4_proc_hex_bytes(local_ip));
+    let (peer_port_hex, local_port_hex) = (format!("{peer_port:04X}"), format!("{local_port:04X}"));
+    let unspec_ip = if is_v6 { "00000000000000000000000000000000" } else { "00000000" };
+    let match_ip_exact = |raw: &str, expected: &[u8; 8]| {
+        if is_v6 { matches_v6_for_v4(raw, expected, false) } else { raw.as_bytes().eq_ignore_ascii_case(expected) }
+    };
+    let mut out = Vec::new();
+    for line in content.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let (Some(local_addr), Some(rem_addr), Some(st)) = (cols.nth(1), cols.next(), cols.next()) else { continue; };
+        let (Some((l_ip, l_port)), Some((r_ip, r_port))) = (local_addr.split_once(':'), rem_addr.split_once(':')) else { continue; };
+        if !l_port.eq_ignore_ascii_case(&peer_port_hex) { continue; }
+        let spec = match proto {
+            SocketProto::Tcp => {
+                if matches!(st, "01" | "04" | "05" | "08")
+                    && match_ip_exact(l_ip, &peer_ip_hex)
+                    && match_ip_exact(r_ip, &local_ip_hex)
+                    && r_port.eq_ignore_ascii_case(&local_port_hex)
+                {
+                    Some(2u8)
+                } else {
+                    None
+                }
+            }
+            SocketProto::Udp => {
+                let l_exact = match_ip_exact(l_ip, &peer_ip_hex);
+                let l_wild = !l_exact && l_ip == unspec_ip;
+                if !l_exact && !l_wild {
+                    None
+                } else if match_ip_exact(r_ip, &local_ip_hex) && r_port.eq_ignore_ascii_case(&local_port_hex) {
+                    Some(if l_exact { 2u8 } else { 1u8 })
+                } else if r_ip == unspec_ip && r_port == "0000" {
+                    Some(if l_exact { 1u8 } else { 0u8 })
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(s) = spec
+            && let Some(ino_str) = cols.nth(5)
+            && let Ok(ino) = ino_str.parse::<u64>()
+            && ino > 0
+        {
+            out.push((ino, s));
+        }
+    }
+    out
+}
+
+/// Orders candidate socket inodes by descending specificity (deduplicated) for fail-closed caller verification.
+pub fn rank_candidate_socket_inodes(mut candidates: Vec<(u64, u8)>) -> Vec<u64> {
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut out = Vec::with_capacity(candidates.len());
+    for (ino, _) in candidates {
+        if !out.contains(&ino) {
+            out.push(ino);
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{check_smaps_exec_mappings, is_mountinfo_path_readonly};
+    use super::{
+        MAX_PROC_SMAPS_BYTES, SocketProto, check_smaps_exec_mappings_reader,
+        is_mountinfo_path_readonly, parse_proc_net_matching_inodes, rank_candidate_socket_inodes,
+    };
     use crate::config::CliNetBinding;
     use crate::image::sha256_file;
     use crate::util::lock_unpoisoned;
@@ -135,9 +245,6 @@ mod imp {
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum SocketProto { Tcp, Udp }
 
     #[derive(Debug, Clone)]
     pub enum CallerCheckResult {
@@ -178,13 +285,35 @@ mod imp {
             local_ip: Ipv4Addr,
             local_port: u16,
         ) -> CallerCheckResult {
-            let sock_inode = (0..3).find_map(|attempt| {
-                let found = find_socket_inode_in_netns(self.stage2_host_pid, proto, peer_ip, peer_port, local_ip, local_port);
-                if found.is_none() && attempt < 2 { std::thread::yield_now(); }
-                found
+            let inodes = (0..3).find_map(|attempt| {
+                let found = find_socket_inodes_in_netns(self.stage2_host_pid, proto, peer_ip, peer_port, local_ip, local_port);
+                if found.is_empty() {
+                    if attempt < 2 { std::thread::yield_now(); }
+                    None
+                } else {
+                    Some(found)
+                }
             });
-            let Some(inode) = sock_inode else { return CallerCheckResult::UnresolvedSocket; };
-            self.verify_socket_inode(inode, None)
+            let Some(inodes) = inodes else { return CallerCheckResult::UnresolvedSocket; };
+            // Verify EVERY matching socket inode (ordered by descending tuple specificity) so an
+            // unbound/tampered process sharing a UDP port with a wildcard bound CLI can never slip through.
+            let mut primary_auth: Option<CallerCheckResult> = None;
+            let mut primary_cli: Option<String> = None;
+            for inode in inodes {
+                match self.verify_socket_inode(inode, primary_cli.as_deref()) {
+                    CallerCheckResult::Authorized { cli_path, binding, sock_inode } => {
+                        if primary_auth.is_none() {
+                            primary_cli = Some(cli_path.clone());
+                            primary_auth = Some(CallerCheckResult::Authorized { cli_path, binding, sock_inode });
+                        }
+                    }
+                    denied @ (CallerCheckResult::Tampered { .. } | CallerCheckResult::Unbound { .. }) => {
+                        return denied;
+                    }
+                    CallerCheckResult::UnresolvedSocket => {}
+                }
+            }
+            primary_auth.unwrap_or(CallerCheckResult::UnresolvedSocket)
         }
 
         /// Verifies that every live sandbox PID currently holding `socket:[inode]` is an untampered
@@ -264,78 +393,22 @@ mod imp {
         }
     }
 
-    #[inline]
-    fn encode_u32_hex_upper(v: u32) -> [u8; 8] {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        std::array::from_fn(|i| HEX[((v >> ((7 - i) * 4)) & 0xF) as usize])
-    }
-
-    #[inline]
-    fn ipv4_proc_hex_bytes(ip: Ipv4Addr) -> [u8; 8] { encode_u32_hex_upper(u32::from_ne_bytes(ip.octets())) }
-
-    #[inline]
-    fn matches_v6_for_v4(v6_hex: &str, v4_hex: &[u8; 8], allow_unspecified: bool) -> bool {
-        let b = v6_hex.as_bytes();
-        if b.len() != 32 { return false; }
-        if allow_unspecified && b == b"00000000000000000000000000000000" { return true; }
-        let v4_mapped_word = encode_u32_hex_upper(u32::from_ne_bytes([0x00, 0x00, 0xFF, 0xFF]));
-        if &b[..16] == b"0000000000000000" && b[16..24].eq_ignore_ascii_case(&v4_mapped_word) && b[24..32].eq_ignore_ascii_case(v4_hex) {
-            return true;
-        }
-        let loopback_v4_hex = ipv4_proc_hex_bytes(Ipv4Addr::LOCALHOST);
-        let v6_lo_word = encode_u32_hex_upper(u32::from_ne_bytes([0x00, 0x00, 0x00, 0x01]));
-        v4_hex.eq_ignore_ascii_case(&loopback_v4_hex) && &b[..24] == b"000000000000000000000000" && b[24..32].eq_ignore_ascii_case(&v6_lo_word)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn scan_proc_net_table(
-        path: &str,
-        is_v6: bool,
-        proto: SocketProto,
-        peer_ip_hex: &[u8; 8],
-        peer_port_hex: &str,
-        local_ip_hex: &[u8; 8],
-        local_port_hex: &str,
-    ) -> Option<u64> {
-        let content = fs::read_to_string(path).ok()?;
-        let unspec_ip = if is_v6 { "00000000000000000000000000000000" } else { "00000000" };
-        let match_ip = |raw: &str, expected: &[u8; 8], allow_unspec: bool| {
-            if is_v6 { matches_v6_for_v4(raw, expected, allow_unspec) }
-            else { raw.as_bytes().eq_ignore_ascii_case(expected) || (allow_unspec && raw == "00000000") }
-        };
-        for line in content.lines().skip(1) {
-            let mut cols = line.split_whitespace();
-            let (Some(local_addr), Some(rem_addr), Some(st)) = (cols.nth(1), cols.next(), cols.next()) else { continue; };
-            let (Some((l_ip, l_port)), Some((r_ip, r_port))) = (local_addr.split_once(':'), rem_addr.split_once(':')) else { continue; };
-            if !l_port.eq_ignore_ascii_case(peer_port_hex) { continue; }
-            let tuple_match = match proto {
-                SocketProto::Tcp => matches!(st, "01" | "04" | "05" | "08")
-                    && match_ip(l_ip, peer_ip_hex, false) && match_ip(r_ip, local_ip_hex, false)
-                    && r_port.eq_ignore_ascii_case(local_port_hex),
-                SocketProto::Udp => match_ip(l_ip, peer_ip_hex, true)
-                    && ((r_ip == unspec_ip && r_port == "0000") || (match_ip(r_ip, local_ip_hex, false) && r_port.eq_ignore_ascii_case(local_port_hex))),
-            };
-            if tuple_match && let Some(ino_str) = cols.nth(5) && let Ok(ino) = ino_str.parse::<u64>() && ino > 0 {
-                return Some(ino);
-            }
-        }
-        None
-    }
-
-    fn find_socket_inode_in_netns(
+    fn find_socket_inodes_in_netns(
         netns_pid: i32,
         proto: SocketProto,
         peer_ip: Ipv4Addr,
         peer_port: u16,
         local_ip: Ipv4Addr,
         local_port: u16,
-    ) -> Option<u64> {
-        let (peer_ip_hex, local_ip_hex) = (ipv4_proc_hex_bytes(peer_ip), ipv4_proc_hex_bytes(local_ip));
-        let (peer_port_hex, local_port_hex) = (format!("{peer_port:04X}"), format!("{local_port:04X}"));
+    ) -> Vec<u64> {
         let tables = match proto { SocketProto::Tcp => [("tcp", false), ("tcp6", true)], SocketProto::Udp => [("udp", false), ("udp6", true)] };
-        tables.into_iter().find_map(|(tbl, is_v6)| {
-            scan_proc_net_table(&format!("/proc/{netns_pid}/net/{tbl}"), is_v6, proto, &peer_ip_hex, &peer_port_hex, &local_ip_hex, &local_port_hex)
-        })
+        let mut all = Vec::new();
+        for (tbl, is_v6) in tables {
+            if let Ok(content) = fs::read_to_string(format!("/proc/{netns_pid}/net/{tbl}")) {
+                all.extend(parse_proc_net_matching_inodes(&content, is_v6, proto, peer_ip, peer_port, local_ip, local_port));
+            }
+        }
+        rank_candidate_socket_inodes(all)
     }
 
     fn collect_sandbox_pids(root_pid: i32) -> Vec<i32> {
@@ -418,9 +491,9 @@ mod imp {
             }
         }
 
-        let Ok(smaps) = fs::read_to_string(format!("/proc/{pid}/smaps")) else { return Some("CLI_PROC_UNREADABLE"); };
+        let Ok(smaps_file) = fs::File::open(format!("/proc/{pid}/smaps")) else { return Some("CLI_PROC_UNREADABLE"); };
         let mut mountinfo_cache: Option<Option<String>> = None;
-        check_smaps_exec_mappings(&smaps, bound_cli_path, |addr_range, mapped_path| {
+        check_smaps_exec_mappings_reader(smaps_file, MAX_PROC_SMAPS_BYTES, bound_cli_path, |addr_range, mapped_path| {
             let map_file = format!("/proc/{pid}/map_files/{addr_range}");
             match nix::sys::statvfs::statvfs(map_file.as_str()) {
                 Ok(vfs) => vfs.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY),
@@ -444,7 +517,7 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{CallerCheckResult, CallerVerifier, SocketProto};
+pub use imp::{CallerCheckResult, CallerVerifier};
 
 #[cfg(test)]
 mod tests {

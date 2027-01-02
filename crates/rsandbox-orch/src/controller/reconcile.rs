@@ -89,6 +89,9 @@ impl ControllerEngine {
 
         let sbx = match self.backend_begin_shutdown(id_or_name, &req, expected_state, idle_only).await {
             Ok(PgShutdownDecision::AlreadyDone(done)) => {
+                if matches!(req.mode, ShutdownMode::Hibernate | ShutdownMode::Destroy) {
+                    self.redactor_cache.invalidate_sandbox(&done.id);
+                }
                 crate::telemetry::record_span_context(Some(&done.id), done.assigned_node.as_deref(), Some(done.lease_epoch));
                 record_m(true);
                 return Ok(done);
@@ -142,6 +145,9 @@ impl ControllerEngine {
             match performed {
                 Ok(new_rev) => match ctrl.backend_complete_shutdown(&sbx.id, req.mode, sbx.lease_epoch, sbx.shutdown_generation, target_node_id.as_deref(), new_rev, None, into_migrating).await {
                     Ok(final_sbx) => {
+                        if matches!(req.mode, ShutdownMode::Hibernate | ShutdownMode::Destroy) {
+                            ctrl.redactor_cache.invalidate_sandbox(&sbx.id);
+                        }
                         if emit_metric {
                             crate::telemetry::record_shutdown(mode_label, "ok");
                             tracing::info!(
@@ -227,6 +233,7 @@ impl ControllerEngine {
     }
 
     pub async fn run_reconcile_tick(self: &Arc<Self>) {
+        self.redactor_cache.prune_expired();
         if *self.shutdown_tx.borrow() || !self.run_ha_heartbeat_tick().await || *self.shutdown_tx.borrow() { return; }
         if let Some(ref pg) = self.pg { let _ = pg.flush_touches().await; }
         let _ = self.backend_reconcile_housekeeping().await;

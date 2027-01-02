@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+#[cfg(not(target_os = "linux"))]
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 pub use crate::crypto::sha256_file;
@@ -583,6 +585,17 @@ fn gnu_tar_header(kind: tar::EntryType, mode: u32, size: u64) -> tar::Header {
 struct ExactLenFileReader {
     file: fs::File,
     remaining: u64,
+    #[cfg(target_os = "linux")]
+    orig_mode: Option<u32>,
+}
+#[cfg(target_os = "linux")]
+impl Drop for ExactLenFileReader {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        if let Some(orig) = self.orig_mode {
+            unsafe { let _ = libc::fchmod(self.file.as_raw_fd(), orig as libc::mode_t); }
+        }
+    }
 }
 impl Read for ExactLenFileReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -599,6 +612,245 @@ impl Read for ExactLenFileReader {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_readlinkat(dir_fd: libc::c_int, cname: &std::ffi::CStr) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut cap = 4096usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let n = unsafe { libc::readlinkat(dir_fd, cname.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 { return Err(std::io::Error::last_os_error()); }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)));
+        }
+        if cap >= 65536 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "symlink target exceeds 64 KiB"));
+        }
+        cap *= 2;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_is_overlay_opaque_at(dir_fd: libc::c_int, cname: &std::ffi::CStr) -> bool {
+    let mut path_bytes = format!("/proc/self/fd/{dir_fd}/").into_bytes();
+    path_bytes.extend_from_slice(cname.to_bytes());
+    let Ok(cpath) = std::ffi::CString::new(path_bytes) else { return false };
+    for attr in [c"user.overlay.opaque", c"trusted.overlay.opaque"] {
+        let mut buf = [0u8; 8];
+        let n = unsafe { libc::lgetxattr(cpath.as_ptr(), attr.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n == 1 && buf[0] == b'y' { return true; }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_open_reg_at_lifting_mode(
+    dir_fd: libc::c_int,
+    cname: &std::ffi::CStr,
+    root_dev: u64,
+) -> std::io::Result<(fs::File, Option<u32>)> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir_fd, cname.as_ptr(), flags) };
+    if fd >= 0 {
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if st.st_dev != root_dev {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file crossed filesystem device boundary"));
+        }
+        return Ok((file, None));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::EACCES) {
+        return Err(err);
+    }
+    let pfd = unsafe { libc::openat(dir_fd, cname.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if pfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pfile = unsafe { fs::File::from_raw_fd(pfd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(pfile.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    if st.st_dev != root_dev {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file crossed filesystem device boundary"));
+    }
+    let orig = (st.st_mode as u32) & 0o7777;
+    linux_chmod_opath_fd(pfile.as_raw_fd(), orig | 0o400)?;
+    let proc_fd = std::ffi::CString::new(format!("/proc/self/fd/{}", pfile.as_raw_fd()))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in fd path"))?;
+    let reopened = unsafe { libc::open(proc_fd.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if reopened < 0 {
+        let e2 = std::io::Error::last_os_error();
+        let _ = linux_chmod_opath_fd(pfile.as_raw_fd(), orig);
+        return Err(e2);
+    }
+    Ok((unsafe { fs::File::from_raw_fd(reopened) }, Some(orig)))
+}
+
+#[cfg(target_os = "linux")]
+fn append_dir_deterministic<W: Write>(
+    builder: &mut tar::Builder<W>,
+    src_dir: &Path,
+    archive_prefix: &Path,
+    seen_inodes: &mut HashMap<(u64, u64), PathBuf>,
+) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    struct DirRestoreHandle {
+        file: fs::File,
+        orig_mode: Option<u32>,
+    }
+    impl Drop for DirRestoreHandle {
+        fn drop(&mut self) {
+            if let Some(orig) = self.orig_mode {
+                unsafe { let _ = libc::fchmod(self.file.as_raw_fd(), orig as libc::mode_t); }
+            }
+        }
+    }
+    struct Frame {
+        dir: DirRestoreHandle,
+        depth: usize,
+        pending_dirs_rev: Vec<(std::ffi::CString, PathBuf)>,
+    }
+    fn is_benign_race(e: &std::io::Error) -> bool {
+        matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EINVAL))
+    }
+
+    let c_root = std::ffi::CString::new(src_dir.as_os_str().as_bytes())
+        .map_err(|_| SandboxError::invalid_arg("archive source directory contains NUL"))?;
+    let (root_f, root_orig) = linux_open_dir_at_lifting_mode_checked(libc::AT_FDCWD, &c_root, 0o500, 0o700, None)?;
+    let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(root_f.as_raw_fd(), &mut root_st) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let root_dev = root_st.st_dev;
+
+    fn emit_dir_entries<W: Write>(
+        builder: &mut tar::Builder<W>,
+        dir: DirRestoreHandle,
+        cur_prefix: &Path,
+        depth: usize,
+        root_dev: u64,
+        seen_inodes: &mut HashMap<(u64, u64), PathBuf>,
+    ) -> Result<Frame> {
+        if depth > crate::storage::MAX_WORKSPACE_DEPTH {
+            return Err(SandboxError::invalid_arg(format!(
+                "archive directory nesting exceeds maximum supported depth ({})",
+                crate::storage::MAX_WORKSPACE_DEPTH
+            )));
+        }
+        let dir_fd = dir.file.as_raw_fd();
+        let mut names: Vec<std::ffi::OsString> = match fs::read_dir(format!("/proc/self/fd/{dir_fd}")) {
+            Ok(rd) => rd.map(|r| r.map(|e| e.file_name())).collect::<std::io::Result<_>>()?,
+            Err(e) if is_benign_race(&e) => return Ok(Frame { dir, depth, pending_dirs_rev: Vec::new() }),
+            Err(e) => return Err(e.into()),
+        };
+        names.sort();
+        let mut child_dirs: Vec<(std::ffi::CString, PathBuf)> = Vec::new();
+        for fname in names {
+            if fname == "." || fname == ".." { continue; }
+            let Ok(cname) = std::ffi::CString::new(fname.as_bytes()) else { continue };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if is_benign_race(&err) { continue; }
+                return Err(err.into());
+            }
+            let rel = if cur_prefix == Path::new(".") { PathBuf::from(&fname) } else { cur_prefix.join(&fname) };
+            if st.st_dev != root_dev {
+                return Err(SandboxError::path_escape(format!(
+                    "refusing cross-device archive entry '{}'",
+                    rel.display()
+                )));
+            }
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFSOCK { continue; }
+            let mode = (st.st_mode as u32) & 0o7777;
+            if ftype == libc::S_IFDIR {
+                if linux_is_overlay_opaque_at(dir_fd, &cname) {
+                    builder.append_pax_extensions([("SCHILY.xattr.user.overlay.opaque", &b"y"[..])])?;
+                }
+                builder.append_data(&mut gnu_tar_header(tar::EntryType::Directory, mode, 0), &rel, std::io::empty())?;
+                child_dirs.push((cname, rel));
+            } else if ftype == libc::S_IFLNK {
+                let target = match linux_readlinkat(dir_fd, &cname) {
+                    Ok(t) => t,
+                    Err(e) if is_benign_race(&e) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                builder.append_link(&mut gnu_tar_header(tar::EntryType::Symlink, 0o777, 0), &rel, &target)?;
+            } else if ftype == libc::S_IFREG {
+                let key = (st.st_dev, st.st_ino);
+                if st.st_nlink > 1 && let Some(first_rel) = seen_inodes.get(&key) {
+                    builder.append_link(&mut gnu_tar_header(tar::EntryType::Link, mode, 0), &rel, first_rel)?;
+                    continue;
+                }
+                let (file, orig_mode) = match linux_open_reg_at_lifting_mode(dir_fd, &cname, root_dev) {
+                    Ok(pair) => pair,
+                    Err(e) if is_benign_race(&e) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let fm = file.metadata()?;
+                if !fm.file_type().is_file() || fm.dev() != root_dev { continue; }
+                let len = fm.len();
+                let mut reader = ExactLenFileReader { file, remaining: len, orig_mode };
+                builder.append_data(&mut gnu_tar_header(tar::EntryType::Regular, mode, len), &rel, &mut reader)?;
+                if st.st_nlink > 1 { seen_inodes.insert(key, rel); }
+            } else if ftype == libc::S_IFCHR && st.st_rdev == 0 {
+                let mut hdr = gnu_tar_header(tar::EntryType::Char, mode, 0);
+                let _ = hdr.set_device_major(0);
+                let _ = hdr.set_device_minor(0);
+                builder.append_data(&mut hdr, &rel, std::io::empty())?;
+            }
+        }
+        child_dirs.reverse();
+        Ok(Frame { dir, depth, pending_dirs_rev: child_dirs })
+    }
+
+    let root_frame = emit_dir_entries(
+        builder,
+        DirRestoreHandle { file: root_f, orig_mode: root_orig },
+        archive_prefix,
+        0,
+        root_dev,
+        seen_inodes,
+    )?;
+    let mut stack = vec![root_frame];
+    while let Some(top) = stack.last_mut() {
+        if let Some((cname, child_rel)) = top.pending_dirs_rev.pop() {
+            let parent_fd = top.dir.file.as_raw_fd();
+            let child_depth = top.depth + 1;
+            let (child_f, child_orig) = match linux_open_dir_at_lifting_mode_checked(parent_fd, &cname, 0o500, 0o700, Some(root_dev)) {
+                Ok(pair) => pair,
+                Err(e) if is_benign_race(&e) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let child_frame = emit_dir_entries(
+                builder,
+                DirRestoreHandle { file: child_f, orig_mode: child_orig },
+                &child_rel,
+                child_depth,
+                root_dev,
+                seen_inodes,
+            )?;
+            stack.push(child_frame);
+        } else {
+            stack.pop();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn append_dir_deterministic<W: Write>(
     builder: &mut tar::Builder<W>,
     src_dir: &Path,
@@ -644,7 +896,6 @@ fn append_dir_deterministic<W: Write>(
                     builder.append_link(&mut gnu_tar_header(tar::EntryType::Link, mode, 0), &rel, first_rel)?;
                     continue;
                 }
-                // Open with O_NOFOLLOW so a concurrent Stage 2 symlink swap cannot exfiltrate host files.
                 let open_file = |p: &Path| {
                     fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p)
                 };
@@ -663,8 +914,6 @@ fn append_dir_deterministic<W: Write>(
                 let len = fm.len();
                 let mut reader = ExactLenFileReader { file, remaining: len };
                 builder.append_data(&mut gnu_tar_header(tar::EntryType::Regular, mode, len), &rel, &mut reader)?;
-                // Record inode only AFTER the primary regular-file entry is written so skipped/vanished
-                // first hardlinks can never produce dangling hardlink targets later in the archive.
                 if meta.nlink() > 1 { seen_inodes.insert(key, rel); }
             } else if ft.is_char_device() && meta.rdev() == 0 {
                 let mut hdr = gnu_tar_header(tar::EntryType::Char, mode, 0);
@@ -796,19 +1045,34 @@ pub(crate) fn linux_open_dir_at_lifting_mode(
     required_bits: u32,
     lift_bits: u32,
 ) -> std::io::Result<(fs::File, Option<u32>)> {
+    linux_open_dir_at_lifting_mode_checked(parent_fd, cname, required_bits, lift_bits, None)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_open_dir_at_lifting_mode_checked(
+    parent_fd: libc::c_int,
+    cname: &std::ffi::CStr,
+    required_bits: u32,
+    lift_bits: u32,
+    expected_dev: Option<u64>,
+) -> std::io::Result<(fs::File, Option<u32>)> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = unsafe { libc::openat(parent_fd, cname.as_ptr(), flags) };
     if fd >= 0 {
         let dir_f = unsafe { fs::File::from_raw_fd(fd) };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(dir_f.as_raw_fd(), &mut st) } == 0 {
-            let orig = (st.st_mode as u32) & 0o7777;
-            if (orig & required_bits) != required_bits
-                && unsafe { libc::fchmod(dir_f.as_raw_fd(), (orig | lift_bits) as libc::mode_t) } == 0
-            {
-                return Ok((dir_f, Some(orig)));
-            }
+        if unsafe { libc::fstat(dir_f.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if expected_dev.is_some_and(|d| st.st_dev != d) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "directory crossed filesystem device boundary"));
+        }
+        let orig = (st.st_mode as u32) & 0o7777;
+        if (orig & required_bits) != required_bits
+            && unsafe { libc::fchmod(dir_f.as_raw_fd(), (orig | lift_bits) as libc::mode_t) } == 0
+        {
+            return Ok((dir_f, Some(orig)));
         }
         return Ok((dir_f, None));
     }
@@ -827,6 +1091,9 @@ pub(crate) fn linux_open_dir_at_lifting_mode(
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
         return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    if expected_dev.is_some_and(|d| st.st_dev != d) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "directory crossed filesystem device boundary"));
     }
     let orig = (st.st_mode as u32) & 0o7777;
     linux_chmod_opath_fd(pfile.as_raw_fd(), orig | lift_bits)?;

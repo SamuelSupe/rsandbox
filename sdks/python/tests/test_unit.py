@@ -1005,3 +1005,166 @@ def test_or31_create_new_and_fs_download() -> None:
         assert seen_bodies[0]["create_new"] is True
         assert "create_new" not in seen_bodies[1]
         assert client.fs_download("sbx-31", "/workspace/blob.bin") == b"\x00\x01\x02bin"
+
+
+@pytest.mark.asyncio
+async def test_su03_su07_su13_lease_validation_invalidation_race_and_structured_fallback() -> None:
+    import asyncio
+    from rsandbox.errors import RSandboxError, TimeoutError as RSandboxTimeoutError
+
+    cache = LeaseTicketCache(refresh_margin_secs=15.0)
+    now = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+    valid_exp = (now + timedelta(seconds=120)).isoformat()
+
+    # SU-03: invalid worker_direct_url or mismatched sandbox_id must be rejected
+    for bad_url in (
+        "ftp://worker:9000",
+        "javascript:alert(1)",
+        "http://user:pass@worker:9000",
+        "http://worker:9000?a=1",
+        "http://worker:9000#frag",
+        "http://worker:9000/bad path",
+        "http://worker:9000\nheader:1",
+    ):
+        cache.put("sbx-1", LeaseTicket("sbx-1", "n1", 1, bad_url, "tk", valid_exp), now=now.timestamp())
+        assert cache.get("sbx-1", now=now.timestamp()) is None
+
+    cache.put("sbx-1", LeaseTicket("sbx-other", "n1", 1, "http://worker:9000", "tk", valid_exp), now=now.timestamp())
+    assert cache.get("sbx-1", now=now.timestamp()) is None
+
+    # SU-07: expired ticket must not be returned by get_or_mint_sync
+    expired_exp = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    got_expired = cache.get_or_mint_sync(
+        "sbx-exp",
+        lambda: LeaseTicket("sbx-exp", "n1", 1, "http://worker:9000", "tk-exp", expired_exp),
+    )
+    assert got_expired is None
+    assert cache.get("sbx-exp") is None
+
+    # SU-07: in-flight async mint racing unconditional invalidate() must NOT repopulate cache
+    mint_started = asyncio.Event()
+    release_mint = asyncio.Event()
+
+    async def slow_mint() -> LeaseTicket:
+        mint_started.set()
+        await release_mint.wait()
+        return LeaseTicket(
+            "sbx-race-inv",
+            "n1",
+            1,
+            "http://worker:9000",
+            "tk-stale",
+            (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat(),
+        )
+
+    mint_task = asyncio.create_task(cache.get_or_mint_async("sbx-race-inv", slow_mint))
+    await mint_started.wait()
+    cache.invalidate("sbx-race-inv")
+    release_mint.set()
+    assert await mint_task is None
+    assert cache.get("sbx-race-inv") is None
+
+    # SU-13: X-Rsandbox-Fallback-Safe header takes precedence over legacy message substrings
+    ctrl_exec_hits = 0
+    worker_mode = {"headers": {"X-Rsandbox-Fallback-Safe": "pre-exec"}, "status": 409, "body": {"error": {"code": "CONFLICT", "message": "opaque wording"}}}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal ctrl_exec_hits
+        url = str(request.url)
+        if url.endswith("/lease-ticket"):
+            return httpx.Response(200, json={
+                "sandbox_id": "sbx-fb", "node_id": "n1", "lease_epoch": 1,
+                "worker_direct_url": "http://w.local:9100", "ticket": "tk-fb",
+                "expires_at": "2099-01-01T00:00:00Z",
+            })
+        if url == "http://w.local:9100/worker/v1/sandboxes/sbx-fb/exec":
+            return httpx.Response(worker_mode["status"], json=worker_mode["body"], headers=worker_mode["headers"])
+        if url == "http://w.local:9100/worker/v1/sandboxes/sbx-fb/fs/download":
+            raise httpx.ReadTimeout("worker download timed out")
+        if url == "http://w.local:9100/worker/v1/sandboxes/sbx-fb/exec/stream":
+            class FailingErrStream(httpx.SyncByteStream):
+                def __iter__(self):
+                    raise httpx.RemoteProtocolError("broken 500 body")
+            return httpx.Response(500, stream=FailingErrStream())
+        if url == "http://ctrl.local:8080/v1/sandboxes/sbx-fb/exec":
+            ctrl_exec_hits += 1
+            return httpx.Response(200, json={
+                "sandbox_id": "sbx-fb", "exec_id": "e1", "node_id": "n1", "lease_epoch": 2,
+                "exit_code": 0, "signal": None, "timed_out": False, "oom_killed": False,
+                "duration_ms": 1, "stdout": "ok", "stderr": "",
+            })
+        if url == "http://ctrl.local:8080/v1/sandboxes/sbx-fb/fs/download":
+            raise AssertionError("fs_download must not silently retry on ReadTimeout")
+        raise AssertionError(f"unexpected: {url}")
+
+    with RSandboxClient("http://ctrl.local:8080", direct_worker=True, http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        assert client.exec("sbx-fb", ["/bin/true"]).stdout == "ok"
+        assert ctrl_exec_hits == 1
+
+        # Explicit non-pre-exec header blocks fallback even if message has legacy substring
+        worker_mode = {
+            "headers": {"X-Rsandbox-Fallback-Safe": "post-exec"},
+            "status": 409,
+            "body": {"error": {"code": "LEASE_FENCED", "message": "lease epoch mismatch"}},
+        }
+        with pytest.raises(RSandboxError):
+            client.exec("sbx-fb", ["/bin/true"])
+        assert ctrl_exec_hits == 1
+
+        # SU-07: fs_download ReadTimeout raises RSandboxTimeoutError without controller retry
+        with pytest.raises(RSandboxTimeoutError):
+            client.fs_download("sbx-fb", "/workspace/big.bin")
+
+        # SU-07: direct stream resp.read() transport error wraps into RSandboxError
+        with pytest.raises(RSandboxError):
+            list(client.exec_stream("sbx-fb", ["/bin/true"]))
+
+
+def test_su11_python_adapter_close_during_create_and_strict_arg_validation() -> None:
+    import threading
+    import time
+
+    create_entered = threading.Event()
+    release_create = threading.Event()
+    closed_sessions: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/v1/sandboxes/sbx-ad2"):
+            return httpx.Response(200, json={"id": "sbx-ad2", "profile": "p1", "state": "running", "encrypted": False})
+        if request.method == "POST" and url.endswith("/sessions"):
+            create_entered.set()
+            release_create.wait(timeout=2.0)
+            return httpx.Response(200, json={"session_id": "sess-race", "sandbox_id": "sbx-ad2", "kind": "shell", "status": "running"})
+        if request.method == "DELETE" and url.endswith("/sessions/sess-race"):
+            closed_sessions.append("sess-race")
+            return httpx.Response(200, json={"closed": True})
+        raise AssertionError(f"unexpected: {request.method} {url}")
+
+    with RSandboxClient("http://ctrl.local:8080", direct_worker=False, http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        sbx = client.sandbox("sbx-ad2")
+        oai = build_openai_tools(sbx, include_shell=True, include_services=True, include_sqlite=True)
+
+        # Strict argument validation rejects bad types/enums before hitting HTTP
+        assert "error" in json.loads(oai.execute_tool_call("fs_write", {"path": "/workspace/a", "content": "hi", "encoding": "latin1"}))
+        assert "error" in json.loads(oai.execute_tool_call("service_manage", {"action": "start", "name": "web", "command": ["/bin/sh", 123]}))
+        assert "error" in json.loads(oai.execute_tool_call("fs_patch", {"path": "/workspace/a", "edits": "bad"}))
+        assert "error" in json.loads(oai.execute_tool_call("fs_patch", {"path": "/workspace/a", "edits": [{"old_string": "", "new_string": "x"}]}))
+        assert "error" in json.loads(oai.execute_tool_call("sqlite_exec", {"statements": [{"sql": ""}]}))
+
+        # Race: close() while sessions.create() is in-flight must close newly created session with zero leak
+        result_holder: list[str] = []
+        t_exec = threading.Thread(target=lambda: result_holder.append(oai.execute_tool_call("shell_exec", {"code": "echo 1"})))
+        t_exec.start()
+        assert create_entered.wait(timeout=2.0)
+
+        close_done = threading.Event()
+        t_close = threading.Thread(target=lambda: (oai.close(), close_done.set()))
+        t_close.start()
+        time.sleep(0.05)
+        release_create.set()
+        t_exec.join(timeout=2.0)
+        t_close.join(timeout=2.0)
+        assert close_done.is_set()
+        assert closed_sessions == ["sess-race"]
+        assert "closed" in json.loads(result_holder[0])["error"].lower()

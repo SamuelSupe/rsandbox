@@ -3787,14 +3787,33 @@ async fn mcp_progress_cancel_and_coding_agent_session_linux_e2e() {
         .to_string();
     let pinned_mcp = format!("{base_url}/mcp/sandboxes/{sbx_id}");
 
+    // 0) Establish an MCP session so SSE progress & cancellation are scoped to Mcp-Session-Id.
+    let (init_st, init_sid, init_body) = http_post_raw(
+        pinned_mcp.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init-1",
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+        }),
+        mcp_auth.clone(),
+    )
+    .await;
+    assert_eq!(init_st, 200, "initialize failed: {init_body}");
+    let mcp_sid = init_sid.expect("initialize must return Mcp-Session-Id");
+    let mut mcp_session_hdrs = mcp_auth.clone();
+    mcp_session_hdrs.push(("Mcp-Session-Id".to_string(), mcp_sid.clone()));
+
     // 1) Open SSE stream to capture `notifications/progress`
     let sse_url = pinned_mcp.clone();
+    let sse_sid = mcp_sid.clone();
     let (sse_ready_tx, sse_ready_rx) = tokio::sync::oneshot::channel::<()>();
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel::<Value>(16);
     let sse_task = tokio::task::spawn_blocking(move || {
         use std::io::{BufRead, BufReader};
         let resp = ureq::get(&sse_url)
             .set("Authorization", "Bearer mcp-lin")
+            .set("Mcp-Session-Id", &sse_sid)
             .call()
             .unwrap();
         let reader = BufReader::new(resp.into_reader());
@@ -3821,7 +3840,7 @@ async fn mcp_progress_cancel_and_coding_agent_session_linux_e2e() {
 
     // 2) Start a 25-second ExecArgv call with progressToken and cancel it mid-flight via notifications/cancelled!
     let call_url = pinned_mcp.clone();
-    let call_auth = mcp_auth.clone();
+    let call_auth = mcp_session_hdrs.clone();
     let started = std::time::Instant::now();
     let call_handle = tokio::spawn(async move {
         http_post_raw(
@@ -3856,7 +3875,7 @@ async fn mcp_progress_cancel_and_coding_agent_session_linux_e2e() {
             "method": "notifications/cancelled",
             "params": { "requestId": "cancel-req-1", "reason": "test cancel" }
         }),
-        mcp_auth.clone(),
+        mcp_session_hdrs.clone(),
     )
     .await;
     assert_eq!(cst, 202);

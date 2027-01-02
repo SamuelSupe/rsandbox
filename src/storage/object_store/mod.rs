@@ -13,37 +13,20 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct ObjectMeta { pub key: String, pub size: u64, pub etag: Option<String> }
 
-/// Streams `src` into `dst` while computing its SHA-256 digest and byte count in a single pass.
-pub(crate) fn copy_file_and_sha256<W: Write>(src: &Path, dst: W) -> Result<(u64, String)> {
-    let mut reader = match std::fs::File::open(src) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let sm = std::fs::symlink_metadata(src)?;
-                if !sm.file_type().is_symlink() && sm.is_file() {
-                    let orig = sm.permissions().mode() & 0o7777;
-                    std::fs::set_permissions(src, std::fs::Permissions::from_mode(orig | 0o400))?;
-                    let open_res = std::fs::File::open(src);
-                    let _ = std::fs::set_permissions(src, std::fs::Permissions::from_mode(orig));
-                    open_res?
-                } else {
-                    return Err(e.into());
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(e.into());
-            }
-        }
-        Err(e) => return Err(e.into()),
-    };
+/// Streams `reader` into `dst` while computing its SHA-256 digest and byte count in a single pass.
+pub(crate) fn copy_reader_and_sha256<R: std::io::Read, W: Write>(mut reader: R, dst: W) -> Result<(u64, String)> {
     let mut hw = HashingWriter::new(BufWriter::with_capacity(64 * 1024, dst));
     std::io::copy(&mut reader, &mut hw)?;
     hw.flush()?;
     let (_, size, sha256) = hw.into_inner_and_hex();
     Ok((size, sha256))
+}
+
+/// Streams `src` (opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, lifting `0o400` safely on
+/// `EACCES`) into `dst` while computing its SHA-256 digest and byte count in a single pass (`ST-03`).
+pub(crate) fn copy_file_and_sha256<W: Write>(src: &Path, dst: W) -> Result<(u64, String)> {
+    let reader = crate::storage::confined::open_host_regular_file_nofollow_lifting_mode(src)?;
+    copy_reader_and_sha256(reader, dst)
 }
 
 pub trait ObjectStore: Send + Sync {
@@ -103,6 +86,35 @@ pub fn parse_object_store_config(
     )
 }
 
+pub(crate) fn validate_s3_bucket(bucket: &str) -> Result<()> {
+    if bucket.is_empty()
+        || bucket.len() > 255
+        || bucket.starts_with('.')
+        || bucket.ends_with('.')
+        || bucket.contains("..")
+        || !bucket.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(SandboxError::invalid_arg(format!(
+            "invalid S3 bucket name '{bucket}': only ASCII alphanumeric, '-', '_', and '.' are allowed"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_s3_region(region: &str) -> Result<()> {
+    if region.is_empty()
+        || region.len() > 64
+        || region.starts_with('-')
+        || region.ends_with('-')
+        || !region.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(SandboxError::invalid_arg(format!(
+            "invalid S3 region '{region}': only ASCII alphanumeric, '-', and '_' are allowed"
+        )));
+    }
+    Ok(())
+}
+
 pub fn parse_object_store_config_with_session(
     store_url: &str,
     s3_endpoint: Option<String>,
@@ -120,11 +132,19 @@ pub fn parse_object_store_config_with_session(
         return Ok(ObjectStoreBackendConfig::LocalBucket { root: PathBuf::from(rest), prefix: String::new() });
     }
     if let Some(rest) = trimmed.strip_prefix("s3://") {
-        let rest = rest.trim_matches('/');
+        if rest.starts_with('/') {
+            return Err(SandboxError::invalid_arg("s3:// URL must specify a non-empty bucket name before '/' (e.g. s3://my-bucket/prefix)"));
+        }
+        let rest = rest.trim_end_matches('/');
         if rest.is_empty() {
             return Err(SandboxError::invalid_arg("s3:// URL must specify a bucket name (e.g. s3://my-bucket/prefix)"));
         }
         let (bucket, prefix) = rest.split_once('/').map_or_else(|| (rest.to_string(), String::new()), |(b, p)| (b.to_string(), p.trim_matches('/').to_string()));
+        validate_s3_bucket(&bucket)?;
+        validate_s3_region(&s3_region)?;
+        if let Some(ref ep) = s3_endpoint {
+            s3::validate_s3_endpoint_url(ep)?;
+        }
         let access_key = s3_access_key.or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok()).unwrap_or_default();
         let secret_key = s3_secret_key.or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok()).unwrap_or_default();
         if access_key.is_empty() || secret_key.is_empty() {

@@ -50,6 +50,15 @@ export class ApiError extends Error {
 export const isAbortError = (err: unknown): boolean =>
   err instanceof DOMException ? err.name === 'AbortError' : err instanceof Error && err.name === 'AbortError';
 
+/** Returns true only for transport/network/gateway errors that indicate the controller is unreachable. */
+export function isReachabilityError(err: unknown): boolean {
+  if (isAbortError(err)) return false;
+  if (err instanceof ApiError) {
+    return err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504;
+  }
+  return true;
+}
+
 export function describeError(err: unknown): string {
   if (err instanceof ApiError) return `${err.message} (${err.code})`;
   if (err instanceof TypeError) return 'Network error: unable to reach rsandboxd controller (Failed to fetch)';
@@ -241,8 +250,13 @@ async function requestNdjson<T>(path: string, body: unknown, onEvent: (ev: T) =>
 
 /** Parses MCP response: JSON directly, or extracts JSON-RPC message if server replies text/event-stream. */
 export async function parseMcpResponse(resp: Response): Promise<Record<string, unknown>> {
+  const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
   if (!(resp.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
-    return (await resp.json()) as Record<string, unknown>;
+    const parsed: unknown = await resp.json();
+    if (!isObj(parsed)) {
+      throw new ApiError(resp.status, 'INVALID_MCP_RESPONSE', 'Expected a JSON-RPC object response');
+    }
+    return parsed;
   }
   const text = await resp.text();
   let lastJson: Record<string, unknown> | null = null;
@@ -250,7 +264,8 @@ export async function parseMcpResponse(resp: Response): Promise<Record<string, u
     const data = block.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n').trim();
     if (!data || data === '[DONE]') continue;
     try {
-      const parsed = JSON.parse(data) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(data);
+      if (!isObj(parsed)) continue;
       if ('result' in parsed || 'error' in parsed) return parsed;
       lastJson = parsed;
     } catch { /* ignore non-json SSE data */ }
@@ -318,7 +333,7 @@ export const api = {
     post<SandboxInstance>(sbx(id, '/migrate'), { target_node: target_node || null, grace_ms }),
   forkSandbox: (id: string, req: ForkSandboxRequest, idempotencyKey?: string) =>
     post<SandboxInstance>(sbx(id, '/fork'), req, { headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined }),
-  issueLeaseTicket: (id: string, ttl_secs: number) => post<LeaseTicketResponse>(sbx(id, '/lease-ticket'), { ttl_secs }),
+  issueLeaseTicket: (id: string, ttl_secs: number, signal?: AbortSignal) => post<LeaseTicketResponse>(sbx(id, '/lease-ticket'), { ttl_secs }, { signal }),
 
   // Execs
   listExecs: (id: string, signal?: AbortSignal) => requestJson<ActiveExecInfo[]>(sbx(id, '/execs'), { signal }),
@@ -458,18 +473,18 @@ export const api = {
   },
 
   // SQLite
-  dbSchema: (id: string, db_path?: string, auto_wake = true) =>
-    post<DbSchemaOutput>(sbx(id, '/db/schema'), { ...(db_path ? { db_path } : {}), auto_wake }),
-  dbQuery: (id: string, sql: string, params?: unknown, db_path?: string, max_rows = 200, auto_wake = true) =>
-    post<DbQueryOutput>(sbx(id, '/db/query'), { sql, ...(params !== undefined ? { params } : {}), ...(db_path ? { db_path } : {}), max_rows, auto_wake }),
-  dbExec: (id: string, sql: string, params?: unknown, db_path?: string, auto_wake = true) =>
-    post<DbExecOutput>(sbx(id, '/db/exec'), { sql, ...(params !== undefined ? { params } : {}), ...(db_path ? { db_path } : {}), auto_wake }),
+  dbSchema: (id: string, db_path?: string, auto_wake = true, signal?: AbortSignal) =>
+    post<DbSchemaOutput>(sbx(id, '/db/schema'), { ...(db_path ? { db_path } : {}), auto_wake }, { signal }),
+  dbQuery: (id: string, sql: string, params?: unknown, db_path?: string, max_rows = 200, auto_wake = true, signal?: AbortSignal) =>
+    post<DbQueryOutput>(sbx(id, '/db/query'), { sql, ...(params !== undefined ? { params } : {}), ...(db_path ? { db_path } : {}), max_rows, auto_wake }, { signal }),
+  dbExec: (id: string, sql: string, params?: unknown, db_path?: string, auto_wake = true, signal?: AbortSignal) =>
+    post<DbExecOutput>(sbx(id, '/db/exec'), { sql, ...(params !== undefined ? { params } : {}), ...(db_path ? { db_path } : {}), auto_wake }, { signal }),
 
   // Keychain (Admin-only, strips leading slashes to prevent double-slash URLs)
-  keychainList: (id: string, db_path?: string) =>
-    requestJson<{ keys: KeychainMeta[] }>(sbx(id, `/keychain${qs({ db_path })}`)),
-  keychainGet: (id: string, key: string, db_path?: string, raw_ref?: boolean) =>
-    requestJson<KeychainEntry>(keychainPath(id, key, db_path, raw_ref)),
+  keychainList: (id: string, db_path?: string, signal?: AbortSignal) =>
+    requestJson<{ keys: KeychainMeta[] }>(sbx(id, `/keychain${qs({ db_path })}`), { signal }),
+  keychainGet: (id: string, key: string, db_path?: string, raw_ref?: boolean, signal?: AbortSignal) =>
+    requestJson<KeychainEntry>(keychainPath(id, key, db_path, raw_ref), { signal }),
   keychainSet: (id: string, key: string, valueOrPayload: KeychainSetPayload, db_path?: string) => {
     const body = typeof valueOrPayload === 'string'
       ? { value: valueOrPayload, ...(db_path ? { db_path } : {}), auto_wake: true }

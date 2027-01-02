@@ -77,6 +77,14 @@ impl S3ObjectStore {
         creds_provider: Option<S3CredentialsProvider>,
         creds_refresh_interval: Duration,
     ) -> Result<Self> {
+        crate::storage::object_store::validate_s3_bucket(&cfg.bucket)?;
+        crate::storage::object_store::validate_s3_region(&cfg.region)?;
+        if !cfg.path_style && cfg.bucket.contains('_') {
+            return Err(SandboxError::invalid_arg(format!(
+                "invalid S3 virtual-host bucket name '{}': '_' is not allowed when path_style=false",
+                cfg.bucket
+            )));
+        }
         let raw_endpoint = cfg.endpoint.clone().unwrap_or_else(|| format!("https://s3.{}.amazonaws.com", cfg.region));
         let (scheme, authority, base_path) = parse_http_endpoint(&raw_endpoint)?;
         let agent = ureq::AgentBuilder::new()
@@ -211,7 +219,11 @@ impl S3ObjectStore {
     }
 
     fn build_target(&self, full_object_key: Option<&str>) -> (String, String, String) {
-        let host_header = if self.cfg.path_style { self.authority.clone() } else { format!("{}.{}", self.cfg.bucket, self.authority) };
+        let host_header = if self.cfg.path_style {
+            self.authority.clone()
+        } else {
+            format!("{}.{}", self.cfg.bucket.to_ascii_lowercase(), self.authority)
+        };
         let mut segments: Vec<String> = self.base_path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(|s| aws_uri_encode(s, true)).collect();
         if self.cfg.path_style { segments.push(aws_uri_encode(&self.cfg.bucket, true)); }
         if let Some(k) = full_object_key && !k.is_empty() {
@@ -708,14 +720,78 @@ fn is_retryable_ureq_err(err: &ureq::Error, idempotent_retry: bool) -> bool {
 
 fn s3_retry_backoff(attempt: usize) { std::thread::sleep(Duration::from_millis(100u64.saturating_mul(1u64 << attempt.min(4)))); }
 
+pub(crate) fn validate_s3_endpoint_url(raw: &str) -> Result<()> {
+    parse_http_endpoint(raw).map(|_| ())
+}
+
 fn parse_http_endpoint(raw: &str) -> Result<(String, String, String)> {
     let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'@' | b'\\' | b'?' | b'#')) {
+        return Err(SandboxError::invalid_arg(format!(
+            "S3 endpoint '{raw}' contains forbidden URL authority/control characters ('@', '\\\\', '?', '#', or whitespace/control)"
+        )));
+    }
     let (scheme, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") { ("https", r, ":443") }
     else if let Some(r) = trimmed.strip_prefix("http://") { ("http", r, ":80") }
     else { return Err(SandboxError::invalid_arg(format!("S3 endpoint must start with http:// or https:// (got '{raw}')"))); };
     let (authority_raw, base_path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
-    let authority = authority_raw.strip_suffix(default_port).unwrap_or(authority_raw);
-    if authority.is_empty() { return Err(SandboxError::invalid_arg(format!("empty host in S3 endpoint '{raw}'"))); }
+    if authority_raw.is_empty() {
+        return Err(SandboxError::invalid_arg(format!("empty host in S3 endpoint '{raw}'")));
+    }
+    let normalized_authority = if let Some(after_lbracket) = authority_raw.strip_prefix('[') {
+        let Some((ipv6_raw, suffix)) = after_lbracket.split_once(']') else {
+            return Err(SandboxError::invalid_arg(format!("unclosed IPv6 bracket in S3 endpoint '{raw}'")));
+        };
+        if ipv6_raw.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(SandboxError::invalid_arg(format!("invalid IPv6 address in S3 endpoint '{raw}'")));
+        }
+        let port_opt = if suffix.is_empty() {
+            None
+        } else if let Some(p_str) = suffix.strip_prefix(':') {
+            let port: u16 = p_str.parse().map_err(|_| SandboxError::invalid_arg(format!("invalid port in S3 endpoint '{raw}'")))?;
+            if port == 0 { return Err(SandboxError::invalid_arg(format!("port 0 is not allowed in S3 endpoint '{raw}'"))); }
+            Some(port)
+        } else {
+            return Err(SandboxError::invalid_arg(format!("unexpected trailing characters after IPv6 host in S3 endpoint '{raw}'")));
+        };
+        let host_lc = format!("[{}]", ipv6_raw.to_ascii_lowercase());
+        match port_opt {
+            Some(p) => format!("{host_lc}:{p}"),
+            None => host_lc,
+        }
+    } else {
+        if authority_raw.contains(['[', ']']) {
+            return Err(SandboxError::invalid_arg(format!("malformed brackets in S3 endpoint '{raw}'")));
+        }
+        let (host_raw, port_opt) = match authority_raw.split_once(':') {
+            Some((h, p_str)) => {
+                if p_str.contains(':') {
+                    return Err(SandboxError::invalid_arg(format!("unbracketed IPv6 or extra ':' in S3 endpoint '{raw}'")));
+                }
+                let port: u16 = p_str.parse().map_err(|_| SandboxError::invalid_arg(format!("invalid port in S3 endpoint '{raw}'")))?;
+                if port == 0 { return Err(SandboxError::invalid_arg(format!("port 0 is not allowed in S3 endpoint '{raw}'"))); }
+                (h, Some(port))
+            }
+            None => (authority_raw, None),
+        };
+        let host_lc = host_raw.to_ascii_lowercase();
+        if host_lc.is_empty()
+            || host_lc.starts_with('.')
+            || host_lc.ends_with('.')
+            || host_lc.contains("..")
+            || !host_lc.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return Err(SandboxError::invalid_arg(format!("invalid host '{host_raw}' in S3 endpoint '{raw}'")));
+        }
+        match port_opt {
+            Some(p) => format!("{host_lc}:{p}"),
+            None => host_lc,
+        }
+    };
+    let authority = normalized_authority.strip_suffix(default_port).unwrap_or(&normalized_authority);
+    if base_path.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err(SandboxError::invalid_arg(format!("S3 endpoint '{raw}' base path cannot contain '.' or '..'")));
+    }
     Ok((scheme.to_string(), authority.to_string(), base_path.to_string()))
 }
 
@@ -792,5 +868,77 @@ mod tests {
         assert!(page.is_truncated && page.items.len() == 1);
         assert_eq!((page.next_token.as_deref(), page.items[0].key.as_str(), page.items[0].size, page.items[0].etag.as_deref()),
             (Some("tok-next-1"), "prefix/a/b.txt", 42, Some("deadbeef")));
+    }
+
+    #[test]
+    fn st04_s3_config_validation_blocks_ssrf_injection_and_lowercases_host() {
+        let base_cfg = |bucket: &str, region: &str, endpoint: Option<&str>, path_style: bool| S3ConnectionConfig {
+            bucket: bucket.into(),
+            prefix: String::new(),
+            endpoint: endpoint.map(str::to_string),
+            region: region.into(),
+            access_key: "AKIA_TEST".into(),
+            secret_key: "SECRET_TEST".into(),
+            session_token: None,
+            path_style,
+        };
+
+        // Malicious buckets rejected.
+        for bad_bucket in ["", "evil.com#", "evil.com@", "a..b", ".leading", "trailing.", "bad/slash", "bad?q"] {
+            assert!(S3ObjectStore::new(base_cfg(bad_bucket, "us-east-1", None, true)).is_err(), "bucket '{bad_bucket}' should fail");
+            if !bad_bucket.contains('/') {
+                assert!(
+                    crate::storage::object_store::parse_object_store_config(
+                        &format!("s3://{bad_bucket}/pfx"),
+                        None,
+                        "us-east-1".into(),
+                        Some("ak".into()),
+                        Some("sk".into()),
+                        true,
+                    ).is_err(),
+                    "parse_object_store_config bucket '{bad_bucket}' should fail"
+                );
+            }
+        }
+        // Underscore allowed in path_style=true (legacy), rejected in virtual-host mode.
+        assert!(S3ObjectStore::new(base_cfg("my_bucket", "us-east-1", None, true)).is_ok());
+        assert!(S3ObjectStore::new(base_cfg("my_bucket", "us-east-1", None, false)).is_err());
+
+        // Malicious regions rejected.
+        for bad_region in ["", "us-east-1.evil.com#", "us-east-1@evil", "-bad", "bad-", "us/east"] {
+            assert!(S3ObjectStore::new(base_cfg("good-bucket", bad_region, None, true)).is_err(), "region '{bad_region}' should fail");
+        }
+
+        // Malicious endpoints rejected.
+        for bad_ep in [
+            "https://user:pass@evil.example",
+            "https://s3.example.com\\@evil.com",
+            "https://s3.example.com?foo=bar",
+            "https://s3.example.com#frag",
+            "https://s3.example.com\r\nX-Injected: 1",
+            "https://s3.example.com:0",
+            "https://[::1/bad",
+            "https://s3.example.com/a/../b",
+            "ftp://s3.example.com",
+        ] {
+            assert!(S3ObjectStore::new(base_cfg("good-bucket", "us-east-1", Some(bad_ep), true)).is_err(), "endpoint '{bad_ep}' should fail");
+        }
+
+        // Uppercase endpoint host and virtual-host bucket are canonicalized to lowercase for SigV4.
+        let store_path = S3ObjectStore::new(base_cfg("MyBucket", "us-east-1", Some("https://S3.Example.COM:443/base"), true)).unwrap();
+        let (url, host, uri) = store_path.build_target(Some("k/v"));
+        assert_eq!(host, "s3.example.com");
+        assert_eq!(url, "https://s3.example.com/base/MyBucket/k/v");
+        assert_eq!(uri, "/base/MyBucket/k/v");
+
+        let store_vhost = S3ObjectStore::new(base_cfg("MyBucket", "us-east-1", Some("http://MinIO.Local:9000"), false)).unwrap();
+        let (vurl, vhost, _) = store_vhost.build_target(Some("k/v"));
+        assert_eq!(vhost, "mybucket.minio.local:9000");
+        assert_eq!(vurl, "http://mybucket.minio.local:9000/k/v");
+
+        // IPv6 endpoint works and lowercases hex digits.
+        let store_v6 = S3ObjectStore::new(base_cfg("good-bucket", "us-east-1", Some("http://[2001:DB8::1]:9000"), true)).unwrap();
+        let (_, host_v6, _) = store_v6.build_target(Some("a"));
+        assert_eq!(host_v6, "[2001:db8::1]:9000");
     }
 }

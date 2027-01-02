@@ -112,7 +112,18 @@ function isPreConnectError(err: unknown): boolean {
   return Array.isArray(agg) && agg.length > 0 && agg.every((sub) => isPreConnectError(sub));
 }
 
-function shouldFallbackDirect(status: number, payload: unknown, idempotent: boolean): boolean {
+function assertNoRedirect(resp: Response): void {
+  if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
+    throw new RSandboxError(
+      `Unexpected HTTP redirect (${resp.status || "opaque"}) refused to prevent credential leakage`,
+      { statusCode: resp.status || 302, code: "REDIRECT_REFUSED" },
+    );
+  }
+}
+
+function shouldFallbackDirect(status: number, payload: unknown, idempotent: boolean, headers?: Headers): boolean {
+  const fbHdr = headers?.get("x-rsandbox-fallback-safe")?.trim().toLowerCase();
+  if (fbHdr) return fbHdr === "pre-exec";
   if (status === 401) return true;
   if (status === 503) return idempotent;
   const { code, message = "" } = extractErrorInfo(payload);
@@ -215,7 +226,8 @@ export class RSandboxClient {
     const body = opts?.body !== undefined ? ((headers["Content-Type"] = "application/json"), JSON.stringify(opts.body)) : undefined;
     const { signal, cleanup } = createRequestSignal(opts?.signal, opts?.timeoutMs ?? this.timeoutMs);
     try {
-      const resp = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, body, signal });
+      const resp = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, body, signal, redirect: "manual" });
+      assertNoRedirect(resp);
       return await this.decodeJson<T>(resp);
     } finally {
       cleanup();
@@ -249,7 +261,7 @@ export class RSandboxClient {
     method: string,
     suffix: string,
     opts: { accept: string; body?: unknown; idempotent: boolean; signal?: AbortSignal; timeoutMs?: number; vaultSensitive?: boolean }
-  ): Promise<{ resp: Response; cleanup: () => void } | undefined> {
+  ): Promise<{ resp: Response; signal?: AbortSignal; cleanup: () => void } | undefined> {
     validatePathSegment(sandboxId, "sandbox_id");
     if (!this.directWorker) return undefined;
     const ticket = await this.getOrMintTicket(sandboxId, opts.signal);
@@ -260,12 +272,13 @@ export class RSandboxClient {
     const body = opts.body !== undefined ? ((headers["Content-Type"] = "application/json"), JSON.stringify(opts.body)) : undefined;
     const { signal, cleanup } = createRequestSignal(opts.signal, opts.timeoutMs);
     try {
-      const resp = await this.fetchImpl(url, { method, headers, body, signal });
-      if (resp.ok) return { resp, cleanup };
+      const resp = await this.fetchImpl(url, { method, headers, body, signal, redirect: "manual" });
+      assertNoRedirect(resp);
+      if (resp.ok) return { resp, signal, cleanup };
       const text = await resp.text();
       cleanup();
       const payload = tryParseJson(text);
-      if (shouldFallbackDirect(resp.status, payload, opts.idempotent)) { this.leases.invalidate(sandboxId, ticket.ticket); return undefined; }
+      if (shouldFallbackDirect(resp.status, payload, opts.idempotent, resp.headers)) { this.leases.invalidate(sandboxId, ticket.ticket); return undefined; }
       throw errorFromResponse(resp.status, text, payload);
     } catch (err) {
       cleanup();
@@ -312,7 +325,7 @@ export class RSandboxClient {
     });
     if (direct) {
       try {
-        yield* parseNdjsonStream<T>(direct.resp.body, signal);
+        yield* parseNdjsonStream<T>(direct.resp.body, direct.signal);
       } finally {
         direct.cleanup();
       }
@@ -325,9 +338,11 @@ export class RSandboxClient {
         headers: this.authHeaders({ Accept: "application/x-ndjson", "Content-Type": "application/json" }),
         body: JSON.stringify(body),
         signal: reqSignal,
+        redirect: "manual",
       });
+      assertNoRedirect(resp);
       if (!resp.ok) await this.decodeJson(resp);
-      yield* parseNdjsonStream<T>(resp.body, signal);
+      yield* parseNdjsonStream<T>(resp.body, reqSignal);
     } finally {
       cleanup();
     }
@@ -472,7 +487,9 @@ export class RSandboxClient {
         headers: this.authHeaders({ Accept: "application/octet-stream", "Content-Type": "application/json" }),
         body: JSON.stringify(body),
         signal,
+        redirect: "manual",
       });
+      assertNoRedirect(resp);
       if (!resp.ok) {
         await this.decodeJson(resp);
       }

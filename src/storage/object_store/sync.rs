@@ -4,8 +4,12 @@ use crate::error::{ErrorCode, Result, SandboxError};
 use crate::image::bootstrap::build_filtered_command_rootfs_with_extra_dirs;
 use crate::image::oci::safe_readonly_path_dirs;
 use crate::image::{ImageManager, force_remove_dir_all, pack_dir_targz_with_sha256, sha256_file, unpack_overlay_upper_targz, unpack_targz_to_dir};
+use crate::storage::confined::{
+    ModeRestoreGuard, open_confined_regular_file_lifting_mode,
+    open_host_regular_file_nofollow_lifting_mode,
+};
 use crate::storage::encrypted_ws::{EncryptedWorkspaceIndex, load_encrypted_index, read_encrypted_index_at};
-use crate::storage::object_store::{ObjectStore, copy_file_and_sha256};
+use crate::storage::object_store::{ObjectStore, copy_reader_and_sha256};
 use crate::storage::snapshot::{SnapshotMeta, read_snapshot_meta, write_snapshot_meta};
 use crate::storage::{SandboxLayout, atomic_write_file, check_workspace, rel_to_str, swap_tempdir_atomic, validate_safe_rel, validate_safe_symlink_target};
 use crate::util::lock_unpoisoned;
@@ -871,85 +875,60 @@ impl SyncEngine {
             let keys: Vec<String> = lock_unpoisoned(uploaded).iter().filter(|k| !prev_blob_keys.contains(*k)).cloned().collect();
             if !keys.is_empty() { let _ = run_parallel_bounded(&keys, 8, |k| store.delete(k)); }
         };
-        // Temporarily ensure restricted workspace directories (e.g. `chmod 000`) are traversable
-        // across parallel blob staging & mirroring, then restore original modes bottom-up via `fchmod(fd)` (ST-02).
-        struct WsReadableDirGuard {
-            #[cfg(target_os = "linux")]
-            dirs: Vec<(fs::File, u32)>,
-            #[cfg(not(target_os = "linux"))]
-            dirs: Vec<(PathBuf, u32)>,
-        }
-        impl Drop for WsReadableDirGuard {
-            fn drop(&mut self) {
+        // Lift restricted workspace dirs ONLY when lacking `0o500` (never lifting `0555` Go mod
+        // caches!) and cap eagerly-held FDs so `sync push` never exhausts `RLIMIT_NOFILE` (ST-07).
+        // Any remaining `< 0o500` dirs are lifted on-demand under `lift_lock` via `O_PATH`+`fchmod` (ST-03).
+        const MAX_EAGER_LIFT_DIRS: usize = 64;
+        let lift_lock = Mutex::new(());
+        let mut ws_dir_guard = ModeRestoreGuard::new();
+        {
+            let mut restricted_dirs: Vec<(&String, u32)> = snap.entries.iter().filter_map(|(rel, e)| match e {
+                ManifestEntry::Dir { mode } if (*mode & 0o500) != 0o500 => Some((rel, *mode & 0o777)),
+                _ => None,
+            }).collect();
+            if !restricted_dirs.is_empty() && restricted_dirs.len() <= MAX_EAGER_LIFT_DIRS {
+                restricted_dirs.sort_by_key(|(rel, _)| rel.len());
+                let ws_root = layout.workspace_dir();
                 #[cfg(target_os = "linux")]
                 {
+                    use std::ffi::CString;
+                    use std::os::unix::fs::OpenOptionsExt;
                     use std::os::unix::io::AsRawFd;
-                    for (f, m) in self.dirs.drain(..).rev() {
-                        let _ = unsafe { libc::fchmod(f.as_raw_fd(), m as libc::mode_t) };
+                    if let Ok(root_f) = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .open(&ws_root)
+                    {
+                        for (rel, _) in restricted_dirs {
+                            if let Ok(mut cur) = root_f.try_clone() {
+                                for seg in rel.split('/') {
+                                    let Ok(cseg) = CString::new(seg.as_bytes()) else { break };
+                                    match crate::image::linux_open_dir_at_lifting_mode(cur.as_raw_fd(), &cseg, 0o500, 0o500) {
+                                        Ok((next_f, lifted)) => {
+                                            if let Some(orig) = lifted && let Ok(dup) = next_f.try_clone() {
+                                                ws_dir_guard.push_fd(dup, orig);
+                                            }
+                                            cur = next_f;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    for (p, m) in self.dirs.drain(..).rev() {
-                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
-                    }
-                }
-            }
-        }
-        let mut ws_dir_guard = WsReadableDirGuard { dirs: Vec::new() };
-        {
-            let mut restricted_dirs: Vec<(&String, u32)> = snap.entries.iter().filter_map(|(rel, e)| match e {
-                ManifestEntry::Dir { mode } if (*mode & 0o700) != 0o700 => Some((rel, *mode & 0o777)),
-                _ => None,
-            }).collect();
-            restricted_dirs.sort_by_key(|(rel, _)| rel.len());
-            let ws_root = layout.workspace_dir();
-            #[cfg(target_os = "linux")]
-            {
-                use std::ffi::CString;
-                use std::os::unix::fs::OpenOptionsExt;
-                use std::os::unix::io::AsRawFd;
-                if let Ok(root_f) = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(&ws_root)
-                {
                     for (rel, _) in restricted_dirs {
-                        if let Ok(mut cur) = root_f.try_clone() {
-                            let mut ok = true;
-                            for seg in rel.split('/') {
-                                let Ok(cseg) = CString::new(seg.as_bytes()) else { ok = false; break; };
-                                match crate::image::linux_open_dir_at_lifting_mode(cur.as_raw_fd(), &cseg, 0o700, 0o700) {
-                                    Ok((next_f, lifted)) => {
-                                        if let Some(orig) = lifted && let Ok(dup) = next_f.try_clone() {
-                                            ws_dir_guard.dirs.push((dup, orig));
-                                        }
-                                        cur = next_f;
-                                    }
-                                    Err(_) => { ok = false; break; }
-                                }
-                            }
-                            let _ = ok;
-                        }
-                    }
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                for (rel, _) in restricted_dirs {
-                    let p = ws_root.join(rel);
-                    if let Ok(sm) = fs::symlink_metadata(&p) && !sm.file_type().is_symlink() && sm.is_dir() {
-                        let orig = sm.permissions().mode() & 0o7777;
-                        if (orig & 0o700) != 0o700 && fs::set_permissions(&p, fs::Permissions::from_mode(orig | 0o700)).is_ok() {
-                            ws_dir_guard.dirs.push((p, orig));
-                        }
+                        let _ = ws_dir_guard.temp_chmod_dir_path(&ws_root.join(rel));
                     }
                 }
             }
         }
         if let Err(e) = run_parallel_bounded(&objects, 8, |(rel, sha, gen_id)| {
             let mut file = tempfile::NamedTempFile::new_in(&layout.root)?;
-            let (_, actual_sha) = copy_file_and_sha256(&layout.workspace_dir().join(rel), file.as_file_mut())?;
+            let src_f = open_confined_regular_file_lifting_mode(&layout.workspace_dir(), Path::new(rel), Some(&lift_lock))?;
+            let (_, actual_sha) = copy_reader_and_sha256(src_f, file.as_file_mut())?;
             file.as_file_mut().flush()?;
             if actual_sha != **sha { return Err(SandboxError::conflict("workspace changed during upload")); }
             let temp_path = file.into_temp_path();
@@ -964,15 +943,36 @@ impl SyncEngine {
             cleanup_uncommitted_blobs(&newly_uploaded_blobs);
             return Err(e);
         }
-        {
-            let mut sb = lock_unpoisoned(&staged_blobs);
-            for rel in &to_upload {
-                if let Some(ManifestEntry::File { sha256, mode, .. }) = snap.entries.get(rel)
-                    && (*mode & 0o400) != 0
+        // Stage any `to_upload` files whose content reused an existing immutable blob via confined
+        // `openat` into immutable temp files — never store live workspace paths in `staged_blobs` (ST-03).
+        let reused_mirror_files: Vec<(&String, &String)> = {
+            let sb = lock_unpoisoned(&staged_blobs);
+            let mut seen_reused = HashSet::new();
+            to_upload.iter().filter_map(|rel| {
+                if let Some(ManifestEntry::File { sha256, .. }) = snap.entries.get(rel)
+                    && !sb.contains_key(&("files".to_string(), sha256.clone()))
+                    && seen_reused.insert(sha256.as_str())
                 {
-                    sb.entry(("files".into(), sha256.clone())).or_insert_with(|| (layout.workspace_dir().join(rel), Some(sha256.clone())));
+                    Some((rel, sha256))
+                } else {
+                    None
                 }
-            }
+            }).collect()
+        };
+        if !reused_mirror_files.is_empty() {
+            let _ = run_parallel_bounded(&reused_mirror_files, 8, |(rel, sha)| {
+                let mut file = tempfile::NamedTempFile::new_in(&layout.root)?;
+                let src_f = open_confined_regular_file_lifting_mode(&layout.workspace_dir(), Path::new(rel), Some(&lift_lock))?;
+                let (_, actual_sha) = copy_reader_and_sha256(src_f, file.as_file_mut())?;
+                file.as_file_mut().flush()?;
+                if actual_sha == **sha {
+                    let temp_path = file.into_temp_path();
+                    let path = temp_path.to_path_buf();
+                    lock_unpoisoned(&staged_temps).push(temp_path);
+                    lock_unpoisoned(&staged_blobs).insert(("files".into(), (*sha).clone()), (path, Some((*sha).clone())));
+                }
+                Ok(())
+            });
         }
         if let Some(rm) = prev_immutable.filter(|rm| rm.config_sha256 == snap.config_sha256) {
             if let Some(g) = Self::lookup_blob_gen(rm, &prev_file_blob_gens, "config", &snap.config_sha256) {
@@ -1024,24 +1024,33 @@ impl SyncEngine {
             }
         }
 
-        // Phase 2: Re-verify storage fence right before committing `workspace_manifest.json`
-        if expected_epoch.is_some() {
-            let latest_rm = Self::fetch_remote_manifest(&layout.id, store)?;
-            current_owner = Self::check_fence(&layout.id, expected_epoch, latest_rm.as_ref(), store, true)?;
-            if let Some(rm) = latest_rm && rm.revision > base_revision && !force {
-                cleanup_uncommitted_blobs(&newly_uploaded_blobs);
-                return Err(SandboxError::conflict(format!("remote sandbox '{}' advanced to revision {} during push (base={base_revision})", layout.id, rm.revision)));
-            }
-        }
-
+        // Phase 2: Re-verify storage fence and seal manifest; clean up newly uploaded blobs on ANY failure (ST-10).
         let live_entries = snap.entries.clone();
         let live_file_blob_gens = new_file_blob_gens.clone();
-        let (ciphertext_manifest_b64, plain_entries) = if is_encrypted {
-            let ct = seal_json(dek.unwrap(), &manifest_domain_aad(&layout.id, next_rev), &SealedManifestPayload {
-                entries: snap.entries, encrypted_index: snap.encrypted_index, file_blob_gens: new_file_blob_gens,
-            })?;
-            (Some(base64::engine::general_purpose::STANDARD.encode(ct)), BTreeMap::new())
-        } else { (None, snap.entries) };
+        let phase2_res: Result<(Option<String>, BTreeMap<String, ManifestEntry>)> = (|| {
+            if expected_epoch.is_some() {
+                let latest_rm = Self::fetch_remote_manifest(&layout.id, store)?;
+                current_owner = Self::check_fence(&layout.id, expected_epoch, latest_rm.as_ref(), store, true)?;
+                if let Some(rm) = latest_rm && rm.revision > base_revision && !force {
+                    return Err(SandboxError::conflict(format!("remote sandbox '{}' advanced to revision {} during push (base={base_revision})", layout.id, rm.revision)));
+                }
+            }
+            if is_encrypted {
+                let ct = seal_json(dek.unwrap(), &manifest_domain_aad(&layout.id, next_rev), &SealedManifestPayload {
+                    entries: snap.entries, encrypted_index: snap.encrypted_index, file_blob_gens: new_file_blob_gens,
+                })?;
+                Ok((Some(base64::engine::general_purpose::STANDARD.encode(ct)), BTreeMap::new()))
+            } else {
+                Ok((None, snap.entries))
+            }
+        })();
+        let (ciphertext_manifest_b64, plain_entries) = match phase2_res {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup_uncommitted_blobs(&newly_uploaded_blobs);
+                return Err(e);
+            }
+        };
 
         let new_manifest = WorkspaceManifest {
             sandbox_id: layout.id.clone(), revision: next_rev, lease_epoch: expected_epoch, updated_at: Utc::now(),
@@ -1745,19 +1754,28 @@ impl SyncEngine {
         let snap_dir = layout.snapshots_dir().join(snap_name);
 
         let shared = crate::storage::SandboxLock::shared(&lock_path)?;
-        match store.get_with_etag(&format!("{base_prefix}/meta.json"))? {
-            None => {
-                if !snap_dir.exists() { return Ok((false, shared)); }
-            }
-            Some((meta_bytes, meta_etag)) => {
-                let remote_meta: RemoteSnapshotMeta = serde_json::from_slice(&meta_bytes)?;
-                if Self::local_snapshot_matches_remote(&snap_dir, &remote_meta, meta_etag.as_deref(), dek.is_some())? {
-                    return Ok((true, shared));
+        // ST-10: If a local plaintext snapshot contains restricted (`<0o500` dir or `<0o400` file)
+        // entries in `workspace/` or `upper/`, `local_snapshot_matches_remote` (`count_tree_stats`
+        // / `compute_dir_tree_digest`) would temporarily `chmod` them under the shared lock and race
+        // concurrent readers. Upgrade to an exclusive lock BEFORE validating or reading `snap_dir`.
+        let has_restricted = dek.is_none()
+            && (crate::storage::fork::tree_has_restricted_entries(&snap_dir.join("workspace"))
+                || crate::storage::fork::tree_has_restricted_entries(&snap_dir.join("upper")));
+        if !has_restricted {
+            match store.get_with_etag(&format!("{base_prefix}/meta.json"))? {
+                None => {
+                    if !snap_dir.exists() { return Ok((false, shared)); }
+                }
+                Some((meta_bytes, meta_etag)) => {
+                    let remote_meta: RemoteSnapshotMeta = serde_json::from_slice(&meta_bytes)?;
+                    if Self::local_snapshot_matches_remote(&snap_dir, &remote_meta, meta_etag.as_deref(), dek.is_some())? {
+                        return Ok((true, shared));
+                    }
                 }
             }
         }
-        // Cache needs eviction or refresh: release shared lock before taking exclusive lock so
-        // any concurrent fork currently copying `snap_dir` finishes cleanly first.
+        // Cache needs eviction, refresh, or exclusive access for restricted-mode traversal: release
+        // shared lock before taking exclusive lock so any concurrent fork finishes cleanly first.
         drop(shared);
         let excl = crate::storage::SandboxLock::exclusive_blocking(&lock_path)?;
         let present = Self::sync_snapshot_from_remote(layout, snap_name, store, dek)?;
@@ -2100,8 +2118,8 @@ fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
 
         struct DirRestoreHandle {
             file: fs::File,
@@ -2112,22 +2130,6 @@ fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
                 if let Some(orig) = self.orig_mode {
                     let _ = unsafe { libc::fchmod(self.file.as_raw_fd(), orig as libc::mode_t) };
                 }
-            }
-        }
-        fn readlinkat_os(dir_fd: libc::c_int, cname: &std::ffi::CStr) -> Result<String> {
-            let mut buf = vec![0u8; 4096];
-            loop {
-                let n = unsafe { libc::readlinkat(dir_fd, cname.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-                if n < 0 { return Err(std::io::Error::last_os_error().into()); }
-                let n = n as usize;
-                if n < buf.len() {
-                    buf.truncate(n);
-                    return Ok(std::ffi::OsString::from_vec(buf).to_string_lossy().into_owned());
-                }
-                if buf.len() >= 64 * 1024 {
-                    return Err(SandboxError::invalid_arg("symlink target exceeds 64 KiB"));
-                }
-                buf.resize(buf.len() * 2, 0);
             }
         }
         fn read_names(dir_fd: libc::c_int) -> Result<Vec<(String, CString)>> {
@@ -2142,39 +2144,9 @@ fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
             }
             Ok(out)
         }
-        fn sha256_fd_file(dir_fd: libc::c_int, cname: &std::ffi::CStr, mode: u32) -> Result<String> {
-            let fd = unsafe { libc::openat(dir_fd, cname.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-            if fd >= 0 {
-                let f = unsafe { fs::File::from_raw_fd(fd) };
-                return crate::crypto::sha256_reader(f);
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EACCES) && (mode & 0o400) == 0 {
-                let pfd = unsafe { libc::openat(dir_fd, cname.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-                if pfd < 0 { return Err(std::io::Error::last_os_error().into()); }
-                let pfile = unsafe { fs::File::from_raw_fd(pfd) };
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe { libc::fstat(pfile.as_raw_fd(), &mut st) } != 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                    return Err(SandboxError::invalid_arg("expected regular file during sync scan"));
-                }
-                let orig = (st.st_mode as u32) & 0o7777;
-                crate::image::linux_chmod_opath_fd(pfile.as_raw_fd(), orig | 0o400)?;
-                let proc_fd = CString::new(format!("/proc/self/fd/{}", pfile.as_raw_fd()))
-                    .map_err(|_| SandboxError::invalid_arg("NUL in fd path"))?;
-                let rfd = unsafe { libc::open(proc_fd.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-                if rfd < 0 {
-                    let e2 = std::io::Error::last_os_error();
-                    let _ = crate::image::linux_chmod_opath_fd(pfile.as_raw_fd(), orig);
-                    return Err(e2.into());
-                }
-                let f = unsafe { fs::File::from_raw_fd(rfd) };
-                let _ = unsafe { libc::fchmod(f.as_raw_fd(), orig as libc::mode_t) };
-                return crate::crypto::sha256_reader(f);
-            }
-            Err(err.into())
+        fn sha256_fd_file(dir_fd: libc::c_int, cname: &std::ffi::CStr, label: &str) -> Result<String> {
+            let f = crate::storage::confined::open_regular_file_at_lifting_mode(dir_fd, cname, label)?;
+            crate::crypto::sha256_reader(f)
         }
 
         struct ScanFrame {
@@ -2242,7 +2214,7 @@ fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
                     stack.push(ScanFrame { dir_h: child_h, prefix: rel, names: child_names, depth: depth + 1 });
                     break;
                 } else if ftype == libc::S_IFLNK {
-                    let target = readlinkat_os(dir_h.file.as_raw_fd(), &cname)?;
+                    let target = crate::storage::confined::readlinkat_string(dir_h.file.as_raw_fd(), &cname)?;
                     if validate_safe_symlink_target(&rel, &target).is_ok() {
                         ctx.out.entries.insert(rel, ManifestEntry::Symlink { target });
                     }
@@ -2271,7 +2243,7 @@ fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
                         Some(cached) if stat_matches(cached) => (cached.sha256.clone(), cached.cached_at_sec, cached.cached_at_nsec),
                         _ => {
                             ctx.out.rehashed_any = true;
-                            let hash = sha256_fd_file(dir_h.file.as_raw_fd(), &cname, mode)?;
+                            let hash = sha256_fd_file(dir_h.file.as_raw_fd(), &cname, &rel)?;
                             (hash, ctx.now_sec, ctx.now_nsec)
                         }
                     };
@@ -2288,15 +2260,7 @@ fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        struct ScanModeRestore(Vec<(PathBuf, u32)>);
-        impl Drop for ScanModeRestore {
-            fn drop(&mut self) {
-                for (p, m) in self.0.drain(..).rev() {
-                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
-                }
-            }
-        }
-        let mut restore = ScanModeRestore(Vec::new());
+        let mut restore = ModeRestoreGuard::new();
         let mut stack: Vec<(PathBuf, usize)> = vec![(start.to_path_buf(), 0)];
         while let Some((cur, depth)) = stack.pop() {
             if depth > crate::storage::MAX_WORKSPACE_DEPTH {
@@ -2310,22 +2274,12 @@ fn scan_ws_iterative(start: &Path, ctx: &mut WsScanCtx<'_>) -> Result<()> {
                 && sm.is_dir()
                 && (sm.permissions().mode() & 0o500) != 0o500
             {
-                let orig = sm.permissions().mode() & 0o7777;
-                fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
-                restore.0.push((cur.clone(), orig));
+                let _ = restore.temp_chmod_dir_path(&cur);
             }
             let entries: Vec<_> = match fs::read_dir(&cur) {
                 Ok(rd) => rd.collect::<std::io::Result<Vec<_>>>()?,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    let sm = fs::symlink_metadata(&cur)?;
-                    if !sm.file_type().is_symlink() && sm.is_dir() {
-                        let orig = sm.permissions().mode() & 0o7777;
-                        fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
-                        restore.0.push((cur.clone(), orig));
-                        fs::read_dir(&cur)?.collect::<std::io::Result<Vec<_>>>()?
-                    } else {
-                        return Err(e.into());
-                    }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && restore.temp_chmod_dir_path(&cur) => {
+                    fs::read_dir(&cur)?.collect::<std::io::Result<Vec<_>>>()?
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -2642,17 +2596,9 @@ pub(in crate::storage) fn compute_dir_tree_digest(dir: &Path) -> Result<Option<S
 
 fn compute_dir_tree_digest_with_overlay(dir: &Path, extra_whiteouts: &[String], extra_opaque: &[String]) -> Result<Option<String>> {
     if !dir.is_dir() && extra_whiteouts.is_empty() && extra_opaque.is_empty() { return Ok(None); }
-    struct DigestModeRestore(Vec<(PathBuf, u32)>);
-    impl Drop for DigestModeRestore {
-        fn drop(&mut self) {
-            for (p, m) in self.0.drain(..).rev() {
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
-            }
-        }
-    }
     let mut records: BTreeMap<String, String> = BTreeMap::new();
     if dir.is_dir() {
-        let mut restore = DigestModeRestore(Vec::new());
+        let mut restore = ModeRestoreGuard::new();
         let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
         while let Some((cur, depth)) = stack.pop() {
             if depth > crate::storage::MAX_WORKSPACE_DEPTH {
@@ -2666,9 +2612,7 @@ fn compute_dir_tree_digest_with_overlay(dir: &Path, extra_whiteouts: &[String], 
                 && sm.is_dir()
                 && (sm.permissions().mode() & 0o500) != 0o500
             {
-                let orig = sm.permissions().mode() & 0o7777;
-                fs::set_permissions(&cur, fs::Permissions::from_mode(orig | 0o700))?;
-                restore.0.push((cur.clone(), orig));
+                let _ = restore.temp_chmod_dir_path(&cur);
             }
             for entry in fs::read_dir(&cur)? {
                 let p = entry?.path();
@@ -2683,17 +2627,8 @@ fn compute_dir_tree_digest_with_overlay(dir: &Path, extra_whiteouts: &[String], 
                 } else if ft.is_symlink() {
                     records.insert(rel, format!("L:{}", fs::read_link(&p)?.to_string_lossy()));
                 } else if ft.is_file() {
-                    let hash = match sha256_file(&p) {
-                        Ok(h) => h,
-                        Err(e) if e.code == ErrorCode::IoError && (mode & 0o400) == 0 => {
-                            let orig = meta.permissions().mode() & 0o7777;
-                            fs::set_permissions(&p, fs::Permissions::from_mode(orig | 0o400))?;
-                            let h = sha256_file(&p);
-                            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(orig));
-                            h?
-                        }
-                        Err(e) => return Err(e),
-                    };
+                    let f = open_host_regular_file_nofollow_lifting_mode(&p)?;
+                    let hash = crate::crypto::sha256_reader(f)?;
                     records.insert(rel, format!("F:{:o}:{}:{}", mode | 0o600, meta.len(), hash));
                 } else if ft.is_char_device() {
                     records.insert(rel, format!("C:{}", meta.rdev()));

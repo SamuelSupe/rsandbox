@@ -10,6 +10,7 @@ import { MountsEditor, cleanVolumeMounts } from '../components/MountsEditor';
 import { Badge, Btn, Card, CheckBox, EmptyState, ErrorBanner, Field, Input, ModeToggle, PageHeader, Select, Textarea } from '../components/ui';
 import { formatBytes, formatCpuCores, formatRelativeTime } from '../utils/format';
 import { formatKvLines, parseKvLines } from '../utils/kv';
+import { parseProfileJson } from '../utils/uiHelpers';
 
 const defaultProfile = (image = 'default'): SandboxProfile => ({
   name: '', image, writable_rootfs: false, storage_driver: 'auto', allow_cmds: null,
@@ -88,7 +89,7 @@ export function ProfilesPage() {
       setDraft(built); setRawJson(JSON.stringify(built, null, 2)); setJsonError(null); setEditorMode('json');
     } else {
       try {
-        const parsed = JSON.parse(rawJson) as SandboxProfile;
+        const parsed = parseProfileJson(rawJson, defaultProfile(images[0]?.name ?? 'default'));
         setDraft(parsed); setTexts(profileToTexts(parsed)); setJsonError(null); setEditorMode('form');
       } catch (e) { setJsonError(e instanceof Error ? e.message : 'Invalid JSON'); }
     }
@@ -98,7 +99,7 @@ export function ProfilesPage() {
     e.preventDefault();
     let payload: SandboxProfile;
     if (editorMode === 'json') {
-      try { payload = JSON.parse(rawJson) as SandboxProfile; }
+      try { payload = parseProfileJson(rawJson, defaultProfile(images[0]?.name ?? 'default')); }
       catch (err) { setJsonError(err instanceof Error ? err.message : 'Invalid JSON'); return; }
     } else payload = buildPayload();
 

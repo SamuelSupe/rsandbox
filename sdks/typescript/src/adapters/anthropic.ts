@@ -1,5 +1,5 @@
 import type { Sandbox } from "../client.js";
-import { buildSandboxTools, type AdapterOptions, type SandboxToolDef, type SandboxToolList } from "./common.js";
+import { BaseSandboxToolkit, buildSandboxTools, normalizeToolArgs, type AdapterOptions } from "./common.js";
 
 export interface AnthropicToolSpec { name: string; description: string; input_schema: Record<string, unknown> }
 export interface AnthropicToolUseBlock { id: string; name: string; input?: Record<string, unknown> }
@@ -12,22 +12,7 @@ export interface AnthropicToolResultBlock {
   type: "tool_result"; tool_use_id: string; is_error: boolean; content: string | AnthropicContentBlock[];
 }
 
-export class AnthropicSandboxToolkit {
-  private readonly byName: Map<string, SandboxToolDef>;
-  private readonly closeFn?: () => Promise<void>;
-  constructor(private readonly defs: SandboxToolDef[] | SandboxToolList) {
-    this.byName = new Map(defs.map((d) => [d.name, d]));
-    this.closeFn = typeof (defs as SandboxToolList).close === "function" ? () => (defs as SandboxToolList).close() : undefined;
-  }
-
-  async close(): Promise<void> {
-    if (this.closeFn) await this.closeFn();
-  }
-
-  async [Symbol.asyncDispose](): Promise<void> {
-    await this.close();
-  }
-
+export class AnthropicSandboxToolkit extends BaseSandboxToolkit {
   get tools(): AnthropicToolSpec[] {
     return this.defs.map((d) => ({ name: d.name, description: d.description, input_schema: d.inputSchema }));
   }
@@ -38,7 +23,8 @@ export class AnthropicSandboxToolkit {
       ({ type: "tool_result", tool_use_id: block.id, is_error, content });
     if (!def) return result(`Unknown tool '${block.name}'`, true);
     try {
-      const res = await def.execute(block.input ?? {});
+      const args = normalizeToolArgs(block.input);
+      const res = await def.execute(args);
       if (res.images?.length) {
         const blocks: AnthropicContentBlock[] = [
           ...(res.text ? [{ type: "text" as const, text: res.text }] : []),

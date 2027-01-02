@@ -6,8 +6,10 @@ import { Plug, Power, RefreshCw, Terminal as TermIcon, Trash2 } from 'lucide-rea
 import { api, describeError } from '../../api/client';
 import { useToast } from '../../state/toast';
 import { Btn, Card, Input, Select } from '../../components/ui';
+import { buildPtyAuthFrame, buildPtyWsUrl } from '../../utils/uiHelpers';
 
 type ConnState = 'disconnected' | 'connecting' | 'connected' | 'error';
+const PRESET_SHELLS = ['/bin/sh', '/bin/bash', '/bin/ash'] as const;
 
 const XTERM_THEME = {
   background: '#090c12', foreground: '#e2e8f0', cursor: '#10b981', selectionBackground: 'rgba(16, 185, 129, 0.28)',
@@ -18,6 +20,7 @@ const XTERM_THEME = {
 export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: string; onSessionClosed?: () => Promise<void> }) {
   const { pushError } = useToast();
   const [shell, setShell] = useState('/bin/sh');
+  const [customShellMode, setCustomShellMode] = useState(false);
   const [workdir, setWorkdir] = useState('/workspace');
   const [connState, setConnState] = useState<ConnState>('disconnected');
   const [statusNote, setStatusNote] = useState('Click Connect to attach an interactive Linux PTY');
@@ -27,6 +30,7 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const authedRef = useRef(false);
   const ticketReqRef = useRef<AbortController | null>(null);
   const intentionalCloseRef = useRef(false);
 
@@ -43,10 +47,10 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
     try { fit.fit(); setDims({ cols: term.cols, rows: term.rows }); } catch { /* hidden */ }
 
     const encoder = new TextEncoder();
-    const d1 = term.onData((input) => { if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(encoder.encode(input)); });
+    const d1 = term.onData((input) => { if (authedRef.current && wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(encoder.encode(input)); });
     const d2 = term.onResize(({ cols, rows }) => {
       setDims({ cols, rows });
-      if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'resize', cols, rows }));
+      if (authedRef.current && wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'resize', cols, rows }));
     });
     const ro = new ResizeObserver(() => { try { fit.fit(); } catch { /* ignore */ } });
     ro.observe(el);
@@ -58,6 +62,7 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
     return () => {
       ro.disconnect(); d1.dispose(); d2.dispose();
       ticketReqRef.current?.abort(); ticketReqRef.current = null;
+      authedRef.current = false;
       const ws = wsRef.current; wsRef.current = null; ws?.close(1000, 'unmount');
       term.dispose(); termRef.current = null; fitRef.current = null;
     };
@@ -65,6 +70,7 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
 
   const disconnect = useCallback(() => {
     intentionalCloseRef.current = true;
+    authedRef.current = false;
     wsRef.current?.close(1000, 'user_disconnect');
     setConnState('disconnected'); setStatusNote('Disconnected');
   }, []);
@@ -72,6 +78,7 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
   const connect = useCallback(async () => {
     if (wsRef.current) {
       intentionalCloseRef.current = true;
+      authedRef.current = false;
       wsRef.current.close(1000, 'reconnect');
       wsRef.current = null;
     }
@@ -88,10 +95,11 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
       if (ac.signal.aborted) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const baseWs = res.direct_ws_url || `${proto}//${window.location.host}${res.ws_path}`;
-      const sp = new URLSearchParams({ ticket: res.ticket, cols: String(cols), rows: String(rows), shell: shell.trim() || '/bin/sh', workdir: workdir.trim() || '/workspace' });
+      const wsUrl = buildPtyWsUrl(baseWs, { cols, rows, shell, workdir });
       setStatusNote(`Connecting to ${res.node_id} (epoch #${res.lease_epoch})…`);
       intentionalCloseRef.current = false;
-      const ws = new WebSocket(`${baseWs}?${sp.toString()}`);
+      authedRef.current = false;
+      const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
 
@@ -100,6 +108,8 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
 
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
+        ws.send(buildPtyAuthFrame(res.ticket));
+        authedRef.current = true;
         opened = true;
         setConnState('connected'); setStatusNote(`Attached · ${res.node_id} · epoch #${res.lease_epoch}`);
         term.writeln(`\r\n\x1b[32m[connected to ${sandboxId} on ${res.node_id} (${cols}x${rows})]\x1b[0m\r\n`);
@@ -119,6 +129,7 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
       };
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
+        authedRef.current = false;
         wsRef.current = null;
         const intentional = intentionalCloseRef.current;
         intentionalCloseRef.current = false;
@@ -157,9 +168,34 @@ export function PtyTerminalPane({ sandboxId, onSessionClosed }: { sandboxId: str
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex items-center gap-1.5">
             <span className="text-[11px] text-slate-500">Shell</span>
-            <Select mono disabled={locked} value={['/bin/sh', '/bin/bash', '/bin/ash'].includes(shell) ? shell : 'custom'} onChange={(e) => { if (e.target.value !== 'custom') setShell(e.target.value); }} className="!w-auto !py-1 !px-2">
-              <option value="/bin/sh">/bin/sh</option><option value="/bin/bash">/bin/bash</option><option value="/bin/ash">/bin/ash</option>
+            <Select
+              mono
+              disabled={locked}
+              value={customShellMode || !PRESET_SHELLS.includes(shell as (typeof PRESET_SHELLS)[number]) ? 'custom' : shell}
+              onChange={(e) => {
+                if (e.target.value === 'custom') {
+                  setCustomShellMode(true);
+                } else {
+                  setCustomShellMode(false);
+                  setShell(e.target.value);
+                }
+              }}
+              className="!w-auto !py-1 !px-2"
+            >
+              {PRESET_SHELLS.map((sh) => <option key={sh} value={sh}>{sh}</option>)}
+              <option value="custom">Custom…</option>
             </Select>
+            {(customShellMode || !PRESET_SHELLS.includes(shell as (typeof PRESET_SHELLS)[number])) && (
+              <Input
+                mono
+                disabled={locked}
+                aria-label="Custom PTY shell path"
+                value={shell}
+                onChange={(e) => setShell(e.target.value)}
+                placeholder="/usr/bin/zsh"
+                className="!w-32 !py-1 !px-2"
+              />
+            )}
           </div>
           <div className="inline-flex items-center gap-1.5">
             <span className="text-[11px] text-slate-500">Workdir</span>

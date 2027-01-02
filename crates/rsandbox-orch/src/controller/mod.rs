@@ -156,6 +156,7 @@ pub(crate) struct McpInFlightGuard {
 
 impl Drop for McpInFlightGuard {
     fn drop(&mut self) {
+        if self.key.is_empty() { return; }
         let mut map = lock_sync(&self.ctrl.mcp_in_flight);
         if let Some(entries) = map.get_mut(&self.key) {
             entries.retain(|e| e.seq != self.seq);
@@ -427,6 +428,7 @@ impl ControllerEngine {
                 oidc.load_revoked_sids(revoked);
             }
             let oidc_bg = Arc::clone(oidc);
+            let pg_bg = Arc::clone(&pg_store);
             let mut bus_rx = pg_store.subscribe_bus();
             let ctrl_arc = Self::assemble(
                 cfg, live_auth, opts.oidc, opts.secret_resolver, opts.oci_allowed_prefixes,
@@ -443,7 +445,14 @@ impl ControllerEngine {
                             Ok(crate::pg_store::PgBusEvent::OidcSessionRevoked { sid, exp_unix, .. }) => {
                                 oidc_bg.revoke_session(&sid, exp_unix);
                             }
-                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Ok(crate::pg_store::PgBusEvent::ListenReconnected { .. })
+                            | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                match pg_bg.list_revoked_oidc_sessions().await {
+                                    Ok(revoked) => oidc_bg.load_revoked_sids(revoked),
+                                    Err(e) => tracing::warn!(error = %e, "failed reloading revoked OIDC sessions after PG bus reconnect/lag"),
+                                }
+                            }
+                            Ok(_) => {}
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
@@ -569,19 +578,28 @@ impl ControllerEngine {
         self: &Arc<Self>, session_id: Option<&str>, pinned_sandbox_id: Option<&str>,
         request_id: &Value, progress_token: Option<Value>,
     ) -> (McpCallContext, McpInFlightGuard) {
-        let key = mcp_in_flight_key(session_id, pinned_sandbox_id, request_id);
         let seq = self.id_seq.fetch_add(1, Ordering::Relaxed);
+        let active_target = Arc::new(std::sync::Mutex::new(None));
+        let kill_dispatched = Arc::new(AtomicBool::new(false));
+        // Sessionless requests (no `Mcp-Session-Id`) do not share `mcp_in_flight` or
+        // `pending_mcp_cancels` keys, preventing cross-client cancellation collisions.
+        let Some(sid) = session_id else {
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            return (
+                McpCallContext { session_id: None, progress_token: None, cancel_rx, active_target, kill_dispatched },
+                McpInFlightGuard { ctrl: Arc::clone(self), key: String::new(), seq },
+            );
+        };
+        let key = mcp_in_flight_key(Some(sid), pinned_sandbox_id, request_id);
         let pre_cancelled = lock_sync(&self.pending_mcp_cancels)
             .remove(&key)
             .is_some_and(|ts| ts.elapsed() <= PENDING_MCP_CANCEL_TTL);
         let (cancel_tx, cancel_rx) = watch::channel(pre_cancelled);
-        let active_target = Arc::new(std::sync::Mutex::new(None));
-        let kill_dispatched = Arc::new(AtomicBool::new(false));
         lock_sync(&self.mcp_in_flight).entry(key.clone()).or_default().push(InFlightMcpEntry {
             seq, cancel_tx, active_target: Arc::clone(&active_target), kill_dispatched: Arc::clone(&kill_dispatched),
         });
         (
-            McpCallContext { session_id: session_id.map(str::to_string), progress_token, cancel_rx, active_target, kill_dispatched },
+            McpCallContext { session_id: Some(sid.to_string()), progress_token, cancel_rx, active_target, kill_dispatched },
             McpInFlightGuard { ctrl: Arc::clone(self), key, seq },
         )
     }
@@ -589,7 +607,10 @@ impl ControllerEngine {
     pub(crate) fn cancel_mcp_in_flight(
         self: &Arc<Self>, session_id: Option<&str>, pinned_sandbox_id: Option<&str>, request_id: &Value,
     ) -> bool {
-        let key = mcp_in_flight_key(session_id, pinned_sandbox_id, request_id);
+        let Some(sid) = session_id else {
+            return false;
+        };
+        let key = mcp_in_flight_key(Some(sid), pinned_sandbox_id, request_id);
         let targets: Vec<McpCancelTarget> = {
             let map = lock_sync(&self.mcp_in_flight);
             let Some(entries) = map.get(&key) else {
@@ -1937,12 +1958,11 @@ impl ControllerEngine {
     }
 
     pub async fn fs_read(self: &Arc<Self>, id: &str, req: FsReadRequest) -> Result<Value> {
-        let mut rpc = WorkerFsRpcRequest::new("read", req.path);
-        rpc.max_bytes = req.max_bytes;
-        self.fs_val(id, req.auto_wake, rpc).await
+        let auto_wake = req.auto_wake;
+        self.fs_val(id, auto_wake, req.into_worker_rpc()?).await
     }
     pub async fn fs_download(self: &Arc<Self>, id: &str, req: FsDownloadRequest) -> Result<crate::worker::WorkerFsDownloadStream> {
-        let path = req.path;
+        let path = crate::model::validate_fs_path(&req.path)?;
         let (_, _, stream) = sandbox_rpc!(self, id, req.auto_wake, false, true, [path], |sbx, tr, rsbx, kek| {
             tr.fs_download(WorkerFsDownloadRpcRequest {
                 sandbox_id: sbx.id, rsandbox_id: rsbx, lease_epoch: sbx.lease_epoch, path, kek_b64: kek,
@@ -1951,47 +1971,32 @@ impl ControllerEngine {
         Ok(stream)
     }
     pub async fn fs_write(self: &Arc<Self>, id: &str, req: FsWriteRequest) -> Result<Value> {
-        if req.append && req.create_new {
-            return Err(OrchError::bad_request("cannot combine append and create_new"));
-        }
-        // Use a dedicated op name for `create_new` so older workers (which ignore the new
-        // `create_new` JSON field on `"write"`) fail closed rather than silently overwriting.
-        let op = if req.create_new { "create_new" } else { "write" };
-        let mut rpc = WorkerFsRpcRequest::new(op, req.path);
-        (rpc.content, rpc.encoding, rpc.append, rpc.create_new) = (Some(req.content), req.encoding, req.append, req.create_new);
-        self.fs_val(id, req.auto_wake, rpc).await
+        let auto_wake = req.auto_wake;
+        self.fs_val(id, auto_wake, req.into_worker_rpc()?).await
     }
     pub async fn fs_patch(self: &Arc<Self>, id: &str, req: FsPatchRequest) -> Result<Value> {
-        let mut rpc = WorkerFsRpcRequest::new("patch", req.path);
-        (rpc.patch_spec, rpc.dry_run) = (Some(req.spec), req.dry_run);
-        self.fs_val(id, req.auto_wake, rpc).await
+        let auto_wake = req.auto_wake;
+        self.fs_val(id, auto_wake, req.into_worker_rpc()?).await
     }
     pub async fn fs_glob(self: &Arc<Self>, id: &str, req: FsGlobRequest) -> Result<Value> {
-        let mut rpc = WorkerFsRpcRequest::new("glob", req.base_path.clone().unwrap_or_else(|| "/workspace".into()));
-        rpc.glob_opts = Some(rsandbox::storage::patch::FsGlobOptions {
-            pattern: req.pattern, base_path: req.base_path, include_dirs: req.include_dirs, max_results: req.max_results,
-        });
-        self.fs_val(id, req.auto_wake, rpc).await
+        let auto_wake = req.auto_wake;
+        self.fs_val(id, auto_wake, req.into_worker_rpc()?).await
     }
     pub async fn fs_grep(self: &Arc<Self>, id: &str, req: FsGrepRequest) -> Result<Value> {
-        let mut rpc = WorkerFsRpcRequest::new("grep", req.base_path.clone().unwrap_or_else(|| "/workspace".into()));
-        rpc.grep_opts = Some(rsandbox::storage::patch::FsGrepOptions {
-            pattern: req.pattern, fixed_strings: req.fixed_strings, case_insensitive: req.case_insensitive,
-            base_path: req.base_path, glob: req.glob, context_before: req.context_before,
-            context_after: req.context_after, max_matches: req.max_matches, max_file_bytes: req.max_file_bytes,
-        });
-        self.fs_val(id, req.auto_wake, rpc).await
+        let auto_wake = req.auto_wake;
+        self.fs_val(id, auto_wake, req.into_worker_rpc()?).await
     }
     pub async fn fs_list(self: &Arc<Self>, id: &str, req: FsPathRequest) -> Result<Value> {
-        self.fs_val(id, req.auto_wake, WorkerFsRpcRequest::new("list", req.path)).await
+        let auto_wake = req.auto_wake;
+        self.fs_val(id, auto_wake, req.into_list_worker_rpc()?).await
     }
     pub async fn fs_delete(self: &Arc<Self>, id: &str, req: FsPathRequest) -> Result<Value> {
-        let mut rpc = WorkerFsRpcRequest::new("delete", req.path);
-        rpc.recursive = req.recursive;
-        self.fs_val(id, req.auto_wake, rpc).await
+        let auto_wake = req.auto_wake;
+        self.fs_val(id, auto_wake, req.into_delete_worker_rpc()?).await
     }
     pub async fn fs_mkdir(self: &Arc<Self>, id: &str, req: FsMkdirRequest) -> Result<Value> {
-        self.fs_val(id, req.auto_wake, WorkerFsRpcRequest::new("mkdir", req.path)).await
+        let auto_wake = req.auto_wake;
+        self.fs_val(id, auto_wake, req.into_worker_rpc()?).await
     }
 
     async fn run_snapshot_with_recovery(self: &Arc<Self>, id: &str, auto_wake: bool, op: &str, name: Option<String>) -> Result<(SandboxInstance, NodeRecord, Value)> {
@@ -2003,7 +2008,11 @@ impl ControllerEngine {
 
     async fn snapshot_mut(self: &Arc<Self>, id: &str, op: &str, audit_kind: &str, name: &str, auto_wake: bool) -> Result<Value> {
         rsandbox::image::validate_identifier(name, "snapshot name")?;
-        let (sbx, node, out) = self.run_snapshot_with_recovery(id, auto_wake, op, Some(name.to_string())).await?;
+        let (sbx, node, mut out) = self.run_snapshot_with_recovery(id, auto_wake, op, Some(name.to_string())).await?;
+        if op == "restore" {
+            self.sync_has_vault_flag_from_worker(&sbx, &mut out).await?;
+            self.redactor_cache.invalidate_sandbox(&sbx.id);
+        }
         self.audit(audit_kind, Some(&sbx.id), Some(&node.node_id), format!("snapshot={name}"));
         Ok(out)
     }
@@ -2340,6 +2349,7 @@ impl ControllerEngine {
             id, key, Some(req.db_path), req.auto_wake, "set", "keychain.set", req.value, validated_vault_ref, false,
         ).await?;
         self.sync_has_vault_flag_from_worker(&sbx, &mut out).await?;
+        self.redactor_cache.invalidate_sandbox(&sbx.id);
         Ok(out)
     }
 
@@ -2364,6 +2374,7 @@ impl ControllerEngine {
     pub async fn keychain_delete(self: &Arc<Self>, id: &str, key: &str, db_path: Option<String>, auto_wake: bool) -> Result<Value> {
         let (sbx, mut out) = self.keychain_key_op(id, key, db_path, auto_wake, "delete", "keychain.delete", None, None, false).await?;
         self.sync_has_vault_flag_from_worker(&sbx, &mut out).await?;
+        self.redactor_cache.invalidate_sandbox(&sbx.id);
         Ok(out)
     }
 
@@ -2666,16 +2677,20 @@ impl ControllerEngine {
         }
     }
 
-    pub(crate) async fn is_oidc_session_revoked(&self, sid: &str) -> bool {
-        if let Some(ref oidc) = self.oidc && oidc.is_session_revoked(sid) {
-            return true;
-        }
-        if let Some(ref pg) = self.pg
-            && let Ok(true) = pg.is_oidc_session_revoked(sid).await
-        {
-            return true;
-        }
-        false
+    /// Checks whether an OIDC session has been revoked, failing closed if the authoritative
+    /// PostgreSQL store is configured and unreachable. Any DB hit is backfilled locally.
+    pub(crate) async fn is_oidc_session_revoked(&self, sid: &str, exp_unix: i64) -> Result<bool> {
+        check_oidc_revocation_with(
+            self.oidc.as_deref(),
+            sid,
+            exp_unix,
+            self.pg.as_ref().map(|pg| {
+                let sid_owned = sid.to_string();
+                let pg = Arc::clone(pg);
+                move || async move { pg.is_oidc_session_revoked(&sid_owned).await }
+            }),
+        )
+        .await
     }
 
     pub(super) async fn resolve_kek_for_profile(&self, profile_name: &str) -> Result<Option<String>> {
@@ -2767,6 +2782,39 @@ impl ControllerEngine {
     }
 }
 
+async fn check_oidc_revocation_with<F, Fut>(
+    oidc: Option<&crate::oidc::OidcManager>,
+    sid: &str,
+    exp_unix: i64,
+    pg_check: Option<F>,
+) -> Result<bool>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    if let Some(o) = oidc && o.is_session_revoked(sid) {
+        return Ok(true);
+    }
+    if let Some(check) = pg_check {
+        match check().await {
+            Ok(true) => {
+                if let Some(o) = oidc {
+                    o.revoke_session(sid, exp_unix);
+                }
+                return Ok(true);
+            }
+            Ok(false) => return Ok(false),
+            Err(e) => {
+                tracing::error!(error = %e, "failed checking OIDC session revocation in PostgreSQL; failing closed");
+                return Err(OrchError::worker_unavailable(
+                    "session revocation store unavailable; retry shortly",
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn is_recoverable_worker_slot_error(e: &OrchError) -> bool {
     match e.code {
         OrchErrorCode::WorkerUnavailable => true,
@@ -2803,13 +2851,8 @@ pub(crate) fn validate_env_map(env: &BTreeMap<String, String>) -> Result<()> {
 
 fn validate_worker_endpoint_url(url: &str, field: &str, allow_inprocess: bool) -> Result<()> {
     let trimmed = url.trim();
-    ensure_bad!(!trimmed.is_empty() && trimmed.len() <= 2048 && !trimmed.chars().any(char::is_control), "invalid {field} '{url}'");
     if allow_inprocess && trimmed == "inprocess://local" { return Ok(()); }
-    let uri: axum::http::Uri = trimmed.parse().map_err(|e| OrchError::bad_request(format!("invalid {field} '{url}': {e}")))?;
-    let scheme = uri.scheme_str().unwrap_or("");
-    ensure_bad!(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"), "invalid {field} '{url}': scheme must be http or https");
-    ensure_bad!(!uri.host().is_none_or(str::is_empty), "invalid {field} '{url}': missing host");
-    Ok(())
+    crate::endpoint_pool::validate_http_endpoint_with_label(trimmed, field)
 }
 
 pub(crate) fn validate_mount_security(mounts: &[VolumeMountRequest], sandbox_encrypted: bool) -> Result<()> {
@@ -2881,4 +2924,88 @@ pub fn check_rw_volume_conflicts<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod oidc_revocation_tests {
+    use super::*;
+    use crate::oidc::{OidcConfig, OidcCookieSecure, OidcDefaultRole, OidcManager, OidcRbacConfig, OidcUserInfoMode};
+
+    fn test_oidc_mgr() -> OidcManager {
+        OidcManager::new(
+            OidcConfig {
+                issuer_url: "http://127.0.0.1:9999".into(),
+                client_id: "client-1".into(),
+                client_secret: None,
+                redirect_url: None,
+                scopes: vec!["openid".into()],
+                display_name: "Test SSO".into(),
+                disable_token_login: false,
+                session_ttl_secs: 3600,
+                cookie_secure: OidcCookieSecure::Never,
+                ca_cert: None,
+                allow_insecure_http: true,
+                fetch_userinfo: OidcUserInfoMode::Auto,
+                end_session_logout: false,
+                rbac: OidcRbacConfig {
+                    default_role: OidcDefaultRole::Viewer,
+                    ..Default::default()
+                },
+            },
+            b"super-secret-cookie-key-for-test",
+            true,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oidc_revocation_fails_closed_on_pg_error_and_backfills_local_cache() {
+        let mgr = test_oidc_mgr();
+        let future_exp = Utc::now().timestamp() + 3600;
+
+        // 1. Transient PG error MUST fail closed (WorkerUnavailable), never returning Ok(false).
+        let err = check_oidc_revocation_with(
+            Some(&mgr),
+            "sid-err",
+            future_exp,
+            Some(|| async { Err(OrchError::internal("pg pool exhausted")) }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, OrchErrorCode::WorkerUnavailable);
+
+        // 2. PG hit returns Ok(true) AND backfills local cache so subsequent checks avoid PG.
+        let hit = check_oidc_revocation_with(
+            Some(&mgr),
+            "sid-revoked",
+            future_exp,
+            Some(|| async { Ok(true) }),
+        )
+        .await
+        .unwrap();
+        assert!(hit);
+        assert!(mgr.is_session_revoked("sid-revoked"));
+
+        // Cached hit skips PG closure altogether (even if PG would error now).
+        let cached = check_oidc_revocation_with(
+            Some(&mgr),
+            "sid-revoked",
+            future_exp,
+            Some(|| async { Err(OrchError::internal("must not be called")) }),
+        )
+        .await
+        .unwrap();
+        assert!(cached);
+
+        // 3. PG Ok(false) allows active session.
+        let active = check_oidc_revocation_with(
+            Some(&mgr),
+            "sid-active",
+            future_exp,
+            Some(|| async { Ok(false) }),
+        )
+        .await
+        .unwrap();
+        assert!(!active);
+    }
 }

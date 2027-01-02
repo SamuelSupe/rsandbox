@@ -11,6 +11,98 @@ pub mod seccomp;
 #[cfg(target_os = "linux")]
 pub mod userns;
 
+/// Canonical read-only system library directories (deepest-first for mount locking so usrmerge
+/// symlinks `/lib* -> usr/lib*` resolve into already-locked directories).
+pub const LOCKED_RO_LIB_REL_DIRS: &[&str] = &[
+    "usr/local/lib64", "usr/local/lib", "usr/lib64", "usr/lib", "usr/libexec", "lib64", "lib",
+];
+
+/// Canonical absolute read-only system library prefixes enforced by `caller_id` and `mount`/`landlock`.
+pub const LOCKED_RO_LIB_PREFIXES: &[&str] = &[
+    "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/local/lib", "/usr/local/lib64",
+];
+
+/// Top-level `/etc` entries excluded from Landlock RW and locked/masked RO under `lock_system_trees`.
+pub const LOCKED_ETC_STATIC_ENTRIES: &[&str] = &[
+    "ssl", "pki", "ld.so.preload", "ld.so.cache", "ld.so.conf", "ld.so.conf.d",
+];
+
+pub fn is_locked_etc_entry(entry_name: &str, extra_locked_paths: &[String]) -> bool {
+    LOCKED_ETC_STATIC_ENTRIES.contains(&entry_name)
+        || (entry_name.starts_with("ld-musl-") && entry_name.ends_with(".path"))
+        || extra_locked_paths.iter().any(|p| p.strip_prefix("etc/") == Some(entry_name))
+}
+
+/// Dynamic linker preload/musl search-path masks generalized to the target CPU architecture.
+pub fn default_ld_mask_files_for_arch(arch: &str) -> Vec<String> {
+    let mut out = vec!["etc/ld.so.preload".to_string()];
+    let musl_arch = match arch {
+        "arm" => "armhf",
+        "powerpc64" => "powerpc64le",
+        other => other,
+    };
+    for a in [musl_arch, arch, "x86_64", "aarch64"] {
+        let rel = format!("etc/ld-musl-{a}.path");
+        if !out.contains(&rel) {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+/// Unescapes `/proc/*/mountinfo` octal path escape sequences (e.g. `\040` -> `' '`).
+pub fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
+        {
+            out.push(((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Formats Linux `tmpfs` mount options for encrypted workspace/upper/volume mounts.
+/// `storage_quota_bytes == 0` denotes an unlimited quota (`"mode=0700"`, delegating to kernel default).
+pub fn format_encrypted_tmpfs_opts(storage_quota_bytes: u64, multiplier: u64) -> String {
+    if storage_quota_bytes == 0 {
+        "mode=0700".to_string()
+    } else {
+        let mult = multiplier.max(1);
+        let min_bytes = (1024 * 1024u64).saturating_mul(mult);
+        let size = storage_quota_bytes.saturating_mul(mult).max(min_bytes);
+        format!("size={size},mode=0700")
+    }
+}
+
+/// Canonical trusted read-only binary directories for `--allow-cmds`, derived strictly from
+/// creation-time `cfg.env["PATH"]` (sanitized) plus `STANDARD_SYSTEM_BIN_DIRS` — never mutable
+/// per-exec `extra_env["PATH"]`.
+pub fn allow_cmds_trusted_bin_dirs(cfg: &crate::config::SandboxConfig) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(path_env) = cfg.env.get("PATH") {
+        for extra in crate::image::oci::safe_readonly_path_dirs(path_env) {
+            if !dirs.iter().any(|d| d == &extra) {
+                dirs.push(extra);
+            }
+        }
+    }
+    for std_dir in crate::util::STANDARD_SYSTEM_BIN_DIRS {
+        if !dirs.iter().any(|d| d == std_dir) {
+            dirs.push((*std_dir).to_string());
+        }
+    }
+    dirs
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{cgroup, landlock, mount, net, rlimit, seccomp, userns};
@@ -235,7 +327,20 @@ mod imp {
         res
     }
 
+    /// Ensures decrypted keychain entry values are zeroized on every exit path (including early errors).
+    struct ZeroizingKeychainMap(BTreeMap<String, KeychainEntry>);
+    impl Drop for ZeroizingKeychainMap {
+        fn drop(&mut self) {
+            for entry in self.0.values_mut() {
+                entry.value.zeroize();
+            }
+        }
+    }
+
     fn run_linux_sandbox_exec_inner(params: LinuxExecParams<'_>, started: Instant) -> Result<ExecResultData> {
+        let mut kc_entries_host = ZeroizingKeychainMap(params.keychain_entries);
+        let kc_token = Zeroizing::new(params.keychain_token);
+        let mut dek_handoff = params.encryption_dek;
         if params.command.is_empty() { return Err(SandboxError::invalid_arg("command cannot be empty")); }
         let norm_workdir = normalize_sandbox_abs_path(params.workdir)?;
         let (is_rootless, isolate_net, enable_cli_net_fw) = (
@@ -258,17 +363,12 @@ mod imp {
         let (stage1_ack_r, stage1_ack_w) = create_cloexec_pipe()?;
         let net_pair = enable_cli_net_fw.then(|| seqpacket_pair("")).transpose()?;
         let kc_pair = params.keychain_enabled.then(|| seqpacket_pair(" for keychain")).transpose()?;
-
-        let (mut dek_handoff, mut kc_entries_host, kc_token, parent_pid) = (
-            params.encryption_dek, params.keychain_entries, Zeroizing::new(params.keychain_token), getpid(),
-        );
+        let parent_pid = getpid();
 
         match unsafe { fork() }.map_err(|e| SandboxError::isolation(format!("fork Stage 1 failed: {e}")))? {
             ForkResult::Child => {
                 std::mem::forget(cgroup_lease);
                 unsafe { let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 }; let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero); }
-                for entry in kc_entries_host.values_mut() { entry.value.zeroize(); }
-                kc_entries_host.clear();
                 drop(kc_entries_host);
                 let kc_s1_fd = kc_pair.map(|(sup, s1)| { drop(sup); s1 });
                 let net_s1_fd = net_pair.map(|(sup, s1)| { drop(sup); s1 });
@@ -322,7 +422,7 @@ mod imp {
                         let kc_listener = net::recv_keychain_listener(kc_fd.as_raw_fd())?;
                         drop(kc_fd);
                         guard.kc_handle = Some(start_keychain_http_server(
-                            kc_listener, KeychainServerContext { entries: kc_entries_host, token: (*kc_token).clone() }, Arc::clone(&shutdown),
+                            kc_listener, KeychainServerContext { entries: std::mem::take(&mut kc_entries_host.0), token: (*kc_token).clone() }, Arc::clone(&shutdown),
                         ));
                     }
                     if let Some(sup_fd) = net_sup_fd {
@@ -445,7 +545,7 @@ mod imp {
             .map_err(|e| SandboxError::isolation(format!("Stage 1 mount('/', MS_REC|MS_PRIVATE) failed: {e}")))?;
 
         let sync_ctrl_owned = sync_ctrl_fd.filter(|&fd| fd > 2).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
-        let quota_opts = format!("size={},mode=0700", cfg.limits.storage_quota_bytes.max(1024 * 1024));
+        let quota_opts = super::format_encrypted_tmpfs_opts(cfg.limits.storage_quota_bytes, 1);
         let (mut prev_enc_index, mut mounted_upper_tmpfs, mut upper_flush_state) = (None, false, UpperFlushState::default());
         let has_enc_vols = data_mounts.iter().any(|dm| dm.encrypted);
         let _hydrate_lock = (sync_ctrl_owned.is_some() && (encryption_dek.is_some() || has_enc_vols))
@@ -666,7 +766,11 @@ mod imp {
                     out.insert(rel.clone(), UpperEntrySig::Dir { mode, opaque });
                     pending_dirs.push((fname, rel));
                 } else if ft.is_symlink() {
-                    let target = std::fs::read_link(&p)?.to_string_lossy().into_owned();
+                    let target = match std::fs::read_link(&p) {
+                        Ok(t) => t.to_string_lossy().into_owned(),
+                        Err(e) if is_benign_walk_err(&e) || e.raw_os_error() == Some(libc::EINVAL) => continue,
+                        Err(e) => return Err(e.into()),
+                    };
                     out.insert(rel, UpperEntrySig::Symlink { target });
                 } else if ft.is_file() {
                     let Ok(cname) = std::ffi::CString::new(fname.as_bytes()) else { continue };
@@ -860,7 +964,7 @@ mod imp {
             // `up_base` tmpfs so merging >50% quota usage never hits ENOSPC (zero plaintext on host disk!).
             state.diverged_from_disk = true;
             let merge_mnt = layout.upper_merge_tmpfs_dir();
-            let merge_opts = format!("size={},mode=0700", storage_quota_bytes.saturating_mul(2).max(2 * 1024 * 1024));
+            let merge_opts = super::format_encrypted_tmpfs_opts(storage_quota_bytes, 2);
             mount_private_tmpfs(&merge_mnt, &merge_opts, "private encrypted upper 3-way merge tmpfs")?;
             let _merge_guard = TempTmpfsGuard(merge_mnt.clone());
             let merge_stage = tempfile::Builder::new().prefix(".upper_merge_").tempdir_in(&merge_mnt)?;
@@ -1166,7 +1270,7 @@ mod imp {
         }
 
         let extra_path_env = extra_env.get("PATH").map(String::as_str);
-        mount::setup_mounts_and_pivot_root(layout, cfg, effective_base_rootfs, is_rootless, workspace_src_override, upper_work_override, data_mounts, extra_path_env)?;
+        mount::setup_mounts_and_pivot_root(layout, cfg, effective_base_rootfs, is_rootless, workspace_src_override, upper_work_override, data_mounts)?;
         let _ = std::fs::create_dir_all(workdir);
         chdir(workdir).map_err(|e| SandboxError::isolation(format!("chdir('{workdir}') inside sandbox failed: {e}")))?;
 
@@ -1179,14 +1283,15 @@ mod imp {
 
         let _ = unshare(CloneFlags::CLONE_NEWCGROUP);
         let effective_path = extra_path_env.or_else(|| cfg.env.get("PATH").map(String::as_str));
-        let resolved_prog = resolve_command_in_sandbox(&command[0], cfg.allow_cmds.as_deref(), effective_path)?;
+        let trusted_allow_dirs = super::allow_cmds_trusted_bin_dirs(cfg);
+        let resolved_prog = resolve_command_in_sandbox(&command[0], cfg.allow_cmds.as_deref(), effective_path, &trusted_allow_dirs)?;
 
         rlimit::apply_rlimits_caps_and_no_new_privs(&cfg.limits)?;
         let raw_specs: Vec<DataMountSpec> = data_mounts.iter().map(|m| m.spec.clone()).collect();
         let lock_system_trees = cfg.writable_rootfs
             && (matches!(cfg.network_policy, NetworkPolicy::CliBound) || cfg.allow_cmds.is_some());
         let extra_locked_paths = if lock_system_trees {
-            mount::extra_locked_system_paths(cfg, extra_path_env)
+            mount::extra_locked_system_paths(cfg)
         } else {
             Vec::new()
         };
@@ -1218,32 +1323,46 @@ mod imp {
         Err(SandboxError::isolation(format!("execve('{resolved_prog}') failed: {}", std::io::Error::last_os_error())))
     }
 
-    const TRUSTED_BIN_DIRS: &[&str] = crate::util::STANDARD_SYSTEM_BIN_DIRS;
-
     fn is_regular_executable(p: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
     }
 
-    fn is_under_trusted_bin_dir(path: &Path) -> bool {
-        path.parent().and_then(|p| p.to_str()).is_some_and(|dir| TRUSTED_BIN_DIRS.contains(&dir))
+    fn canonical_trusted_bin_dirs(trusted_bin_dirs: &[String]) -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(trusted_bin_dirs.len() * 2);
+        for d in trusted_bin_dirs {
+            let p = PathBuf::from(d);
+            if !out.contains(&p) { out.push(p.clone()); }
+            if let Ok(c) = std::fs::canonicalize(&p) && !out.contains(&c) { out.push(c); }
+        }
+        out
     }
 
-    fn resolve_command_in_sandbox(cmd0: &str, allow_cmds: Option<&[String]>, path_env: Option<&str>) -> Result<String> {
+    fn is_under_trusted_bin_dir(path: &Path, canon_trusted_dirs: &[PathBuf]) -> bool {
+        path.parent().is_some_and(|dir| canon_trusted_dirs.iter().any(|td| td == dir))
+    }
+
+    fn resolve_command_in_sandbox(
+        cmd0: &str,
+        allow_cmds: Option<&[String]>,
+        path_env: Option<&str>,
+        trusted_bin_dirs: &[String],
+    ) -> Result<String> {
         if let Some(allowed) = allow_cmds {
             let base = Path::new(cmd0).file_name().and_then(|s| s.to_str()).unwrap_or(cmd0);
             if !allowed.iter().any(|a| a.trim() == base) {
                 return Err(SandboxError::cmd_denied(format!("command '{cmd0}' is not permitted by --allow-cmds policy")));
             }
         }
+        let canon_trusted = allow_cmds.map(|_| canonical_trusted_bin_dirs(trusted_bin_dirs));
         if cmd0.contains('/') {
             let p = Path::new(cmd0);
             if !is_regular_executable(p) { return Err(SandboxError::cmd_denied(format!("executable '{cmd0}' not found inside sandbox"))); }
-            if allow_cmds.is_some() {
+            if let Some(ref ctd) = canon_trusted {
                 let parent = p.parent().ok_or_else(|| SandboxError::cmd_denied(format!("command path '{cmd0}' is not in a trusted system bin directory")))?;
                 let canon_parent = std::fs::canonicalize(parent).map_err(|_| SandboxError::cmd_denied(format!("command path '{cmd0}' parent cannot be resolved")))?;
                 let canon_target = std::fs::canonicalize(p).map_err(|_| SandboxError::cmd_denied(format!("command path '{cmd0}' target cannot be resolved")))?;
-                if !canon_parent.to_str().is_some_and(|d| TRUSTED_BIN_DIRS.contains(&d)) || !is_under_trusted_bin_dir(&canon_target) {
+                if !ctd.iter().any(|td| td == &canon_parent) || !is_under_trusted_bin_dir(&canon_target, ctd) {
                     return Err(SandboxError::cmd_denied(format!("command '{cmd0}' is outside trusted system bin directories under --allow-cmds")));
                 }
             }
@@ -1255,13 +1374,18 @@ mod imp {
                 if is_regular_executable(Path::new(&candidate)) { return Ok(candidate); }
             }
         }
-        for dir in TRUSTED_BIN_DIRS {
+        let search_dirs: Vec<&str> = if allow_cmds.is_some() {
+            trusted_bin_dirs.iter().map(String::as_str).collect()
+        } else {
+            crate::util::STANDARD_SYSTEM_BIN_DIRS.to_vec()
+        };
+        for dir in search_dirs {
             let candidate = format!("{dir}/{cmd0}");
             let cand_path = Path::new(&candidate);
             if is_regular_executable(cand_path) {
-                if allow_cmds.is_some() {
+                if let Some(ref ctd) = canon_trusted {
                     let canon_target = std::fs::canonicalize(cand_path).map_err(|_| SandboxError::cmd_denied(format!("command '{candidate}' target cannot be resolved")))?;
-                    if !is_under_trusted_bin_dir(&canon_target) {
+                    if !is_under_trusted_bin_dir(&canon_target, ctd) {
                         return Err(SandboxError::cmd_denied(format!("command '{cmd0}' resolves outside trusted system bin directories under --allow-cmds")));
                     }
                 }
@@ -1289,13 +1413,18 @@ mod imp {
             ("LANG".to_string(), "C.UTF-8".to_string()),
         ]);
         for (k, v) in cfg.env.iter().chain(extra_env.iter()) { env_map.insert(k.clone(), v.clone()); }
-        if cfg.allow_cmds.is_some() && let Some(raw_path) = env_map.get("PATH").cloned() {
-            let safe_dirs = crate::image::oci::safe_readonly_path_dirs(&raw_path);
-            let safe_path = if safe_dirs.is_empty() {
-                crate::util::STANDARD_SYSTEM_BIN_DIRS.join(":")
-            } else {
-                safe_dirs.join(":")
-            };
+        if cfg.allow_cmds.is_some() {
+            let trusted = super::allow_cmds_trusted_bin_dirs(cfg);
+            let safe_dirs: Vec<String> = env_map
+                .get("PATH")
+                .map(|raw_path| {
+                    crate::image::oci::safe_readonly_path_dirs(raw_path)
+                        .into_iter()
+                        .filter(|d| trusted.iter().any(|td| td == d))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let safe_path = if safe_dirs.is_empty() { trusted.join(":") } else { safe_dirs.join(":") };
             env_map.insert("PATH".to_string(), safe_path);
         }
         env_map.insert("SANDBOX_ID".to_string(), cfg.id.clone());

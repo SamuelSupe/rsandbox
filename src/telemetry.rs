@@ -28,6 +28,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
+use zeroize::Zeroize;
 
 pub const HEADER_REQUEST_ID: &str = "x-request-id";
 pub const ENV_REQUEST_ID: &str = "RSANDBOX_REQUEST_ID";
@@ -89,7 +90,7 @@ impl FromStr for OtlpProtocol {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ObservabilityConfig {
     pub service_name: String,
     pub log_enabled: bool,
@@ -103,6 +104,38 @@ pub struct ObservabilityConfig {
     pub otlp_sample_ratio: f64,
     pub otlp_headers: BTreeMap<String, String>,
     pub async_runtime: bool,
+}
+
+impl std::fmt::Debug for ObservabilityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .otlp_headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("ObservabilityConfig")
+            .field("service_name", &self.service_name)
+            .field("log_enabled", &self.log_enabled)
+            .field("log_level", &self.log_level)
+            .field("default_log_level", &self.default_log_level)
+            .field("log_format", &self.log_format)
+            .field("metrics_enabled", &self.metrics_enabled)
+            .field("otlp_enabled", &self.otlp_enabled)
+            .field("otlp_endpoint", &self.otlp_endpoint)
+            .field("otlp_protocol", &self.otlp_protocol)
+            .field("otlp_sample_ratio", &self.otlp_sample_ratio)
+            .field("otlp_headers", &redacted_headers)
+            .field("async_runtime", &self.async_runtime)
+            .finish()
+    }
+}
+
+impl Drop for ObservabilityConfig {
+    fn drop(&mut self) {
+        for v in self.otlp_headers.values_mut() {
+            v.zeroize();
+        }
+    }
 }
 
 impl Default for ObservabilityConfig {
@@ -175,7 +208,9 @@ fn validate_header_kv(raw_key: &str, raw_val: &str) -> Result<(String, String)> 
 }
 
 fn parse_header_pair(pair: &str, decode_percent: bool, src: &str) -> Result<(String, String)> {
-    let (k, v) = pair.split_once('=').ok_or_else(|| SandboxError::invalid_arg(format!("invalid OTLP header '{pair}' in {src}: expected KEY=VALUE")))?;
+    let (k, v) = pair.split_once('=').ok_or_else(|| {
+        SandboxError::invalid_arg(format!("invalid OTLP header entry in {src}: expected KEY=VALUE"))
+    })?;
     let val = if decode_percent { crate::util::percent_decode_lossy(v.trim()) } else { v.trim().to_string() };
     validate_header_kv(k, &val)
 }
@@ -213,12 +248,36 @@ fn build_trace_env_filter() -> EnvFilter {
         .unwrap_or_else(|| EnvFilter::new(format!("{DEFAULT_LOG_LEVEL},{NOISY_DEP_FILTERS}")))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct UreqOtlpHttpClient { agent: ureq::Agent, override_headers: Vec<(String, String)> }
+
+impl std::fmt::Debug for UreqOtlpHttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.override_headers.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("UreqOtlpHttpClient")
+            .field("override_header_keys", &keys)
+            .finish()
+    }
+}
+
+impl Drop for UreqOtlpHttpClient {
+    fn drop(&mut self) {
+        for (_, v) in &mut self.override_headers {
+            v.zeroize();
+        }
+    }
+}
 
 impl UreqOtlpHttpClient {
     fn new(timeout: Duration, override_headers: Vec<(String, String)>) -> Self {
-        Self { agent: ureq::AgentBuilder::new().timeout_connect(timeout.min(Duration::from_secs(3))).timeout(timeout).build(), override_headers }
+        Self {
+            agent: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(timeout.min(Duration::from_secs(3)))
+                .timeout(timeout)
+                .build(),
+            override_headers,
+        }
     }
 }
 
@@ -470,9 +529,20 @@ mod tests {
         assert!(cfg.metrics_enabled && cfg.log_enabled && cfg.log_level.is_none() && cfg.default_log_level == "info" && !cfg.otlp_enabled && !cfg.async_runtime);
         assert!(cfg.validate().is_ok());
 
-        assert!(ObservabilityConfig { otlp_sample_ratio: 1.5, ..cfg.clone() }.validate().is_err());
-        assert!(ObservabilityConfig { otlp_enabled: true, otlp_endpoint: Some("ftp://collector:4318/v1/traces".into()), ..cfg.clone() }.validate().is_err());
-        assert!(ObservabilityConfig { otlp_enabled: true, otlp_protocol: OtlpProtocol::Grpc, otlp_endpoint: Some("https://collector:4317".into()), ..cfg }.validate().is_err());
+        let mut bad_ratio = cfg.clone();
+        bad_ratio.otlp_sample_ratio = 1.5;
+        assert!(bad_ratio.validate().is_err());
+
+        let mut bad_scheme = cfg.clone();
+        bad_scheme.otlp_enabled = true;
+        bad_scheme.otlp_endpoint = Some("ftp://collector:4318/v1/traces".into());
+        assert!(bad_scheme.validate().is_err());
+
+        let mut bad_grpc = cfg;
+        bad_grpc.otlp_enabled = true;
+        bad_grpc.otlp_protocol = OtlpProtocol::Grpc;
+        bad_grpc.otlp_endpoint = Some("https://collector:4317".into());
+        assert!(bad_grpc.validate().is_err());
 
         let orig = BTreeMap::from([("authorization".into(), "Bearer tok".into()), ("x-multi".into(), "a,b%c".into())]);
         let encoded = encode_otlp_headers_csv(&orig);
@@ -523,12 +593,14 @@ mod tests {
             }
         });
 
-        let cfg = ObservabilityConfig {
-            service_name: "rsandbox-test-svc".into(), log_enabled: false, log_level: Some("warn".into()),
-            otlp_enabled: true, otlp_endpoint: Some(format!("http://{addr}/v1/traces")),
-            otlp_protocol: OtlpProtocol::HttpJson, otlp_headers: BTreeMap::from([("x-otlp-test".into(), "ok,comma".into())]),
-            ..Default::default()
-        };
+        let mut cfg = ObservabilityConfig::default();
+        cfg.service_name = "rsandbox-test-svc".into();
+        cfg.log_enabled = false;
+        cfg.log_level = Some("warn".into());
+        cfg.otlp_enabled = true;
+        cfg.otlp_endpoint = Some(format!("http://{addr}/v1/traces"));
+        cfg.otlp_protocol = OtlpProtocol::HttpJson;
+        cfg.otlp_headers = BTreeMap::from([("x-otlp-test".into(), "ok,comma".into())]);
         let provider = build_otlp_tracer_provider(&cfg).unwrap();
         let subscriber = tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("rsandbox-test-svc")).with_filter(build_trace_env_filter()))
@@ -553,5 +625,82 @@ mod tests {
         for expected in ["rsandbox-test-svc", "sandbox.exec", "req_test_42", "sbx_otlp_1", "node_alpha"] {
             assert!(payload.contains(expected), "missing {expected}: {payload}");
         }
+    }
+
+    #[test]
+    fn st05_otlp_blocks_redirects_and_redacts_secrets_in_debug_and_errors() {
+        // 1) Debug output of ObservabilityConfig and UreqOtlpHttpClient must redact header values.
+        let secret_val = "Bearer SUPER_SECRET_OTLP_TOKEN_987654";
+        let mut cfg = ObservabilityConfig::default();
+        cfg.otlp_headers.insert("authorization".into(), secret_val.into());
+        cfg.otlp_headers.insert("x-api-key".into(), "TOP_SECRET_API_KEY_123".into());
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains(secret_val), "ObservabilityConfig Debug leaked secret: {cfg_dbg}");
+        assert!(!cfg_dbg.contains("TOP_SECRET_API_KEY_123"), "ObservabilityConfig Debug leaked api key: {cfg_dbg}");
+        assert!(cfg_dbg.contains("[REDACTED]"), "expected [REDACTED] in Debug: {cfg_dbg}");
+
+        let client = UreqOtlpHttpClient::new(
+            Duration::from_secs(2),
+            vec![("x-api-key".into(), "TOP_SECRET_API_KEY_123".into())],
+        );
+        let client_dbg = format!("{client:?}");
+        assert!(!client_dbg.contains("TOP_SECRET_API_KEY_123"), "UreqOtlpHttpClient Debug leaked secret: {client_dbg}");
+
+        // 2) Malformed header fragment must not echo raw secret token in error message.
+        let err = parse_otlp_headers(&[], Some("x-ok=1,MALFORMED_SECRET_TOKEN_XYZ")).unwrap_err();
+        let err_msg = err.to_string();
+        assert!(!err_msg.contains("MALFORMED_SECRET_TOKEN_XYZ"), "parse error leaked secret: {err_msg}");
+
+        // 3) 307 Temporary Redirect must NOT be followed and must NOT leak x-api-key to target.
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_clone = Arc::clone(&target_hit);
+        target_listener.set_nonblocking(true).unwrap();
+        let stop_target = Arc::new(AtomicBool::new(false));
+        let stop_target_clone = Arc::clone(&stop_target);
+        let target_srv = std::thread::spawn(move || {
+            while !stop_target_clone.load(Ordering::Relaxed) {
+                match target_listener.accept() {
+                    Ok((mut s, _)) => {
+                        target_hit_clone.store(true, Ordering::SeqCst);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = redir_listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(format!("http://{redir_addr}/v1/traces"))
+            .header("content-type", "application/json")
+            .body(Bytes::from_static(b"{}"))
+            .unwrap();
+        let resp = poll_immediate(client.send_bytes(req)).expect("307 returned directly without following");
+        assert_eq!(resp.status(), http::StatusCode::TEMPORARY_REDIRECT);
+        std::thread::sleep(Duration::from_millis(50));
+        stop_target.store(true, Ordering::Relaxed);
+        redir_srv.join().unwrap();
+        target_srv.join().unwrap();
+        assert!(!target_hit.load(Ordering::SeqCst), "OTLP HTTP client followed 307 redirect and leaked credentials!");
     }
 }

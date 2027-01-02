@@ -1,14 +1,41 @@
 """Read a Release draft body from stdin and write it with verified Linux notes."""
 
 import argparse
+import re
 import sys
+from urllib.parse import urlsplit
 
 
 START = "<!-- rsandbox:linux-release:start -->"
 END = "<!-- rsandbox:linux-release:end -->"
+TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$")
+_FORBIDDEN_URL_CHARS = re.compile(r"[\s<>()\[\]`\"'\\\x00-\x1f\x7f]")
+
+
+def _validate_tag(tag):
+    if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
+        raise ValueError(f"Invalid release tag {tag!r}: expected vMAJOR.MINOR.PATCH[-prerelease]")
+    return tag
+
+
+def _validate_https_url(value, label):
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Invalid {label}: must be a non-empty https:// URL")
+    if _FORBIDDEN_URL_CHARS.search(value):
+        raise ValueError(f"Invalid {label}: contains forbidden whitespace, control, or Markdown characters")
+    parsed = urlsplit(value)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError(f"Invalid {label}: must be an https:// URL without embedded credentials")
+    return value.rstrip("/") if label == "repository" else value
 
 
 def render(body, repository, tag, arm64_log, amd64_log, stability_run=None):
+    repository = _validate_https_url(repository, "repository")
+    tag = _validate_tag(tag)
+    arm64_log = _validate_https_url(arm64_log, "arm64_log")
+    amd64_log = _validate_https_url(amd64_log, "amd64_log")
+    if stability_run is not None:
+        stability_run = _validate_https_url(stability_run, "stability_run")
     downloads = f"{repository}/releases/download/{tag}"
     stability = f"- [Full regression, concurrency and recovery logs]({stability_run})\n" if stability_run else ""
     block = f"""{START}

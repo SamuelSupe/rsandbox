@@ -56,11 +56,24 @@ pub fn allocate_synthetic_loopback_ip(idx: u32) -> Option<std::net::Ipv4Addr> {
     (idx < 254 * 254).then(|| std::net::Ipv4Addr::new(127, 88, (idx / 254) as u8, ((idx % 254) + 1) as u8))
 }
 
+/// Normalizes a hostname by stripping at most ONE trailing dot (I-10), rejecting empty,
+/// multi-trailing-dot (`example.com..`), or empty-label (`a..b`) hostnames.
+pub fn normalize_gateway_hostname(raw: &str) -> Option<String> {
+    let norm = raw.strip_suffix('.').unwrap_or(raw).to_ascii_lowercase();
+    if norm.is_empty() || norm.ends_with('.') || norm.contains("..") {
+        return None;
+    }
+    Some(norm)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::caller_id::{CallerCheckResult, CallerVerifier, SocketProto};
     use super::l7::AllowedL7;
-    use super::{NetAuditEvent, NetExecSummary, allocate_synthetic_loopback_ip, dns, proxy};
+    use super::{
+        NetAuditEvent, NetExecSummary, allocate_synthetic_loopback_ip, dns,
+        normalize_gateway_hostname, proxy,
+    };
     use crate::config::{CliNetBinding, NetRule, NetTargetMatcher, is_private_or_special_ip};
     use crate::error::{Result, SandboxError};
     use crate::util::lock_unpoisoned;
@@ -193,6 +206,8 @@ mod imp {
 
     impl CliUsageCounters {
         fn new() -> Self { Self { active_conns: AtomicUsize::new(0), bytes_total: AtomicU64::new(0) } }
+        #[cfg(test)]
+        pub(crate) fn new_for_test() -> Self { Self::new() }
         fn try_acquire_conn(&self, max_conns: usize) -> bool { try_acquire_atomic_slot(&self.active_conns, max_conns) }
         fn release_conn(&self) { self.active_conns.fetch_sub(1, Ordering::AcqRel); }
         fn try_add_bytes(&self, bytes: u64, max_bytes: u64) -> bool {
@@ -222,6 +237,33 @@ mod imp {
         counters: Arc<CliUsageCounters>,
         quota_block_recorded: AtomicBool,
     }
+    impl AuthorizedTarget {
+        #[cfg(test)]
+        pub(crate) fn new_for_test(
+            cli_path: &str,
+            sock_inode: u64,
+            target_host: &str,
+            target_port: u16,
+            remote_addr: SocketAddr,
+            allowed_l7: AllowedL7,
+            counters: Arc<CliUsageCounters>,
+        ) -> Self {
+            counters.active_conns.fetch_add(1, Ordering::AcqRel);
+            Self {
+                cli_path: cli_path.to_string(),
+                sock_inode,
+                target_host: target_host.to_string(),
+                target_port,
+                target_desc: format!("{target_host}:{target_port}"),
+                remote_addr,
+                connect_timeout: Duration::from_secs(1),
+                max_bytes: 1024 * 1024,
+                allowed_l7,
+                counters,
+                quota_block_recorded: AtomicBool::new(false),
+            }
+        }
+    }
     impl Drop for AuthorizedTarget { fn drop(&mut self) { self.counters.release_conn(); } }
 
     /// RAII concurrency guard capping concurrent gateway handler / DNS threads.
@@ -237,6 +279,61 @@ mod imp {
         next_idx: u32,
         domain_to_ip: HashMap<String, Ipv4Addr>,
         listener_states: HashMap<(Ipv4Addr, u16), ListenerBindState>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DomainBindPlan {
+        ip: Ipv4Addr,
+        is_new: bool,
+        to_bind: Vec<u16>,
+        wait_for: Vec<u16>,
+    }
+
+    impl SyntheticRouteState {
+        /// Atomically plans synthetic IP allocation and new listener binds without mutating
+        /// state if adding all missing ports for `domain` would exceed `max_listeners` or `max_domains`.
+        fn plan_domain_binds(
+            &mut self,
+            domain: &str,
+            allowed_ports: &[u16],
+            max_domains: usize,
+            max_listeners: usize,
+        ) -> std::result::Result<DomainBindPlan, &'static str> {
+            let (ip, is_new) = match self.domain_to_ip.get(domain).copied() {
+                Some(existing) => (existing, false),
+                None => {
+                    if self.domain_to_ip.len() >= max_domains {
+                        return Err("DNS_SYNTHETIC_DOMAIN_LIMIT_EXCEEDED");
+                    }
+                    let alloc = allocate_synthetic_loopback_ip(self.next_idx)
+                        .ok_or("DNS_SYNTHETIC_DOMAIN_LIMIT_EXCEEDED")?;
+                    (alloc, true)
+                }
+            };
+            let needed_new_binds = allowed_ports
+                .iter()
+                .filter(|&&p| !self.listener_states.contains_key(&(ip, p)))
+                .count();
+            if self.listener_states.len().saturating_add(needed_new_binds) > max_listeners {
+                return Err("DYNAMIC_BIND_FAILED");
+            }
+            if is_new {
+                self.next_idx += 1;
+                self.domain_to_ip.insert(domain.to_string(), ip);
+            }
+            let (mut to_bind, mut wait_for) = (Vec::new(), Vec::new());
+            for &p in allowed_ports {
+                match self.listener_states.get(&(ip, p)) {
+                    None => {
+                        self.listener_states.insert((ip, p), ListenerBindState::Binding);
+                        to_bind.push(p);
+                    }
+                    Some(ListenerBindState::Binding) => wait_for.push(p),
+                    Some(ListenerBindState::Bound) => {}
+                }
+            }
+            Ok(DomainBindPlan { ip, is_new, to_bind, wait_for })
+        }
     }
 
     pub struct PerCliNetFirewall {
@@ -377,8 +474,7 @@ mod imp {
             qname: &str,
             allocate_a_record: bool,
         ) -> Option<Option<Ipv4Addr>> {
-            let domain = qname.trim_end_matches('.').to_ascii_lowercase();
-            if domain.is_empty() { return None; }
+            let domain = normalize_gateway_hostname(qname)?;
             if domain == "localhost" { return Some(allocate_a_record.then_some(Ipv4Addr::LOCALHOST)); }
             let dns_target = format!("dns:{domain}");
             let (cli_path, binding, _) = self.verify_or_record_block(proto, peer_ip, peer_port, local_ip, local_port, &dns_target)?;
@@ -397,33 +493,16 @@ mod imp {
             }
             if !allocate_a_record { return Some(None); }
 
-            let (mut to_bind, mut wait_for) = (Vec::new(), Vec::new());
-            let (synthetic_ip, newly_allocated) = {
+            let DomainBindPlan { ip: synthetic_ip, is_new: newly_allocated, to_bind, wait_for } = {
                 let mut routes = lock_unpoisoned(&self.routes);
-                let (ip, is_new) = if let Some(&existing) = routes.domain_to_ip.get(&domain) {
-                    (existing, false)
-                } else {
-                    if routes.domain_to_ip.len() >= MAX_SYNTHETIC_DOMAINS {
+                match routes.plan_domain_binds(&domain, &allowed_ports, MAX_SYNTHETIC_DOMAINS, MAX_DYNAMIC_LISTENERS) {
+                    Ok(plan) => plan,
+                    Err(reason) => {
                         drop(routes);
-                        self.record_block(&cli_path, &dns_target, "DNS_SYNTHETIC_DOMAIN_LIMIT_EXCEEDED");
+                        self.record_block(&cli_path, &dns_target, reason);
                         return None;
                     }
-                    let alloc = allocate_synthetic_loopback_ip(routes.next_idx)?;
-                    routes.next_idx += 1;
-                    routes.domain_to_ip.insert(domain.clone(), alloc);
-                    (alloc, true)
-                };
-                for &p in &allowed_ports {
-                    match routes.listener_states.get(&(ip, p)) {
-                        None if routes.listener_states.len() < MAX_DYNAMIC_LISTENERS => {
-                            routes.listener_states.insert((ip, p), ListenerBindState::Binding);
-                            to_bind.push(p);
-                        }
-                        Some(ListenerBindState::Binding) => wait_for.push(p),
-                        _ => {}
-                    }
                 }
-                (ip, is_new)
             };
 
             // Bind all newly requested ports atomically: if ANY allowed port fails (e.g. squatted
@@ -505,7 +584,10 @@ mod imp {
             target_host: &str,
             target_port: u16,
         ) -> Option<AuthorizedTarget> {
-            let clean_host = target_host.trim_end_matches('.').to_ascii_lowercase();
+            let Some(clean_host) = normalize_gateway_hostname(target_host) else {
+                self.record_block("unknown", &format!("{target_host}:{target_port}"), "TARGET_NOT_IN_CLI_ALLOWLIST");
+                return None;
+            };
             let target_desc = format!("{clean_host}:{target_port}");
             let (cli_path, binding, sock_inode) = self.verify_or_record_block(SocketProto::Tcp, peer_ip, peer_port, local_ip, local_port, &target_desc)?;
 
@@ -719,6 +801,39 @@ mod imp {
             }
         }
         map
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn rt10_plan_domain_binds_is_atomic_at_listener_capacity_boundary() {
+            let mut state = SyntheticRouteState {
+                next_idx: 0,
+                domain_to_ip: HashMap::new(),
+                listener_states: HashMap::new(),
+            };
+            // Fill 3 of 4 listener slots; requesting a 2-port domain must fail atomically with zero leaks.
+            let plan1 = state.plan_domain_binds("a.example", &[80, 443, 8443], 16, 4).unwrap();
+            assert!(plan1.is_new && plan1.to_bind == vec![80, 443, 8443]);
+            for p in plan1.to_bind { state.listener_states.insert((plan1.ip, p), ListenerBindState::Bound); }
+            assert_eq!(state.listener_states.len(), 3);
+            assert_eq!(state.next_idx, 1);
+
+            assert_eq!(
+                state.plan_domain_binds("b.example", &[80, 443], 16, 4),
+                Err("DYNAMIC_BIND_FAILED")
+            );
+            assert_eq!(state.listener_states.len(), 3, "no partial port state leaked");
+            assert!(!state.domain_to_ip.contains_key("b.example"), "no synthetic IP leaked");
+            assert_eq!(state.next_idx, 1, "index not incremented on failure");
+
+            // A 1-port domain fits cleanly in the final slot.
+            let plan2 = state.plan_domain_binds("c.example", &[443], 16, 4).unwrap();
+            assert!(plan2.is_new && plan2.to_bind == vec![443]);
+            assert_eq!(state.listener_states.len(), 4);
+        }
     }
 }
 

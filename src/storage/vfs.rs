@@ -17,53 +17,17 @@ const VFS_BASE_STATS_FILE: &str = ".rsbx_vfs_base_stats.json";
 const VFS_LOCK_FILE: &str = ".rsbx_vfs.lock";
 const VFS_ROOT_WHITEOUTS_FILE: &str = ".rsbx_root_whiteouts.json";
 
-struct VfsModeRestore(Vec<(PathBuf, u32)>);
-
-impl VfsModeRestore {
-    fn new() -> Self { Self(Vec::new()) }
-    fn temp_chmod_dir(&mut self, dir: &Path) -> bool {
-        let Ok(meta) = fs::symlink_metadata(dir) else { return false };
-        if meta.file_type().is_symlink() || !meta.is_dir() { return false; }
-        let orig = meta.permissions().mode() & 0o7777;
-        if (orig & 0o700) == 0o700 { return false; }
-        if fs::set_permissions(dir, fs::Permissions::from_mode(orig | 0o700)).is_ok() {
-            self.0.push((dir.to_path_buf(), orig));
-            true
-        } else {
-            false
-        }
-    }
-    fn temp_chmod_file(&mut self, file: &Path) -> bool {
-        let Ok(meta) = fs::symlink_metadata(file) else { return false };
-        if meta.file_type().is_symlink() || !meta.is_file() { return false; }
-        let orig = meta.permissions().mode() & 0o7777;
-        if (orig & 0o400) == 0o400 { return false; }
-        if fs::set_permissions(file, fs::Permissions::from_mode(orig | 0o400)).is_ok() {
-            self.0.push((file.to_path_buf(), orig));
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl Drop for VfsModeRestore {
-    fn drop(&mut self) {
-        for (p, orig) in self.0.drain(..).rev() {
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(orig));
-        }
-    }
-}
+use crate::storage::confined::ModeRestoreGuard as VfsModeRestore;
 
 fn read_dir_collect_eacces(dir: &Path, restore: &mut VfsModeRestore) -> std::io::Result<Vec<fs::DirEntry>> {
     // Proactively ensure both read and search bits (`0o500`) before traversing:
     // `read_dir` succeeds on `0400`/`0444`/`0644` dirs, but subsequent `symlink_metadata(child)` fails with EACCES.
     if let Ok(sm) = fs::symlink_metadata(dir) && !sm.file_type().is_symlink() && sm.is_dir() && (sm.permissions().mode() & 0o500) != 0o500 {
-        let _ = restore.temp_chmod_dir(dir);
+        let _ = restore.temp_chmod_dir_path(dir);
     }
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && restore.temp_chmod_dir(dir) => fs::read_dir(dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && restore.temp_chmod_dir_path(dir) => fs::read_dir(dir)?,
         Err(e) => return Err(e),
     };
     rd.collect::<std::io::Result<Vec<_>>>()
@@ -72,7 +36,7 @@ fn read_dir_collect_eacces(dir: &Path, restore: &mut VfsModeRestore) -> std::io:
 fn copy_file_handling_eacces(src: &Path, dst: &Path, restore: &mut VfsModeRestore) -> std::io::Result<u64> {
     match fs::copy(src, dst) {
         Ok(n) => Ok(n),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && restore.temp_chmod_file(src) => fs::copy(src, dst),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && restore.temp_chmod_file_path(src) => fs::copy(src, dst),
         Err(e) => Err(e),
     }
 }
@@ -81,7 +45,7 @@ fn files_bytes_equal_eacces(a: &Path, b: &Path, restore: &mut VfsModeRestore) ->
     let open_ro = |p: &Path, r: &mut VfsModeRestore| -> std::io::Result<fs::File> {
         match fs::File::open(p) {
             Ok(f) => Ok(f),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && r.temp_chmod_file(p) => fs::File::open(p),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && r.temp_chmod_file_path(p) => fs::File::open(p),
             Err(e) => Err(e),
         }
     };

@@ -65,17 +65,25 @@ impl LocalBucketStore {
 
     fn stage_temp<T, F>(&self, path: &Path, can_retry_write: impl Fn() -> bool, mut write_fn: F) -> Result<(PathBuf, T)>
     where F: FnMut(&mut fs::File) -> std::io::Result<T> {
-        for attempt in 0..2 {
-            let parent = path.parent().unwrap_or(&self.root);
-            fs::create_dir_all(parent)?;
+        let parent = path.parent().unwrap_or(&self.root);
+        for attempt in 0..8 {
+            if let Err(e) = fs::create_dir_all(parent) {
+                if attempt < 7 && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) {
+                    continue;
+                }
+                return Err(e.into());
+            }
             let mut tmp = match tempfile::Builder::new().prefix(".objtmp_").tempfile_in(parent) {
                 Ok(t) => t,
-                Err(e) if attempt == 0 && e.kind() == ErrorKind::NotFound => continue,
+                Err(e) if attempt < 7 && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => continue,
                 Err(e) => return Err(e.into()),
             };
             match write_fn(tmp.as_file_mut()) {
-                Ok(val) => return Ok((tmp.keep().map_err(|e| e.error)?.1, val)),
-                Err(e) if attempt == 0 && e.kind() == ErrorKind::NotFound && can_retry_write() => continue,
+                Ok(val) => {
+                    tmp.as_file().sync_data()?;
+                    return Ok((tmp.keep().map_err(|e| e.error)?.1, val));
+                }
+                Err(e) if attempt < 7 && e.kind() == ErrorKind::NotFound && can_retry_write() => continue,
                 Err(e) => return Err(e.into()),
             }
         }
@@ -104,7 +112,12 @@ impl LocalBucketStore {
     fn commit_temp_rename(tmp: &Path, path: &Path) -> Result<()> {
         for attempt in 0..2 {
             match fs::rename(tmp, path) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some(parent) = path.parent() {
+                        crate::storage::sync_dir(parent)?;
+                    }
+                    return Ok(());
+                }
                 Err(e) if attempt == 0 && e.kind() == ErrorKind::NotFound => {
                     if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
                 }
@@ -138,6 +151,22 @@ impl LocalBucketStore {
         self.finish_commit(key, &tmp, dst_path, size, etag)
     }
 
+    fn delete_unlocked(&self, key: &str) -> Result<()> {
+        let (_, path) = self.key_to_fs_path(key)?;
+        lock_unpoisoned(&self.etag_cache).remove(&path);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    let _ = crate::storage::sync_dir(parent);
+                    crate::storage::prune_empty_dirs(&self.root, parent);
+                }
+                Ok(())
+            }
+            Err(e) if is_missing_io(&e) || path.is_dir() => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn open_regular(&self, key: &str) -> Result<Option<(PathBuf, fs::File, fs::Metadata)>> {
         let (_, path) = self.key_to_fs_path(key)?;
         let file = match fs::File::open(&path) {
@@ -158,8 +187,11 @@ impl ObjectStore for LocalBucketStore {
 
     fn put(&self, key: &str, body: &[u8], _content_type: Option<&str>) -> Result<ObjectMeta> {
         let (_, path) = self.key_to_fs_path(key)?;
-        let tmp = self.stage_bytes_temp(&path, body)?;
-        self.finish_commit(key, &tmp, &path, body.len() as u64, hex::encode(Sha256::digest(body)))
+        let etag = hex::encode(Sha256::digest(body));
+        let mut tmp_guard = StagedTempGuard(Some(self.stage_bytes_temp(&path, body)?));
+        let _guard = crate::storage::SandboxLock::exclusive_blocking(&self.root.join(".rsandbox-cas.lock"))?;
+        let tmp = tmp_guard.0.take().expect("staged temp present");
+        self.finish_commit(key, &tmp, &path, body.len() as u64, etag)
     }
 
     fn put_conditional(&self, key: &str, body: &[u8], etag: Option<&str>) -> Result<ObjectMeta> {
@@ -188,7 +220,7 @@ impl ObjectStore for LocalBucketStore {
         if self.head(key)?.and_then(|m| m.etag).as_deref() != Some(expected) {
             return Err(SandboxError::conflict("volume changed during delete"));
         }
-        self.delete(key)
+        self.delete_unlocked(key)
     }
 
     fn put_file(&self, key: &str, local_path: &Path) -> Result<ObjectMeta> { self.put_file_with_sha256(key, local_path, None) }
@@ -196,6 +228,9 @@ impl ObjectStore for LocalBucketStore {
     fn put_file_with_sha256(&self, key: &str, local_path: &Path, known_sha256: Option<&str>) -> Result<ObjectMeta> {
         let (_, path) = self.key_to_fs_path(key)?;
         let (tmp, size, etag) = self.stage_file_temp(&path, local_path, known_sha256)?;
+        let mut tmp_guard = StagedTempGuard(Some(tmp));
+        let _guard = crate::storage::SandboxLock::exclusive_blocking(&self.root.join(".rsandbox-cas.lock"))?;
+        let tmp = tmp_guard.0.take().expect("staged temp present");
         self.finish_commit(key, &tmp, &path, size, etag)
     }
 
@@ -240,13 +275,8 @@ impl ObjectStore for LocalBucketStore {
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        let (_, path) = self.key_to_fs_path(key)?;
-        lock_unpoisoned(&self.etag_cache).remove(&path);
-        match fs::remove_file(&path) {
-            Ok(()) => { if let Some(parent) = path.parent() { crate::storage::prune_empty_dirs(&self.root, parent); } Ok(()) }
-            Err(e) if is_missing_io(&e) || path.is_dir() => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        let _guard = crate::storage::SandboxLock::exclusive_blocking(&self.root.join(".rsandbox-cas.lock"))?;
+        self.delete_unlocked(key)
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
@@ -350,5 +380,53 @@ mod tests {
         t2.put("k2", b"v2", None).unwrap();
         let t1_all = t1.list("").unwrap();
         assert_eq!((t1_all.len(), t1_all[0].key.as_str()), (1, "k1"));
+    }
+
+    #[test]
+    fn st08_concurrent_delete_and_put_conditional_linearizability() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalBucketStore::new(tmp.path().to_path_buf(), String::new()).unwrap());
+        let key = "cas/fence.json";
+
+        for round in 0..200 {
+            let initial = format!("v0-{round}");
+            let meta = store.put(key, initial.as_bytes(), None).unwrap();
+            let etag = meta.etag.unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+
+            let s_del = Arc::clone(&store);
+            let b_del = Arc::clone(&barrier);
+            let t_del = std::thread::spawn(move || {
+                b_del.wait();
+                s_del.delete(key)
+            });
+
+            let s_put = Arc::clone(&store);
+            let b_put = Arc::clone(&barrier);
+            let expected = etag.clone();
+            let updated = format!("v1-{round}");
+            let t_put = std::thread::spawn(move || {
+                b_put.wait();
+                s_put.put_conditional(key, updated.as_bytes(), Some(&expected))
+            });
+
+            t_del.join().unwrap().unwrap();
+            let put_res = t_put.join().unwrap();
+            let final_val = store.get(key).unwrap();
+            match put_res {
+                // If put_conditional won first, delete ran second -> object must be absent.
+                // If delete ran first, put_conditional(Some(etag)) MUST have seen absence and failed!
+                Ok(_) => assert!(
+                    final_val.is_none(),
+                    "round {round}: put_conditional succeeded AND object survived delete (CAS/delete race!)"
+                ),
+                Err(e) => {
+                    assert_eq!(e.code, crate::error::ErrorCode::SyncConflict, "round {round}: unexpected error: {e:?}");
+                    assert!(final_val.is_none(), "round {round}: object resurrected after delete");
+                }
+            }
+        }
     }
 }

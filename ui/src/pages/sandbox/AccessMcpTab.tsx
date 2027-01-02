@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Clock, Eye, EyeOff, Plug, Ticket } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, isAbortError } from '../../api/client';
 import type { LeaseTicketResponse, SandboxInstance } from '../../api/types';
 import { useAuth } from '../../state/auth';
 import { useToast } from '../../state/toast';
@@ -16,6 +16,19 @@ export function AccessMcpTab({ sandbox }: { sandbox: SandboxInstance }) {
   const [ticket, setTicket] = useState<LeaseTicketResponse | null>(null);
   const [showTicket, setShowTicket] = useState(false);
   const [remainingSec, setRemainingSec] = useState(0);
+  const issueAbortRef = useRef<AbortController | null>(null);
+  const sbxIdRef = useRef(sandbox.id);
+  sbxIdRef.current = sandbox.id;
+
+  useEffect(() => {
+    issueAbortRef.current?.abort();
+    issueAbortRef.current = null;
+    setTicket(null);
+    setShowTicket(false);
+    setRemainingSec(0);
+    setIssuing(false);
+    return () => { issueAbortRef.current?.abort(); };
+  }, [sandbox.id]);
 
   useEffect(() => {
     if (!ticket) return;
@@ -26,13 +39,25 @@ export function AccessMcpTab({ sandbox }: { sandbox: SandboxInstance }) {
   }, [ticket]);
 
   const issueTicket = async () => {
+    issueAbortRef.current?.abort();
+    const ac = (issueAbortRef.current = new AbortController());
+    const targetId = sandbox.id;
     setIssuing(true);
     try {
-      const res = await api.issueLeaseTicket(sandbox.id, ttlSecs);
+      const res = await api.issueLeaseTicket(targetId, ttlSecs, ac.signal);
+      if (ac.signal.aborted || sbxIdRef.current !== targetId) return;
       setTicket(res); setShowTicket(false);
       pushSuccess('Lease ticket issued', `Valid for ${ttlSecs}s on ${res.node_id}`);
-    } catch (err) { pushError('Failed to issue lease ticket', err); }
-    finally { setIssuing(false); }
+    } catch (err) {
+      if (!ac.signal.aborted && !isAbortError(err) && sbxIdRef.current === targetId) {
+        pushError('Failed to issue lease ticket', err);
+      }
+    } finally {
+      if (issueAbortRef.current === ac) {
+        issueAbortRef.current = null;
+        if (sbxIdRef.current === targetId) setIssuing(false);
+      }
+    }
   };
 
   const origin = window.location.origin;

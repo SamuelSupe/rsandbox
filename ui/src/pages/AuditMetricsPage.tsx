@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, ChevronDown, ChevronRight, Download, ExternalLink, FileText, Filter, Link2, RefreshCw } from 'lucide-react';
 import { api, isAbortError } from '../api/client';
@@ -10,13 +10,15 @@ import { useObservability } from '../state/observability';
 import { usePolledData } from '../hooks/usePolled';
 import { useToast } from '../state/toast';
 import { CopyButton } from '../components/CopyButton';
-import { Btn, Card, EmptyState, ErrorBanner, Input, ModeToggle, PageHeader, SearchInput, Select, Tabs } from '../components/ui';
+import { Btn, Card, EmptyState, ErrorBanner, Input, ModeToggle, PageHeader, SearchInput, Tabs } from '../components/ui';
 import { triggerBrowserDownload } from '../utils/fileOps';
 import { formatTimestamp } from '../utils/format';
+import { mergeAuditPages } from '../utils/uiHelpers';
 
 const KNOWN_AUDIT_KINDS = [
   'auth.oidc.login', 'auth.oidc.denied', 'auth.oidc.logout', 'auth.denied',
-  'sandbox.create', 'sandbox.warm_claim', 'sandbox.running', 'sandbox.update', 'sandbox.shutdown', 'sandbox.migrate', 'sandbox.pty_ticket',
+  'sandbox.create', 'sandbox.warm_claim', 'sandbox.running', 'sandbox.update', 'sandbox.fork', 'sandbox.shutdown', 'sandbox.migrate', 'sandbox.pty_ticket',
+  'session.create', 'session.close', 'service.start', 'service.stop',
   'image.pull', 'image.delete', 'snapshot.create', 'snapshot.restore', 'snapshot.delete',
   'profile.upsert', 'profile.delete', 'type.upsert', 'type.delete',
   'node.register', 'node.drain', 'node.uncordon', 'mcp.tool_call',
@@ -34,7 +36,11 @@ export function AuditMetricsPage() {
   const [tab, setTab] = useState<'audit' | 'metrics'>('audit');
   const [draft, setDraft] = useState(EMPTY_FILTER);
   const [applied, setApplied] = useState(EMPTY_FILTER);
+  const [olderEvents, setOlderEvents] = useState<AuditEventView[]>([]);
+  const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const loadOlderAbortRef = useRef<AbortController | null>(null);
+  const filterGenRef = useRef(0);
 
   const [promSearch, setPromSearch] = useState('');
   const [promViewMode, setPromViewMode] = useState<'grouped' | 'raw'>('grouped');
@@ -71,7 +77,28 @@ export function AuditMetricsPage() {
     },
   );
 
-  const { events, has_more: hasMore } = auditPolled.data;
+  useEffect(() => {
+    filterGenRef.current += 1;
+    loadOlderAbortRef.current?.abort();
+    loadOlderAbortRef.current = null;
+    setOlderEvents([]);
+    setOlderHasMore(null);
+    setLoadingMore(false);
+    return () => {
+      loadOlderAbortRef.current?.abort();
+      loadOlderAbortRef.current = null;
+    };
+  }, [applied]);
+
+  const events = useMemo(() => mergeAuditPages(auditPolled.data.events, olderEvents), [auditPolled.data.events, olderEvents]);
+  const hasMore = olderHasMore !== null ? olderHasMore : auditPolled.data.has_more;
+  const auditKindOptions = useMemo(() => {
+    const set = new Set<string>(KNOWN_AUDIT_KINDS);
+    for (const ev of events) {
+      if (ev.kind) set.add(ev.kind);
+    }
+    return Array.from(set).sort();
+  }, [events]);
   const rawProm = promPolled.data;
   const families = useMemo(() => parsePrometheusText(rawProm), [rawProm]);
   const filteredFamilies = useMemo(() => {
@@ -79,26 +106,39 @@ export function AuditMetricsPage() {
     return q ? families.filter((f) => f.name.toLowerCase().includes(q) || f.help.toLowerCase().includes(q) || f.samples.some((s) => s.rawLine.toLowerCase().includes(q))) : families;
   }, [families, promSearch]);
 
-  const hasAnyFilter = Boolean(draft.kind || draft.actor.trim() || draft.sandboxId.trim() || draft.nodeId.trim() || applied.kind || applied.actor || applied.sandboxId || applied.nodeId);
+  const hasAnyFilter = Boolean(draft.kind.trim() || draft.actor.trim() || draft.sandboxId.trim() || draft.nodeId.trim() || applied.kind || applied.actor || applied.sandboxId || applied.nodeId);
 
   const handleApply = (e: React.FormEvent) => {
     e.preventDefault();
-    setApplied({ kind: draft.kind, actor: draft.actor.trim(), sandboxId: draft.sandboxId.trim(), nodeId: draft.nodeId.trim() });
+    setApplied({ kind: draft.kind.trim(), actor: draft.actor.trim(), sandboxId: draft.sandboxId.trim(), nodeId: draft.nodeId.trim() });
     auditPolled.reload();
   };
   const handleClear = () => { setDraft(EMPTY_FILTER); setApplied(EMPTY_FILTER); auditPolled.reload(); };
 
   const loadOlder = async () => {
-    if (events.length === 0) return;
+    if (events.length === 0 || loadingMore) return;
+    loadOlderAbortRef.current?.abort();
+    const ac = (loadOlderAbortRef.current = new AbortController());
+    const gen = filterGenRef.current;
     setLoadingMore(true);
     try {
       const res = await api.listAudit({
         limit: 100, kind: applied.kind || undefined, actor: applied.actor || undefined, sandbox_id: applied.sandboxId || undefined,
         node_id: applied.nodeId || undefined, before_ts: events[events.length - 1].timestamp,
-      });
-      auditPolled.setData((prev) => ({ events: [...prev.events, ...res.events], has_more: res.has_more }));
-    } catch (err) { if (!isAbortError(err)) pushError('Failed to load older events', err); }
-    finally { setLoadingMore(false); }
+      }, ac.signal);
+      if (ac.signal.aborted || gen !== filterGenRef.current) return;
+      setOlderEvents((prev) => mergeAuditPages(prev, res.events));
+      setOlderHasMore(res.has_more);
+    } catch (err) {
+      if (!ac.signal.aborted && !isAbortError(err) && gen === filterGenRef.current) {
+        pushError('Failed to load older events', err);
+      }
+    } finally {
+      if (loadOlderAbortRef.current === ac) {
+        loadOlderAbortRef.current = null;
+        if (gen === filterGenRef.current) setLoadingMore(false);
+      }
+    }
   };
 
   const downloadProm = () => {
@@ -127,10 +167,18 @@ export function AuditMetricsPage() {
         <div className="space-y-3">
           <form onSubmit={handleApply} className="surface-card rounded-xl p-3 flex flex-wrap items-center gap-2 text-xs">
             <Filter className="h-3.5 w-3.5 text-slate-400 hidden sm:block shrink-0" />
-            <Select mono aria-label="Filter by audit event kind" value={draft.kind} onChange={(e) => { const k = e.target.value; setDraft((d) => ({ ...d, kind: k })); setApplied((a) => ({ ...a, kind: k })); }} className="w-full sm:!w-auto">
-              <option value="">All event kinds</option>
-              {KNOWN_AUDIT_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}
-            </Select>
+            <Input
+              mono
+              list="audit-kinds"
+              aria-label="Filter by audit event kind"
+              value={draft.kind}
+              onChange={(e) => setDraft((d) => ({ ...d, kind: e.target.value }))}
+              placeholder="All event kinds…"
+              className="w-full sm:!w-48"
+            />
+            <datalist id="audit-kinds">
+              {auditKindOptions.map((k) => <option key={k} value={k} />)}
+            </datalist>
             <Input mono aria-label="Filter by actor" value={draft.actor} onChange={(e) => setDraft((d) => ({ ...d, actor: e.target.value }))} placeholder={t('audit.filterActor')} className="w-full sm:!w-48" />
             <Input mono aria-label="Filter by sandbox ID" value={draft.sandboxId} onChange={(e) => setDraft((d) => ({ ...d, sandboxId: e.target.value }))} placeholder="Filter sandbox_id…" className="w-full sm:!w-48" />
             <Input mono aria-label="Filter by node ID" value={draft.nodeId} onChange={(e) => setDraft((d) => ({ ...d, nodeId: e.target.value }))} placeholder="Filter node_id…" className="w-full sm:!w-40" />

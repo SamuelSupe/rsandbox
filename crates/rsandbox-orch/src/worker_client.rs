@@ -143,29 +143,52 @@ fn shared_http1_pool() -> &'static StdMutex<Http1ConnPool> {
     POOL.get_or_init(|| StdMutex::new(Http1ConnPool::default()))
 }
 
+fn worker_ca_cert_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("RSANDBOXD_WORKER_CA_CERT")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn build_worker_ureq_agent(
+    timeout_connect: Duration,
+    timeout_read: Option<Duration>,
+    max_idle: usize,
+    max_idle_per_host: usize,
+) -> ureq::Agent {
+    let ca_path = worker_ca_cert_path();
+    let opts = crate::endpoint_pool::UreqAgentOptions {
+        timeout_connect: Some(timeout_connect),
+        timeout_read,
+        max_idle_connections: Some(max_idle),
+        max_idle_connections_per_host: Some(max_idle_per_host),
+        ca_cert_path: ca_path.as_deref(),
+        ca_label: "RSANDBOXD_WORKER_CA_CERT",
+        ..Default::default()
+    };
+    match crate::endpoint_pool::build_ureq_agent(opts) {
+        Ok(agent) => agent,
+        Err(e) => {
+            tracing::error!(error = %e, "invalid RSANDBOXD_WORKER_CA_CERT; falling back to default root CAs");
+            crate::endpoint_pool::build_ureq_agent(crate::endpoint_pool::UreqAgentOptions {
+                timeout_connect: Some(timeout_connect),
+                timeout_read,
+                max_idle_connections: Some(max_idle),
+                max_idle_connections_per_host: Some(max_idle_per_host),
+                ..Default::default()
+            })
+            .expect("default worker ureq agent")
+        }
+    }
+}
+
 fn shared_rpc_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(10))
-            .max_idle_connections(128)
-            .max_idle_connections_per_host(32)
-            .build()
-    })
+    AGENT.get_or_init(|| build_worker_ureq_agent(Duration::from_secs(10), None, 128, 32))
 }
 
 fn shared_fs_download_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(60))
-            .max_idle_connections(32)
-            .max_idle_connections_per_host(16)
-            .build()
-    })
+    AGENT.get_or_init(|| build_worker_ureq_agent(Duration::from_secs(15), Some(Duration::from_secs(60)), 32, 16))
 }
 
 #[derive(Clone)]
@@ -621,9 +644,7 @@ async fn http_json_rpc_async<Resp: DeserializeOwned>(
         shared_http1_pool().lock().unwrap_or_else(|e| e.into_inner()).put(pool_key, conn);
     }
 
-    serde_json::from_slice(&raw).map_err(|e| {
-        OrchError::outcome_unknown(format!("invalid worker response JSON from {url}: {e}"))
-    })
+    decode_json_body_bytes(&raw, url)
 }
 
 async fn read_err_body_bounded(
@@ -1121,6 +1142,12 @@ fn spawn_tls_ureq_ndjson_stream<E: NdjsonStreamEvent>(
     });
 }
 
+fn decode_json_body_bytes<Resp: DeserializeOwned>(raw: &[u8], url: &str) -> Result<Resp> {
+    serde_json::from_slice(raw).map_err(|e| {
+        OrchError::outcome_unknown(format!("invalid worker response JSON from {url}: {e}"))
+    })
+}
+
 fn decode_ureq_response<Resp: DeserializeOwned>(
     res: std::result::Result<ureq::Response, ureq::Error>, url: &str,
 ) -> Result<Resp> {
@@ -1133,9 +1160,7 @@ fn decode_ureq_response<Resp: DeserializeOwned>(
                 ));
             }
             let bytes = read_ureq_body_bounded(resp, MAX_WORKER_RPC_RESPONSE_BYTES, url)?;
-            serde_json::from_slice(&bytes).map_err(|e| {
-                OrchError::outcome_unknown(format!("invalid worker response JSON from {url}: {e}"))
-            })
+            decode_json_body_bytes(&bytes, url)
         }
         Err(e) => Err(decode_ureq_err(e, url)),
     }

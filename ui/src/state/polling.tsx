@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api, describeError, isAbortError } from '../api/client';
+import { api, describeError, isAbortError, isReachabilityError } from '../api/client';
 import type { ReadinessResponse } from '../api/types';
 import { useAuth } from './auth';
 import { useToast } from './toast';
@@ -37,7 +37,7 @@ export function PollingProvider({ children }: { children: React.ReactNode }) {
   const triggerRefresh = useCallback(() => setTick((t) => t + 1), []);
   const markUpdated = useCallback(() => setLastUpdated(new Date()), []);
   const reportReachabilityFailure = useCallback((err: unknown) => {
-    if (isAbortError(err)) return;
+    if (!isReachabilityError(err)) return;
     wasOfflineRef.current = true;
     setConnectionState('offline');
     setConnectionError(describeError(err));

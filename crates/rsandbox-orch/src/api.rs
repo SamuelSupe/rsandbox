@@ -1,5 +1,5 @@
 use crate::controller::ControllerEngine;
-use crate::error::{OrchError, Result};
+use crate::error::{FALLBACK_SAFE_PRE_EXEC, HEADER_FALLBACK_SAFE, OrchError, PreExecFallbackSafe, Result};
 use crate::mcp;
 use crate::model::{
     AuditListQuery, AuditOutcome, AuthMeResponse, AuthMethod, AuthUserInfo, ConsoleRole,
@@ -16,7 +16,7 @@ use crate::model::{
     WorkerServiceLogsRpcRequest, WorkerServiceStartRpcRequest, WorkerServiceStopRpcRequest,
     WorkerSessionControlRpcRequest, WorkerSessionCreateRpcRequest, WorkerSessionExecRpcRequest,
     WorkerSessionListRpcRequest, WorkerShutdownRpcRequest, WorkerSnapshotRpcRequest,
-    WorkerWakeRequest,
+    WorkerWakeRequest, validate_fs_path, validate_fs_read_max_bytes,
 };
 use crate::oidc::{
     OIDC_CALLBACK_PATH, OIDC_LOGIN_PATH, OidcCallbackErrorCode, extract_origin_authority,
@@ -39,7 +39,6 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream;
 use hyper::body::Body as _;
-use rsandbox::storage::fs_ops::{MAX_FS_READ_BYTES, workspace_rel_path};
 use rsandbox::storage::sqlite::{DEFAULT_SQLITE_DB_PATH, SqlitePayload};
 use rsandbox::telemetry::{HEADER_REQUEST_ID, sanitize_or_generate_request_id, set_span_parent_from_http};
 use serde::Deserialize;
@@ -285,7 +284,22 @@ fn build_direct_worker_data_routes(st: WorkerAppState) -> Router {
         .route("/worker/v1/sandboxes/{id}/keychain", get(wk_direct_keychain_list))
         .route("/worker/v1/sandboxes/{id}/keychain/{*key}", get(wk_direct_keychain_get).put(wk_direct_keychain_set).delete(wk_direct_keychain_delete).layer(DefaultBodyLimit::max(KEYCHAIN_BODY_LIMIT)))
         .layer(DefaultBodyLimit::max(CTRL_BODY_LIMIT))
+        .route_layer(middleware::from_fn(attach_direct_worker_fallback_header))
         .with_state(st)
+}
+
+/// Converts internal `PreExecFallbackSafe` markers into `X-Rsandbox-Fallback-Safe: pre-exec`
+/// exclusively on `/worker/v1/...` direct worker endpoints so SDKs can safely fall back to the
+/// Controller without brittle error-string matching.
+async fn attach_direct_worker_fallback_header(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    if resp.extensions_mut().remove::<PreExecFallbackSafe>().is_some() {
+        resp.headers_mut().insert(
+            HeaderName::from_static(HEADER_FALLBACK_SAFE),
+            HeaderValue::from_static(FALLBACK_SAFE_PRE_EXEC),
+        );
+    }
+    resp
 }
 
 // ---------------- Observability Middleware ----------------
@@ -578,8 +592,10 @@ async fn authenticate_request(
             };
             match oidc.verify_session_cookie(headers) {
                 Ok(Some(session)) => {
-                    if ctrl.is_oidc_session_revoked(&session.sid).await {
-                        return Err(OrchError::unauthorized("console session has been revoked").into_response());
+                    match ctrl.is_oidc_session_revoked(&session.sid, session.exp).await {
+                        Ok(true) => return Err(OrchError::unauthorized("console session has been revoked").into_response()),
+                        Ok(false) => {}
+                        Err(e) => return Err(e.into_response()),
                     }
                     let actor: Arc<str> = Arc::from(session.actor_id());
                     if let Err(e) = oidc.validate_cookie_csrf(method, headers) {
@@ -707,13 +723,19 @@ impl FromRequestParts<WorkerAppState> for DirectTicket {
         let AxumPath(SandboxIdPath { id }) = AxumPath::<SandboxIdPath>::from_request_parts(parts, st).await
             .map_err(|e| OrchError::bad_request(format!("invalid sandbox path: {e}")))?;
         let tok = parts.headers.get("X-Lease-Ticket").and_then(|v| v.to_str().ok())
-            .ok_or_else(|| OrchError::unauthorized("missing X-Lease-Ticket header"))?;
-        let claims = st.ticket_signer.verify(tok)?;
+            .ok_or_else(|| OrchError::unauthorized("missing X-Lease-Ticket header").with_pre_exec_fallback_safe())?;
+        let claims = st.ticket_signer.verify(tok).map_err(OrchError::with_pre_exec_fallback_safe)?;
         if claims.node_id != st.worker.cfg.node_id {
-            return Err(OrchError::forbidden(format!("lease ticket is scoped to node '{}', not '{}'", claims.node_id, st.worker.cfg.node_id)));
+            return Err(OrchError::forbidden(format!(
+                "lease ticket is scoped to node '{}', not '{}'",
+                claims.node_id, st.worker.cfg.node_id
+            )).with_pre_exec_fallback_safe());
         }
         if claims.sandbox_id != id {
-            return Err(OrchError::forbidden(format!("lease ticket is scoped to sandbox '{}', not '{id}'", claims.sandbox_id)));
+            return Err(OrchError::forbidden(format!(
+                "lease ticket is scoped to sandbox '{}', not '{id}'",
+                claims.sandbox_id
+            )).with_pre_exec_fallback_safe());
         }
         crate::telemetry::record_span_context(Some(&claims.sandbox_id), Some(&claims.node_id), Some(claims.lease_epoch));
         Ok(Self(claims))
@@ -721,15 +743,6 @@ impl FromRequestParts<WorkerAppState> for DirectTicket {
 }
 
 // ---------------- Boundary Validation & Response Helpers ----------------
-
-fn validate_fs_path(path: &str) -> Result<String> { Ok(workspace_rel_path(path)?.0) }
-
-fn validate_fs_read_max_bytes(max_bytes: usize) -> Result<usize> {
-    if max_bytes == 0 || max_bytes > MAX_FS_READ_BYTES {
-        return Err(OrchError::bad_request(format!("max_bytes ({max_bytes}) must be between 1 and {MAX_FS_READ_BYTES}")));
-    }
-    Ok(max_bytes)
-}
 
 fn validate_keychain_path_key(raw: &str) -> Result<String> {
     let key = raw.trim_start_matches('/');
@@ -1055,7 +1068,7 @@ async fn ctrl_auth_me(State(ctrl): State<Arc<ControllerEngine>>, headers: Header
             AuthorizationHeader::Missing => {
                 if let Some(ref oidc) = ctrl.oidc
                     && let Ok(Some(session)) = oidc.verify_session_cookie(&headers)
-                    && !ctrl.is_oidc_session_revoked(&session.sid).await
+                    && !ctrl.is_oidc_session_revoked(&session.sid, session.exp).await?
                 {
                     oidc.validate_cookie_csrf(&Method::GET, &headers)?;
                     AuthMeResponse { authenticated: true, user: Some(session.to_user_info()) }
@@ -1305,41 +1318,71 @@ async fn ctrl_keychain_delete(State(ctrl): State<Arc<ControllerEngine>>, AxumPat
     Ok(Json(ctrl.keychain_delete(&id, &validate_keychain_path_key(&key)?, q.db_path, q.auto_wake).await?))
 }
 
+fn validate_origin_header_syntax(headers: &HeaderMap) -> Result<()> {
+    for origin_val in headers.get_all(header::ORIGIN) {
+        let origin_str = origin_val.to_str().map_err(|_| OrchError::forbidden("invalid Origin header"))?;
+        if extract_origin_authority(origin_str).is_none() {
+            return Err(OrchError::forbidden(format!("invalid Origin header '{origin_str}'")));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upgrade_pty_ws(
-    headers: &HeaderMap, enforce_dns_rebinding: bool, expected_origin: Option<&str>,
-    ticket_signer: &TicketSigner, worker: Arc<WorkerEngine>, shutdown_rx: watch::Receiver<bool>,
-    path_sandbox_id: &str, q: PtyWsQuery, ws: WebSocketUpgrade,
+    uri: &axum::http::Uri,
+    headers: HeaderMap,
+    enforce_dns_rebinding: bool,
+    enforce_same_origin_on_upgrade: bool,
+    expected_origin: Option<&str>,
+    ticket_signer: &TicketSigner,
+    worker: Arc<WorkerEngine>,
+    shutdown_rx: watch::Receiver<bool>,
+    path_sandbox_id: &str,
+    q: PtyWsQuery,
+    ws: std::result::Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Result<Response> {
-    let claims = ticket_signer.verify_pty(&q.ticket)?;
-    let effective_origin = expected_origin.or(claims.allowed_origin.as_deref());
-    validate_same_origin_headers(headers, effective_origin, effective_origin.is_none())?;
-    if enforce_dns_rebinding { check_origin_and_dns_rebinding(headers, false, true)?; }
-    if claims.node_id != worker.cfg.node_id {
-        return Err(OrchError::forbidden(format!("PTY ticket is scoped to node '{}', not '{}'", claims.node_id, worker.cfg.node_id)));
+    let has_query_ticket = q.ticket.is_some()
+        || uri.query().is_some_and(|raw| raw.split('&').any(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            key.eq_ignore_ascii_case("ticket")
+        }));
+    if has_query_ticket {
+        return Err(OrchError::bad_request(
+            "PTY ticket must be sent in the initial WebSocket auth message, not URL query string",
+        ));
     }
-    if claims.sandbox_id != path_sandbox_id {
-        return Err(OrchError::forbidden(format!("PTY ticket is scoped to sandbox '{}', not '{path_sandbox_id}'", claims.sandbox_id)));
+    if enforce_same_origin_on_upgrade || expected_origin.is_some() {
+        validate_same_origin_headers(&headers, expected_origin, expected_origin.is_none())?;
+    } else {
+        validate_origin_header_syntax(&headers)?;
     }
-    crate::telemetry::record_span_context(Some(&claims.sandbox_id), Some(&claims.node_id), Some(claims.lease_epoch));
+    if enforce_dns_rebinding { check_origin_and_dns_rebinding(&headers, false, true)?; }
     let (cols, rows) = pty::clamp_pty_size(q.cols, q.rows);
     let shell = pty::validate_pty_shell(q.shell.as_deref())?;
     let workdir = pty::validate_pty_workdir(q.workdir.as_deref())?;
-    ticket_signer.consume_pty_ticket(&q.ticket, &claims)?;
+    let ws = ws.map_err(|e| OrchError::bad_request(e.to_string()))?;
+    let auth_ctx = pty::PtyAuthContext {
+        headers,
+        expected_origin: expected_origin.map(str::to_string),
+        ticket_signer: ticket_signer.clone(),
+        path_sandbox_id: path_sandbox_id.to_string(),
+    };
     Ok(ws.max_message_size(256 * 1024).max_frame_size(256 * 1024).on_upgrade(move |socket| {
-        pty::handle_pty_socket(socket, worker, claims.sandbox_id, claims.rsandbox_id, claims.lease_epoch, cols, rows, shell, workdir, shutdown_rx)
+        pty::handle_pty_socket(socket, worker, auth_ctx, cols, rows, shell, workdir, shutdown_rx)
     }))
 }
 
 async fn ctrl_pty_ws(
     State(ctrl): State<Arc<ControllerEngine>>, AxumPath(id): AxumPath<String>,
-    Query(q): Query<PtyWsQuery>, headers: HeaderMap, ws: WebSocketUpgrade,
+    uri: axum::http::Uri, Query(q): Query<PtyWsQuery>, headers: HeaderMap,
+    ws: std::result::Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Result<Response> {
     let lw = ctrl.local_worker().ok_or_else(|| OrchError::bad_request(
         "controller-hosted PTY requires standalone mode; connect via direct_ws_url on multi-node clusters",
     ))?;
     let expected_origin = ctrl.oidc.as_deref().and_then(|o| o.expected_redirect_origin());
-    upgrade_pty_ws(&headers, !ctrl.is_auth_required(), expected_origin, &ctrl.ticket_signer, Arc::clone(lw), ctrl.subscribe_shutdown(), &id, q, ws)
+    upgrade_pty_ws(&uri, headers, !ctrl.is_auth_required(), true, expected_origin, &ctrl.ticket_signer, Arc::clone(lw), ctrl.subscribe_shutdown(), &id, q, ws)
 }
 
 // ---------------- Worker Internal RPC Handlers ----------------
@@ -1479,7 +1522,7 @@ async fn wk_internal_fs_download(State(st): State<WorkerAppState>, Json(mut req)
 }
 
 async fn wk_direct_fs_read(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsReadRequest>) -> Result<impl IntoResponse> {
-    direct_fs(&st, c, WorkerFsRpcRequest { max_bytes: validate_fs_read_max_bytes(r.max_bytes)?, ..WorkerFsRpcRequest::new("read", r.path) }).await
+    direct_fs(&st, c, r.into_worker_rpc()?).await
 }
 async fn wk_direct_fs_download(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsDownloadRequest>) -> Result<Response> {
     let path = validate_fs_path(&r.path)?;
@@ -1489,38 +1532,25 @@ async fn wk_direct_fs_download(State(st): State<WorkerAppState>, DirectTicket(c)
     Ok(fs_download_response(stream, st.shutdown_rx.clone()))
 }
 async fn wk_direct_fs_write(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsWriteRequest>) -> Result<impl IntoResponse> {
-    if r.append && r.create_new {
-        return Err(OrchError::bad_request("cannot combine append and create_new"));
-    }
-    let op = if r.create_new { "create_new" } else { "write" };
-    direct_fs(&st, c, WorkerFsRpcRequest { content: Some(r.content), encoding: r.encoding, append: r.append, create_new: r.create_new, ..WorkerFsRpcRequest::new(op, r.path) }).await
+    direct_fs(&st, c, r.into_worker_rpc()?).await
 }
 async fn wk_direct_fs_list(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsPathRequest>) -> Result<impl IntoResponse> {
-    direct_fs(&st, c, WorkerFsRpcRequest::new("list", r.path)).await
+    direct_fs(&st, c, r.into_list_worker_rpc()?).await
 }
 async fn wk_direct_fs_delete(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsPathRequest>) -> Result<impl IntoResponse> {
-    direct_fs(&st, c, WorkerFsRpcRequest { recursive: r.recursive, ..WorkerFsRpcRequest::new("delete", r.path) }).await
+    direct_fs(&st, c, r.into_delete_worker_rpc()?).await
 }
 async fn wk_direct_fs_mkdir(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsMkdirRequest>) -> Result<impl IntoResponse> {
-    direct_fs(&st, c, WorkerFsRpcRequest::new("mkdir", r.path)).await
+    direct_fs(&st, c, r.into_worker_rpc()?).await
 }
 async fn wk_direct_fs_patch(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsPatchRequest>) -> Result<impl IntoResponse> {
-    direct_fs(&st, c, WorkerFsRpcRequest { patch_spec: Some(r.spec), dry_run: r.dry_run, ..WorkerFsRpcRequest::new("patch", r.path) }).await
+    direct_fs(&st, c, r.into_worker_rpc()?).await
 }
 async fn wk_direct_fs_glob(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsGlobRequest>) -> Result<impl IntoResponse> {
-    let base_path = r.base_path.as_deref().map(validate_fs_path).transpose()?;
-    let path = base_path.clone().unwrap_or_else(|| "/workspace".to_string());
-    let opts = rsandbox::storage::patch::FsGlobOptions { pattern: r.pattern, base_path, include_dirs: r.include_dirs, max_results: r.max_results };
-    direct_fs(&st, c, WorkerFsRpcRequest { glob_opts: Some(opts), ..WorkerFsRpcRequest::new("glob", path) }).await
+    direct_fs(&st, c, r.into_worker_rpc()?).await
 }
 async fn wk_direct_fs_grep(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<FsGrepRequest>) -> Result<impl IntoResponse> {
-    let base_path = r.base_path.as_deref().map(validate_fs_path).transpose()?;
-    let path = base_path.clone().unwrap_or_else(|| "/workspace".to_string());
-    let opts = rsandbox::storage::patch::FsGrepOptions {
-        pattern: r.pattern, fixed_strings: r.fixed_strings, case_insensitive: r.case_insensitive, base_path,
-        glob: r.glob, context_before: r.context_before, context_after: r.context_after, max_matches: r.max_matches, max_file_bytes: r.max_file_bytes,
-    };
-    direct_fs(&st, c, WorkerFsRpcRequest { grep_opts: Some(opts), ..WorkerFsRpcRequest::new("grep", path) }).await
+    direct_fs(&st, c, r.into_worker_rpc()?).await
 }
 
 async fn wk_direct_session_create(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(req): Json<CreateSessionRequest>) -> Result<impl IntoResponse> {
@@ -1561,8 +1591,12 @@ async fn wk_direct_service_stop(State(st): State<WorkerAppState>, DirectTicket(c
     Ok(Json(json!({ "ok": true, "name": name, "stopped": v })))
 }
 
-async fn wk_direct_pty_ws(State(st): State<WorkerAppState>, AxumPath(id): AxumPath<String>, Query(q): Query<PtyWsQuery>, headers: HeaderMap, ws: WebSocketUpgrade) -> Result<Response> {
-    upgrade_pty_ws(&headers, false, None, &st.ticket_signer, Arc::clone(&st.worker), st.shutdown_rx.clone(), &id, q, ws)
+async fn wk_direct_pty_ws(
+    State(st): State<WorkerAppState>, AxumPath(id): AxumPath<String>,
+    uri: axum::http::Uri, Query(q): Query<PtyWsQuery>, headers: HeaderMap,
+    ws: std::result::Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Result<Response> {
+    upgrade_pty_ws(&uri, headers, false, false, None, &st.ticket_signer, Arc::clone(&st.worker), st.shutdown_rx.clone(), &id, q, ws)
 }
 
 async fn wk_direct_db_query(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, Json(r): Json<DbQueryRequest>) -> Result<impl IntoResponse> {
@@ -1586,19 +1620,32 @@ async fn wk_direct_keychain_list(State(st): State<WorkerAppState>, DirectTicket(
 }
 async fn wk_direct_keychain_set(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, key)): AxumPath<(String, String)>, Json(r): Json<KeychainSetRequest>) -> Result<impl IntoResponse> {
     if r.vault_ref.is_some() {
-        return Err(OrchError::forbidden("setting Vault keychain references requires the Controller API so Vault path allowlists are enforced"));
+        return Err(OrchError::forbidden(
+            "setting Vault keychain references requires the Controller API so Vault path allowlists are enforced",
+        ).with_pre_exec_fallback_safe());
+    }
+    if st.worker.slot_has_vault_keychain(&c.sandbox_id).await {
+        return Err(OrchError::forbidden(
+            "modifying keychain entries on a sandbox with Vault references requires the Controller API",
+        ).with_pre_exec_fallback_safe());
     }
     let val = r.value.ok_or_else(|| OrchError::bad_request("keychain set requires 'value'"))?;
     direct_keychain(&st, c, "set", r.db_path, Some(validate_keychain_path_key(&key)?), Some(val)).await
 }
 async fn wk_direct_keychain_get(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, key)): AxumPath<(String, String)>, Query(q): Query<DirectKeychainQuery>) -> Result<impl IntoResponse> {
-    direct_keychain(&st, c, "get", q.resolved_db_path(), Some(validate_keychain_path_key(&key)?), None).await
+    let Json(out) = direct_keychain(&st, c, "get", q.resolved_db_path(), Some(validate_keychain_path_key(&key)?), None).await?;
+    if out.get("source").and_then(Value::as_str) == Some("vault") || out.get("vault_ref").is_some() {
+        return Err(OrchError::forbidden(
+            "reading Vault keychain references requires the Controller API",
+        ).with_pre_exec_fallback_safe());
+    }
+    Ok(Json(out))
 }
 async fn wk_direct_keychain_delete(State(st): State<WorkerAppState>, DirectTicket(c): DirectTicket, AxumPath((_id, key)): AxumPath<(String, String)>, Query(q): Query<DirectKeychainQuery>) -> Result<impl IntoResponse> {
     if st.worker.slot_has_vault_keychain(&c.sandbox_id).await {
         return Err(OrchError::forbidden(
             "deleting keychain entries on a sandbox with Vault references requires the Controller API",
-        ));
+        ).with_pre_exec_fallback_safe());
     }
     direct_keychain(&st, c, "delete", q.resolved_db_path(), Some(validate_keychain_path_key(&key)?), None).await
 }

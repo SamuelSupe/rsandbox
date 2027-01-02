@@ -102,6 +102,11 @@ pub enum PgBusEvent {
         exp_unix: i64,
         #[serde(default)] origin_controller_id: String,
     },
+    /// Local-only bus event emitted when the PG `LISTEN` connection re-establishes so
+    /// subscribers can reload any revocations missed while disconnected.
+    ListenReconnected {
+        #[serde(default)] origin_controller_id: String,
+    },
 }
 
 impl PgBusEvent {
@@ -109,7 +114,8 @@ impl PgBusEvent {
         match self {
             Self::McpTypeChanged { origin_controller_id, .. }
             | Self::WakeFinished { origin_controller_id, .. }
-            | Self::OidcSessionRevoked { origin_controller_id, .. } => origin_controller_id.as_str(),
+            | Self::OidcSessionRevoked { origin_controller_id, .. }
+            | Self::ListenReconnected { origin_controller_id } => origin_controller_id.as_str(),
         }
     }
 }
@@ -2242,7 +2248,7 @@ where
     let (stop, established) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
     let (stop_bg, est_bg) = (Arc::clone(&stop), Arc::clone(&established));
     let (err_tx, mut err_rx) = tokio::sync::oneshot::channel::<Option<tokio_postgres::Error>>();
-    let notify_on_listen = is_reconnect.then(|| mcp_notify_tx.clone());
+    let notify_on_listen = is_reconnect.then(|| (mcp_notify_tx.clone(), store.bus_tx.clone(), store.controller_id.clone()));
 
     let _driver_guard = AbortOnDrop(Some(tokio::spawn(async move {
         let listen_sql = format!("LISTEN {PG_EVENT_CHANNEL}");
@@ -2251,7 +2257,10 @@ where
             Ok(Err(e)) => { let _ = err_tx.send(Some(e)); return; }
             Err(_) => { let _ = err_tx.send(None); return; }
         }
-        if let Some(tx) = notify_on_listen { let _ = tx.send("*".to_string()); }
+        if let Some((tx, bus_tx, origin_controller_id)) = notify_on_listen {
+            let _ = tx.send("*".to_string());
+            let _ = bus_tx.send(PgBusEvent::ListenReconnected { origin_controller_id });
+        }
         let mut ping = tokio::time::interval(Duration::from_secs(25));
         ping.tick().await;
         loop {

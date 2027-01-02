@@ -916,3 +916,218 @@ test("OR-28 & OR-31: LRU cache cap, 400/409 mint backoff, singleflight abort iso
     }, RSandboxError);
   }
 });
+
+test("SU-01: TS adapter ensureSession failure emits zero unhandledRejection events", async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const mockFetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/v1/sandboxes/sbx-u1")) {
+        return new Response(JSON.stringify({ id: "sbx-u1", profile: "p1", state: "running", encrypted: false, lease_epoch: 1 }), { status: 200 });
+      }
+      if (url.endsWith("/sessions") && init?.method === "POST") {
+        return new Response(JSON.stringify({ error: { code: "INTERNAL", message: "session spawn failed" } }), { status: 500 });
+      }
+      throw new Error(`Unexpected: ${init?.method ?? "GET"} ${url}`);
+    };
+    const client = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: false, fetch: mockFetch });
+    const sbx = await client.sandbox("sbx-u1");
+
+    const openai = createOpenAiTools(sbx, { includeShell: true, includeSqlite: false });
+    const oaiOut = JSON.parse(await openai.executeToolCall("shell_exec", { code: "echo hi" }));
+    assert.match(oaiOut.error, /session spawn failed/);
+
+    const anthropic = createAnthropicTools(sbx, { includeShell: true, includeSqlite: false });
+    const antOut = await anthropic.executeToolUse({ id: "tu-1", name: "shell_exec", input: { code: "echo hi" } });
+    assert.equal(antOut.is_error, true);
+
+    const vercel = createVercelAiTools(sbx, { includeShell: true, includeSqlite: false });
+    const verOut = JSON.parse(await vercel.shell_exec.execute({ code: "echo hi" }));
+    assert.match(verOut.error, /session spawn failed/);
+
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(unhandled.length, 0, `Expected zero unhandled rejections, got: ${unhandled}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("SU-03, SU-06, SU-07, SU-13: redirects refused, ticket URL/sandbox validation, invalidation race, stream abort, and X-Rsandbox-Fallback-Safe", async () => {
+  // 1) SU-03: LeaseTicketCache rejects invalid worker_direct_url & mismatched sandbox_id
+  const cache = new LeaseTicketCache(15);
+  const now = Date.parse("2026-12-06T12:00:00Z");
+  const validExp = "2026-12-06T12:05:00Z";
+  for (const badUrl of [
+    "ftp://worker:9000",
+    "javascript:alert(1)",
+    "http://user:pass@worker:9000",
+    "http://worker:9000?q=1",
+    "http://worker:9000#frag",
+    "http://worker:9000/bad path",
+  ]) {
+    cache.put("sbx-1", { sandbox_id: "sbx-1", node_id: "n1", lease_epoch: 1, worker_direct_url: badUrl, ticket: "tk", expires_at: validExp }, now);
+    assert.equal(cache.get("sbx-1", now), undefined);
+  }
+  cache.put("sbx-1", { sandbox_id: "sbx-other", node_id: "n1", lease_epoch: 1, worker_direct_url: "http://worker:9000", ticket: "tk", expires_at: validExp }, now);
+  assert.equal(cache.get("sbx-1", now), undefined);
+
+  // 2) SU-07: expired ticket must not be returned by getOrMint, and in-flight mint racing invalidate() must not repopulate cache
+  const expired = await cache.getOrMint("sbx-exp", async () => ({
+    sandbox_id: "sbx-exp", node_id: "n1", lease_epoch: 1, worker_direct_url: "http://worker:9000",
+    ticket: "tk-exp", expires_at: new Date(Date.now() - 1_000).toISOString(),
+  }));
+  assert.equal(expired, undefined);
+
+  let releaseMint;
+  const mintGate = new Promise((r) => { releaseMint = r; });
+  const mintPromise = cache.getOrMint("sbx-inv", async () => {
+    await mintGate;
+    return {
+      sandbox_id: "sbx-inv", node_id: "n1", lease_epoch: 1, worker_direct_url: "http://worker:9000",
+      ticket: "tk-stale", expires_at: new Date(Date.now() + 120_000).toISOString(),
+    };
+  });
+  cache.invalidate("sbx-inv");
+  releaseMint();
+  assert.equal(await mintPromise, undefined);
+  assert.equal(cache.get("sbx-inv"), undefined);
+
+  // 3) SU-03: Redirects refused with redirect: 'manual' and REDIRECT_REFUSED
+  const seenRedirectModes = [];
+  const redirectFetch = async (input, init) => {
+    seenRedirectModes.push(init?.redirect);
+    return new Response("", { status: 307, headers: { Location: "https://evil.example/steal" } });
+  };
+  const rClient = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: false, fetch: redirectFetch });
+  await assert.rejects(
+    () => rClient.healthz(),
+    (err) => err instanceof RSandboxError && err.code === "REDIRECT_REFUSED" && err.statusCode === 307,
+  );
+  assert.equal(seenRedirectModes[0], "manual");
+
+  // 4) SU-06: parseNdjsonStream throws AbortError on abort & execStream still triggers killExec
+  const preAborted = new AbortController();
+  preAborted.abort(new DOMException("cancelled early", "AbortError"));
+  const body1 = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"event":"stdout","data":"x"}\n')); } });
+  await assert.rejects(async () => {
+    for await (const _ of parseNdjsonStream(body1, preAborted.signal)) { /* noop */ }
+  }, (err) => err?.name === "AbortError");
+
+  const killed = [];
+  const streamAc = new AbortController();
+  const streamFetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/exec/stream")) {
+      const body = new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(JSON.stringify({ event: "started", exec_id: "ex-ab", sandbox_id: "sbx-s", node_id: "n1", lease_epoch: 1 }) + "\n"));
+          // Never close stream — wait for client abort
+        },
+      });
+      return new Response(body, { status: 200 });
+    }
+    if (url.endsWith("/execs/ex-ab/kill")) {
+      killed.push("ex-ab");
+      return new Response(JSON.stringify({ killed: true }), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${url}`);
+  };
+  const sClient = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: false, fetch: streamFetch });
+  const gotEvents = [];
+  await assert.rejects(async () => {
+    for await (const ev of sClient.execStream("sbx-s", ["/bin/sleep", "60"], { signal: streamAc.signal })) {
+      gotEvents.push(ev.event);
+      streamAc.abort();
+    }
+  }, (err) => err?.name === "AbortError");
+  assert.deepEqual(gotEvents, ["started"]);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(killed, ["ex-ab"]);
+
+  // 5) SU-13: X-Rsandbox-Fallback-Safe header precedence
+  let ctrlHits = 0;
+  let fbHeader = "pre-exec";
+  const fbFetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/lease-ticket")) {
+      return new Response(JSON.stringify({
+        sandbox_id: "sbx-hdr", node_id: "n1", lease_epoch: 1,
+        worker_direct_url: "http://w.local:9100", ticket: "tk-h",
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      }), { status: 200 });
+    }
+    if (url === "http://w.local:9100/worker/v1/sandboxes/sbx-hdr/exec") {
+      return new Response(
+        JSON.stringify({ error: { code: "LEASE_FENCED", message: "lease epoch mismatch" } }),
+        { status: 409, headers: { "X-Rsandbox-Fallback-Safe": fbHeader } },
+      );
+    }
+    if (url === "http://ctrl.local:8080/v1/sandboxes/sbx-hdr/exec") {
+      ctrlHits++;
+      return new Response(JSON.stringify({
+        sandbox_id: "sbx-hdr", exec_id: "e1", node_id: "n1", lease_epoch: 2,
+        exit_code: 0, signal: null, timed_out: false, duration_ms: 1,
+        stdout: "ok", stderr: "", stdout_truncated: false, stderr_truncated: false,
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${url}`);
+  };
+  const fbClient = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: true, fetch: fbFetch });
+  assert.equal((await fbClient.exec("sbx-hdr", ["/bin/true"])).stdout, "ok");
+  assert.equal(ctrlHits, 1);
+
+  fbHeader = "post-exec";
+  await assert.rejects(() => fbClient.exec("sbx-hdr", ["/bin/true"]), RSandboxError);
+  assert.equal(ctrlHits, 1);
+});
+
+test("SU-11: TS adapters strict argument validation & close() during in-flight session creation", async () => {
+  let releaseCreate;
+  const createStarted = new Promise((r) => { releaseCreate = r; });
+  let finishCreate;
+  const createGate = new Promise((r) => { finishCreate = r; });
+  const closed = [];
+
+  const mockFetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/v1/sandboxes/sbx-ad3")) {
+      return new Response(JSON.stringify({ id: "sbx-ad3", profile: "p1", state: "running", encrypted: false, lease_epoch: 1 }), { status: 200 });
+    }
+    if (url.endsWith("/sessions") && init?.method === "POST") {
+      releaseCreate();
+      await createGate;
+      return new Response(JSON.stringify({ session_id: "sess-c", sandbox_id: "sbx-ad3", kind: "shell", status: "running", cwd: "/workspace", exec_count: 0, idle_timeout_secs: 900, created_at: "", last_active_at: "" }), { status: 200 });
+    }
+    if (url.endsWith("/sessions/sess-c") && init?.method === "DELETE") {
+      closed.push("sess-c");
+      return new Response(JSON.stringify({ closed: true }), { status: 200 });
+    }
+    throw new Error(`Unexpected: ${init?.method ?? "GET"} ${url}`);
+  };
+
+  const client = new RSandboxClient({ baseUrl: "http://ctrl.local:8080", directWorker: false, fetch: mockFetch });
+  const sbx = await client.sandbox("sbx-ad3");
+
+  const ant = createAnthropicTools(sbx, { includeShell: true, includeServices: true, includeSqlite: true });
+  const badArr = await ant.executeToolUse({ id: "tu-a", name: "fs_read", input: ["not-object"] });
+  assert.equal(badArr.is_error, true);
+  assert.match(String(badArr.content), /JSON object/);
+
+  const vercel = createVercelAiTools(sbx, { includeShell: true, includeServices: true, includeSqlite: true });
+  assert.match(JSON.parse(await vercel.fs_read.execute(["bad"])).error, /JSON object/);
+  assert.match(JSON.parse(await vercel.fs_write.execute({ path: "/workspace/x", content: "a", encoding: "latin1" })).error, /encoding/);
+  assert.match(JSON.parse(await vercel.service_manage.execute({ action: "start", name: "s", command: ["/bin/sh", 42] })).error, /array of strings/);
+  assert.match(JSON.parse(await vercel.fs_patch.execute({ path: "/workspace/x", edits: "bad" })).error, /edits/);
+  assert.match(JSON.parse(await vercel.sqlite_exec.execute({ statements: "CREATE TABLE x(a INT)" })).error, /statements/);
+
+  // Close racing in-flight sessions.create must close newly created session with zero leak
+  const execPromise = ant.executeToolUse({ id: "tu-race", name: "shell_exec", input: { code: "echo hi" } });
+  await createStarted;
+  const closePromise = ant.close();
+  finishCreate();
+  const [execRes] = await Promise.all([execPromise, closePromise]);
+  assert.equal(execRes.is_error, true);
+  assert.deepEqual(closed, ["sess-c"]);
+});

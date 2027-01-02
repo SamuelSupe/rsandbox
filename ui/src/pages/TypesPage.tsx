@@ -13,6 +13,7 @@ import { McpPlayground } from '../components/McpPlayground';
 import { Badge, Btn, Card, CheckBox, EmptyState, ErrorBanner, Field, Input, ModeToggle, PageHeader, Select, Tabs, Textarea } from '../components/ui';
 import { formatRelativeTime } from '../utils/format';
 import { formatKvLines, parseKvLines } from '../utils/kv';
+import { parseSandboxTypeJson } from '../utils/uiHelpers';
 
 interface ArgSpecDraft { kind: 'literal' | 'param' | 'flag_if_true' | 'keychain'; value?: string; name?: string; flag?: string; key?: string; }
 
@@ -21,19 +22,22 @@ const mkTool = (name: string, description: string, properties: Record<string, un
   name, description, input_schema: { type: 'object', properties, ...(required?.length ? { required } : {}), additionalProperties: false }, binding,
 });
 
-const TOOL_KINDS = ['exec_argv', 'session_exec', 'service_control', 'fs_read', 'fs_write', 'fs_patch', 'fs_grep', 'fs_glob', 'fs_list', 'sqlite_query', 'sandbox_fork'] as const;
+const TOOL_KINDS = ['exec_argv', 'session_exec', 'service_control', 'fs_read', 'fs_write', 'fs_patch', 'fs_delete', 'fs_grep', 'fs_glob', 'fs_list', 'sqlite_schema', 'sqlite_query', 'sqlite_exec', 'sandbox_fork'] as const;
 
 const TOOL_TEMPLATES: Record<string, () => SandboxToolSpec> = {
   exec_argv: () => mkTool('run_cmd', 'Run a shell-injection-immune command via discrete argv', { arg: { type: 'string', description: 'Argument passed safely to executable' } }, ['arg'], { kind: 'exec_argv', executable: '/bin/echo', args: [{ kind: 'param', name: 'arg' }], workdir: '/workspace', keychain_env: {} }),
   fs_read: () => mkTool('read_file', 'Read a file beneath /workspace', { path: { type: 'string', minLength: 1 } }, ['path'], { kind: 'fs_read', base_dir: '/workspace', path_template: '/workspace/{{path}}', max_bytes: 4 * 1048576, allow_subpaths: true, multimodal: true }),
   fs_write: () => mkTool('write_file', 'Write content to a file beneath /workspace', { path: { type: 'string', minLength: 1 }, content: { type: 'string' }, encoding: { type: 'string', enum: ['utf-8', 'base64'] } }, ['path', 'content'], { kind: 'fs_write', base_dir: '/workspace', path_template: '/workspace/{{path}}', content_param: 'content', encoding_param: 'encoding', allow_subpaths: true }),
   fs_patch: () => mkTool('fs_patch', 'Atomically patch a UTF-8 file in /workspace', { path: { type: 'string', minLength: 1 }, mode: { type: 'string', enum: ['search_replace', 'unified_diff'] }, edits: { type: 'array' }, diff: { type: 'string' }, dry_run: { type: 'boolean' } }, ['path'], { kind: 'fs_patch', base_dir: '/workspace', path_template: '/workspace/{{path}}', allow_subpaths: true }),
+  fs_delete: () => mkTool('fs_delete', 'Delete a file or directory beneath /workspace', { path: { type: 'string', minLength: 1 }, recursive: { type: 'boolean' } }, ['path'], { kind: 'fs_delete', base_dir: '/workspace', path_template: '/workspace/{{path}}', recursive: false, recursive_param: 'recursive', allow_subpaths: true }),
   fs_grep: () => mkTool('fs_grep', 'Search regex or literal patterns across /workspace', { pattern: { type: 'string', minLength: 1 }, base_path: { type: 'string' }, glob: { type: 'string' }, case_insensitive: { type: 'boolean' }, fixed_strings: { type: 'boolean' } }, ['pattern'], { kind: 'fs_grep', base_dir: '/workspace', max_matches: 100, max_file_bytes: 2 * 1048576 }),
   fs_glob: () => mkTool('fs_glob', 'Match workspace files using a glob pattern', { pattern: { type: 'string', minLength: 1 }, base_path: { type: 'string' }, include_dirs: { type: 'boolean' } }, ['pattern'], { kind: 'fs_glob', base_dir: '/workspace', max_results: 500 }),
   session_exec: () => mkTool('shell_exec', 'Run code/commands in a persistent stateful session', { code: { type: 'string', minLength: 1 }, reset: { type: 'boolean' }, timeout_ms: { type: 'integer', minimum: 100, maximum: 300000 } }, ['code'], { kind: 'session_exec', session_kind: 'shell', workdir: '/workspace', timeout_ms: 60000, auto_attach_images: false }),
   service_control: () => mkTool('service_manage', 'Start, list, inspect logs of, or stop managed background services', { action: { type: 'string', enum: ['start', 'list', 'logs', 'stop'] }, name: { type: 'string' }, command: { type: 'array', items: { type: 'string' } }, ready_regex: { type: 'string' }, wait_ready_ms: { type: 'integer', minimum: 100, maximum: 30000 }, tail: { type: 'integer', minimum: 1, maximum: 1000 } }, ['action'], { kind: 'service_control', workdir: '/workspace', allowed_executables: [] }),
   sandbox_fork: () => mkTool('sandbox_fork', 'Fork this sandbox into an independent child sandbox', { name: { type: 'string' }, from_snapshot: { type: 'string' }, start: { type: 'boolean' } }, undefined, { kind: 'sandbox_fork', allow_copy_keychain: false }),
-  sqlite_query: () => mkTool('query_db', 'Run a read-only SQLite query', { sql: { type: 'string', minLength: 1 } }, ['sql'], { kind: 'sqlite_query', db_path: '/workspace/data.db', sql_param: 'sql', max_rows: 200, timeout_ms: 10000 }),
+  sqlite_schema: () => mkTool('sqlite_schema', 'Inspect SQLite tables, columns, and indexes', {}, undefined, { kind: 'sqlite_schema', db_path: '/workspace/data.db' }),
+  sqlite_query: () => mkTool('query_db', 'Run a read-only SQLite query', { sql: { type: 'string', minLength: 1 }, params: {} }, ['sql'], { kind: 'sqlite_query', db_path: '/workspace/data.db', sql_param: 'sql', params_param: 'params', max_rows: 200, timeout_ms: 10000 }),
+  sqlite_exec: () => mkTool('sqlite_exec', 'Execute parameterized write SQL or a transaction', { sql: { type: 'string', minLength: 1 }, params: {}, statements: { type: 'array', items: { type: 'object', properties: { sql: { type: 'string', minLength: 1 }, params: {} }, required: ['sql'] } } }, undefined, { kind: 'sqlite_exec', db_path: '/workspace/data.db', sql_param: 'sql', params_param: 'params', statements_param: 'statements', timeout_ms: 15000 }),
   fs_list: () => mkTool('list_dir', 'List directory entries beneath /workspace', { path: { type: 'string' } }, undefined, { kind: 'fs_list', base_dir: '/workspace', path_template: '/workspace/{{path}}', allow_subpaths: true }),
 };
 
@@ -129,7 +133,7 @@ export function TypesPage() {
         const built = buildPayload();
         setDraft(built); setRawJson(JSON.stringify(built, null, 2));
       } else {
-        const parsed = JSON.parse(rawJson) as SandboxType;
+        const parsed = parseSandboxTypeJson(rawJson, profiles[0]?.name ?? 'default');
         setDraft(parsed); setToolTexts(parsed.tools.map(toolToText));
       }
       setJsonErr(null); setEditorMode(next);
@@ -166,7 +170,7 @@ export function TypesPage() {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     let parsed: SandboxType;
-    try { parsed = editorMode === 'json' ? (JSON.parse(rawJson) as SandboxType) : buildPayload(); }
+    try { parsed = editorMode === 'json' ? parseSandboxTypeJson(rawJson, profiles[0]?.name ?? 'default') : buildPayload(); }
     catch (err) { setJsonErr(err instanceof Error ? err.message : 'Invalid JSON'); return; }
     setSaving(true); setJsonErr(null);
     try {

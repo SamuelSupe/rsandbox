@@ -62,14 +62,7 @@ pub fn apply_landlock(
                     for etc_ent in etc_entries.flatten() {
                         let ename = etc_ent.file_name();
                         let Some(estr) = ename.to_str() else { continue };
-                        if estr == "ssl"
-                            || estr == "ld.so.preload"
-                            || estr == "ld.so.cache"
-                            || estr == "ld.so.conf"
-                            || estr == "ld.so.conf.d"
-                            || (estr.starts_with("ld-musl-") && estr.ends_with(".path"))
-                            || extra_locked_paths.iter().any(|p| p.strip_prefix("etc/") == Some(estr))
-                        {
+                        if super::is_locked_etc_entry(estr, extra_locked_paths) {
                             continue;
                         }
                         let epath = etc_ent.path();

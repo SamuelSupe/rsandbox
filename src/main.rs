@@ -169,11 +169,35 @@ fn parse_db_cli_or_stdin(payload_stdin: bool, db: &str, sql: Option<&str>, param
     }
 }
 
+fn validate_distinct_cli_fds(key_fd: Option<i32>, exec_keychain_fd: Option<i32>, exec_sync_ctrl_fd: Option<i32>) -> Result<()> {
+    let fds = [
+        ("--key-fd", key_fd),
+        ("--keychain-fd", exec_keychain_fd),
+        ("--sync-ctrl-fd", exec_sync_ctrl_fd),
+    ];
+    for i in 0..fds.len() {
+        let (name_a, Some(fd_a)) = fds[i] else { continue };
+        for &(name_b, opt_b) in &fds[i + 1..] {
+            if opt_b == Some(fd_a) {
+                return Err(SandboxError::invalid_arg(format!(
+                    "{name_a} and {name_b} cannot share the same raw file descriptor ({fd_a})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn dispatch(cli: &Cli, resolver: &Arc<SecretResolver>, emit: Emitter<'_>, owner_epoch: Option<u64>) -> Result<i32> {
     if let Commands::ToolSchema { format, agent_safe, include_admin } = &cli.command {
         emit.pretty(None, None, generate_tool_schema(*format, *include_admin || !*agent_safe));
         return Ok(0);
     }
+    let (exec_kc_fd, exec_ctrl_fd) = match &cli.command {
+        Commands::Exec(args) => (args.keychain_fd, args.sync_ctrl_fd),
+        _ => (None, None),
+    };
+    validate_distinct_cli_fds(cli.key_fd, exec_kc_fd, exec_ctrl_fd)?;
     let mgr = SandboxManager::new(build_context(cli, resolver)?)?
         .with_owner_epoch(owner_epoch)
         .with_secret_resolver(Some(Arc::clone(resolver)));
@@ -568,5 +592,20 @@ fn command_label(cmd: &Commands) -> &'static str {
             SnapshotSubcommand::Restore { .. } => "snapshot.restore", SnapshotSubcommand::Rm { .. } => "snapshot.rm",
         },
         Commands::Reset { .. } => "reset", Commands::KeyRotate { .. } => "key_rotate", Commands::ToolSchema { .. } => "tool_schema",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_distinct_cli_fds_rejects_duplicate_raw_fds() {
+        assert!(validate_distinct_cli_fds(Some(3), Some(4), Some(5)).is_ok());
+        assert!(validate_distinct_cli_fds(Some(3), None, Some(4)).is_ok());
+        assert!(validate_distinct_cli_fds(None, None, None).is_ok());
+        assert_eq!(validate_distinct_cli_fds(Some(3), Some(3), None).unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(validate_distinct_cli_fds(Some(3), None, Some(3)).unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(validate_distinct_cli_fds(None, Some(4), Some(4)).unwrap_err().code, ErrorCode::InvalidArgument);
     }
 }

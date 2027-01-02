@@ -105,6 +105,9 @@ def _extract_error_code_and_message(resp: httpx.Response) -> tuple[str | None, s
 
 
 def _should_fallback_direct(resp: httpx.Response, *, idempotent: bool) -> bool:
+    fb_hdr = resp.headers.get("X-Rsandbox-Fallback-Safe")
+    if fb_hdr is not None and fb_hdr.strip():
+        return fb_hdr.strip().lower() == "pre-exec"
     status = resp.status_code
     if status == 401:
         return True
@@ -336,7 +339,11 @@ class RSandboxClient(_BaseClient):
                     fallback = False
                     try:
                         if resp.status_code >= 400:
-                            resp.read()
+                            try:
+                                resp.read()
+                            except httpx.HTTPError as exc:
+                                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                                raise _wrap_httpx_error(exc, f"Direct worker stream {clean_sub}") from exc
                             if _should_fallback_direct(resp, idempotent=False):
                                 self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
                                 fallback = True
@@ -455,8 +462,10 @@ class RSandboxClient(_BaseClient):
                 self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
                 self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                if isinstance(exc, httpx.TimeoutException):
+                    raise _wrap_httpx_error(exc, "Direct worker POST fs/download") from exc
         kw = self._req_kwargs(_auth_headers(self.api_token, {"Accept": "application/octet-stream"}), payload)
         try:
             resp = self._http.request("POST", f"{self.base_url}{_sbx_path(sandbox_id, 'fs/download')}", **kw)
@@ -694,7 +703,11 @@ class AsyncRSandboxClient(_BaseClient):
                     fallback = False
                     try:
                         if resp.status_code >= 400:
-                            await resp.aread()
+                            try:
+                                await resp.aread()
+                            except httpx.HTTPError as exc:
+                                self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                                raise _wrap_httpx_error(exc, f"Direct worker stream {clean_sub}") from exc
                             if _should_fallback_direct(resp, idempotent=False):
                                 self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
                                 fallback = True
@@ -817,8 +830,10 @@ class AsyncRSandboxClient(_BaseClient):
                 self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 self._leases.mark_unreachable(sandbox_id, expected_ticket=ticket.ticket)
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
                 self._leases.invalidate(sandbox_id, expected_ticket=ticket.ticket)
+                if isinstance(exc, httpx.TimeoutException):
+                    raise _wrap_httpx_error(exc, "Direct worker POST fs/download") from exc
         kw = self._req_kwargs(_auth_headers(self.api_token, {"Accept": "application/octet-stream"}), payload)
         try:
             resp = await self._http.request("POST", f"{self.base_url}{_sbx_path(sandbox_id, 'fs/download')}", **kw)

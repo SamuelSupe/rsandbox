@@ -3,6 +3,7 @@ import { RSandboxError } from "../errors.js";
 import type { SessionKind } from "../types.js";
 
 const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const FS_WRITE_ENCODINGS = new Set(["utf-8", "base64"] as const);
 const STR = { type: "string" }, BOOL = { type: "boolean" }, INT = { type: "integer" };
 const MIN_TIMEOUT_MS = 100;
 const MAX_TIMEOUT_MS = 300_000;
@@ -19,6 +20,95 @@ function optStr(v: unknown, key: string): string | undefined {
   if (v === undefined || v === null) return undefined;
   if (typeof v !== "string") throw new RSandboxError(`Invalid argument '${key}': expected string`);
   return v;
+}
+
+function optEnum<T extends string>(v: unknown, key: string, allowed: ReadonlySet<T>, fallback: T): T {
+  const s = optStr(v, key);
+  if (s === undefined) return fallback;
+  if (!allowed.has(s as T)) {
+    throw new RSandboxError(`Invalid argument '${key}': expected one of ${[...allowed].join(", ")}`);
+  }
+  return s as T;
+}
+
+function requireStringArray(v: unknown, key: string): string[] {
+  if (!Array.isArray(v) || v.length === 0 || !v.every((item) => typeof item === "string")) {
+    throw new RSandboxError(`Invalid argument '${key}': expected non-empty array of strings`);
+  }
+  return v;
+}
+
+function optPatchEdits(v: unknown): Array<{ old_string: string; new_string: string; replace_all?: boolean; expected_occurrences?: number }> | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v) || v.length === 0) {
+    throw new RSandboxError("Invalid argument 'edits': expected non-empty array of edit objects");
+  }
+  return v.map((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new RSandboxError(`Invalid argument 'edits[${idx}]': expected object`);
+    }
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.old_string !== "string" || !obj.old_string) {
+      throw new RSandboxError(`Invalid argument 'edits[${idx}].old_string': expected non-empty string`);
+    }
+    if (typeof obj.new_string !== "string") {
+      throw new RSandboxError(`Invalid argument 'edits[${idx}].new_string': expected string`);
+    }
+    const edit: { old_string: string; new_string: string; replace_all?: boolean; expected_occurrences?: number } = {
+      old_string: obj.old_string,
+      new_string: obj.new_string,
+    };
+    if (obj.replace_all !== undefined && obj.replace_all !== null) {
+      edit.replace_all = optBool(obj.replace_all, `edits[${idx}].replace_all`, false);
+    }
+    const occ = optInt(obj.expected_occurrences, `edits[${idx}].expected_occurrences`, { min: 1 });
+    if (occ !== undefined) edit.expected_occurrences = occ;
+    return edit;
+  });
+}
+
+function optSqlStatements(v: unknown): Array<Record<string, unknown>> | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v)) throw new RSandboxError("Invalid argument 'statements': expected array");
+  return v.map((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new RSandboxError(`Invalid argument 'statements[${idx}]': expected object`);
+    }
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.sql !== "string" || !obj.sql) {
+      throw new RSandboxError(`Invalid argument 'statements[${idx}].sql': expected non-empty string`);
+    }
+    return "params" in obj ? { sql: obj.sql, params: obj.params } : { sql: obj.sql };
+  });
+}
+
+export function normalizeToolArgs(raw: unknown, allowJsonString = false): Record<string, unknown> {
+  if (raw === undefined || raw === null) return {};
+  const parsed: unknown = allowJsonString && typeof raw === "string"
+    ? (raw.trim() ? JSON.parse(raw) : {})
+    : raw;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RSandboxError("Tool arguments must decode to a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export class BaseSandboxToolkit {
+  protected readonly byName: Map<string, SandboxToolDef>;
+  private readonly closeFn?: () => Promise<void>;
+
+  constructor(protected readonly defs: SandboxToolDef[] | SandboxToolList) {
+    this.byName = new Map(defs.map((d) => [d.name, d]));
+    this.closeFn = typeof (defs as SandboxToolList).close === "function" ? () => (defs as SandboxToolList).close() : undefined;
+  }
+
+  async close(): Promise<void> {
+    if (this.closeFn) await this.closeFn();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
 }
 
 function optBool(v: unknown, key: string, fallback: boolean): boolean {
@@ -83,8 +173,10 @@ export function buildSandboxTools(sandbox: Sandbox, opts: AdapterOptions = {}): 
   const { includeShell = true, includePython = false, includeServices = false, includeSqlite = true } = opts;
   const sessionIds = new Map<SessionKind, string>();
   const sessionInflight = new Map<SessionKind, Promise<string>>();
+  let closed = false;
 
   async function ensureSession(kind: SessionKind, reset = false): Promise<string> {
+    if (closed) throw new RSandboxError("Sandbox tool sessions have been closed");
     if (!reset) {
       const existing = sessionIds.get(kind);
       if (existing) return existing;
@@ -96,6 +188,7 @@ export function buildSandboxTools(sandbox: Sandbox, opts: AdapterOptions = {}): 
       if (prevPending) {
         await prevPending.catch(() => {});
       }
+      if (closed) throw new RSandboxError("Sandbox tool sessions have been closed");
       const cur = sessionIds.get(kind);
       if (cur && !reset) return cur;
       if (cur && reset) {
@@ -103,17 +196,22 @@ export function buildSandboxTools(sandbox: Sandbox, opts: AdapterOptions = {}): 
         await sandbox.sessions.close(cur).catch(() => {});
       }
       const created = (await sandbox.sessions.create({ kind })).session_id;
+      if (closed) {
+        await sandbox.sessions.close(created).catch(() => {});
+        throw new RSandboxError("Sandbox tool sessions have been closed");
+      }
       sessionIds.set(kind, created);
       return created;
     })();
-    sessionInflight.set(kind, task);
-    void task.finally(() => {
-      if (sessionInflight.get(kind) === task) sessionInflight.delete(kind);
+    const tracked = task.finally(() => {
+      if (sessionInflight.get(kind) === tracked) sessionInflight.delete(kind);
     });
-    return task;
+    sessionInflight.set(kind, tracked);
+    return tracked;
   }
 
   async function close(): Promise<void> {
+    closed = true;
     const inflight = [...sessionInflight.values()];
     if (inflight.length > 0) {
       await Promise.allSettled(inflight);
@@ -165,8 +263,8 @@ export function buildSandboxTools(sandbox: Sandbox, opts: AdapterOptions = {}): 
       async (args) => {
         const path = requireString(args, "path");
         if (typeof args.content !== "string") throw new RSandboxError("Missing or invalid required string argument 'content'");
-        const encOpt = optStr(args.encoding, "encoding");
-        return { text: JSON.stringify(await sandbox.fs.write(path, args.content, { encoding: encOpt === "base64" ? "base64" : "utf-8", append: optBool(args.append, "append", false) })) };
+        const encoding = optEnum(args.encoding, "encoding", FS_WRITE_ENCODINGS, "utf-8");
+        return { text: JSON.stringify(await sandbox.fs.write(path, args.content, { encoding, append: optBool(args.append, "append", false) })) };
       }),
     tool("fs_patch", "Atomically patch an existing file in /workspace via search_replace or unified_diff.",
       schema({
@@ -176,7 +274,7 @@ export function buildSandboxTools(sandbox: Sandbox, opts: AdapterOptions = {}): 
       }, ["path"]),
       async (args) => {
         const res = await sandbox.fs.patch(requireString(args, "path"), {
-          edits: args.edits === null ? undefined : (args.edits as Array<{ old_string: string; new_string: string; replace_all?: boolean }> | undefined),
+          edits: optPatchEdits(args.edits),
           diff: optStr(args.diff, "diff"), dry_run: optBool(args.dry_run, "dry_run", false),
         });
         return { text: res.diff_preview || JSON.stringify(res) };
@@ -217,8 +315,8 @@ export function buildSandboxTools(sandbox: Sandbox, opts: AdapterOptions = {}): 
         if (action === "list") return jsonResult(await sandbox.services.list());
         if (action === "start") {
           const name = validatePathSegment(requireString(args, "name"), "service_name");
-          if (!Array.isArray(args.command) || !args.command.length) throw new RSandboxError("service_manage action='start' requires non-empty 'command' array");
-          return jsonResult(await sandbox.services.start(name, args.command.map(String), {
+          const command = requireStringArray(args.command, "command");
+          return jsonResult(await sandbox.services.start(name, command, {
             workdir: optStr(args.workdir, "workdir") || "/workspace",
             ready_regex: optStr(args.ready_regex, "ready_regex"),
             wait_ready_ms: optInt(args.wait_ready_ms, "wait_ready_ms", { min: MIN_TIMEOUT_MS, max: MAX_WAIT_READY_MS }),
@@ -249,7 +347,7 @@ export function buildSandboxTools(sandbox: Sandbox, opts: AdapterOptions = {}): 
         schema({ sql: STR, params: {}, statements: { type: "array", items: { type: "object", properties: { sql: STR, params: {} }, required: ["sql"] } } }),
         async (args) => jsonResult(await sandbox.db.exec(optStr(args.sql, "sql"), {
           params: args.params,
-          statements: Array.isArray(args.statements) ? (args.statements as Array<Record<string, unknown>>) : undefined,
+          statements: optSqlStatements(args.statements),
         }))),
     );
   }

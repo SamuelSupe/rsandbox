@@ -9,6 +9,7 @@ import { SlideOver, ConfirmModal } from '../components/SlideOver';
 import { CopyButton } from '../components/CopyButton';
 import { Badge, Btn, Card, CheckBox, Collapsible, EmptyState, Field, Input, PageHeader, ProgressBar, SearchInput, Select } from '../components/ui';
 import { formatBytes, formatRelativeTime, shortDigest } from '../utils/format';
+import { pullHint } from '../utils/uiHelpers';
 
 const OCI_PRESETS = [
   { label: 'Python 3.12 Slim', ref: 'oci://python:3.12-slim', alias: 'python-3.12' },
@@ -20,16 +21,6 @@ const EMPTY_PULL = {
   reference: '', alias: '', platform: '', username: '', password: '', registryToken: '',
   maxUnpackedMb: '2048', useBlobCache: true, insecureHttp: false, force: false,
 };
-
-function pullHint(code: string, message: string, status?: number): string | undefined {
-  if (status === 409 || code.includes('Conflict') || message.includes('already exists')) {
-    return 'An image with this alias already exists. Enable "Overwrite existing (--force)" to replace it.';
-  }
-  if (status === 502 || code.includes('BadGateway') || code.includes('Registry')) {
-    return 'Upstream registry rejected or timed out. Verify image reference, network egress, or private registry credentials.';
-  }
-  return undefined;
-}
 
 export function ImagesPage() {
   const { isAdmin } = useAuth();

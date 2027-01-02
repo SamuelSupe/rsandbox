@@ -592,7 +592,7 @@ fn import_minimal_image(worker_home: &Path, store_url: &str, name: &str, scratch
 }
 
 #[cfg(target_os = "linux")]
-async fn run_raw_ws_pty_roundtrip(host_port: &str, path_and_query: &str) -> String {
+async fn run_raw_ws_pty_roundtrip(host_port: &str, path_and_query: &str, ticket: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -625,8 +625,13 @@ async fn run_raw_ws_pty_roundtrip(host_port: &str, path_and_query: &str) -> Stri
         let mask = [0x12u8, 0x34, 0x56, 0x78];
         let mut frame = Vec::with_capacity(14 + payload.len());
         frame.push(0x80 | opcode);
-        assert!(payload.len() < 126);
-        frame.push(0x80 | (payload.len() as u8));
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            assert!(payload.len() <= u16::MAX as usize);
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
         frame.extend_from_slice(&mask);
         for (i, b) in payload.iter().enumerate() {
             frame.push(b ^ mask[i % 4]);
@@ -634,7 +639,12 @@ async fn run_raw_ws_pty_roundtrip(host_port: &str, path_and_query: &str) -> Stri
         frame
     }
 
-    // Send resize JSON frame (text opcode 0x1), then shell command (binary opcode 0x2)
+    // Send first-frame JSON auth message (text opcode 0x1), then resize & shell command.
+    let auth_msg = serde_json::json!({ "type": "auth", "ticket": ticket }).to_string();
+    stream
+        .write_all(&encode_client_frame(0x1, auth_msg.as_bytes()))
+        .await
+        .unwrap();
     let resize_msg = br#"{"type":"resize","cols":96,"rows":28}"#;
     stream
         .write_all(&encode_client_frame(0x1, resize_msg))
@@ -1024,8 +1034,19 @@ async fn new_control_plane_apis_image_delete_stream_mkdir_snapshots_net_events_a
         let pt: PtyTicketResponse = serde_json::from_str(&body_pt).unwrap();
         assert_eq!(pt.sandbox_id, sbx_id);
         let host_port = base.strip_prefix("http://").unwrap();
-        let ws_path = format!("{}?ticket={}&cols=80&rows=24&shell=/bin/sh", pt.ws_path, pt.ticket);
-        let output = run_raw_ws_pty_roundtrip(host_port, &ws_path).await;
+        // Query-string ?ticket=... must be rejected with 400 Bad Request before upgrade.
+        let (st_q, _, body_q) = http_call(
+            "GET",
+            format!("{base}{}?ticket={}&cols=80&rows=24", pt.ws_path, pt.ticket),
+            None,
+            vec![],
+        )
+        .await;
+        assert_eq!(st_q, 400, "query ?ticket= must be rejected: {body_q}");
+        assert!(body_q.contains("initial WebSocket auth message"));
+
+        let ws_path = format!("{}?cols=80&rows=24&shell=/bin/sh", pt.ws_path);
+        let output = run_raw_ws_pty_roundtrip(host_port, &ws_path, &pt.ticket).await;
         assert!(
             output.contains("PTY_E2E_OK"),
             "expected PTY_E2E_OK in live PTY output, got: {output:?}"

@@ -102,11 +102,19 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
     if !started_https && !is_http(url) {
         return Err(SandboxError::invalid_arg(format!("unsupported URL scheme in '{url}'")));
     }
-    let agent = ureq::AgentBuilder::new()
+    if started_https {
+        crate::image::oci::validate_public_remote_url(url, false)?;
+    } else {
+        crate::image::oci::parse_url_origin(url)?;
+    }
+    let mut ab = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+        .timeout_read(Duration::from_secs(60));
+    if started_https {
+        ab = ab.resolver(crate::image::oci::PublicOnlyResolver);
+    }
+    let agent = ab.build();
     let mut current_url = url.to_string();
     let resp = {
         let mut final_resp = None;

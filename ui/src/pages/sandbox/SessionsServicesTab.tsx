@@ -6,6 +6,7 @@ import { useAuth } from '../../state/auth';
 import { useI18n } from '../../state/i18n';
 import { useToast } from '../../state/toast';
 import { Badge, Btn, Card, CheckBox, ErrorBanner, Input, Select, Textarea, type Tone } from '../../components/ui';
+import { buildSafeImageDataUrl } from '../../utils/fileOps';
 import { formatBytes, formatRelativeTime } from '../../utils/format';
 
 function splitCommandArgs(input: string): string[] {
@@ -265,12 +266,21 @@ export function SessionsServicesTab({ sandboxId }: { sandboxId: string }) {
                     {lastExec.stderr && <pre className="rounded-lg bg-[#0d1117] p-2.5 font-mono text-[11px] text-rose-300 overflow-auto max-h-40 whitespace-pre-wrap">{lastExec.stderr}</pre>}
                     {lastExec.attached_images && lastExec.attached_images.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                        {lastExec.attached_images.map((img) => (
-                          <div key={img.path} className="rounded-lg border border-hairline bg-white dark:bg-[#12161f] p-2 space-y-1">
-                            <div className="font-mono text-[10px] text-slate-500 truncate">{img.path} ({formatBytes(img.size_bytes)})</div>
-                            <img src={`data:${img.mime_type};base64,${img.data_base64}`} alt={img.path} className="max-h-56 w-auto rounded border border-hairline mx-auto" />
-                          </div>
-                        ))}
+                        {lastExec.attached_images.map((img) => {
+                          const safeSrc = buildSafeImageDataUrl(img.mime_type, img.data_base64);
+                          return (
+                            <div key={img.path} className="rounded-lg border border-hairline bg-white dark:bg-[#12161f] p-2 space-y-1">
+                              <div className="font-mono text-[10px] text-slate-500 truncate">{img.path} ({img.mime_type}, {formatBytes(img.size_bytes)})</div>
+                              {safeSrc ? (
+                                <img src={safeSrc} alt={img.path} className="max-h-56 w-auto rounded border border-hairline mx-auto" />
+                              ) : (
+                                <div className="rounded border border-hairline bg-slate-50 dark:bg-[#0b0d12] p-2 font-mono text-[10px] text-slate-500">
+                                  Inline preview disabled for MIME type <code>{img.mime_type}</code>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

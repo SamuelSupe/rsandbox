@@ -33,26 +33,32 @@ export function App() {
   }
 
   if (!authenticated) {
-    return <LoginGate />;
+    return (
+      <ErrorBoundary resetKey={location.pathname}>
+        <LoginGate />
+      </ErrorBoundary>
+    );
   }
 
   return (
-    <Layout>
-      <ErrorBoundary resetKey={location.pathname}>
-        <Suspense fallback={routeFallback}>
-          <Routes>
-            <Route path="/" element={<OverviewPage />} />
-            <Route path="/sandboxes" element={<SandboxesPage />} />
-            <Route path="/sandboxes/:id" element={<SandboxDetailPage />} />
-            <Route path="/nodes" element={<NodesPage />} />
-            <Route path="/images" element={<ImagesPage />} />
-            <Route path="/profiles" element={<ProfilesPage />} />
-            <Route path="/types" element={<TypesPage />} />
-            <Route path="/audit" element={<AuditMetricsPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
-      </ErrorBoundary>
-    </Layout>
+    <ErrorBoundary resetKey={location.pathname}>
+      <Layout>
+        <ErrorBoundary resetKey={location.pathname}>
+          <Suspense fallback={routeFallback}>
+            <Routes>
+              <Route path="/" element={<OverviewPage />} />
+              <Route path="/sandboxes" element={<SandboxesPage />} />
+              <Route path="/sandboxes/:id" element={<SandboxDetailPage />} />
+              <Route path="/nodes" element={<NodesPage />} />
+              <Route path="/images" element={<ImagesPage />} />
+              <Route path="/profiles" element={<ProfilesPage />} />
+              <Route path="/types" element={<TypesPage />} />
+              <Route path="/audit" element={<AuditMetricsPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </ErrorBoundary>
+      </Layout>
+    </ErrorBoundary>
   );
 }

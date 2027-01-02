@@ -896,14 +896,15 @@ async fn boot_and_serve_controller(
                         (Ok(api_opt), Ok(mcp_opt)) => {
                             let api_s = api_opt.map(|z| z.to_string());
                             let mcp_s = mcp_opt.map(|z| z.to_string());
-                            match validate_listener(
+                            let _ = apply_refreshed_auth_tokens(
+                                &ctx.live_auth,
                                 ctx.listen,
                                 &ctx.cluster_token,
-                                Some((api_s.as_deref(), mcp_s.as_deref(), ctx.oidc.is_some(), ctx.has_oidc_session_secret)),
-                            ) {
-                                Ok(()) => ctx.live_auth.update(api_s, mcp_s),
-                                Err(e) => tracing::error!(error = %e, "refreshed Vault api_token/mcp_token failed listener validation; preserving previous tokens"),
-                            }
+                                ctx.oidc.is_some(),
+                                ctx.has_oidc_session_secret,
+                                api_s,
+                                mcp_s,
+                            );
                         }
                         (Err(e), _) | (_, Err(e)) => {
                             tracing::warn!(error = %e, "failed refreshing api_token/mcp_token from Vault/file; preserving previous tokens");
@@ -1162,16 +1163,51 @@ async fn register_with_retry(ctrl_pool: &Arc<EndpointPool>, cluster_token: &str,
     Ok(())
 }
 
+fn apply_refreshed_auth_tokens(
+    live_auth: &LiveAuthTokens,
+    listen: SocketAddr,
+    cluster_token: &str,
+    oidc_enabled: bool,
+    has_oidc_session_secret: bool,
+    api_s: Option<String>,
+    mcp_s: Option<String>,
+) -> bool {
+    let prev = live_auth.snapshot();
+    if prev.api_token.is_some() && api_s.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        tracing::error!("refreshed Vault/file bundle omitted previously configured api_token; refusing to fail open and preserving previous tokens");
+        return false;
+    }
+    if prev.mcp_token.is_some() && mcp_s.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        tracing::error!("refreshed Vault/file bundle omitted previously configured mcp_token; preserving previous tokens");
+        return false;
+    }
+    match validate_listener(
+        listen,
+        cluster_token,
+        Some((api_s.as_deref(), mcp_s.as_deref(), oidc_enabled, has_oidc_session_secret)),
+    ) {
+        Ok(()) => {
+            live_auth.update(api_s, mcp_s);
+            true
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "refreshed Vault api_token/mcp_token failed listener validation; preserving previous tokens");
+            false
+        }
+    }
+}
+
 fn shared_heartbeat_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(2))
-            .timeout(Duration::from_secs(4))
-            .max_idle_connections(16)
-            .max_idle_connections_per_host(8)
-            .build()
+        rsandbox_orch::endpoint_pool::build_ureq_agent(rsandbox_orch::endpoint_pool::UreqAgentOptions {
+            timeout_connect: Some(Duration::from_secs(2)),
+            timeout: Some(Duration::from_secs(4)),
+            max_idle_connections: Some(16),
+            max_idle_connections_per_host: Some(8),
+            ..Default::default()
+        })
+        .expect("default heartbeat ureq agent")
     })
 }
 
@@ -1252,4 +1288,34 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }
+}
+
+#[cfg(test)]
+mod auth_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_auth_refresh_never_fails_open_or_drops_mcp_token() {
+        let loopback: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let non_loopback: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let cluster = "private-cluster-secret-123";
+
+        // 1. Loopback listener with api_token: omitting api_token MUST preserve prior token (no fail-open to local-dev Admin).
+        let live = LiveAuthTokens::new(Some("api-v1".into()), None);
+        assert!(!apply_refreshed_auth_tokens(&live, loopback, cluster, false, false, None, None));
+        assert_eq!(live.snapshot().api_token.as_deref().map(String::as_str), Some("api-v1"));
+
+        // 2. Active mcp_token on any listener: omitting mcp_token MUST preserve both prior tokens.
+        let live2 = LiveAuthTokens::new(Some("api-v1".into()), Some("mcp-v1".into()));
+        assert!(!apply_refreshed_auth_tokens(&live2, non_loopback, cluster, false, false, Some("api-v2".into()), None));
+        let snap = live2.snapshot();
+        assert_eq!(snap.api_token.as_deref().map(String::as_str), Some("api-v1"));
+        assert_eq!(snap.mcp_token.as_deref().map(String::as_str), Some("mcp-v1"));
+
+        // 3. Valid rotation succeeds and updates both tokens atomically.
+        assert!(apply_refreshed_auth_tokens(&live2, non_loopback, cluster, false, false, Some("api-v2".into()), Some("mcp-v2".into())));
+        let snap2 = live2.snapshot();
+        assert_eq!(snap2.api_token.as_deref().map(String::as_str), Some("api-v2"));
+        assert_eq!(snap2.mcp_token.as_deref().map(String::as_str), Some("mcp-v2"));
+    }
 }

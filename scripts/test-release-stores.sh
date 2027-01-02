@@ -30,8 +30,8 @@ for backend in rustfs minio; do (
               server /tmp/data)
     fi
     cid=$(sudo -n docker run --rm -d -p 127.0.0.1::9000 "${args[@]}")
-    trap 'sudo -n docker stop -t 5 "$cid" >/dev/null' EXIT
-    RSANDBOX_S3_ENDPOINT="http://$(sudo -n docker port "$cid" 9000/tcp)"
+    trap 'sudo -n docker stop -t 5 "$cid" >/dev/null 2>&1 || true' EXIT INT TERM
+    RSANDBOX_S3_ENDPOINT="http://$(sudo -n docker port "$cid" 9000/tcp | sed -n '1p')"
     RSANDBOX_TEST_S3_URL="s3://rsandbox-test/gate-$(openssl rand -hex 8)"
     export RSANDBOX_S3_ENDPOINT RSANDBOX_TEST_S3_URL
     curl --silent --show-error --fail --retry 10 --retry-all-errors --retry-delay 1 --max-time 15 \

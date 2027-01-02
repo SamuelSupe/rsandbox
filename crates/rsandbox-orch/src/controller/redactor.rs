@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 const DIRECT_SCAN_MAX_NEEDLES: usize = 4;
 const REDACTOR_CACHE_MAX_ENTRIES: usize = 128;
+const REDACTOR_CACHE_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 const B64_CLASS_OTHER: u8 = 0;
 const B64_CLASS_DATA: u8 = 1;
@@ -63,6 +64,15 @@ pub(crate) struct RedactorCache {
 
 impl RedactorCache {
     pub(crate) fn get_or_compile(&self, sandbox_id: &str, secrets: &[(String, String)]) -> Arc<SecretRedactor> {
+        self.get_or_compile_with_ttl(sandbox_id, secrets, REDACTOR_CACHE_IDLE_TTL)
+    }
+
+    pub(crate) fn get_or_compile_with_ttl(
+        &self,
+        sandbox_id: &str,
+        secrets: &[(String, String)],
+        ttl: std::time::Duration,
+    ) -> Arc<SecretRedactor> {
         if secrets.is_empty() {
             static EMPTY: std::sync::OnceLock<Arc<SecretRedactor>> = std::sync::OnceLock::new();
             return Arc::clone(EMPTY.get_or_init(|| Arc::new(SecretRedactor::compile(&[]))));
@@ -72,6 +82,7 @@ impl RedactorCache {
         let now = Instant::now();
         {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < ttl);
             if let Some((last_used, cached)) = guard.get_mut(&key) {
                 *last_used = now;
                 return Arc::clone(cached);
@@ -79,6 +90,7 @@ impl RedactorCache {
         }
         let compiled = Arc::new(SecretRedactor::compile(secrets));
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < ttl);
         if guard.len() >= REDACTOR_CACHE_MAX_ENTRIES
             && let Some(oldest_k) = guard.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone())
         {
@@ -86,6 +98,23 @@ impl RedactorCache {
         }
         guard.insert(key, (now, Arc::clone(&compiled)));
         compiled
+    }
+
+    /// Immediately drops all cached redactors for `sandbox_id`, triggering `Zeroizing` drop
+    /// of plaintext secret needles when keychain entries change or the sandbox is stopped/deleted.
+    pub(crate) fn invalidate_sandbox(&self, sandbox_id: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(sbx, _), _| sbx != sandbox_id);
+    }
+
+    pub(crate) fn prune_expired(&self) {
+        self.prune_expired_with_ttl(REDACTOR_CACHE_IDLE_TTL);
+    }
+
+    pub(crate) fn prune_expired_with_ttl(&self, ttl: std::time::Duration) {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < ttl);
     }
 }
 
@@ -619,6 +648,23 @@ mod tests {
         let mut obj = json!({ wrapped_76: "ok" });
         red_60.redact_json(&mut obj);
         assert_eq!(obj, json!({ "[REDACTED:keychain:k60]": "ok" }));
+    }
+
+    #[test]
+    fn redactor_cache_invalidation_and_ttl_drop_cached_secrets() {
+        let cache = RedactorCache::default();
+        let secrets = vec![("tok".to_string(), "super-secret-value-999".to_string())];
+        let r1 = cache.get_or_compile_with_ttl("sbx_a", &secrets, std::time::Duration::from_secs(60));
+        let r2 = cache.get_or_compile_with_ttl("sbx_b", &secrets, std::time::Duration::from_secs(60));
+        assert_eq!(Arc::strong_count(&r1), 2);
+        assert_eq!(Arc::strong_count(&r2), 2);
+
+        cache.invalidate_sandbox("sbx_a");
+        assert_eq!(Arc::strong_count(&r1), 1);
+        assert_eq!(Arc::strong_count(&r2), 2);
+
+        cache.prune_expired_with_ttl(std::time::Duration::ZERO);
+        assert_eq!(Arc::strong_count(&r2), 1);
     }
 
     #[test]

@@ -157,10 +157,14 @@ fn guess_mime(path: &str) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
         "ttf" => "font/ttf",
+        "eot" => "application/vnd.ms-fontobject",
+        "wasm" => "application/wasm",
+        "xml" => "application/xml; charset=utf-8",
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -186,5 +190,21 @@ mod tests {
         assert!(has_asset_extension("favicon.svg"));
         assert!(!has_asset_extension("sandboxes/orch_deadbeef"));
         assert!(!has_asset_extension("profiles/python-3.12"));
+    }
+
+    #[test]
+    fn mime_table_covers_every_known_asset_extension() {
+        for ext in [
+            "js", "mjs", "css", "map", "json", "svg", "png", "jpg", "jpeg", "webp", "gif",
+            "ico", "woff", "woff2", "ttf", "eot", "wasm", "txt", "xml", "html", "htm",
+        ] {
+            let file = format!("assets/sample.{ext}");
+            assert!(has_asset_extension(&file), "missing asset extension {ext}");
+            assert_ne!(
+                guess_mime(&file),
+                "application/octet-stream",
+                "extension {ext} should map to an explicit MIME type"
+            );
+        }
     }
 }

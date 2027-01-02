@@ -3,10 +3,10 @@
 set -euo pipefail
 : "${RSANDBOXD_TEST_POSTGRES_URL:?PostgreSQL HA tests need a temporary server}"
 : "${RSANDBOXD_TEST_DATABASE_URL:?audit tests need an empty database}"
-case "$1" in
+case "${1:-}" in
     debug) profile=(--all-features) ;;
     release) profile=(--release) ;;
-    *) exit 2 ;;
+    *) echo "Usage: $0 <debug|release>" >&2; exit 2 ;;
 esac
 
 tmp=$(mktemp -d)
@@ -71,5 +71,13 @@ repeat_tests 20 "$(test_bin fs_and_fork)" 2 incomplete_snapshot interrupted_rest
 repeat_tests 20 "$(test_bin p1_round2_regressions)" 3 missing_workspace_or_index snapshot_repair remote_snapshot_overwrite
 repeat_tests 5 "$(test_bin p1_orch_regressions)" 3 background_session_writes stalled_session_stream pty_does_not_starve
 
-bash "$(dirname "$0")/test-release-stores.sh" "$(test_bin live_s3)" \
-    "${PREVIOUS_BIN_DIR:?previous stable binaries required}" "${CARGO_TARGET_DIR:-target}/release"
+live_s3_bin=$(test_bin live_s3)
+release_bin_dir=$(jq -ers '
+    [.[] | select(.reason == "compiler-artifact" and (.profile.test | not) and
+        (.target.name == "rsandbox" or .target.name == "rsandboxd") and
+        .target.kind == ["bin"]) | {name: .target.name, dir: (.executable | sub("/[^/]+$"; ""))}] |
+    if ([.[].name] | unique | sort) == ["rsandbox", "rsandboxd"] and ([.[].dir] | unique | length == 1)
+    then .[0].dir else error("missing or ambiguous release bin dir") end
+' "$tmp/targets.json")
+bash "$(dirname "$0")/test-release-stores.sh" "$live_s3_bin" \
+    "${PREVIOUS_BIN_DIR:?previous stable binaries required}" "$release_bin_dir"

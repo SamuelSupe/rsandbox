@@ -40,18 +40,42 @@ define_error_codes! {
     Internal          => ("INTERNAL",           INTERNAL_SERVER_ERROR),
 }
 
+/// Structured direct-worker header indicating the request was rejected strictly
+/// before any command, file, SQLite, or session mutation started on the worker,
+/// making Controller fallback safe even for non-idempotent operations.
+pub const HEADER_FALLBACK_SAFE: &str = "x-rsandbox-fallback-safe";
+pub const FALLBACK_SAFE_PRE_EXEC: &str = "pre-exec";
+
+/// Internal Axum response extension attached by `OrchError::into_response` when an error
+/// occurred strictly pre-execution; direct worker routes (`/worker/v1/...`) convert this
+/// extension into `X-Rsandbox-Fallback-Safe: pre-exec`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreExecFallbackSafe;
+
 #[derive(Debug, Clone, Error)]
 #[error("[{code:?}] {message}")]
 pub struct OrchError {
     pub code: OrchErrorCode,
     pub message: String,
+    fallback_safe_pre_exec: bool,
 }
 
 macro_rules! orch_ctors {
     ($( $fn_name:ident => $var:ident ),* $(,)?) => {
         impl OrchError {
             pub fn new(code: OrchErrorCode, message: impl Into<String>) -> Self {
-                Self { code, message: message.into() }
+                Self { code, message: message.into(), fallback_safe_pre_exec: false }
+            }
+            pub fn with_pre_exec_fallback_safe(mut self) -> Self {
+                self.fallback_safe_pre_exec = true;
+                self
+            }
+            pub fn without_pre_exec_fallback_safe(mut self) -> Self {
+                self.fallback_safe_pre_exec = false;
+                self
+            }
+            pub fn is_pre_exec_fallback_safe(&self) -> bool {
+                self.fallback_safe_pre_exec
             }
             $( pub fn $fn_name(msg: impl Into<String>) -> Self { Self::new(OrchErrorCode::$var, msg) } )*
         }
@@ -99,13 +123,16 @@ pub struct ApiErrorBody { pub code: OrchErrorCode, pub message: String }
 
 impl IntoResponse for OrchError {
     fn into_response(self) -> Response {
-        let (status, code) = (self.code.http_status(), self.code);
+        let (status, code, pre_exec_safe) = (self.code.http_status(), self.code, self.fallback_safe_pre_exec);
         let body = ApiErrorEnvelope { ok: false, error: ApiErrorBody { code, message: self.message } };
         let mut resp = (status, Json(body)).into_response();
         if code == OrchErrorCode::TooManyRequests {
             resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         } else if code == OrchErrorCode::Unauthorized {
             resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if pre_exec_safe {
+            resp.extensions_mut().insert(PreExecFallbackSafe);
         }
         resp
     }

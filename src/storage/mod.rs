@@ -1,3 +1,4 @@
+pub(crate) mod confined;
 pub mod encrypted_ws;
 pub mod fork;
 pub mod fs_ops;
@@ -194,9 +195,11 @@ pub fn swap_dir_atomic(stage_dir: &Path, dst_dir: &Path) -> Result<()> {
     let had_old = fs::symlink_metadata(dst_dir).is_ok();
     if !had_old {
         fs::rename(stage_dir, dst_dir)?;
+        sync_dir(parent)?;
         return Ok(());
     }
     if try_atomic_dir_exchange(stage_dir, dst_dir)? {
+        sync_dir(parent)?;
         let _ = force_remove_dir_all(stage_dir);
         return Ok(());
     }
@@ -207,6 +210,7 @@ pub fn swap_dir_atomic(stage_dir: &Path, dst_dir: &Path) -> Result<()> {
         let _ = fs::rename(&backup_path, dst_dir);
         return Err(e.into());
     }
+    sync_dir(parent)?;
     let _ = force_remove_dir_all(&backup_path);
     Ok(())
 }
@@ -354,11 +358,14 @@ fn recover_restore_txn_v2(layout: &SandboxLayout, txn: &SandboxCommitTxn) -> Res
                     })?;
                     fs::rename(layout.root.join(backup), &target)?;
                 }
-            } else if target.try_exists()? {
+            } else if fs::symlink_metadata(&target).is_ok() {
                 fs::remove_file(&target)?;
             }
         }
     }
+
+    // Ensure rolled-forward or rolled-back directory entries are durable BEFORE purging backups.
+    sync_dir(&layout.root)?;
 
     // Remove staged and backup artifacts BEFORE unlinking `.rsbx_restore_txn.json` so a crash
     // mid-cleanup is re-driven by `recover_restore_txn` instead of leaking multi-GB backups.
@@ -373,16 +380,19 @@ fn recover_restore_txn_v2(layout: &SandboxLayout, txn: &SandboxCommitTxn) -> Res
     for f in &txn.files {
         if let Some(ref st_name) = f.stage_name {
             let p = layout.root.join(st_name);
-            if p.exists() { let _ = fs::remove_file(&p); }
+            if fs::symlink_metadata(&p).is_ok() { let _ = fs::remove_file(&p); }
         }
         if let Some(ref bak_name) = f.bak_name {
             let p = layout.root.join(bak_name);
-            if p.exists() { let _ = fs::remove_file(&p); }
+            if fs::symlink_metadata(&p).is_ok() { let _ = fs::remove_file(&p); }
         }
     }
+    // Persist `.rsbx_restore_txn.json` unlink BEFORE removing `.rsbx_txn_commit_done` so power
+    // loss can never replay a committed journal as a rollback after backups were purged (ST-06).
     fs::remove_file(layout.restore_txn_path())?;
-    if done_path.exists() { let _ = fs::remove_file(&done_path); }
-    if pending_path.exists() { let _ = fs::remove_file(&pending_path); }
+    sync_dir(&layout.root)?;
+    if fs::symlink_metadata(&done_path).is_ok() { let _ = fs::remove_file(&done_path); }
+    if fs::symlink_metadata(&pending_path).is_ok() { let _ = fs::remove_file(&pending_path); }
     Ok(())
 }
 
@@ -464,16 +474,28 @@ pub(crate) fn commit_sandbox_state_atomic(
             let safe = upd.target_name.replace('.', "_");
             let target = layout.root.join(upd.target_name);
             let mut old_ino = path_ino(&target)?;
-            let bak_name = if old_ino.is_some() && target.is_file() {
+            let target_meta = fs::symlink_metadata(&target).ok();
+            let bak_name = if let Some(ref m) = target_meta {
                 let name = format!(".rsbx_txn_bak_{safe}");
                 let dst = layout.root.join(&name);
-                if dst.exists() { let _ = fs::remove_file(&dst); }
-                if fs::hard_link(&target, &dst).is_err() {
-                    copy_file_atomic(&target, &dst, Some(fs::metadata(&target)?.mode()), true)?;
-                    // A copied backup has a new inode. A retry must recognize it after rollback.
-                    old_ino = Some(fs::metadata(&dst)?.ino());
+                if fs::symlink_metadata(&dst).is_ok() { let _ = fs::remove_file(&dst); }
+                if m.file_type().is_file() {
+                    if fs::hard_link(&target, &dst).is_err() {
+                        copy_file_atomic(&target, &dst, Some(m.mode()), true)?;
+                        // A copied backup has a new inode. A retry must recognize it after rollback.
+                        old_ino = Some(fs::symlink_metadata(&dst)?.ino());
+                    }
+                    Some(name)
+                } else if m.file_type().is_symlink() {
+                    std::os::unix::fs::symlink(fs::read_link(&target)?, &dst)?;
+                    old_ino = Some(fs::symlink_metadata(&dst)?.ino());
+                    Some(name)
+                } else {
+                    return Err(SandboxError::io_err(format!(
+                        "cannot transactionally replace non-file target '{}'",
+                        target.display()
+                    )));
                 }
-                Some(name)
             } else {
                 None
             };
@@ -486,9 +508,11 @@ pub(crate) fn commit_sandbox_state_atomic(
                 StagedFileContent::FilePath(src) => {
                     let name = format!(".rsbx_txn_stage_{safe}");
                     let dst = layout.root.join(&name);
-                    if dst.exists() { let _ = fs::remove_file(&dst); }
+                    if fs::symlink_metadata(&dst).is_ok() { let _ = fs::remove_file(&dst); }
                     if fs::rename(&src, &dst).is_err() {
                         copy_file_atomic(&src, &dst, upd.mode, upd.fsync)?;
+                    } else if upd.fsync && let Ok(f) = File::open(&dst) {
+                        f.sync_data()?;
                     }
                     (Some(name), true)
                 }
@@ -553,7 +577,7 @@ pub(crate) fn commit_sandbox_state_atomic(
             let target = layout.root.join(&f.target_name);
             if let Some(ref st_name) = f.stage_name {
                 fs::rename(layout.root.join(st_name), &target)?;
-            } else if target.exists() {
+            } else if fs::symlink_metadata(&target).is_ok() {
                 fs::remove_file(&target)?;
             }
         }
@@ -583,13 +607,13 @@ pub(crate) fn commit_sandbox_state_atomic(
     for f in &txn.files {
         if let Some(ref bak_name) = f.bak_name {
             let p = layout.root.join(bak_name);
-            if p.exists() { let _ = fs::remove_file(&p); }
+            if fs::symlink_metadata(&p).is_ok() { let _ = fs::remove_file(&p); }
         }
     }
-    // Never remove the commit marker if the journal could still be replayed.
+    // Never remove the commit marker if the journal could still be replayed (ST-06).
     fs::remove_file(layout.restore_txn_path())?;
-    let _ = sync_dir(&layout.root);
-    if done_path.exists() { let _ = fs::remove_file(&done_path); }
+    sync_dir(&layout.root)?;
+    if fs::symlink_metadata(&done_path).is_ok() { let _ = fs::remove_file(&done_path); }
     Ok(())
 }
 
@@ -749,6 +773,9 @@ impl SandboxLayout {
     pub fn writable_usage_bytes(&self) -> u64 { self.writable_usage_bytes_with_cfg(self.load_config().ok().as_ref()) }
 
     pub fn check_quota_with_current(&self, current: u64, additional_bytes: u64, quota_bytes: u64) -> Result<()> {
+        if quota_bytes == 0 {
+            return Ok(());
+        }
         if current.saturating_add(additional_bytes) > quota_bytes {
             return Err(SandboxError::quota(format!(
                 "storage quota exceeded for sandbox '{}': current={} bytes, write={} bytes, quota={} bytes",
@@ -794,14 +821,17 @@ impl SandboxLayout {
         (fresh && mtimes == self.usage_mtimes()).then_some(bytes)
     }
 
-    fn store_usage_cache(&self, bytes: u64) {
+    fn store_usage_cache_with_ts(&self, bytes: u64, cached_at_ms: u64) {
         let m = self.usage_mtimes();
-        let now_ms = Self::now_epoch_ms();
         let payload = format!(
-            "{bytes} {now_ms} {} {} {} {} {} {} {} {} {} {}\n",
+            "{bytes} {cached_at_ms} {} {} {} {} {} {} {} {} {} {}\n",
             m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9]
         );
         let _ = atomic_write_file(&self.usage_cache_path(), payload.as_bytes(), None, false);
+    }
+
+    fn store_usage_cache(&self, bytes: u64) {
+        self.store_usage_cache_with_ts(bytes, Self::now_epoch_ms());
     }
 
     pub fn record_usage_delta(&self, old_bytes: u64, new_bytes: u64) {
@@ -812,9 +842,10 @@ impl SandboxLayout {
             let cur = self.usage_mtimes();
             // Only preserve the cached baseline if still within TTL and `upper/`, `config.json`,
             // `upper.enc`, and `vfs_rootfs/` mtimes still match (workspace top-level mtime may
-            // legitimately advance from the write itself).
+            // legitimately advance from the write itself). Preserve `cached_at_ms` so periodic
+            // writes never infinitely extend the 1s TTL past the last full tree scan (ST-09).
             if fresh && mtimes[2..10] == cur[2..10] {
-                self.store_usage_cache(prev.saturating_sub(old_bytes).saturating_add(new_bytes));
+                self.store_usage_cache_with_ts(prev.saturating_sub(old_bytes).saturating_add(new_bytes), cached_at_ms);
             } else {
                 self.invalidate_usage_cache();
             }
@@ -822,6 +853,9 @@ impl SandboxLayout {
     }
 
     pub fn check_quota_for_write(&self, additional_bytes: u64, quota_bytes: u64) -> Result<()> {
+        if quota_bytes == 0 {
+            return Ok(());
+        }
         if let Some(cached) = self.load_valid_usage_cache() && cached.saturating_add(additional_bytes) <= quota_bytes.saturating_mul(9) / 10 {
             return Ok(());
         }
@@ -834,6 +868,9 @@ impl SandboxLayout {
     /// `.usage_cache.json` when safely below 90% of quota, falling back to a full tree walk
     /// whenever the cache is missing/expired/invalidated or near quota.
     pub(crate) fn cached_or_fresh_usage_for_quota(&self, quota_bytes: u64) -> u64 {
+        if quota_bytes == 0 {
+            return 0;
+        }
         if let Some(cached) = self.load_valid_usage_cache()
             && cached <= quota_bytes.saturating_mul(9) / 10
         {
@@ -845,7 +882,7 @@ impl SandboxLayout {
     }
 }
 
-pub struct SandboxLock { file: File }
+pub struct SandboxLock { file: File, exclusive: bool }
 #[cfg(unix)]
 unsafe extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
 const LOCK_SH: i32 = 1;
@@ -856,6 +893,7 @@ const LOCK_UN: i32 = 8;
 impl SandboxLock {
     fn acquire(lock_path: &Path, op: i32, ctx: &str, busy_sandbox_id: Option<&str>) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
+        let exclusive = (op & LOCK_EX) != 0;
         if let Some(parent) = lock_path.parent() { fs::create_dir_all(parent)?; }
         const MAX_LOCK_RETRIES: usize = 128;
         for attempt in 0..MAX_LOCK_RETRIES {
@@ -880,7 +918,7 @@ impl SandboxLock {
                 return Err(SandboxError::io(ctx, err));
             }
             if let (Ok(fm), Ok(pm)) = (file.metadata(), fs::symlink_metadata(lock_path)) && fm.dev() == pm.dev() && fm.ino() == pm.ino() {
-                return Ok(Self { file });
+                return Ok(Self { file, exclusive });
             }
             unsafe { let _ = flock(file.as_raw_fd(), LOCK_UN); }
             if attempt >= 4 {
@@ -892,8 +930,123 @@ impl SandboxLock {
     pub fn shared(lock_path: &Path) -> Result<Self> { Self::acquire(lock_path, LOCK_SH, "acquire shared sandbox lock", None) }
     pub fn exclusive_blocking(lock_path: &Path) -> Result<Self> { Self::acquire(lock_path, LOCK_EX, "acquire exclusive blocking lock", None) }
     pub fn exclusive_nonblock(lock_path: &Path, sandbox_id: &str) -> Result<Self> { Self::acquire(lock_path, LOCK_EX | LOCK_NB, "acquire exclusive sandbox lock", Some(sandbox_id)) }
+    pub fn is_exclusive(&self) -> bool { self.exclusive }
 }
 
 impl Drop for SandboxLock {
     fn drop(&mut self) { unsafe { let _ = flock(self.file.as_raw_fd(), LOCK_UN); } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SyncMode;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    fn test_layout(tmp: &TempDir, id: &str) -> SandboxLayout {
+        let ctx = AppContext {
+            home_dir: tmp.path().to_path_buf(),
+            sync_mode: SyncMode::Off,
+            object_store_cfg: None,
+            master_kek: None,
+        };
+        let layout = SandboxLayout::new(&ctx, id);
+        layout.ensure_dirs().unwrap();
+        layout
+    }
+
+    #[test]
+    fn st06_commit_txn_handles_dangling_symlink_target_and_recovers_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let layout = test_layout(&tmp, "sbx_st06");
+
+        // Pre-existing dangling symlink at `.sync_meta.json`.
+        let meta_path = layout.sync_meta_path();
+        symlink("/nonexistent/dangling/target", &meta_path).unwrap();
+        assert!(fs::symlink_metadata(&meta_path).is_ok());
+
+        // Commit a replacement workspace + regular `.sync_meta.json` via commit_sandbox_state_atomic.
+        let stage_ws = tempfile::Builder::new().prefix(".ws_st06_").tempdir_in(&layout.root).unwrap();
+        fs::write(stage_ws.path().join("ok.txt"), b"hello").unwrap();
+        commit_sandbox_state_atomic(
+            &layout,
+            vec![StagedDirCommit { target_name: "workspace", stage: Some(stage_ws) }],
+            vec![StagedFileCommit {
+                target_name: ".sync_meta.json",
+                content: StagedFileContent::Bytes(b"{\"rev\":1}".to_vec()),
+                mode: None,
+                fsync: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(fs::read(layout.workspace_dir().join("ok.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(&meta_path).unwrap(), b"{\"rev\":1}");
+        assert!(!layout.restore_txn_path().exists());
+
+        // Simulate a crashed pre-commit transaction where `.sync_meta.json` was a dangling symlink
+        // and rollback must restore the dangling symlink cleanly from backup.
+        fs::remove_file(&meta_path).unwrap();
+        symlink("/nonexistent/old_link_target", &meta_path).unwrap();
+        let bak_name = ".rsbx_bak_sync_meta_test".to_string();
+        symlink("/nonexistent/old_link_target", layout.root.join(&bak_name)).unwrap();
+        let old_ino = path_ino(&meta_path).unwrap();
+        fs::remove_file(&meta_path).unwrap();
+        fs::write(&meta_path, b"partial-new").unwrap();
+        let txn = SandboxCommitTxn {
+            version: 2,
+            commit_pending_name: ".rsbx_txn_commit_pending".into(),
+            commit_done_name: ".rsbx_txn_commit_done".into(),
+            dirs: Vec::new(),
+            files: vec![TxnFileOp {
+                target_name: ".sync_meta.json".into(),
+                stage_name: None,
+                bak_name: Some(bak_name.clone()),
+                old_ino,
+                want_present: true,
+            }],
+        };
+        atomic_write_file(&layout.restore_txn_path(), &serde_json::to_vec(&txn).unwrap(), None, true).unwrap();
+        recover_restore_txn(&layout).unwrap();
+        assert_eq!(
+            fs::read_link(&meta_path).unwrap(),
+            PathBuf::from("/nonexistent/old_link_target")
+        );
+        assert!(fs::symlink_metadata(layout.root.join(&bak_name)).is_err());
+        assert!(!layout.restore_txn_path().exists());
+    }
+
+    #[test]
+    fn st09_usage_cache_ttl_not_extended_indefinitely_by_record_usage_delta() {
+        let tmp = TempDir::new().unwrap();
+        let layout = test_layout(&tmp, "sbx_st09");
+        fs::write(layout.workspace_dir().join("seed.bin"), vec![1u8; 4096]).unwrap();
+        // Prime cache via quota check.
+        layout.check_quota_for_write(0, 1024 * 1024).unwrap();
+        let (_, initial_ts, _) = layout.load_usage_cache_raw().expect("cache populated");
+
+        // Perform periodic delta updates over 1.15s; `cached_at_ms` must NOT advance, and once
+        // > 1000ms elapses, the cache must expire and invalidate instead of remaining valid forever.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        layout.record_usage_delta(0, 64);
+        let (_, ts_after_delta, _) = layout.load_usage_cache_raw().expect("cache still fresh at 250ms");
+        assert_eq!(ts_after_delta, initial_ts, "record_usage_delta must preserve original cached_at_ms");
+
+        std::thread::sleep(std::time::Duration::from_millis(850));
+        layout.record_usage_delta(0, 64);
+        assert!(
+            layout.load_valid_usage_cache().is_none(),
+            "usage cache must expire after 1s even with periodic record_usage_delta calls"
+        );
+    }
+
+    #[test]
+    fn st12_zero_quota_bytes_is_unlimited_in_layout_checks() {
+        let tmp = TempDir::new().unwrap();
+        let layout = test_layout(&tmp, "sbx_st12");
+        fs::write(layout.workspace_dir().join("big.bin"), vec![0u8; 64 * 1024]).unwrap();
+        layout.check_quota_with_current(64 * 1024, 1024 * 1024, 0).unwrap();
+        layout.check_quota_for_write(1024 * 1024, 0).unwrap();
+        assert_eq!(layout.cached_or_fresh_usage_for_quota(0), 0);
+    }
 }

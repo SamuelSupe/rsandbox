@@ -2,7 +2,24 @@ import type { LeaseTicket } from "./types.js";
 
 const DEFAULT_UNREACHABLE_BACKOFF_MS = 5_000;
 export const DEFAULT_MAX_ENTRIES = 1024;
-const trimUrl = (t: LeaseTicket): LeaseTicket => ({ ...t, worker_direct_url: t.worker_direct_url.replace(/\/+$/, "") });
+const FORBIDDEN_URL_CHARS_RE = /[\s\x00-\x1f\x7f]/;
+
+export function validateWorkerDirectUrl(raw: string): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || FORBIDDEN_URL_CHARS_RE.test(trimmed)) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) return undefined;
+  return trimmed.replace(/\/+$/, "");
+}
+
+const normalizeTicket = (t: LeaseTicket, cleanUrl: string): LeaseTicket => ({ ...t, worker_direct_url: cleanUrl });
 
 function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -24,6 +41,9 @@ export class LeaseTicketCache {
   private readonly entries = new Map<string, { ticket: LeaseTicket; expiresMs: number; effectiveMarginMs: number }>();
   private readonly backoffUntil = new Map<string, number>();
   private readonly inflight = new Map<string, Promise<LeaseTicket | undefined>>();
+  private invalidationSeq = 0;
+  private clearSeq = 0;
+  private readonly invalidatedAt = new Map<string, number>();
 
   constructor(
     refreshMarginSeconds = 15,
@@ -89,9 +109,30 @@ export class LeaseTicketCache {
     }
   }
 
-  put(sandboxId: string, ticket: LeaseTicket, nowMs = Date.now()): void {
+  private recordInvalidation(sandboxId: string): void {
+    this.invalidationSeq += 1;
+    if (!this.invalidatedAt.has(sandboxId) && this.invalidatedAt.size >= this.maxEntries) {
+      const oldest = this.invalidatedAt.keys().next().value;
+      if (oldest !== undefined) this.invalidatedAt.delete(oldest);
+    }
+    this.invalidatedAt.delete(sandboxId);
+    this.invalidatedAt.set(sandboxId, this.invalidationSeq);
+  }
+
+  private isStaleSince(sandboxId: string, startSeq: number): boolean {
+    return this.clearSeq > startSeq || (this.invalidatedAt.get(sandboxId) ?? 0) > startSeq;
+  }
+
+  put(sandboxId: string, ticket: LeaseTicket, nowMs = Date.now(), minSeq?: number): void {
+    if (ticket.sandbox_id !== sandboxId) return;
+    const cleanUrl = validateWorkerDirectUrl(ticket.worker_direct_url);
+    if (!cleanUrl) return;
     const expiresMs = Date.parse(ticket.expires_at);
     if (Number.isNaN(expiresMs)) return;
+    const ttlMs = Math.max(0, expiresMs - nowMs);
+    const effectiveMarginMs = ttlMs > 0 ? Math.min(this.marginMs, Math.max(1_000, ttlMs / 3)) : this.marginMs;
+    if (minSeq !== undefined && expiresMs - nowMs <= effectiveMarginMs) return;
+    if (minSeq !== undefined && this.isStaleSince(sandboxId, minSeq)) return;
     const cur = this.entries.get(sandboxId);
     if (cur && (ticket.lease_epoch < cur.ticket.lease_epoch || (ticket.lease_epoch === cur.ticket.lease_epoch && expiresMs <= cur.expiresMs))) return;
     if (!cur && this.entries.size >= this.maxEntries) {
@@ -102,15 +143,18 @@ export class LeaseTicketCache {
         this.entries.delete(oldest);
       }
     }
-    const ttlMs = Math.max(0, expiresMs - nowMs);
-    const effectiveMarginMs = ttlMs > 0 ? Math.min(this.marginMs, Math.max(1_000, ttlMs / 3)) : this.marginMs;
     this.entries.delete(sandboxId);
-    this.entries.set(sandboxId, { ticket: trimUrl(ticket), expiresMs, effectiveMarginMs });
+    this.entries.set(sandboxId, { ticket: normalizeTicket(ticket, cleanUrl), expiresMs, effectiveMarginMs });
     this.backoffUntil.delete(sandboxId);
   }
 
   invalidate(sandboxId: string, expectedTicket?: string): void {
-    if (expectedTicket === undefined) { this.entries.delete(sandboxId); this.backoffUntil.delete(sandboxId); return; }
+    if (expectedTicket === undefined) {
+      this.entries.delete(sandboxId);
+      this.backoffUntil.delete(sandboxId);
+      this.recordInvalidation(sandboxId);
+      return;
+    }
     if (this.entries.get(sandboxId)?.ticket.ticket === expectedTicket) this.entries.delete(sandboxId);
   }
 
@@ -125,21 +169,31 @@ export class LeaseTicketCache {
     if (cached) return cached;
     let promise = this.inflight.get(sandboxId);
     if (!promise) {
-      promise = (async () => {
+      const startSeq = this.invalidationSeq;
+      const run = (async () => {
         try {
           const ticket = await mintFn();
           if (!ticket?.worker_direct_url) return undefined;
-          this.put(sandboxId, ticket);
-          return this.get(sandboxId) ?? trimUrl(ticket);
+          if (this.isStaleSince(sandboxId, startSeq)) return undefined;
+          this.put(sandboxId, ticket, Date.now(), startSeq);
+          if (this.isStaleSince(sandboxId, startSeq)) return undefined;
+          return this.get(sandboxId);
         } catch {
           return undefined;
         }
       })();
+      promise = run.finally(() => { if (this.inflight.get(sandboxId) === promise) this.inflight.delete(sandboxId); });
       this.inflight.set(sandboxId, promise);
-      void promise.finally(() => { if (this.inflight.get(sandboxId) === promise) this.inflight.delete(sandboxId); });
     }
     return raceWithAbort(promise, signal);
   }
 
-  clear(): void { this.entries.clear(); this.backoffUntil.clear(); this.inflight.clear(); }
+  clear(): void {
+    this.entries.clear();
+    this.backoffUntil.clear();
+    this.inflight.clear();
+    this.invalidationSeq += 1;
+    this.clearSeq = this.invalidationSeq;
+    this.invalidatedAt.clear();
+  }
 }

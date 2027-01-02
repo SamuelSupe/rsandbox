@@ -779,13 +779,15 @@ where
             let serialized = ZeroizingSerializedData::from_conn(&conn)?;
             let size = serialized.len() as u64;
             let delta = size.saturating_sub(cfg.keychain_storage_bytes());
-            if let Some(d) = dek {
-                let index = crate::storage::encrypted_ws::load_encrypted_index(layout, d)?;
-                if delta > enc_remaining_quota_bytes(layout, &index, 0, quota_bytes) {
-                    return Err(SandboxError::quota(format!("keychain write would exceed sandbox storage quota ({quota_bytes} bytes)")));
+            if quota_bytes > 0 {
+                if let Some(d) = dek {
+                    let index = crate::storage::encrypted_ws::load_encrypted_index(layout, d)?;
+                    if delta > enc_remaining_quota_bytes(layout, &index, 0, quota_bytes) {
+                        return Err(SandboxError::quota(format!("keychain write would exceed sandbox storage quota ({quota_bytes} bytes)")));
+                    }
+                } else {
+                    layout.check_quota_for_write(delta, quota_bytes)?;
                 }
-            } else {
-                layout.check_quota_for_write(delta, quota_bytes)?;
             }
             save_metadata_bytes(layout, dek, &mut cfg, &serialized)?;
             return Ok(Some((out, size)));
@@ -824,7 +826,11 @@ where
             Some((_, plain)) => open_in_memory_from_bytes(&plain, false)?,
             None => Connection::open_in_memory().map_err(map_sqlite_err)?,
         };
-        apply_precommit_page_limit(&conn, enc_remaining_quota_bytes(layout, &index, existing_len, quota_bytes))?;
+        if quota_bytes > 0 {
+            apply_precommit_page_limit(&conn, enc_remaining_quota_bytes(layout, &index, existing_len, quota_bytes))?;
+        } else {
+            apply_ro_temp_page_limit(&conn, 64 * 1024 * 1024)?;
+        }
         configure_connection(&conn, false, privileged)?;
         let (out, dirty) = f(&mut conn)?;
         if !dirty { return Ok(Some((out, 0))); }
@@ -894,8 +900,12 @@ where
             let _init_watchdog = ProgressTimeoutGuard::start(&conn, Duration::from_secs(5));
             conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;").map_err(map_sqlite_err)?;
             drop(_init_watchdog);
-            let cur = current_usage.unwrap_or_else(|| layout.cached_or_fresh_usage_for_quota(quota_bytes));
-            apply_precommit_page_limit(&conn, quota_bytes.saturating_sub(cur.saturating_sub(existing_db_bytes)))?;
+            if quota_bytes > 0 {
+                let cur = current_usage.unwrap_or_else(|| layout.cached_or_fresh_usage_for_quota(quota_bytes));
+                apply_precommit_page_limit(&conn, quota_bytes.saturating_sub(cur.saturating_sub(existing_db_bytes)))?;
+            } else {
+                apply_ro_temp_page_limit(&conn, 64 * 1024 * 1024)?;
+            }
             configure_connection(&conn, false, privileged)?;
             f(&mut conn)
         })();
@@ -989,8 +999,12 @@ where
             let _init_watchdog = ProgressTimeoutGuard::start(&conn, Duration::from_secs(5));
             conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;").map_err(map_sqlite_err)?;
             drop(_init_watchdog);
-            let cur = current_usage.unwrap_or_else(|| layout.cached_or_fresh_usage_for_quota(quota_bytes));
-            apply_precommit_page_limit(&conn, quota_bytes.saturating_sub(cur.saturating_sub(existing_db_bytes)))?;
+            if quota_bytes > 0 {
+                let cur = current_usage.unwrap_or_else(|| layout.cached_or_fresh_usage_for_quota(quota_bytes));
+                apply_precommit_page_limit(&conn, quota_bytes.saturating_sub(cur.saturating_sub(existing_db_bytes)))?;
+            } else {
+                apply_ro_temp_page_limit(&conn, 64 * 1024 * 1024)?;
+            }
             configure_connection(&conn, false, privileged)?;
             Ok(f(&mut conn)?.0)
         })();
@@ -1017,6 +1031,7 @@ fn clamp_timeout_ms(timeout_ms: Option<u64>) -> Duration {
 }
 
 fn bytes_to_sqlite_owned_data_normalized(bytes: &[u8]) -> Result<OwnedData> {
+    ensure_sqlite_heap_limits();
     let sz = bytes.len();
     let ptr = unsafe { rusqlite::ffi::sqlite3_malloc64(sz.max(1) as u64) } as *mut u8;
     let non_null = NonNull::new(ptr).ok_or_else(|| SandboxError::io_err(format!("sqlite3_malloc64 failed allocating {sz} bytes")))?;
@@ -1547,27 +1562,43 @@ fn rewrite_catalog_references(sql: &str) -> String {
             continue;
         }
         if let Some(kw) = tok.unquoted_kw() {
-            let kl = kw.to_ascii_lowercase();
-            if kl == "with" {
-                cur.in_from = false;
-                cur.expect_table = false;
-                cur.cte_state = CteState::ExpectName;
-                cur.cte_recursive = false;
-            } else if kl == "from" {
-                let after_delete = idx > 0
-                    && toks[idx - 1].unquoted_kw().is_some_and(|w| w.eq_ignore_ascii_case("delete"));
-                if !after_delete {
+            let prev_is_as = idx > 0
+                && toks[idx - 1].unquoted_kw().is_some_and(|w| w.eq_ignore_ascii_case("as"));
+            let prev_is_dot = idx > 0 && toks[idx - 1].punct() == Some(b'.');
+            if !prev_is_as && !prev_is_dot {
+                let kl = kw.to_ascii_lowercase();
+                if kl == "with" {
+                    cur.in_from = false;
+                    cur.expect_table = false;
+                    cur.cte_state = CteState::ExpectName;
+                    cur.cte_recursive = false;
+                } else if kl == "from" {
+                    let after_delete = idx > 0
+                        && toks[idx - 1].unquoted_kw().is_some_and(|w| w.eq_ignore_ascii_case("delete"));
+                    if !after_delete {
+                        cur.in_from = true;
+                        cur.expect_table = true;
+                    }
+                } else if kl == "join" {
                     cur.in_from = true;
                     cur.expect_table = true;
+                } else if kl == "on" || kl == "using" {
+                    cur.expect_table = false;
+                } else if kl == "window" {
+                    // `window` is a non-reserved SQLite keyword valid as an unquoted alias (`FROM (SELECT 1) window, ...`);
+                    // only terminate the FROM clause for a genuine `WINDOW <name> AS (` definition (ST-01).
+                    let is_window_clause = idx + 3 < toks.len()
+                        && toks[idx + 1].ident_str().is_some()
+                        && toks[idx + 2].unquoted_kw().is_some_and(|w| w.eq_ignore_ascii_case("as"))
+                        && toks[idx + 3].punct() == Some(b'(');
+                    if is_window_clause {
+                        cur.in_from = false;
+                        cur.expect_table = false;
+                    }
+                } else if END_FROM_KEYWORDS.contains(&kl.as_str()) {
+                    cur.in_from = false;
+                    cur.expect_table = false;
                 }
-            } else if kl == "join" {
-                cur.in_from = true;
-                cur.expect_table = true;
-            } else if kl == "on" || kl == "using" {
-                cur.expect_table = false;
-            } else if END_FROM_KEYWORDS.contains(&kl.as_str()) {
-                cur.in_from = false;
-                cur.expect_table = false;
             }
         }
         idx += 1;
@@ -2398,5 +2429,119 @@ mod tests {
         assert!(!fs::read(enc.workspace_dir().join("data.db")).unwrap().starts_with(b"SQLite format 3\0"));
         let enc_schema = db_schema(&enc, Some(&dek), DEFAULT_SQLITE_DB_PATH).unwrap();
         assert!(enc_schema.exists && enc_schema.tables.is_empty());
+    }
+
+    #[test]
+    fn st01_catalog_rewrite_blocks_window_alias_bypass_and_allows_valid_window_clause() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(&tmp);
+        let quota = 64 * 1024 * 1024;
+        let layout = make_layout(&ctx, "sbx_st01");
+        let kc_dek = Dek::generate().unwrap();
+        let cipher = kc_dek.derive_keychain_cipher(&layout.id).unwrap();
+
+        keychain_set(&layout, None, &cipher, DEFAULT_SQLITE_DB_PATH, "secret.k", "secret.v", quota).unwrap();
+        db_exec(
+            &layout,
+            None,
+            DEFAULT_SQLITE_DB_PATH,
+            Some("CREATE TABLE items (id INTEGER PRIMARY KEY, grp TEXT, val INTEGER); INSERT INTO items (grp, val) VALUES ('a', 10), ('a', 20);"),
+            &Value::Null,
+            &[],
+            None,
+            quota,
+        )
+        .unwrap();
+
+        // Bypass vectors from ST-01: `AS window`, bare `window`, `AS order`, `ON t.window = ...`,
+        // `JOIN ... ON t.where = ...`, and `CREATE TABLE leak AS SELECT ... FROM (SELECT 1) AS window, sqlite_master`.
+        for bypass_q in [
+            "SELECT name FROM (SELECT 1) AS window, sqlite_master WHERE type='table'",
+            "SELECT name FROM (SELECT 1) window, sqlite_master WHERE type='table'",
+            "SELECT name FROM (SELECT 1) AS \"window\", sqlite_master WHERE type='table'",
+            "SELECT m.name FROM (SELECT 1 AS window) AS t JOIN sqlite_master AS m ON t.window = 1 WHERE m.type='table'",
+            "SELECT m.name FROM (SELECT 1 AS \"where\") AS t, sqlite_master AS m WHERE t.\"where\" = 1 AND m.type='table'",
+        ] {
+            let q = db_query(&layout, None, DEFAULT_SQLITE_DB_PATH, bypass_q, &Value::Null, 100, None).unwrap();
+            let names: Vec<&str> = q.rows.iter().filter_map(|r| r.get("name").and_then(|v| v.as_str())).collect();
+            assert!(!names.iter().any(|n| n.to_ascii_lowercase().starts_with("__rsandbox_")), "bypass leaked internal table for query `{bypass_q}`: {names:?}");
+            assert!(names.contains(&"items"), "user table missing for `{bypass_q}`: {names:?}");
+        }
+
+        // Write-path bypass (`CREATE TABLE leak AS SELECT ... FROM (SELECT 1) AS window, sqlite_master`).
+        db_exec(
+            &layout,
+            None,
+            DEFAULT_SQLITE_DB_PATH,
+            Some("CREATE TABLE leak AS SELECT name, sql FROM (SELECT 1) AS window, sqlite_master WHERE type='table'"),
+            &Value::Null,
+            &[],
+            None,
+            quota,
+        )
+        .unwrap();
+        let leaked = db_query(&layout, None, DEFAULT_SQLITE_DB_PATH, "SELECT name FROM leak", &Value::Null, 100, None).unwrap();
+        let leak_names: Vec<&str> = leaked.rows.iter().filter_map(|r| r.get("name").and_then(|v| v.as_str())).collect();
+        assert!(!leak_names.iter().any(|n| n.to_ascii_lowercase().starts_with("__rsandbox_")), "CTAS leaked internal table: {leak_names:?}");
+
+        // Valid SQL `WINDOW w AS (...)` clause must still execute normally without corruption.
+        let win_q = db_query(
+            &layout,
+            None,
+            DEFAULT_SQLITE_DB_PATH,
+            "SELECT id, sum(val) OVER w AS running FROM items WINDOW w AS (PARTITION BY grp ORDER BY id)",
+            &Value::Null,
+            100,
+            None,
+        )
+        .unwrap();
+        assert_eq!(win_q.row_count, 2);
+        assert_eq!(win_q.rows[1]["running"], json!(30));
+
+        // `bytes_to_sqlite_owned_data_normalized` must ensure heap limits are installed.
+        let _owned = bytes_to_sqlite_owned_data_normalized(b"").unwrap();
+        assert!(unsafe { rusqlite::ffi::sqlite3_hard_heap_limit64(-1) } > 0);
+    }
+
+    #[test]
+    fn st12_sqlite_zero_quota_is_unlimited_plain_and_encrypted() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(&tmp);
+        let plain = make_layout(&ctx, "sbx_sql_q0");
+        db_exec(
+            &plain,
+            None,
+            DEFAULT_SQLITE_DB_PATH,
+            Some("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('unlimited');"),
+            &Value::Null,
+            &[],
+            None,
+            0,
+        )
+        .unwrap();
+        let q = db_query(&plain, None, DEFAULT_SQLITE_DB_PATH, "SELECT x FROM t", &Value::Null, 10, None).unwrap();
+        assert_eq!(q.rows[0]["x"], json!("unlimited"));
+
+        let enc = make_layout(&ctx, "sbx_sql_enc_q0");
+        let dek = Dek::generate().unwrap();
+        crate::storage::encrypted_ws::save_encrypted_index(
+            &enc,
+            &dek,
+            &crate::storage::encrypted_ws::EncryptedWorkspaceIndex::default(),
+        )
+        .unwrap();
+        db_exec(
+            &enc,
+            Some(&dek),
+            DEFAULT_SQLITE_DB_PATH,
+            Some("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('unlimited_enc');"),
+            &Value::Null,
+            &[],
+            None,
+            0,
+        )
+        .unwrap();
+        let qe = db_query(&enc, Some(&dek), DEFAULT_SQLITE_DB_PATH, "SELECT x FROM t", &Value::Null, 10, None).unwrap();
+        assert_eq!(qe.rows[0]["x"], json!("unlimited_enc"));
     }
 }

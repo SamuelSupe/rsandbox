@@ -1721,11 +1721,17 @@ async fn eval_shell(
     timeout_ms: u64, max_output_bytes: usize, stream_tx: Option<&mpsc::Sender<SessionStreamEvent>>,
 ) -> Result<RawEvalOutput> {
     let tok = rsandbox::crypto::random_token_hex(16).map_err(|e| OrchError::internal(format!("token gen failed: {e}")))?;
-    let (eof_marker, out_sentinel, err_sentinel) = (format!("__RSBX_EOF_{tok}__"), format!("__RSBX_OUT_END_{tok}__:"), format!("__RSBX_ERR_END_{tok}__"));
-    let nl = if code.ends_with('\n') { "" } else { "\n" };
+    let (out_sentinel, err_sentinel) = (format!("__RSBX_OUT_END_{tok}__:"), format!("__RSBX_ERR_END_{tok}__"));
+    // POSIX single-quote escape avoids external `cat` (immune to `PATH=""` or `cat()` function
+    // shadowing). Wrapping `command eval` in `if ...; then ...; else ...; fi` + `set +e` prevents
+    // `set -e` from killing the persistent shell before sentinels print, while `command -p printf`
+    // bypasses any user-defined `printf` function/alias and broken `PATH`.
+    let escaped_code = code.replace('\'', "'\\''");
     let script = format!(
-        "command eval \"$(cat <<'{eof_marker}'\n{code}{nl}{eof_marker}\n)\"\n__rsbx_ec=$?\n\
-         printf '\\n{out_sentinel}%d:%s\\n' \"$__rsbx_ec\" \"$PWD\"\nprintf '\\n{err_sentinel}\\n' >&2\n"
+        "if command eval '{escaped_code}'; then __rsbx_ec=0; else __rsbx_ec=$?; fi\n\
+         set +e\n\
+         command -p printf '\\n{out_sentinel}%d:%s\\n' \"$__rsbx_ec\" \"$PWD\"\n\
+         command -p printf '\\n{err_sentinel}\\n' >&2\n"
     );
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     write_stdin_all(&mut io.stdin, script.as_bytes(), deadline).await?;
