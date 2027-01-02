@@ -68,7 +68,7 @@ PostgreSQL HA 测试可通过 `RSANDBOXD_TEST_POSTGRES_URL` 连接有建库权�
 
 三类原生作业按准备阶段记录的附件 ID 下载，交叉校验 GitHub 摘要与 `SHA256SUMS`。安装、并发及故障测试在仅有回环接口的网络命名空间内降权运行。SDK 依赖安装和服务端到端验证单独执行。并发追加和快照创建仅在 `SANDBOX_BUSY` 明确表示尚未开始时退避重试。生产 Kubernetes、真实 AWS S3 和生产 Vault 配置仍需按 L3 单独验收。
 
-发布作业同时检查两组矩阵的结论和本次运行中每个必需作业的最新结果。部分重跑可以复用已通过的作业。缺失、失败、超时、跳过或取消均阻断发布。发布前再次核验标签对象和附件，防止验收后被替换。使用 `gh workflow run release-linux.yml --ref main -f tag=v0.5.7 -f publish=false` 可在不改动 Release 的情况下复验已有附件和标签源码。
+发布作业同时检查两组矩阵的结论和本次运行中每个必需作业的最新结果。部分重跑可以复用已通过的作业。缺失、失败、超时、跳过或取消均阻断发布。发布前再次核验标签对象和附件，防止验收后被替换。使用 `gh workflow run release-linux.yml --ref main -f tag=v0.5.8 -f publish=false` 可在不改动 Release 的情况下复验已有附件和标签源码。
 
 在与目标架构一致的 OrbStack Linux 中，从仓库根目录运行下列命令可复测候选包。先按发行说明校验摘要。脚本要求 Bash、GNU 工具、iproute2、Python 3、C 编译器、允许非特权用户命名空间和可使用 `sudo -n` 的测试环境。仅恢复测试会在独立挂载命名空间内填充临时文件系统。
 
@@ -79,7 +79,7 @@ case "$(uname -m)" in
   aarch64) arch=arm64 ;;
   *) exit 1 ;;
 esac
-tag=v0.5.7
+tag=v0.5.8
 archive="dist/$tag/rsandbox-$tag-linux-$arch.tar.gz"
 for suite in offline concurrency recovery; do
     bash scripts/test-release-package.sh "$suite" "$archive"
@@ -177,7 +177,7 @@ done
 | 实机通过 | **E2E-SESS-01** | 持久化 Shell / Python 会话：`POST /sessions` -> 多次 `sessions/{sid}/exec`（验证环境变量、工作目录、内存状态跨调用保持）-> 流式 `exec/stream` -> `interrupt` (SIGINT) -> `DELETE /sessions/{sid}` | 上下文持续保留；加密沙箱自动在每次 eval 前后执行 `SYNC_IN`/`FLUSH_NOW`；中断长时间命令后会话可恢复。 | `AUTO-LINUX` · `crates/rsandbox-orch/tests/agent_platform_e2e.rs` |
 | 回归通过 | **E2E-SESS-02** | 会话取消防卡死（`Busy -> Failed`）：在持久化会话 `eval` 执行中途取消请求 Future / 断开客户端 | `BusyCancelGuard` 确保会话状态从 `Busy` 恢复为 `Failed`，永不永久锁死（不变量 **I-28**）。 | `AUTO-ALL` · `crates/rsandbox-orch/tests/property_tests.rs` |
 | 实机通过 | **E2E-SESS-03** | 后台托管服务：`POST /services` 启动长驻进程 -> `GET /services` -> `GET /services/{name}/logs?since_seq=&tail=`（环形日志缓冲游标分页）-> `DELETE /services/{name}` | 日志游标不重不漏（与朴素过滤等价）；停服后进程彻底退出；沙箱休眠/销毁时自动收敛后台服务。 | `AUTO-LINUX` + `AUTO-ALL` · `agent_platform_e2e.rs` · `property_tests.rs` |
-| 实机通过 | **E2E-SESS-04** | WebSocket PTY 交互终端：`POST /pty/ticket` 签发短期票据 -> 连接 `GET /v1/sandboxes/{id}/pty?ticket=...` -> 交互输入命令、发送窗口 resize 控制帧、校验回显与断开清理。PTY 启动先等待子进程释放启动锁，再验证终端保持打开时可立即写入、执行和创建检查点。 | `PtyTicket` 与 `LeaseTicket` 严格 HMAC 域分离不可混用（不变量 **I-24**）；非法/过期/篡改票据拒绝升级。 | `AUTO-LINUX` + `AUTO-ALL` · `ui_api_e2e.rs` · `p1_orch_regressions.rs` · `property_tests.rs` |
+| 实机通过 | **E2E-SESS-04** | WebSocket PTY 交互终端：`POST /pty/ticket` 签发短期票据 -> 连接 `GET /v1/sandboxes/{id}/pty`（或 `/worker/v1/sandboxes/{id}/pty`，携带 `?ticket=` 查询参数须返回 `400 Bad Request`）-> 建连后发送首帧 JSON 鉴权 `{"type":"auth","ticket":"..."}`（`<= 8 KiB`、5 秒超时、单次 `jti`）-> 交互输入命令、发送窗口 resize 控制帧、校验回显与断开清理。PTY 启动先等待子进程释放启动锁，再验证终端保持打开时可立即写入、执行和创建检查点。 | `PtyTicket` 与 `LeaseTicket` 严格 HMAC 域分离不可混用（不变量 **I-24**，`SU-05`）；查询串 `?ticket=` 返回 400，非法/重放/跨源/过期/超时首帧在启动 PTY 前即拒绝关闭。 | `AUTO-LINUX` + `AUTO-ALL` · `ui_api_e2e.rs` · `p1_orch_regressions.rs` · `review_orch_regressions.rs` · `property_tests.rs` |
 | 回归通过 | **E2E-SESS-05** | 停止消费会话输出直至队列满，或让进程停止读取标准输入。另在首次检查点之后让持久 Shell 的后台任务再次写文件。 | 输入和输出阻塞受执行时限约束，检查点可继续执行。没有后续 API 写入时，下一轮周期检查点也能同步后台写入。 | `AUTO-LINUX` · `crates/rsandbox-orch/src/session_mgr.rs` · `crates/rsandbox-orch/tests/p1_orch_regressions.rs` |
 
 ---
@@ -239,8 +239,8 @@ done
 | 回归通过 | **E2E-UI-01** | Web UI 静态托管与安全头：请求 `/ui/`、SPA 子路由回退、ETag 304 缓存、检查 CSP / `X-Frame-Options` / `X-Content-Type-Options`、验证 `--ui-enabled=false` 时关闭 UI；运行 `ui/tests/unit.test.mjs` | 参数化路由 Prometheus 文本正确解析（不变量 **I-30**）；Keychain 键名前导 `/` 自动归一化；UI 客户端支持 `vault_ref`/`raw_ref=true`、OIDC CSRF 头、`credentials: 'same-origin'` 与 `authMe`/`logout`。 | `AUTO-ALL` · `ui_api_e2e.rs` · `ui/tests/unit.test.mjs` |
 | 回归通过 | **E2E-UI-03** | 控制台 OIDC BFF 登录、无状态 HA、RBAC 与安全加固：验证授权码 + PKCE（EdDSA/ES256/ES384/RS256/PS256）、JWKS 密钥轮换与 30s 冷却防放大、2 副本无状态 HA 跨副本会话接管、UserInfo 补全与 `sub`/跨邮箱 `email_verified` 防伪造、`admin`/`viewer` 全路由 Fail-Closed 策略（含禁 `auto_wake`/Keychain/MCP）、严格同源（拦回环与 HTTP 降级）/ `Sec-Fetch-Site: same-site` CSRF / 畸形与重复 `Authorization` 头防回退、32 并发请求、审计 `actor` 与 RP-Initiated Logout 及 CLI 负向启动校验 | 不变量 **I-39**、**I-40** 全部成立；纯 OIDC（无 `--api-token`）与 OIDC + Token 共存模式均通过验证。 | `AUTO-ALL` · `oidc_e2e.rs` · `oidc::tests::*` · `ui/tests/unit.test.mjs` |
 | 实机通过 | **E2E-UI-02** | 浏览器实机 Web UI 全页面验收：依次操作 **Overview**、**Nodes**（Drain/Uncordon）、**Images**（流式拉取/删除）、**Profiles**（含 KMS `key_ref`）、**Types**、**Sandboxes** 列表与详情全 9 Tab（Overview / Exec Console 流式+Kill 与交互 PTY / Files 读写+Patch+Grep / Sessions & Services / Snapshots / SQLite / Keychain Local+Vault 创建与轮换回填 / Network / Access & MCP）以及 **Audit & Metrics** | 所有页面零控制台报错、鉴权弹窗正确切换 Token、Keychain Tab 区分 `Local`/`Vault` 徽章且轮换时自动回填 `raw_ref`、PTY 终端可交互输入输出。 | `LIVE-INFRA`（浏览器/Playwright） |
-| 实机通过 | **E2E-SDK-TS** | TypeScript SDK（ESM + CJS）：验证 1-Hop Worker 直连与 `409 LEASE_FENCED` 自动回退、非幂等操作仅限 6 种预连接错误回退、NDJSON `execStream` + `AbortSignal` 触发 `killExec`、`keychainSet(vault_ref)` 强制经 Controller、`keychainGet` 遇未解析 Vault 自动回退 Controller、以及 **OpenAI / Anthropic / Vercel AI** 适配器 | `npm run build`（ESM & CJS）及单测 + 实机 `e2e.test.mjs` 全通过（不变量 **I-30**）。 | `AUTO-ALL` + `LIVE-INFRA` · `sdks/typescript/tests/unit.test.mjs` · `e2e.test.mjs` |
-| 实机通过 | **E2E-SDK-PY** | Python SDK（Sync + Async）：验证 1-Hop 直连与自动续票、Keychain 路径归一化与 `vault_ref`/`raw_ref`、文件/SQLite/Session/Service/Snapshot API、以及 **OpenAI Agents / Anthropic / LangGraph** 适配器 | `pytest tests/test_unit.py` 及实机 `tests/test_e2e.py` 全通过（不变量 **I-30**）。 | `AUTO-ALL` + `LIVE-INFRA` · `sdks/python/tests/test_unit.py` · `test_e2e.py` |
+| 实机通过 | **E2E-SDK-TS** | TypeScript SDK（ESM + CJS）：验证 1-Hop Worker 直连与 `409 LEASE_FENCED` / `X-Rsandbox-Fallback-Safe: pre-exec` 优先回退（`SU-13`）、非幂等操作仅限 6 种预连接错误回退、`redirect: "manual"` + `worker_direct_url` / `ticket.sandbox_id` 校验（`SU-03`）、NDJSON `execStream` + `AbortSignal` 触发 `killExec`、`keychainSet(vault_ref)` 强制经 Controller、`keychainGet` 遇未解析 Vault 自动回退 Controller、以及 **OpenAI / Anthropic / Vercel AI** 适配器 | `npm run build`（ESM & CJS）及单测 + 实机 `e2e.test.mjs` 全通过（不变量 **I-30, I-44**）。 | `AUTO-ALL` + `LIVE-INFRA` · `sdks/typescript/tests/unit.test.mjs` · `e2e.test.mjs` |
+| 实机通过 | **E2E-SDK-PY** | Python SDK（Sync + Async）：验证 1-Hop 直连与单调失效代数防陈旧票据覆写（`SU-07`）、`X-Rsandbox-Fallback-Safe: pre-exec` 优先回退（`SU-13`）、`worker_direct_url` / `ticket.sandbox_id` 校验（`SU-03`）、Keychain 路径归一化与 `vault_ref`/`raw_ref`、文件/SQLite/Session/Service/Snapshot API、以及 **OpenAI Agents / Anthropic / LangGraph** 适配器 | `pytest tests/test_unit.py` 及实机 `tests/test_e2e.py` 全通过（不变量 **I-30, I-44**）。 | `AUTO-ALL` + `LIVE-INFRA` · `sdks/python/tests/test_unit.py` · `test_e2e.py` |
 
 ---
 
@@ -446,3 +446,33 @@ ARM64 正式包通过 MCP 使用内置 Python 3.13.17 执行 `task.py`，得到 
 | `state_store_list_audit_15k_filtered` | 0.341 ms/op | **0.181 ms/op** | **1.88× 提速**（写入增量更新缓存，不再全清） |
 | Vault `resolve_str_arc` / `CompiledVaultAllowlist` / `CachedS3Auth` | 31.8 / 78.7 / 64.6 ns | **18.5 / 70.5 / 31.3 ns** | 全部满足 GATE-02（`<50 / <100 / <60 ns`，128 线程冷风暴严格 `1` 次 HTTP 请求） |
 | `secret_redactor_200keys_2MB`（含跨行 Base64 折叠扫查） | compile 1.647 ms, scan 0.748 ms | **compile 0.89–1.41 ms, scan 2.18 ms** | 编译提速 14%–46%；新增 64/76 列跨行 Base64 防绕过后吞吐仍达 ~918 MB/s |
+
+## 18. v0.5.8 全仓深度评审、安全加固、通用化改造与 OrbStack Linux 验证
+
+2027-01-02 在 OrbStack 原生 ARM64 Linux（`ubuntu`，`Linux 7.2.12-orbstack aarch64`，Rust `1.100.1`，Python `3.13.7`，Node `v20.19.4`）完成全仓深度审计、48 项问题（**1 P0**、**28 P1**、**19 P2**）及独立终验额外发现的 2 项问题闭环修复与全量验证，基线为 `v0.5.7`（`377238f` / `bb0bee0`）。跨版本快照与滚动升级基线为 [v0.5.7](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.7)。
+
+### 安全加固、稳定性修复与通用化范围
+
+- **核心运行时、镜像、网络网关与加密（`RT-01`..`RT-10`，新增 `tests/review_runtime_regressions.rs`）**：Linux Stage 1 `append_dir_deterministic` 改为严格 `dirfd` 锚定（`openat(O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)` / `fstatat` / `st_dev == root_dev`），根除活体 `upper` tmpfs 软链调包宿主机文件泄露（P0 `RT-01`）；删除 `oci.rs` 不完整副本并统一使用扩展后的 `is_private_or_special_ip`（补齐 RFC 5737 与 6to4 `192.88.99.0/24`）及拨号期单次解析 `PublicOnlyResolver` 覆盖初始 URL、Bearer Realm 与重定向（`RT-02`）；`AllowedL7::AnyTcp` `CONNECT`/`SOCKS5` 隧道补齐连接前后双点 `reverify_active_caller`（`RT-03`），强化多点 SOCKS5 主机名拒绝、`udp`+`udp6` 精确五元组优先匹配与 16 MiB 有界 `/proc/{pid}/smaps` 读取（`RT-04`）；修复 `--stream-stdio` `AsyncMirror` 背压唤醒丢失（`RT-05`）、`--allow-cmds` 受信任目录仅取创建期 `PATH`（`RT-06`）、`storage_quota_bytes == 0` 加密 tmpfs 误缩容至 1 MiB（`RT-07`）、跨发行版/架构统一 `cli_bound` 锁定规范与 `GLIBC_TUNABLES`/`OPENSSL_CONF_INCLUDE` 拦截（`RT-08`）、原始 FD 去重与 `F_GETFD` 校验及 `ZeroizingKeychainMap`（`RT-09`）、以及多端口 DNS 动态监听原子规划（`RT-10`）。
+- **存储、SQLite、加密工作区、对象存储与遥测（`ST-01`..`ST-12`，新增 `src/storage/confined.rs` 与 `tests/review_storage_regressions.rs`）**：修复 SQLite `AS window` / `t.window` / `CREATE TABLE ... AS` 目录改写绕过并在 `sqlite3_malloc64` 前安装 `ensure_sqlite_heap_limits()`（`ST-01`）；全链路加密工作区与加密卷解密改用零额外 I/O `VerifyingCipherReader` / `decrypt_stream_verified` 校验 `.encrypted_index.json` 中逐文件 `cipher_sha256`，阻断单文件密文回滚（`ST-02`）；抽取 `src/storage/confined.rs` 合并受限 I/O 与相对软链展开逻辑（`ST-11`），关闭 `sync push` 暂存及共享锁 `fs_ls`/`fs_stat`/`fs_cp_out`/`fs_patch` 的软链/FIFO TOCTOU（`ST-03`）；强化 S3 `bucket`/`region`/`endpoint` 权威校验（`ST-04`）；OTLP 客户端禁用 3xx 重定向并脱敏/零化凭据（`ST-05`）；补齐 `swap_dir_atomic`/`commit_sandbox_state_atomic`/`recover_restore_txn_v2` 的 `sync_dir` 持久化屏障（`ST-06`）；消除深层目录与 `0555`/`0000` 权限树的 `EMFILE` 及栈溢出风险（`ST-07`）；为 `LocalBucketStore` 引入 `.rsandbox-cas.lock` + `sync_data`/`sync_dir` 保证 CAS 线性一致性（`ST-08`）；修正用量缓存 `cached_at_ms` 与硬链覆盖计量（`ST-09`）、受限 `snapshot/upper/` 并发 fork 锁升级与二阶段 fenced 清理及精确键围栏前缀（`ST-10`）；全局统一 `storage_quota_bytes == 0` 无限语义与资源下限（`ST-12`）。
+- **编排控制面 `rsandbox-orch`（`OR-01`..`OR-12` + `SU-05` / `SU-13` 服务端，新增 `crates/rsandbox-orch/tests/review_orch_regressions.rs`）**：15s Vault/文件令牌热刷新 Fail-Closed，绝不降级回无鉴权 `local-dev` Admin 或静默丢失 `mcp_token`（`OR-01`）；OIDC 会话吊销查库遇 PG 错误 Fail-Closed，命中即回填本地缓存，并通过 `PgBusEvent::ListenReconnected` 在 `LISTEN` 重连与 `Lagged` 时重载吊销表（`OR-02`）；阻断直连 Worker 对 Vault Keychain 的写/读并返回 `403` + `X-Rsandbox-Fallback-Safe: pre-exec`（`OR-03`）；`snapshot_restore` 同步 `_has_vault_refs` 标志（`OR-04`）；跨节点 `fork_sandbox` `sync_pull` 强制覆盖陈旧本地脏缓存（`OR-05`）；`RedactorCache` 增加按沙箱失效与 120s 空闲裁剪（`OR-06`）；`ctl` / `mcp-stdio` 禁用 3xx 重定向并校验 `--sandbox` 路径段（`OR-07`）；MCP SSE `progress`/`cancelled` 严格绑定会话 ID（`OR-08`）；加固 `eval_shell` 抵抗 `printf`/`cat` 遮蔽、空 `PATH` 与 `set -e` 提前退出（`OR-09`）；统一 `build_ureq_agent`、`Fs*Request -> WorkerFsRpcRequest` 校验转换与路径/MIME 公共表（`OR-10`..`OR-12`）；PTY WebSocket 废弃 `?ticket=`（返回 `400`）改用首帧 JSON 鉴权（`SU-05`）；Worker 仅在严格 pre-exec 错误输出 `X-Rsandbox-Fallback-Safe: pre-exec` 并在 `service_start` / `session_create` 启动子进程后清除该标记（`SU-13`）。
+- **Python / TypeScript SDK、Web UI 与发布脚本（`SU-01`..`SU-14`，新增 `ui/src/utils/uiHelpers.ts` 与 `scripts/test_render_release_notes.py`）**：修复 TS SDK 适配器未捕获 `.finally()` 异常（`SU-01`）；Web UI 沙箱切换引入 `key={sandbox.id}`、标签级 `<ErrorBoundary>`、`AbortSignal` 与轮换明文淘汰防跨沙箱状态/密钥泄露（`SU-02`）；TS SDK 启用 `redirect: "manual"` + `assertNoRedirect()`，双端 SDK 校验 `worker_direct_url` 与 `ticket.sandbox_id`（`SU-03`）；UI 图像预览统一安全光栅 MIME 白名单拦截 SVG `data:` URL（`SU-04`）；`PtyTerminalPane` 迁移至首帧 JSON 鉴权（`SU-05`）；TS `parseNdjsonStream` 正确抛出 `AbortError` 并透传超时信号（`SU-06`）；Python & TS `LeaseTicketCache` 引入单调失效代数防陈旧刷新覆写，加固 Python 流式错误体与 `fs_download` 超时（`SU-07`）；UI 区分网络不可达与 4xx/500 业务错误防离线横幅抖动（`SU-08`）；补齐根级 `<ErrorBoundary>`、JSON 普通对象校验、审计分页轮询保留、会话 `create`/`close` 并发回收、大写错误码匹配与自定义 Shell 选项（`SU-09`..`SU-12`）；双端 SDK 优先识别 `X-Rsandbox-Fallback-Safe: pre-exec` 并合并工具集基类（`SU-13`）；发布脚本消除硬编码 `nogroup`、校验 semver 标签与 `https://` URL、补齐清理 `trap`（`SU-14`）。
+
+### OrbStack Linux 全量验证矩阵（`orb -m ubuntu`，`aarch64`）
+
+全部编译、静态检查、单元、集成、压力与端到端测试均在 OrbStack Linux（`CARGO_TARGET_DIR="$HOME/.cache/rsandbox-target-verify"`）执行：
+
+| 测试套件 / 检查项 | 实测结果 |
+| --- | --- |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **PASS**（0 warnings, 0 errors） |
+| `cargo build --workspace --bins` | **PASS** |
+| `rsandbox` 单元与二进制测试（`--lib` + `--bin rsandbox`） | **55 / 55 passed** |
+| `rsandbox` 新增深度评审套件（`review_runtime_regressions`、`review_storage_regressions` + 20/20 `st10` 压力轮测） | **18 / 18 passed**（+ 20/20 压测） |
+| `rsandbox` 核心集成套件（`cli_contract`、`encrypted_storage`、`fs_and_fork`、`lease_fencing_and_mounts`、`linux_isolation`、`object_store_sync`、`oci_image_pull`、`property_tests`、`storage_and_fs`、`vault_integration`、`vault_property_tests`） | **82 / 82 passed** |
+| `rsandbox` P1 稳定性与回归套件（`p1_audit_regressions`、`p1_round2`..`p1_round7`） | **54 / 54 passed** |
+| `rsandbox-orch` 全量套件（`--lib`、`--bin`、`review_orch_regressions`、`ui_api_e2e`、`mcp_e2e`、`oidc_e2e`、`observability_e2e`、`property_tests`、`orchestrator_e2e`、`agent_platform_e2e`、`vault_orch_e2e`、`pg_ha_e2e`、`p1_orch_regressions`） | **149 / 149 passed**（1 ignored bench） |
+| Python SDK（`pytest tests/test_unit.py` + 针对新版 `rsandboxd` 的实机 `tests/test_e2e.py`） | **20 / 20 passed**（18 unit + 2 E2E） |
+| TypeScript SDK（`npm run typecheck` + `tests/unit.test.mjs` + 针对新版 `rsandboxd` 的实机 `tests/e2e.test.mjs`） | **16 / 16 passed**（15 unit + 1 E2E） |
+| Web UI（`npm run typecheck` + `npm test` + `npm run build` + 内嵌 `/ui/` 一致性校验） | **18 / 18 passed**（0 TS errors） |
+| 发布脚本（`bash -n scripts/*.sh` + `scripts/test_render_release_notes.py`） | **3 / 3 passed**（语法与单测全绿） |
+| **总计** | **415 / 415 passed，0 failed** |

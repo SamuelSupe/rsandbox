@@ -55,12 +55,12 @@ export PATH="$PWD/target/release:$PATH"
 
 #### 发布 Linux 发行包
 
-先更新 `rsandbox` 和 `rsandbox-orch` 的 Cargo 版本，再向 GitHub 推送对应标签。以下示例使用下一个补丁版本 `v0.5.8`。[Publish Linux Release 工作流](.github/workflows/release-linux.yml) 会构建控制台，用 Rust 1.100.1 构建两个 Linux 架构的二进制，打包固定摘要的 Python 镜像，并将两个安装包和 `SHA256SUMS` 上传到 GitHub Release 草稿。
+先更新 `rsandbox` 和 `rsandbox-orch` 的 Cargo 版本，再向 GitHub 推送对应标签。以下示例使用下一个补丁版本 `v0.5.9`。[Publish Linux Release 工作流](.github/workflows/release-linux.yml) 会构建控制台，用 Rust 1.100.1 构建两个 Linux 架构的二进制，打包固定摘要的 Python 镜像，并将两个安装包和 `SHA256SUMS` 上传到 GitHub Release 草稿。
 
 先用 `git remote -v` 确认 GitHub 远端名称。以下示例假定 `origin` 指向 GitHub。如果使用其他名称，请在 `git push` 中替换 `origin`。
 
 ```sh
-tag=v0.5.8
+tag=v0.5.9
 git tag -a "$tag" -m "rsandbox $tag"
 git push origin "$tag"
 ```
@@ -317,6 +317,8 @@ Controller 和 Worker 默认只监听回环地址。对外提供服务时须设�
 从 [v0.5.6](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.6) 起，Worker 会等交互终端（PTY）释放启动锁后再报告就绪，修复了打开终端后首次写文件偶发的“沙箱忙”错误。终端保持打开时，可以同时读写文件、执行命令和创建检查点。集群需要更新 Worker 上的二进制，单机部署则使用新版本重新启动服务。
 
 从 [v0.5.7](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.7) 起，围绕内核安全隔离、存储持久化、控制面安全与查询性能完成了全链路加固：Seccomp-BPF 封堵 `ioctl(TIOCSTI/TIOCLINUX)` 终端注入与非命名空间隔离套接字地址族，`CliBound` 网关修复 `SHUT_WR` 半关闭 FD 回收绕过并在 `--writable-rootfs` 下递归只读锁定自定义 `PATH` 与非 `/usr` CLI 顶层目录；加密与明文文件系统及 SQLite 消除软链 TOCTOU 并默认内存化临时表（零明文落盘、单引号目录表防泄露与符号链接 WAL 侧车对齐）；可写对象卷落地存储级 CAS Fencing（`_volumes/`）及父/子/兄弟交接协议；OIDC 新增登出会话 `sid` 吊销表，密钥脱敏器补齐 64/76 列跨行 Base64 与 JSON 数值脱敏；SDK 与 Web UI 统一单段 URL 路径校验、限定范围 403 直连回退与节点 `cordoned` 持久化；PostgreSQL 审计查询新增组合索引（10 万行稀疏过滤提速 437 倍），全系统 44 条形式化不变量完成 Z3 `QF_BV`（23/23）与确定性属性测试（39/39）验证。
+
+从 [v0.5.8](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.8) 起，全仓深度审计与通用化改造闭环了 48 项安全、稳定性与架构问题（及独立终验额外发现的 2 项）：Stage 1 可写根层打包改为严格 `dirfd` 锚定，消除活体 `upper` 软链调包风险（`RT-01`）；OCI 与镜像引导请求统一接入单次解析 `PublicOnlyResolver` 及完整 RFC 6890 SSRF 拦截（`RT-02`）；抽取统一受限 I/O 模块（`src/storage/confined.rs`），补齐全链路逐文件 `cipher_sha256` 防密文回滚、`sync_dir` 崩溃持久化屏障与 `LocalBucketStore` CAS 原子锁；SQLite 修复 `AS window` 目录改写绕过并在分配前启用堆限额；`rsandboxd` 实现 Vault/文件令牌热刷新与 OIDC 吊销查库双 Fail-Closed，并阻断直连 Worker 读写 Vault Keychain；交互终端 PTY WebSocket 废弃 `?ticket=` 查询参数，改为建连后首帧 JSON 鉴权（`{"type":"auth","ticket":"..."}`，`SU-05`）；Worker 直连回退优先采用结构化响应头 `X-Rsandbox-Fallback-Safe: pre-exec`（`SU-13`）；OrbStack Linux 全量 415/415 项测试零告警通过。
 
 可写对象卷需要独立前缀，系统保留 `sandboxes/` 和 `images/`。Worker 将待写批次登记在租约清单上，接手节点会先完成遗留批次。对象存储持续不可写时，交接会返回错误，修复存储后可重试。
 

@@ -40,12 +40,12 @@ To assemble Linux release archives, build both Linux targets and pass their bina
 
 ### Publish a Linux release
 
-Update the `rsandbox` and `rsandbox-orch` Cargo versions, then push the matching tag to GitHub. The example below uses `v0.5.8` for the next patch release. The [Publish Linux Release workflow](.github/workflows/release-linux.yml) builds the console and both Linux targets with Rust 1.100.1, bundles the pinned Python images, and uploads both archives and `SHA256SUMS` to a GitHub Release draft.
+Update the `rsandbox` and `rsandbox-orch` Cargo versions, then push the matching tag to GitHub. The example below uses `v0.5.9` for the next patch release. The [Publish Linux Release workflow](.github/workflows/release-linux.yml) builds the console and both Linux targets with Rust 1.100.1, bundles the pinned Python images, and uploads both archives and `SHA256SUMS` to a GitHub Release draft.
 
 Check `git remote -v` first. The example assumes `origin` points to GitHub. If your GitHub remote has a different name, use that name in `git push`.
 
 ```sh
-tag=v0.5.8
+tag=v0.5.9
 git tag -a "$tag" -m "rsandbox $tag"
 git push origin "$tag"
 ```
@@ -108,6 +108,8 @@ Open `http://127.0.0.1:8080/ui/` and sign in with the admin token. The workbench
 In [v0.5.6](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.6), the Worker waits for the interactive terminal (PTY) to release its startup lock before reporting it ready. This fixes an intermittent “sandbox is busy” error on the first file write. You can read and write files, run commands and take checkpoints while the terminal stays open. Upgrade the Worker binaries, or restart standalone mode with the new binaries, to pick up the fix.
 
 In [v0.5.7](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.7), runtime isolation, storage durability, orchestration security, and query performance are hardened end-to-end: Seccomp-BPF blocks TTY injection (`TIOCSTI`/`TIOCLINUX`) and non-netns socket families, `CliBound` proxy verification closes half-closed `SHUT_WR` FD reclamation and locks non-standard `PATH`/CLI ancestor trees under `--writable-rootfs`, encrypted/plaintext filesystem and SQLite paths eliminate symlink TOCTOU and keep temporary SQLite storage in memory with catalog filtering, object-backed RW volumes enforce storage-level CAS fencing (`_volumes/`), OIDC tracks revoked session IDs on logout while the secret redactor folds line-wrapped Base64 and JSON numbers, SDK/UI clients enforce single-segment URL validation and scoped 403 direct fallback, PostgreSQL audit filtering gains composite indexes (up to 437× faster on 100k rows), and all 44 documented invariants are verified with Z3 `QF_BV` Seccomp proofs and deterministic property tests.
+
+In [v0.5.8](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.8), a full-repository deep review resolves 48 security, stability, and generalization findings (plus 2 independent verification catches) across the runtime, storage, orchestrator, SDKs, console, and release scripts: Stage 1 overlay packing is strictly `dirfd`-anchored against live `upper` symlink swaps (`RT-01`), OCI and bootstrap HTTP requests unify on a single-resolution `PublicOnlyResolver` with RFC 6890 SSRF blocking (`RT-02`), a shared confined I/O module (`src/storage/confined.rs`) eliminates symlink/FIFO TOCTOU while enforcing per-file `cipher_sha256` rollback protection, POSIX `sync_dir` crash barriers, and `LocalBucketStore` CAS linearizability, SQLite closes `AS window` catalog-rewrite bypasses and installs pre-allocation heap limits, `rsandboxd` makes Vault/file token refresh and OIDC revocation fail-closed and blocks direct-worker Vault keychain writes/reads, interactive PTY WebSockets replace `?ticket=` query parameters with first-frame JSON authentication (`{"type":"auth","ticket":"..."}`, `SU-05`), direct-worker pre-exec fallback prioritizes the structured `X-Rsandbox-Fallback-Safe: pre-exec` header (`SU-13`), and all 415 OrbStack Linux tests pass with zero warnings.
 
 For multi-node deployments, run `rsandboxd controller` and `rsandboxd worker` separately. Configure the same private cluster token and object store on the Controller and Workers. An externally bound Controller requires an API token or OIDC, and its MCP endpoints require a separate MCP token. To use a browser terminal, make each Worker's advertised address reachable from the browser. Serve the Worker over HTTPS when the console uses HTTPS so the terminal can connect over WSS.
 

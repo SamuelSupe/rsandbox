@@ -11,13 +11,13 @@ description: Install rsandbox on Linux, run your first Python script, and connec
 
 Use a Linux host or VM with **glibc 2.39 or later** and unprivileged user namespaces enabled. Download the archive for your CPU and the matching checksum file.
 
-[Linux AMD64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.7/rsandbox-v0.5.7-linux-amd64.tar.gz) [Linux ARM64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.7/rsandbox-v0.5.7-linux-arm64.tar.gz) [SHA256SUMS](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.7/SHA256SUMS)
+[Linux AMD64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.8/rsandbox-v0.5.8-linux-amd64.tar.gz) [Linux ARM64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.8/rsandbox-v0.5.8-linux-arm64.tar.gz) [SHA256SUMS](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.8/SHA256SUMS)
 {: .downloads }
 
-Place both files in the same directory. For an offline install, transfer them from a connected machine. Run the following commands there, replacing [v0.5.7](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.7) if you chose a different release.
+Place both files in the same directory. For an offline install, transfer them from a connected machine. Run the following commands there, replacing [v0.5.8](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.8) if you chose a different release.
 
 ```sh
-version=v0.5.7
+version=v0.5.8
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
   aarch64) arch=arm64 ;;

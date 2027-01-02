@@ -11,13 +11,13 @@ description: 在 Linux 上安装 rsandbox，运行 Python 脚本，再接入工�
 
 准备一台启用了非特权用户命名空间的 Linux 主机或虚拟机，需安装 **glibc 2.39 或更高版本**。下载与主机架构匹配的发行包和同版本的校验文件。
 
-[Linux AMD64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.7/rsandbox-v0.5.7-linux-amd64.tar.gz) [Linux ARM64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.7/rsandbox-v0.5.7-linux-arm64.tar.gz) [SHA256SUMS](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.7/SHA256SUMS)
+[Linux AMD64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.8/rsandbox-v0.5.8-linux-amd64.tar.gz) [Linux ARM64](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.8/rsandbox-v0.5.8-linux-arm64.tar.gz) [SHA256SUMS](https://github.com/SamuelSupe/rsandbox/releases/download/v0.5.8/SHA256SUMS)
 {: .downloads }
 
-将两个文件放在同一目录。如果离线安装，请先在有网的机器上下载并传输文件。在该目录运行以下命令，安装其他版本时请替换 [v0.5.7](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.7) 标签。
+将两个文件放在同一目录。如果离线安装，请先在有网的机器上下载并传输文件。在该目录运行以下命令，安装其他版本时请替换 [v0.5.8](https://github.com/SamuelSupe/rsandbox/releases/tag/v0.5.8) 标签。
 
 ```sh
-version=v0.5.7
+version=v0.5.8
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
   aarch64) arch=arm64 ;;
